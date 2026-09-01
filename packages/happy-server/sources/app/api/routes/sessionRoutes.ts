@@ -391,16 +391,26 @@ export function sessionRoutes(app: Fastify) {
         schema: {
             params: z.object({
                 sessionId: z.string()
-            })
+            }),
+            querystring: z.object({
+                onlyIfEmpty: z.enum(['true', 'false']).optional().transform((value) => value === 'true'),
+            }).optional(),
         },
         preHandler: app.authenticate
     }, async (request, reply) => {
         const userId = request.userId;
         const { sessionId } = request.params;
+        const onlyIfEmpty = (request.query as { onlyIfEmpty?: boolean } | undefined)?.onlyIfEmpty;
 
-        const deleted = await sessionDelete({ uid: userId }, sessionId);
+        const result = await sessionDelete({ uid: userId }, sessionId, {
+            onlyIfEmpty,
+        });
 
-        if (!deleted) {
+        if (result === 'not-empty') {
+            return reply.code(409).send({ error: 'Session is not empty' });
+        }
+
+        if (result === 'not-found') {
             return reply.code(404).send({ error: 'Session not found or not owned by user' });
         }
 
