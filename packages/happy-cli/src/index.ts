@@ -38,9 +38,18 @@ import { handleAttachCommand } from './commands/attach'
 import { promptInstallSlashCommandIfNeeded } from './commands/pawsInstallPrompt'
 import { promptCliUpdateIfNeeded } from './commands/cliUpdateCheck'
 
+function isVersionOnlyInvocation(args: readonly string[]): boolean {
+  return args.length === 1 && (args[0] === '--version' || args[0] === '-v' || args[0] === 'version')
+}
+
 
 (async () => {
   const args = process.argv.slice(2)
+
+  if (isVersionOnlyInvocation(args)) {
+    console.log(`happy version: ${packageJson.version}`)
+    return
+  }
 
   // If --version is passed - do not log, its likely daemon inquiring about our version
   if (!args.includes('--version')) {
