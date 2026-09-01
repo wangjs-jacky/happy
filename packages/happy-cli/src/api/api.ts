@@ -286,7 +286,7 @@ export class ApiClient {
   }
 
   async deleteEmptySession(sessionId: string): Promise<EmptySessionDeletionResult> {
-    const url = `${configuration.serverUrl}/v1/sessions/${encodeURIComponent(sessionId)}?onlyIfEmpty=true`;
+    const url = `${configuration.serverUrl}/v1/sessions/${encodeURIComponent(sessionId)}/empty`;
 
     try {
       const response = await axios.delete(url, {

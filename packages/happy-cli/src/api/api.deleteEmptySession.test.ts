@@ -51,10 +51,22 @@ describe('ApiClient.deleteEmptySession', () => {
     await expect(api.deleteEmptySession('session/with spaces')).resolves.toBe(expected);
 
     expect(mockDelete).toHaveBeenCalledWith(
-      'https://api.example.com/v1/sessions/session%2Fwith%20spaces?onlyIfEmpty=true',
+      'https://api.example.com/v1/sessions/session%2Fwith%20spaces/empty',
       expect.objectContaining({
         headers: expect.objectContaining({ Authorization: 'Bearer fake-token' }),
       }),
+    );
+  });
+
+  it('does not fall back to legacy deletion when the guarded route is unsupported', async () => {
+    mockDelete.mockResolvedValue({ status: 404 });
+
+    await expect(api.deleteEmptySession('session-1')).resolves.toBe('not-found');
+
+    expect(mockDelete).toHaveBeenCalledTimes(1);
+    expect(mockDelete).toHaveBeenCalledWith(
+      'https://api.example.com/v1/sessions/session-1/empty',
+      expect.any(Object),
     );
   });
 

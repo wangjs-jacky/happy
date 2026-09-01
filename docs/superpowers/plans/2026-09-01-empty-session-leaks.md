@@ -4,7 +4,7 @@
 
 **Goal:** Prevent no-op version commands and immediately stopped daemon sessions from leaving empty records in the Paws timeline, then permanently remove the four verified zero-message records.
 
-**Architecture:** Version requests exit at the CLI entry boundary before update checks, auth, daemon startup, or session creation. Daemon stop requests retain normal session history, but ask the server to delete the record only through an atomic `onlyIfEmpty` guard; sessions with any message remain untouched.
+**Architecture:** Version requests exit at the CLI entry boundary before update checks, auth, daemon startup, or session creation. Daemon stop requests retain normal session history, confirm daemon-spawned child termination, then ask the server to delete the record through the capability-safe `DELETE /v1/sessions/:sessionId/empty` route backed by an atomic empty check; legacy servers return 404 without matching their unconditional delete endpoint, and sessions with any message remain untouched.
 
 **Tech Stack:** TypeScript, Vitest, Fastify, Prisma, pnpm.
 

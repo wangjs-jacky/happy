@@ -141,19 +141,70 @@ describe("sessionDelete", () => {
         expect(state.messages).toEqual([]);
     });
 
-    it("returns conflict from the DELETE route when the empty-session guard finds a message", async () => {
+    it("returns success from the guarded DELETE route for an empty owned session", async () => {
+        seedSession("empty-session", "owner");
+        app = await createApp();
+
+        const response = await app.inject({
+            method: "DELETE",
+            url: "/v1/sessions/empty-session/empty",
+            headers: { "x-user-id": "owner" },
+        });
+
+        expect(response.statusCode).toBe(200);
+        expect(state.sessions).toEqual([]);
+    });
+
+    it.each([
+        ["missing", "owner"],
+        ["owned-by-someone-else", "other-owner"],
+    ])("returns not found from the guarded DELETE route when the session is %s", async (sessionId, ownerId) => {
+        if (sessionId === "owned-by-someone-else") seedSession(sessionId, ownerId);
+        app = await createApp();
+
+        const response = await app.inject({
+            method: "DELETE",
+            url: `/v1/sessions/${sessionId}/empty`,
+            headers: { "x-user-id": "owner" },
+        });
+
+        expect(response.statusCode).toBe(404);
+        expect(state.sessions).toEqual(
+            sessionId === "owned-by-someone-else"
+                ? [{ id: sessionId, accountId: ownerId }]
+                : [],
+        );
+    });
+
+    it("returns conflict from the guarded DELETE route when the session has a message", async () => {
         seedSession("conversation", "owner");
         seedMessage("message-1", "conversation");
         app = await createApp();
 
         const response = await app.inject({
             method: "DELETE",
-            url: "/v1/sessions/conversation?onlyIfEmpty=true",
+            url: "/v1/sessions/conversation/empty",
             headers: { "x-user-id": "owner" },
         });
 
         expect(response.statusCode).toBe(409);
         expect(state.sessions).toEqual([{ id: "conversation", accountId: "owner" }]);
         expect(state.messages).toEqual([{ id: "message-1", sessionId: "conversation" }]);
+    });
+
+    it("keeps the legacy DELETE route unguarded for explicit user deletion", async () => {
+        seedSession("conversation", "owner");
+        seedMessage("message-1", "conversation");
+        app = await createApp();
+
+        const response = await app.inject({
+            method: "DELETE",
+            url: "/v1/sessions/conversation",
+            headers: { "x-user-id": "owner" },
+        });
+
+        expect(response.statusCode).toBe(200);
+        expect(state.sessions).toEqual([]);
+        expect(state.messages).toEqual([]);
     });
 });

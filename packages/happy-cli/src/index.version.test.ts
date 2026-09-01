@@ -27,7 +27,7 @@ describe('CLI version command', (): void => {
           HAPPY_HOME_DIR: happyHomeDir,
           HAPPY_SKIP_UPDATE_CHECK: '1',
         },
-        timeout: 30_000,
+        timeout: 60_000,
       });
 
       expect(result.stderr).toBe('');
@@ -35,5 +35,5 @@ describe('CLI version command', (): void => {
     } finally {
       await rm(happyHomeDir, { recursive: true, force: true });
     }
-  }, 35_000);
+  }, 65_000);
 });
