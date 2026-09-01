@@ -12,6 +12,7 @@ import { t } from '@/text';
 interface UseConnectAccountOptions {
     onSuccess?: () => void;
     onError?: (error: any) => void;
+    scannerListener?: boolean;
 }
 
 export function useConnectAccount(options?: UseConnectAccountOptions) {
@@ -67,6 +68,9 @@ export function useConnectAccount(options?: UseConnectAccountOptions) {
     // Set up barcode scanner listener
     const isProcessingRef = React.useRef(false);
     React.useEffect(() => {
+        if (options?.scannerListener === false) {
+            return;
+        }
         if (CameraView.isModernBarcodeScannerAvailable) {
             const subscription = CameraView.onModernBarcodeScanned(async (event) => {
                 if (isProcessingRef.current) return;
@@ -96,7 +100,7 @@ export function useConnectAccount(options?: UseConnectAccountOptions) {
                 }
             };
         }
-    }, [processAuthUrl]);
+    }, [options?.scannerListener, processAuthUrl]);
 
     return {
         connectAccount,

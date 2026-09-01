@@ -13,6 +13,7 @@ import { sync } from '@/sync/sync';
 interface UseConnectTerminalOptions {
     onSuccess?: () => void;
     onError?: (error: any) => void;
+    scannerListener?: boolean;
 }
 
 export function useConnectTerminal(options?: UseConnectTerminalOptions) {
@@ -72,6 +73,9 @@ export function useConnectTerminal(options?: UseConnectTerminalOptions) {
     // Set up barcode scanner listener
     const isProcessingRef = React.useRef(false);
     React.useEffect(() => {
+        if (options?.scannerListener === false) {
+            return;
+        }
         if (CameraView.isModernBarcodeScannerAvailable) {
             const subscription = CameraView.onModernBarcodeScanned(async (event) => {
                 if (isProcessingRef.current) return;
@@ -101,7 +105,7 @@ export function useConnectTerminal(options?: UseConnectTerminalOptions) {
                 }
             };
         }
-    }, [processAuthUrl]);
+    }, [options?.scannerListener, processAuthUrl]);
 
     return {
         connectTerminal,
