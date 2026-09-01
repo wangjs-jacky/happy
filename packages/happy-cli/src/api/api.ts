@@ -10,6 +10,8 @@ import chalk from 'chalk';
 import { Credentials } from '@/persistence';
 import { connectionState, isNetworkError } from '@/utils/serverConnectionErrors';
 
+export type EmptySessionDeletionResult = 'deleted' | 'not-empty' | 'not-found' | 'failed';
+
 export class ApiClient {
 
   static async create(credential: Credentials) {
@@ -281,6 +283,37 @@ export class ApiClient {
 
   machineSyncClient(machine: Machine): ApiMachineClient {
     return new ApiMachineClient(this.credential.token, machine);
+  }
+
+  async deleteEmptySession(sessionId: string): Promise<EmptySessionDeletionResult> {
+    const url = `${configuration.serverUrl}/v1/sessions/${encodeURIComponent(sessionId)}?onlyIfEmpty=true`;
+
+    try {
+      const response = await axios.delete(url, {
+        headers: {
+          'Authorization': `Bearer ${this.credential.token}`,
+          'X-Happy-Client': `cli-coding-session/${configuration.currentCliVersion}`,
+        },
+        timeout: 3000,
+        validateStatus: () => true,
+      });
+
+      if (response.status >= 200 && response.status < 300) {
+        return 'deleted';
+      }
+      if (response.status === 409) {
+        return 'not-empty';
+      }
+      if (response.status === 404) {
+        return 'not-found';
+      }
+
+      logger.debug(`[API] Guarded empty session deletion failed with status ${response.status}: ${sessionId}`);
+      return 'failed';
+    } catch (error) {
+      logger.debug(`[API] Guarded empty session deletion failed: ${sessionId}`, error);
+      return 'failed';
+    }
   }
 
   push(): PushNotificationClient {

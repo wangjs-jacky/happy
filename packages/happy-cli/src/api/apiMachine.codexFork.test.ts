@@ -143,6 +143,34 @@ describe('ApiMachineClient Codex fork RPCs', () => {
         });
     });
 
+    it('awaits asynchronous session cleanup before resolving the stop RPC', async () => {
+        let finishStop!: (success: boolean) => void;
+        const stopSession = vi.fn(() => new Promise<boolean>((resolve) => {
+            finishStop = resolve;
+        }));
+        const { ApiMachineClient } = await import('./apiMachine');
+        const client = new ApiMachineClient('token', machineClient());
+        client.setRPCHandlers({
+            spawnSession: vi.fn(),
+            stopSession,
+            requestShutdown: vi.fn(),
+        });
+
+        let rpcResolved = false;
+        const resultPromise = handlersFrom(client).get('machine-1:stop-session')?.({
+            sessionId: 'happy-session-123',
+        }).then((result) => {
+            rpcResolved = true;
+            return result;
+        });
+
+        expect(stopSession).toHaveBeenCalledWith('happy-session-123');
+        expect(rpcResolved).toBe(false);
+
+        finishStop(true);
+        await expect(resultPromise).resolves.toEqual({ message: 'Session stopped' });
+    });
+
     it('lists Codex rewind points from thread/read', async () => {
         codexClientMethods.readThread.mockResolvedValue({
             thread: {
