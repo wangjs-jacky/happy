@@ -386,7 +386,35 @@ export function sessionRoutes(app: Fastify) {
         return reply.send({ success: true });
     });
 
-    // Delete session
+    // Delete an empty session through a capability-safe path. Older servers do not
+    // have this route, so they return 404 instead of interpreting it as an
+    // unconditional deletion request.
+    app.delete('/v1/sessions/:sessionId/empty', {
+        schema: {
+            params: z.object({
+                sessionId: z.string()
+            })
+        },
+        preHandler: app.authenticate
+    }, async (request, reply) => {
+        const userId = request.userId;
+        const { sessionId } = request.params;
+        const result = await sessionDelete({ uid: userId }, sessionId, {
+            onlyIfEmpty: true,
+        });
+
+        if (result === 'not-empty') {
+            return reply.code(409).send({ error: 'Session is not empty' });
+        }
+
+        if (result === 'not-found') {
+            return reply.code(404).send({ error: 'Session not found or not owned by user' });
+        }
+
+        return reply.send({ success: true });
+    });
+
+    // Explicit user deletion remains unconditional for compatibility.
     app.delete('/v1/sessions/:sessionId', {
         schema: {
             params: z.object({
@@ -397,10 +425,9 @@ export function sessionRoutes(app: Fastify) {
     }, async (request, reply) => {
         const userId = request.userId;
         const { sessionId } = request.params;
+        const result = await sessionDelete({ uid: userId }, sessionId);
 
-        const deleted = await sessionDelete({ uid: userId }, sessionId);
-
-        if (!deleted) {
+        if (result === 'not-found') {
             return reply.code(404).send({ error: 'Session not found or not owned by user' });
         }
 

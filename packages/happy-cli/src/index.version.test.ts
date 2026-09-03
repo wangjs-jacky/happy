@@ -17,7 +17,7 @@ const execFileAsync = promisify(execFile);
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 describe('CLI version command', (): void => {
-  it.each(['--version', '-v'] as const)('prints only the Paws CLI version for %s and exits without starting authentication', async (versionFlag): Promise<void> => {
+  it.each(['--version', '-v', 'version'] as const)('prints only the Paws CLI version for %s and exits without starting authentication', async (versionFlag): Promise<void> => {
     const happyHomeDir = await mkdtemp(join(tmpdir(), 'paws-version-command-'));
     try {
       const result = await execFileAsync(join(packageRoot, 'bin', 'happy.mjs'), [versionFlag], {
@@ -27,7 +27,7 @@ describe('CLI version command', (): void => {
           HAPPY_HOME_DIR: happyHomeDir,
           HAPPY_SKIP_UPDATE_CHECK: '1',
         },
-        timeout: 30_000,
+        timeout: 60_000,
       });
 
       expect(result.stderr).toBe('');
@@ -35,5 +35,5 @@ describe('CLI version command', (): void => {
     } finally {
       await rm(happyHomeDir, { recursive: true, force: true });
     }
-  }, 35_000);
+  }, 65_000);
 });

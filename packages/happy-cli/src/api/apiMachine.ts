@@ -93,7 +93,7 @@ interface DaemonToServerEvents {
 type MachineRpcHandlers = {
     spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
     resumeSession?: (sessionId: string, options?: { model?: string; permissionMode?: string; effort?: string | null }) => Promise<SpawnSessionResult>;
-    stopSession: (sessionId: string) => boolean;
+    stopSession: (sessionId: string) => Promise<boolean>;
     requestShutdown: () => void;
 }
 
@@ -193,14 +193,14 @@ export class ApiMachineClient {
         this.syncResumeSessionRpcRegistration();
 
         // Register stop session handler
-        this.rpcHandlerManager.registerHandler('stop-session', (params: any) => {
+        this.rpcHandlerManager.registerHandler('stop-session', async (params: any) => {
             const { sessionId } = params || {};
 
             if (!sessionId) {
                 throw new Error('Session ID is required');
             }
 
-            const success = stopSession(sessionId);
+            const success = await stopSession(sessionId);
             if (!success) {
                 throw new Error('Session not found or failed to stop');
             }

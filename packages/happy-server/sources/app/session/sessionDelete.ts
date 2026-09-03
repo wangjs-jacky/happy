@@ -17,9 +17,16 @@ import { deleteSessionAttachments } from "@/storage/files";
  * 
  * @param ctx - Context with user information
  * @param sessionId - ID of the session to delete
- * @returns true if deletion was successful, false if session not found or not owned by user
+ * @returns whether the session was deleted, was not empty for a guarded deletion,
+ * or was not found / not owned by the user
  */
-export async function sessionDelete(ctx: Context, sessionId: string): Promise<boolean> {
+export type SessionDeleteResult = 'deleted' | 'not-empty' | 'not-found';
+
+export async function sessionDelete(
+    ctx: Context,
+    sessionId: string,
+    options: { onlyIfEmpty?: boolean } = {}
+): Promise<SessionDeleteResult> {
     return await inTx(async (tx) => {
         // Verify session exists and belongs to the user
         const session = await tx.session.findFirst({
@@ -35,7 +42,22 @@ export async function sessionDelete(ctx: Context, sessionId: string): Promise<bo
                 userId: ctx.uid, 
                 sessionId 
             }, `Session not found or not owned by user`);
-            return false;
+            return 'not-found';
+        }
+
+        if (options.onlyIfEmpty) {
+            const message = await tx.sessionMessage.findFirst({
+                where: { sessionId },
+                select: { id: true },
+            });
+            if (message) {
+                log({
+                    module: 'session-delete',
+                    userId: ctx.uid,
+                    sessionId,
+                }, `Session is not empty; guarded deletion skipped`);
+                return 'not-empty';
+            }
         }
 
         // Delete all related data
@@ -112,6 +134,6 @@ export async function sessionDelete(ctx: Context, sessionId: string): Promise<bo
             }
         });
 
-        return true;
+        return 'deleted';
     });
 }

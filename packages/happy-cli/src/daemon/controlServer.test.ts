@@ -19,7 +19,7 @@ describe('startDaemonControlServer', () => {
     });
     const { port, stop } = await startDaemonControlServer({
       getChildren: () => [],
-      stopSession: () => false,
+      stopSession: async () => false,
       spawnSession,
       requestShutdown: () => {},
       onHappySessionWebhook: () => {},
@@ -44,5 +44,36 @@ describe('startDaemonControlServer', () => {
       sessionId: undefined,
       environmentVariables: undefined,
     });
+  });
+
+  it('awaits asynchronous session cleanup before responding to a stop request', async () => {
+    let finishStop!: (success: boolean) => void;
+    const stopSession = vi.fn(() => new Promise<boolean>((resolve) => {
+      finishStop = resolve;
+    }));
+    const { port, stop } = await startDaemonControlServer({
+      getChildren: () => [],
+      stopSession,
+      spawnSession: vi.fn(),
+      requestShutdown: () => {},
+      onHappySessionWebhook: () => {},
+    });
+    stopServer = stop;
+
+    let responseResolved = false;
+    const responsePromise = fetch(`http://127.0.0.1:${port}/stop-session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'happy-session-123' }),
+    }).then(async (response) => {
+      responseResolved = true;
+      return response.json();
+    });
+
+    await vi.waitFor(() => expect(stopSession).toHaveBeenCalledWith('happy-session-123'));
+    expect(responseResolved).toBe(false);
+
+    finishStop(true);
+    await expect(responsePromise).resolves.toEqual({ success: true });
   });
 });
