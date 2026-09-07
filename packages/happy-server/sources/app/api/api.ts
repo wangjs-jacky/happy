@@ -32,7 +32,7 @@ import { relationshipAdvisorRoutes } from "./routes/relationshipAdvisorRoutes";
 import { pluginRoutes } from "@/app/api/routes/pluginRoutes";
 import { publicSessionShareRoutes } from "./routes/publicSessionShareRoutes";
 import { externalSessionShareRoutes } from "./routes/externalSessionShareRoutes";
-import { vercelConnectRoutes } from "./routes/vercelConnectRoutes";
+import { cloudflareConnectRoutes } from "./routes/cloudflareConnectRoutes";
 import { interactivePreviewRoutes } from "./routes/interactivePreviewRoutes";
 import * as path from "path";
 import * as fs from "fs";
@@ -140,7 +140,7 @@ export async function startApi(opts: StartApiOptions = {}) {
     sessionRoutes(typed);
     accountRoutes(typed);
     connectRoutes(typed);
-    vercelConnectRoutes(typed);
+    cloudflareConnectRoutes(typed);
     interactivePreviewRoutes(typed);
     machinesRoutes(typed);
     artifactsRoutes(typed);
