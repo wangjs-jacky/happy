@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="light">
+    <title>Paws 多 Agent 会诊实验室</title>
+    <link rel="stylesheet" href="./main.css">
+  </head>
+  <body>
+    <header class="hero">
+      <div>
+        <p class="eyebrow">独立浏览器 POC</p>
+        <h1>多 Agent 会诊实验室</h1>
+        <p>真实远端 Paws Agent 围绕固定的<strong>合成市场快照</strong>协作分析。这是分析验证工具，不是交易界面。</p>
+      </div>
+      <div class="truth-card" aria-label="POC 限制">
+        <strong>编排仅在页面存活期间持续</strong>
+        <span>关闭标签页会停止后续协调，但远端已接收的工作可能继续。点击停止不代表远端执行已取消。</span>
+      </div>
+    </header>
+
+    <main>
+      <section class="panel" aria-labelledby="connection-heading">
+        <div class="section-heading">
+          <div><p class="step">01 · 账户</p><h2 id="connection-heading">连接 Paws</h2></div>
+          <span id="connection-state" class="badge">未连接</span>
+        </div>
+        <div class="field-row">
+          <label class="grow">Paws 服务器
+            <input id="server-url" type="url" value="https://47.115.228.20:8443" autocomplete="url" spellcheck="false">
+          </label>
+          <button id="link-account" type="button">连接账户</button>
+          <button id="disconnect" class="secondary" type="button" disabled>断开连接</button>
+        </div>
+        <div id="link-panel" class="link-panel" hidden>
+          <img id="link-qr" alt="Paws 账户连接二维码">
+          <div><h3>使用 Paws 扫码</h3><p id="link-copy">授权这个仅在当前页面存活的浏览器客户端。</p><button id="cancel-link" class="secondary" type="button">取消连接</button></div>
+        </div>
+        <p class="fine-print">凭证只保存在内存中，并绑定到当前服务器。本 POC 不会读取其他应用的私有凭证。</p>
+      </section>
+
+      <section class="panel" aria-labelledby="target-heading">
+        <div class="section-heading"><div><p class="step">02 · 执行目标</p><h2 id="target-heading">选择远端执行环境</h2></div></div>
+        <div class="target-grid">
+          <label>在线机器<select id="machine" disabled><option value="">请先连接账户</option></select></label>
+          <label>Agent 引擎<select id="agent"><option value="codex">Codex</option><option value="claude">Claude</option><option value="gemini">Gemini</option><option value="opencode">OpenCode</option></select></label>
+          <label class="wide">已有远端目录
+            <div class="field-row"><input id="directory" type="text" placeholder="/Users/name/project" spellcheck="false"><button id="browse-directory" class="secondary" type="button" disabled>浏览</button></div>
+          </label>
+        </div>
+        <div id="directory-list" class="directory-list" aria-live="polite"></div>
+        <p class="fine-print">同一个引擎选择会应用到四个独立会话；角色彼此独立，不代表使用不同模型供应商。</p>
+      </section>
+
+      <section class="panel" aria-labelledby="question-heading">
+        <div class="section-heading"><div><p class="step">03 · 证据</p><h2 id="question-heading">发起会诊</h2></div><span class="badge synthetic">合成数据</span></div>
+        <label>问题（附图时可留空）<textarea id="question" rows="5" placeholder="这份合成快照支持什么判断？哪些条件会使判断失效？"></textarea></label>
+        <div class="upload-row">
+          <label class="upload-button">添加图片<input id="images" type="file" accept="image/png,image/jpeg,image/webp" multiple></label>
+          <span>PNG、JPEG 或 WebP · 最多 4 张 · 每张不超过 10 MiB</span>
+        </div>
+        <div id="image-list" class="image-list"></div>
+        <div class="run-actions"><button id="start" type="button" disabled>启动真实 Agent 会诊</button><button id="stop" class="danger" type="button" disabled>停止浏览器协调</button></div>
+        <p id="status" class="status" role="status" aria-live="polite">请先连接账户。</p>
+      </section>
+
+      <section class="workspace" aria-label="会诊输出">
+        <aside class="panel progress-panel"><p class="step">流程进度</p><ol id="progress"></ol><p class="step role-heading">角色会话</p><div id="role-runs" class="role-runs"><p class="empty">启动后显示四个真实会话。</p></div></aside>
+        <section class="panel timeline-panel"><div class="section-heading"><div><p class="step">公开讨论</p><h2>已完成陈述</h2></div></div><div id="timeline" class="timeline"><p class="empty">暂无已完成的 Agent 陈述。</p></div></section>
+      </section>
+
+      <section id="report-panel" class="panel report-panel" hidden aria-labelledby="report-heading">
+        <div class="section-heading"><div><p class="step">最终输出</p><h2 id="report-heading">主持人报告</h2></div><div class="export-actions"><button id="export-text" class="secondary" type="button">导出文本</button><button id="export-json" class="secondary" type="button">导出 JSON</button></div></div>
+        <pre id="final-report"></pre>
+        <p class="fine-print">导出内容包含报告、输入元数据和会话轨迹，但不包含账户凭证。</p>
+      </section>
+    </main>
+
+    <dialog id="role-dialog">
+      <div class="dialog-heading"><div><p class="step" id="dialog-role"></p><h2>会话轨迹</h2></div><button id="close-dialog" class="icon-button" aria-label="关闭轨迹">×</button></div>
+      <p id="session-note" class="fine-print"></p>
+      <a id="session-link" target="_blank" rel="noopener noreferrer">打开真实 Paws 会话</a>
+      <pre id="trace"></pre>
+    </dialog>
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>
