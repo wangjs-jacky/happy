@@ -19,6 +19,7 @@ Open `http://127.0.0.1:4177`. Link an account through the displayed Paws QR flow
 - The snapshot is labeled synthetic; all analysis turns use real remote Agent sessions.
 - One engine selector applies to all roles. Four independent sessions do not imply four model providers.
 - LangGraph coordinates three concurrent analyses, moderator review, three concurrent revisions, and final moderator synthesis. There is one bounded review cycle.
+- One successful run creates four remote sessions and submits eight Agent turns, consuming the selected engine's normal quota. The sessions remain visible in Paws; this POC does not automatically archive them.
 - Orchestration lasts only for this page. Closing it or pressing Stop prevents downstream browser work but does not prove already accepted remote execution was cancelled.
 - Only an echoed submission plus a matching durable root `turn-end` can complete a role. Unknown/legacy message shapes wait until the deadline and never silently become success.
 - Permission and input requests are never auto-approved. Open the real Paws session and handle them there.
