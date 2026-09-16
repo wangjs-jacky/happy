@@ -27,6 +27,12 @@ Ego task space 65, isolated target `08A842575CD0CF611BB5D849527BB2E0`. Browser f
 
 ## Live acceptance boundary
 
-The canonical relay is reachable and correctly rejects unauthenticated machine requests (HTTP 401). No account credentials were extracted from another application. A real remote Agent round has **not** been observed: normal user QR account linking is required first. Passing fixture tests does not satisfy live-model acceptance.
+The canonical relay is reachable from the actual browser with normal TLS/CORS and correctly rejects unauthenticated machine requests (HTTP 401). No account credentials were extracted from another application. A real remote Agent round has **not** been observed: normal user QR account linking is required first. Passing fixture tests does not satisfy live-model acceptance.
+
+## Final review
+
+Whole-branch review approved the scoped POC code with no Critical or Important findings. The final bounded wave (`5f72540f`) fixes the Chinese document language and mobile report heading layout; scoped re-review found no new breakage. Controller verification on that source passed all 35 tests and typecheck; browser build also passed.
+
+One nonblocking, source-inferred recovery edge remains documented in the README: if the first link is cancelled after QR authorization but before the client becomes ready, credentials may remain only in memory while Disconnect is unavailable. Retry the same server, or reload to clear memory before changing servers. This was not reproduced in the browser; origin binding prevents cross-server reuse. For the POC, this recovery path is retained instead of expanding authentication behavior. Its cost is a retry or a refresh/re-entry of unsaved input.
 
 No production deployment, external preview publication, daemon reconfiguration, remote trading action, merge, or push was performed.
