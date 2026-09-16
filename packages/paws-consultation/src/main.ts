@@ -9,8 +9,8 @@ import {
   type SupportedAgent,
 } from '@wangjs-jacky/paws-agent/browser';
 import { runConsultation } from './consultation';
-import { ConnectionBinding, MemoryKeyValueStorage, credentialKeyForServer } from './connection';
-import { imageAttachmentFromFile, validateConsultationInput } from './input';
+import { ConnectionBinding, ConnectionOperationGate, MemoryKeyValueStorage, credentialKeyForServer } from './connection';
+import { imageAttachmentsFromFiles, validateConsultationInput } from './input';
 import { RemoteAgent } from './remoteAgent';
 import { ConsultationRunRegistry, type RunOutcome, type RunRecord } from './runRegistry';
 import type { ConsultationEvent, ConsultationReport, RemoteAgentEvent, RoleId } from './types';
@@ -20,6 +20,7 @@ const STAGES = ['analyses', 'review', 'revisions', 'synthesis', 'completed'] as 
 const ROLES: RoleId[] = ['trend', 'structure', 'micro', 'moderator'];
 const storage = new MemoryKeyValueStorage();
 const registry = new ConsultationRunRegistry();
+const connectionOps = new ConnectionOperationGate();
 const serverInput = element<HTMLInputElement>('server-url');
 const binding = new ConnectionBinding(storage, serverInput.value);
 const machineSelect = element<HTMLSelectElement>('machine');
@@ -52,8 +53,8 @@ function boot(): void {
   disconnectButton.addEventListener('click', () => void disconnect());
   browseButton.addEventListener('click', () => void browseDirectory(directoryInput.value));
   machineSelect.addEventListener('change', () => {
-    if (currentRun) return setStatus('会诊运行期间不能更改执行目标。', true);
-    browseButton.disabled = !machineSelect.value || !client;
+    if (currentRun || connectionOps.busy) return setStatus('连接切换或会诊运行期间不能更改执行目标。', true);
+    reconcileControls();
   });
   imageInput.addEventListener('change', () => void addImages(imageInput.files));
   startButton.addEventListener('click', () => void startConsultation());
@@ -66,81 +67,119 @@ function boot(): void {
   ));
   element<HTMLButtonElement>('export-text').addEventListener('click', () => report && download('paws-consultation.txt', textReport(report), 'text/plain'));
   renderProgress();
+  reconcileControls();
 }
 
 async function linkAccount(): Promise<void> {
   if (currentRun) return setStatus('请先停止当前会诊，再更改账户或服务器。', true);
+  if (connectionOps.busy) return setStatus('已有账户连接操作正在进行。', true);
+  const token = connectionOps.begin();
+  const controller = new AbortController();
+  linkController = controller;
+  reconcileControls();
   try {
-    activeServer = await binding.changeServer(serverInput.value, location.protocol);
-    serverInput.value = activeServer;
-    provider = new BrowserCredentialProvider(storage, credentialKeyForServer(activeServer));
-    linkController = new AbortController();
+    const nextServer = await binding.changeServer(serverInput.value, location.protocol);
+    requireCurrentConnectionOp(token);
+    serverInput.value = nextServer;
+    const nextProvider = new BrowserCredentialProvider(storage, credentialKeyForServer(nextServer));
     setStatus('正在启动安全账户连接…');
-    linkButton.disabled = true;
-    serverInput.disabled = true;
 
-    if (!(await provider.getCredentials())) {
-      const link = await startBrowserAccountLink({ serverUrl: activeServer, credentials: provider, signal: linkController.signal });
+    if (!(await nextProvider.getCredentials())) {
+      requireCurrentConnectionOp(token);
+      const link = await startBrowserAccountLink({ serverUrl: nextServer, credentials: nextProvider, signal: controller.signal });
+      requireCurrentConnectionOp(token);
       element<HTMLImageElement>('link-qr').src = await QRCode.toDataURL(link.qrUrl, { width: 220, margin: 1 });
+      requireCurrentConnectionOp(token);
       element<HTMLDivElement>('link-panel').hidden = false;
       setStatus('请使用 Paws 扫描二维码并批准这个浏览器客户端。');
-      await link.waitForAuthorization({ signal: linkController.signal });
+      await link.waitForAuthorization({ signal: controller.signal });
+      requireCurrentConnectionOp(token);
     }
-    await connectClient();
+    await connectClient(token, nextProvider, nextServer);
   } catch (error) {
-    if (!isAbort(error)) setError(error);
-    else setStatus('已取消账户连接。');
-    disconnectButton.disabled = !(await provider?.getCredentials());
+    if (connectionOps.isCurrent(token)) {
+      if (!isAbort(error)) setError(error);
+      else setStatus('已取消账户连接。');
+    }
   } finally {
-    linkController = null;
-    linkButton.disabled = false;
-    serverInput.disabled = false;
-    element<HTMLDivElement>('link-panel').hidden = true;
+    if (connectionOps.isCurrent(token)) {
+      connectionOps.end(token);
+    }
+    if (linkController === controller) {
+      linkController = null;
+      element<HTMLDivElement>('link-panel').hidden = true;
+    }
+    reconcileControls();
   }
 }
 
-async function connectClient(): Promise<void> {
-  if (!provider) throw new Error('内存凭证提供器不可用。');
-  await client?.dispose();
-  unsubscribeClient?.();
-  client = new PawsAgentClient({ serverUrl: activeServer, credentials: provider });
-  unsubscribeClient = client.subscribe(handleClientEvent);
-  await client.connect();
-  const machines = await client.machines.list({ active: true });
-  renderMachines(machines);
-  element('connection-state').textContent = '已连接';
-  element('connection-state').classList.add('ready');
-  disconnectButton.disabled = false;
-  machineSelect.disabled = false;
-  startButton.disabled = false;
-  setStatus(machines.length ? '连接成功。请选择机器和已有远端目录。' : '连接成功，但当前没有在线机器。');
+async function connectClient(token: number, nextProvider: BrowserCredentialProvider, nextServer: string): Promise<void> {
+  const candidate = new PawsAgentClient({ serverUrl: nextServer, credentials: nextProvider });
+  try {
+    await candidate.connect();
+    requireCurrentConnectionOp(token);
+    const machines = await candidate.machines.list({ active: true });
+    requireCurrentConnectionOp(token);
+
+    const previous = client;
+    unsubscribeClient?.();
+    client = candidate;
+    provider = nextProvider;
+    activeServer = nextServer;
+    unsubscribeClient = candidate.subscribe(handleClientEvent);
+    await previous?.dispose().catch(() => {});
+    requireCurrentConnectionOp(token);
+    renderMachines(machines);
+    element('connection-state').textContent = '已连接';
+    element('connection-state').classList.add('ready');
+    setStatus(machines.length ? '连接成功。请选择机器和已有远端目录。' : '连接成功，但当前没有在线机器。');
+  } catch (error) {
+    if (candidate !== client) await candidate.dispose().catch(() => {});
+    throw error;
+  }
 }
 
 async function disconnect(): Promise<void> {
   if (currentRun) return setStatus('请先停止当前会诊，再断开连接。', true);
-  cancelLink();
-  unsubscribeClient?.();
-  unsubscribeClient = null;
-  await client?.dispose();
-  client = null;
-  await provider?.clearCredentials();
-  provider = null;
-  machineSelect.replaceChildren(option('', '请先连接账户'));
-  machineSelect.disabled = true;
-  browseButton.disabled = true;
-  startButton.disabled = true;
-  disconnectButton.disabled = true;
-  element('connection-state').textContent = '未连接';
-  element('connection-state').classList.remove('ready');
-  setStatus('已断开连接，并清除内存凭证。');
+  if (connectionOps.busy) return setStatus('请等待当前账户连接操作结束。', true);
+  const token = connectionOps.begin();
+  reconcileControls();
+  try {
+    const previousClient = client;
+    const previousProvider = provider;
+    unsubscribeClient?.();
+    unsubscribeClient = null;
+    await previousClient?.dispose();
+    requireCurrentConnectionOp(token);
+    client = null;
+    await previousProvider?.clearCredentials();
+    requireCurrentConnectionOp(token);
+    provider = null;
+    machineSelect.replaceChildren(option('', '请先连接账户'));
+    element('connection-state').textContent = '未连接';
+    element('connection-state').classList.remove('ready');
+    setStatus('已断开连接，并清除内存凭证。');
+  } catch (error) {
+    if (connectionOps.isCurrent(token)) setError(error);
+  } finally {
+    connectionOps.end(token);
+    reconcileControls();
+  }
 }
 
 function cancelLink(): void {
-  linkController?.abort(new DOMException('已取消账户连接', 'AbortError'));
+  const controller = linkController;
+  if (!controller) return;
+  controller.abort(new DOMException('已取消账户连接', 'AbortError'));
+  connectionOps.invalidate();
+  linkController = null;
+  element<HTMLDivElement>('link-panel').hidden = true;
+  setStatus('已取消账户连接。');
+  reconcileControls();
 }
 
 async function browseDirectory(path: string): Promise<void> {
-  if (currentRun) return setStatus('会诊运行期间不能更改远端目录。', true);
+  if (currentRun || connectionOps.busy) return setStatus('连接切换或会诊运行期间不能更改远端目录。', true);
   if (!client || !machineSelect.value) return;
   try {
     const result = await client.machines.browseDirectory({ machineId: machineSelect.value, path });
@@ -167,10 +206,12 @@ function directoryButton(label: string, path: string): HTMLButtonElement {
 }
 
 async function addImages(files: FileList | null): Promise<void> {
-  if (currentRun) return setStatus('会诊运行期间不能更改输入图片。', true);
+  if (currentRun || connectionOps.busy) return setStatus('连接切换或会诊运行期间不能更改输入图片。', true);
   if (!files) return;
   try {
-    const converted = await Promise.all([...files].map(async file => ({ file, input: await imageAttachmentFromFile(file) })));
+    const fileArray = [...files];
+    const convertedInputs = await imageAttachmentsFromFiles(fileArray, selectedImages.length);
+    const converted = fileArray.map((file, index) => ({ file, input: convertedInputs[index] }));
     validateConsultationInput({
       question: questionInput.value || '图片校验',
       images: [...selectedImages.map(item => item.input), ...converted.map(item => item.input)],
@@ -199,7 +240,7 @@ function renderImages(): void {
     remove.className = 'icon-button';
     remove.setAttribute('aria-label', `移除 ${item.file.name}`);
     remove.textContent = '×';
-    remove.disabled = Boolean(currentRun);
+    remove.disabled = Boolean(currentRun) || connectionOps.busy;
     remove.addEventListener('click', () => {
       if (currentRun) return setStatus('会诊运行期间不能更改输入图片。', true);
       URL.revokeObjectURL(item.url);
@@ -213,6 +254,7 @@ function renderImages(): void {
 
 async function startConsultation(): Promise<void> {
   if (!client) return setStatus('请先连接账户。', true);
+  if (connectionOps.busy) return setStatus('请等待账户连接操作结束。', true);
   if (currentRun) return setStatus('当前已有一场会诊在运行。', true);
 
   let runId: string | null = null;
@@ -229,8 +271,9 @@ async function startConsultation(): Promise<void> {
     setRunLocked(true);
     const capturedRunId = runId;
     const onEvent = (event: ConsultationEvent) => handleConsultationEvent(capturedRunId, event);
+    const runClient = client;
     const runner = new RemoteAgent({
-      sdk: client,
+      sdk: runClient,
       machineId: machineSelect.value,
       directory: directoryInput.value.trim(),
       agent: agentSelect.value as SupportedAgent,
@@ -274,18 +317,30 @@ function stopConsultation(): void {
 }
 
 function setRunLocked(locked: boolean): void {
-  serverInput.disabled = locked;
-  linkButton.disabled = locked;
-  disconnectButton.disabled = locked || !client;
-  machineSelect.disabled = locked || !client;
-  directoryInput.disabled = locked;
-  agentSelect.disabled = locked;
-  questionInput.disabled = locked;
-  imageInput.disabled = locked;
-  browseButton.disabled = locked || !client || !machineSelect.value;
-  startButton.disabled = locked || !client;
-  stopButton.disabled = !locked;
+  void locked;
+  reconcileControls();
   renderImages();
+}
+
+function reconcileControls(): void {
+  const transitioning = connectionOps.busy;
+  const running = currentRun !== null;
+  const connected = client !== null;
+  serverInput.disabled = transitioning || running;
+  linkButton.disabled = transitioning || running;
+  disconnectButton.disabled = transitioning || running || !connected;
+  machineSelect.disabled = transitioning || running || !connected;
+  directoryInput.disabled = transitioning || running || !connected;
+  agentSelect.disabled = transitioning || running || !connected;
+  questionInput.disabled = transitioning || running;
+  imageInput.disabled = transitioning || running;
+  browseButton.disabled = transitioning || running || !connected || !machineSelect.value;
+  startButton.disabled = transitioning || running || !connected;
+  stopButton.disabled = !running;
+}
+
+function requireCurrentConnectionOp(token: number): void {
+  if (!connectionOps.isCurrent(token)) throw new DOMException('连接操作已失效', 'AbortError');
 }
 
 function handleClientEvent(event: PawsAgentEvent): void {

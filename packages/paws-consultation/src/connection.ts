@@ -59,6 +59,34 @@ export class ConnectionBinding {
   }
 }
 
+export class ConnectionOperationGate {
+  private sequence = 0;
+  private current: number | null = null;
+
+  get busy(): boolean {
+    return this.current !== null;
+  }
+
+  begin(): number {
+    if (this.current !== null) throw new Error('A connection operation is already in progress.');
+    this.current = ++this.sequence;
+    return this.current;
+  }
+
+  isCurrent(token: number): boolean {
+    return this.current === token;
+  }
+
+  end(token: number): void {
+    if (this.current === token) this.current = null;
+  }
+
+  invalidate(): void {
+    this.sequence += 1;
+    this.current = null;
+  }
+}
+
 function isLoopback(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
 }
