@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 const sdk = vi.hoisted(() => ({
   connects: [] as Promise<void>[],
+  disposals: [] as Promise<void>[],
   nextId: 1,
   disposed: [] as number[],
 }));
@@ -20,7 +21,10 @@ vi.mock('@wangjs-jacky/paws-agent/browser', () => ({
       browseDirectory: async () => ({ success: true, path: '/tmp', parent: null, home: '/tmp', directories: [] }),
     };
     connect() { return sdk.connects.shift() ?? Promise.resolve(); }
-    async dispose() { sdk.disposed.push(this.id); }
+    async dispose() {
+      sdk.disposed.push(this.id);
+      await (sdk.disposals.shift() ?? Promise.resolve());
+    }
     subscribe() { return () => {}; }
   },
   startBrowserAccountLink: vi.fn(),
@@ -75,5 +79,23 @@ describe('browser entrypoint', () => {
     await vi.waitFor(() => expect(sdk.disposed).toContain(3));
     expect(sdk.disposed).not.toContain(2);
     expect(start.disabled).toBe(false);
+  });
+
+  it('commits the ready replacement atomically before prior-client cleanup can expose cancellation', async () => {
+    const link = document.querySelector('#link-account') as HTMLButtonElement;
+    const cancel = document.querySelector('#cancel-link') as HTMLButtonElement;
+    const start = document.querySelector('#start') as HTMLButtonElement;
+    const status = document.querySelector('#status') as HTMLParagraphElement;
+    let finishCleanup!: () => void;
+    sdk.disposals.push(new Promise<void>(resolve => { finishCleanup = resolve; }));
+
+    link.click();
+    await vi.waitFor(() => expect(sdk.disposed).toContain(2));
+    cancel.click();
+
+    expect(start.disabled).toBe(false);
+    expect(status.textContent).toContain('连接成功');
+    expect(sdk.disposed).not.toContain(4);
+    finishCleanup();
   });
 });

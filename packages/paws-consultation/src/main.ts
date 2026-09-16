@@ -127,11 +127,10 @@ async function connectClient(token: number, nextProvider: BrowserCredentialProvi
     provider = nextProvider;
     activeServer = nextServer;
     unsubscribeClient = candidate.subscribe(handleClientEvent);
-    await previous?.dispose().catch(() => {});
-    requireCurrentConnectionOp(token);
     renderMachines(machines);
     element('connection-state').textContent = '已连接';
     element('connection-state').classList.add('ready');
+    void previous?.dispose().catch(() => {});
     setStatus(machines.length ? '连接成功。请选择机器和已有远端目录。' : '连接成功，但当前没有在线机器。');
   } catch (error) {
     if (candidate !== client) await candidate.dispose().catch(() => {});
