@@ -33,8 +33,10 @@ vi.mock('@wangjs-jacky/paws-agent/browser', () => ({
 describe('browser entrypoint', () => {
   it('boots against the shipped HTML and renders all workflow stages', async () => {
     const html = await readFile(`${process.cwd()}/index.html`, 'utf8');
+    const shippedDocument = new DOMParser().parseFromString(html, 'text/html');
     document.documentElement.innerHTML = html;
     await import('./main');
+    expect(shippedDocument.documentElement.lang).toBe('zh-CN');
     expect(document.querySelectorAll('#progress li')).toHaveLength(5);
     expect(document.querySelector('#status')?.textContent).toContain('连接账户');
     expect((document.querySelector('#start') as HTMLButtonElement).disabled).toBe(true);

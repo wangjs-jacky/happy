@@ -102,4 +102,5 @@ dialog pre { max-height: 55vh; overflow: auto; padding: 0.9rem; background: var(
   .link-panel { align-items: flex-start; flex-direction: column; }
   .run-actions, .export-actions { flex-wrap: wrap; }
   .section-heading { align-items: flex-start; }
+  .report-panel .section-heading { align-items: stretch; flex-direction: column; }
 }
