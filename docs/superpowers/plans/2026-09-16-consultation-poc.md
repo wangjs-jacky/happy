@@ -33,7 +33,7 @@
 - `ConsultationInput` includes `question`, SDK image inputs and `machineId`, `directory`, `agent`; no credentials inside run/export records.
 - UI uses `PawsAgentClient`, `BrowserCredentialProvider`, `startBrowserAccountLink` directly. QR rendering may use existing workspace qrcode dependency. Build bundles all static assets without external CDNs.
 
-- [ ] Write failing behavior tests before implementation. Exact hand-checked test scenarios:
+- [x] Write failing behavior tests before implementation. Exact hand-checked test scenarios:
   ```ts
   // Different root turns and subagent ends must not complete this turn.
   const events = [
@@ -47,12 +47,12 @@
   // Assert the run stays pending until the final event and resolves to the public text.
   ```
   Graph tests use deferred fake remote calls: all three initial calls must start before any resolves; moderator must not start before all three; revision prompts contain moderator text; final prompt contains revised text. Failing/cancelled branch prevents final report. Input validation tests empty, only text, only PNG, too many and oversize images. Connection test rejects mixed-content and changing server with existing credentials.
-- [ ] Run failing tests (`pnpm --filter @wangjs-jacky/paws-consultation exec vitest run --maxWorkers=2`) and record actual failure evidence.
-- [ ] Implement protocol adapter using current `content.type === 'session'` envelopes from CLI and existing legacy formats only when confidently supported. Gate on echoed submitted `localId` then a matching root turn; ensure unsupported protocol fails on deadline instead of assuming idle means finished. Keep all raw trace rows, deduplicate by durable seq. Deadline includes send/watch/spawn waits as appropriate; race abort with pending spawn while still recording late-created sessions. Do not emit `sessions.stop` as proof of remote cancellation.
-- [ ] Implement graph using `StateGraph`, explicit parallel fanout/fanin and bounded one review cycle. Pass original synthetic data and user inputs to every relevant first turn; role prompts request concise evidence and uncertainty, never filesystem writes or transactions. Only publish completed public answers, maintain live progress and trace views.
-- [ ] Implement connection and UI: server input, normal QR linking/cancel, machine picker, remote directory picker or explicit existing path, engine selector, image thumbnails/removal, question input, start/cancel, stage status, timeline, role detail dialog with raw trace + session link, final report and JSON/text export. Use sage/neutral Paws-like CSS variables, responsive mobile layout, accessible labels, actual error/status messages. Explicitly display real Agents / synthetic market data and the page-lifetime limitation. No canned-run button in production.
-- [ ] Build with esbuild `platform:'browser'`, write only package `dist`; provide a loopback static start script and readme startup instructions. Prefer source workspace SDK after its build so image/watch features exist. Use pnpm only; do not rebuild linked global CLI or restart daemon.
-- [ ] Run all package tests, typecheck, browser bundle build. Self-review diff and document actual checks, no invented live model results. Commit scoped files and report.
+- [x] Run failing tests (`pnpm --filter @wangjs-jacky/paws-consultation exec vitest run --maxWorkers=2`) and record actual failure evidence.
+- [x] Implement protocol adapter using current `content.type === 'session'` envelopes from CLI and existing legacy formats only when confidently supported. Gate on echoed submitted `localId` then a matching root turn; ensure unsupported protocol fails on deadline instead of assuming idle means finished. Keep all raw trace rows, deduplicate by durable seq. Deadline includes send/watch/spawn waits as appropriate; race abort with pending spawn while still recording late-created sessions. Do not emit `sessions.stop` as proof of remote cancellation.
+- [x] Implement graph using `StateGraph`, explicit parallel fanout/fanin and bounded one review cycle. Pass original synthetic data and user inputs to every relevant first turn; role prompts request concise evidence and uncertainty, never filesystem writes or transactions. Only publish completed public answers, maintain live progress and trace views.
+- [x] Implement connection and UI: server input, normal QR linking/cancel, machine picker, remote directory picker or explicit existing path, engine selector, image thumbnails/removal, question input, start/cancel, stage status, timeline, role detail dialog with raw trace + session link, final report and JSON/text export. Use sage/neutral Paws-like CSS variables, responsive mobile layout, accessible labels, actual error/status messages. Explicitly display real Agents / synthetic market data and the page-lifetime limitation. No canned-run button in production.
+- [x] Build with esbuild `platform:'browser'`, write only package `dist`; provide a loopback static start script and readme startup instructions. Prefer source workspace SDK after its build so image/watch features exist. Use pnpm only; do not rebuild linked global CLI or restart daemon.
+- [x] Run all package tests, typecheck, browser bundle build. Self-review diff and document actual checks, no invented live model results. Commit scoped files and report.
 
 ## Controller acceptance and delivery
 

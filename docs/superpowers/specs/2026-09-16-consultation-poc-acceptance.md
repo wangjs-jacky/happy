@@ -23,6 +23,7 @@ Ego task space 65, isolated target `08A842575CD0CF611BB5D849527BB2E0`. Browser f
 - Verified timeline, trace dialog, mobile report and stopped state screenshots were reported to the Happy Skills entry, labeled as test-relay verification rather than live model output.
 - Review fixes in `be9ff289`: account re-link/Disconnect/Start transitions are serialized and stale completions discarded; file count/type/size are checked before reading bytes. Covering DOM/helper tests passed, followed by a fresh 34/34 package run, typecheck and browser build.
 - Post-fix browser rerun: during QR linking Start/Disconnect/target controls stayed disabled; cancelling restored the unlinked state without enabling Start; retry connected successfully. A pure-text consultation then completed eight statements and a report with no captured JavaScript errors. Text-only, image-only and mixed input paths have all been exercised in the actual browser against the test relay.
+- The late-cancellation edge during old-client disposal was fixed in `ec42168f` and approved by scoped re-review. The deferred-disposal regression, 35/35 full tests, typecheck and build passed. A final real-browser connection → re-link → disconnect check also passed; the page was reset to the canonical real relay with no linked account, and that final verified entry state was reported to Happy.
 
 ## Live acceptance boundary
 
