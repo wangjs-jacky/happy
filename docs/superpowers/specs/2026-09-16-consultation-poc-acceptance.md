@@ -21,6 +21,8 @@ Ego task space 65, isolated target `08A842575CD0CF611BB5D849527BB2E0`. Browser f
 - Image-only run: completed another eight statements and report at 390 × 844. No horizontal document overflow or captured JavaScript errors. Desktop 1440 × 1000 also had no horizontal overflow.
 - Stop: connection, server, target and input controls were disabled while running. Stop prevented a moderator session/final report, retained three created role session links, and explicitly warned that remote work may continue. The third run remained stopped even though the test relay finished its already-accepted turns.
 - Verified timeline, trace dialog, mobile report and stopped state screenshots were reported to the Happy Skills entry, labeled as test-relay verification rather than live model output.
+- Review fixes in `be9ff289`: account re-link/Disconnect/Start transitions are serialized and stale completions discarded; file count/type/size are checked before reading bytes. Covering DOM/helper tests passed, followed by a fresh 34/34 package run, typecheck and browser build.
+- Post-fix browser rerun: during QR linking Start/Disconnect/target controls stayed disabled; cancelling restored the unlinked state without enabling Start; retry connected successfully. A pure-text consultation then completed eight statements and a report with no captured JavaScript errors. Text-only, image-only and mixed input paths have all been exercised in the actual browser against the test relay.
 
 ## Live acceptance boundary
 
