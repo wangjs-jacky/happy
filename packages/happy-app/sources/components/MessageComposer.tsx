@@ -1,3 +1,4 @@
+import { FloatingComposerCollapseContext } from './FloatingComposerContext';
 import { Ionicons, Octicons } from '@expo/vector-icons';
 import * as React from 'react';
 import { View, Platform, useWindowDimensions, Text, ActivityIndicator, Pressable } from 'react-native';
@@ -44,6 +45,8 @@ interface MessageComposerProps {
     // input. `home` hides the session-only toolbar affordances (agent/abort/git)
     // and the status/context rows; `session` renders the full set.
     mode: 'home' | 'session';
+    /** A floating session shell already supplies the card surface and outer spacing. */
+    floating?: boolean;
     // `initialValue` seeds the uncontrolled textarea once; keystrokes never
     // round-trip back into it via React, which is what keeps fast typing/
     // deletion crisp. The parent reads the live text via the imperative ref.
@@ -460,6 +463,7 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
     const styles = stylesheet;
     const { theme } = useUnistyles();
     const { width: screenWidth } = useWindowDimensions();
+    const collapseFloatingComposer = React.useContext(FloatingComposerCollapseContext);
     const [directoryInvalid, setDirectoryInvalid] = React.useState(false);
     const isSendBlocked = (props.blockSend ?? false)
         || directoryInvalid
@@ -689,6 +693,10 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
 
     // Handle keyboard navigation
     const handleKeyPress = React.useCallback((event: KeyPressEvent): boolean => {
+        if (event.key === 'Escape' && event.shiftKey && collapseFloatingComposer) {
+            collapseFloatingComposer();
+            return true;
+        }
         // Handle autocomplete navigation first
         if (suggestions.length > 0) {
             if (event.key === 'ArrowUp') {
@@ -748,7 +756,7 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
             }
         }
         return false; // Key was not handled
-    }, [suggestions, moveUp, moveDown, selected, handleSuggestionSelect, props.showAbortButton, props.onAbort, isAborting, handleAbortEscape, handleAbortPress, agentInputEnterToSend, props.onSend, isSendBlocked, handleBlockedSendAttempt, props.isSendDisabled]);
+    }, [collapseFloatingComposer, suggestions, moveUp, moveDown, selected, handleSuggestionSelect, props.showAbortButton, props.onAbort, isAborting, handleAbortEscape, handleAbortPress, agentInputEnterToSend, props.onSend, isSendBlocked, handleBlockedSendAttempt, props.isSendDisabled]);
 
 
 
@@ -756,7 +764,8 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
     return (
         <View style={[
             styles.container,
-            { paddingHorizontal: screenWidth > 700 ? 12 : 8 }
+            { paddingHorizontal: screenWidth > 700 ? 12 : 8 },
+            props.floating && { paddingHorizontal: 0, paddingTop: 0, paddingBottom: 0 }
         ]}>
             <View style={[
                 styles.innerContainer,
@@ -798,7 +807,7 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
 
                 {/* Box 2: Action Area (Input + Send) */}
                 <Shaker ref={sendBlockShakerRef}>
-                <View style={styles.unifiedPanel}>
+                <View style={[styles.unifiedPanel, props.floating && { borderWidth: 0, backgroundColor: 'transparent', borderRadius: 24 }]}>
                     {/* Attachment preview strip */}
                     {props.selectedImages && props.selectedImages.length > 0 && (
                         <AgentInputAttachmentStrip
@@ -811,6 +820,9 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
                     <View style={[styles.inputContainer, props.minHeight ? { minHeight: props.minHeight } : undefined]}>
                         <MultiTextInput
                             testID={isSession ? 'session-message-input' : 'new-session-message-input'}
+                            accessibilityActions={collapseFloatingComposer ? [{ name: 'collapse', label: t('session.composerCollapse') }] : undefined}
+                            accessibilityHint={collapseFloatingComposer ? t('session.composerDragHint') : undefined}
+                            onAccessibilityAction={event => { if (event.nativeEvent.actionName === 'collapse') collapseFloatingComposer?.(); }}
                             ref={inputRef}
                             defaultValue={props.initialValue}
                             paddingTop={Platform.OS === 'web' ? 10 : 8}

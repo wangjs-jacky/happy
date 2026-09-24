@@ -1,3 +1,4 @@
+import type { AccessibilityProps } from 'react-native';
 import * as React from 'react';
 import { Text, TextInput, Platform, View, NativeSyntheticEvent, TextInputKeyPressEventData, TextInputSelectionChangeEventData } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
@@ -36,7 +37,7 @@ export interface MultiTextInputHandle {
 // perf goal). Internally the native input is always `value`-driven, because on
 // the New Architecture (Fabric) `setNativeProps({ text })` is a no-op — driving
 // `value` is the only text path that actually clears/replaces the field.
-interface MultiTextInputProps {
+interface MultiTextInputProps extends Pick<AccessibilityProps, 'accessibilityActions' | 'onAccessibilityAction' | 'accessibilityHint'> {
     accessibilityLabel?: string;
     value?: string;
     defaultValue?: string;
@@ -252,6 +253,9 @@ export const MultiTextInput = React.memo(React.forwardRef<MultiTextInputHandle, 
                 <TextInput
                     ref={inputRef}
                     accessibilityLabel={accessibilityLabel}
+                    accessibilityActions={props.accessibilityActions}
+                    accessibilityHint={props.accessibilityHint}
+                    onAccessibilityAction={props.onAccessibilityAction}
                     testID={testID}
                     style={textStyle}
                     placeholder={placeholder}

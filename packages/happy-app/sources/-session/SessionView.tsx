@@ -1629,6 +1629,7 @@ function SessionViewLoaded({
 
     const composer = (
         <ChatComposer
+            floating
             mode="session"
             composerHandleRef={composerHandleRef}
             placeholder={t('session.inputPlaceholder')}
@@ -1680,7 +1681,7 @@ function SessionViewLoaded({
     const input = (
         <>
             {inactiveHint}
-            <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
+            {tags.length > 0 && <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
                 <View style={sessionCanvasTagStyles.row} testID="session-canvas-tags">
                     {tags.length > 0 ? (
                         <>
@@ -1698,7 +1699,7 @@ function SessionViewLoaded({
                         <Ionicons color={theme.colors.textLink} name="add" size={18} />
                     </Pressable>
                 </View>
-            </CenteredInputWidth>
+            </CenteredInputWidth>}
             {composer}
         </>
     );

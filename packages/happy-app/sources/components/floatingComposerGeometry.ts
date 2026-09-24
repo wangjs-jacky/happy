@@ -1,8 +1,8 @@
-export const COMPOSER_HANDLE_HEIGHT = 44;
 export const COMPOSER_EDGE_GAP = 8;
 export const COMPOSER_HOLD_MS = 350;
 
 export function clampComposerLift(lift: number, viewportHeight: number, panelHeight: number, topInset: number) {
+    'worklet';
     return Math.max(0, Math.min(lift, Math.max(0, viewportHeight - panelHeight - topInset - COMPOSER_EDGE_GAP)));
 }
 

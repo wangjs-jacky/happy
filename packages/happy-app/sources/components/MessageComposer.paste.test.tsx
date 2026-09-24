@@ -1,3 +1,4 @@
+import { FloatingComposerCollapseContext } from './FloatingComposerContext';
 // @vitest-environment jsdom
 import * as React from 'react';
 import { act } from 'react';
@@ -133,6 +134,26 @@ describe('MessageComposer web image paste', () => {
         act(() => renderers.splice(0).forEach(renderer => renderer.unmount()));
         document.body.replaceChildren();
         vi.unstubAllGlobals();
+    });
+
+    it('exposes collapse on the input accessibility action and Shift+Escape without sending', () => {
+        const collapse = vi.fn();
+        const send = vi.fn();
+        let renderer: any;
+        act(() => {
+            renderer = TestRenderer.create(<FloatingComposerCollapseContext.Provider value={collapse}>
+                <MessageComposer floating mode="home" initialValue="draft" placeholder="Message" onSend={send} />
+            </FloatingComposerCollapseContext.Provider>);
+            renderers.push(renderer);
+        });
+        const input = renderer.root.findByType('MultiTextInput');
+        expect(input.props.accessibilityActions).toEqual([{ name: 'collapse', label: 'session.composerCollapse' }]);
+        act(() => input.props.onAccessibilityAction({ nativeEvent: { actionName: 'collapse' } }));
+        let handled = false;
+        act(() => { handled = input.props.onKeyPress({ key: 'Escape', shiftKey: true }); });
+        expect(handled).toBe(true);
+        expect(collapse).toHaveBeenCalledTimes(2);
+        expect(send).not.toHaveBeenCalled();
     });
 
     function mountComposer(onAddImages = vi.fn()) {

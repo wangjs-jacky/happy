@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import TestRenderer from 'react-test-renderer';
 
 import { MultiTextInput } from './MultiTextInput.web';
+import { FloatingComposerEditingContext } from './FloatingComposerContext';
 
 vi.mock('react-native', () => ({
     View: 'View',
@@ -59,4 +60,23 @@ describe('MultiTextInput Web 可访问属性', () => {
 
         act(() => renderer.unmount());
     });
+    it('restores touch scrolling for focused long drafts and releases editing on blur', () => {
+        const editing = vi.fn();
+        let renderer: any;
+        act(() => { renderer = TestRenderer.create(
+            <FloatingComposerEditingContext.Provider value={editing}>
+                <MultiTextInput defaultValue={'long draft\n'.repeat(30)} />
+            </FloatingComposerEditingContext.Provider>
+        ); });
+        const input = () => renderer.root.findByType('TextareaAutosize');
+        expect(input().props.style.touchAction).toBe('none');
+        act(() => input().props.onFocus());
+        expect(input().props.style.touchAction).toBe('auto');
+        expect(editing).toHaveBeenLastCalledWith(true);
+        act(() => input().props.onBlur());
+        expect(input().props.style.touchAction).toBe('none');
+        expect(editing).toHaveBeenLastCalledWith(false);
+        act(() => renderer.unmount());
+    });
+
 });

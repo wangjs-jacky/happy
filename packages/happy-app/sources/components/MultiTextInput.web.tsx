@@ -1,7 +1,9 @@
+import type { AccessibilityProps } from 'react-native';
 import * as React from 'react';
 import { View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
 import TextareaAutosize from 'react-textarea-autosize';
+import { FloatingComposerEditingContext } from './FloatingComposerContext';
 import { Typography } from '@/constants/Typography';
 
 export type SupportedKey = 'Enter' | 'Escape' | 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight' | 'Tab';
@@ -34,7 +36,7 @@ export interface MultiTextInputHandle {
 // Either `value` (controlled) or `defaultValue` (uncontrolled) must be set.
 // Uncontrolled mode keeps the DOM textarea content out of React's reconciliation
 // so keystrokes don't get batched and dropped on a busy main thread.
-interface MultiTextInputProps {
+interface MultiTextInputProps extends Pick<AccessibilityProps, 'accessibilityActions' | 'onAccessibilityAction' | 'accessibilityHint'> {
     value?: string;
     defaultValue?: string;
     onChangeText?: (text: string) => void;
@@ -67,6 +69,9 @@ export const MultiTextInput = React.forwardRef<MultiTextInputHandle, MultiTextIn
         onStateChange
     } = props;
 
+    const setComposerEditing = React.useContext(FloatingComposerEditingContext);
+    const [focused, setFocused] = React.useState(false);
+    React.useEffect(() => () => setComposerEditing?.(false), [setComposerEditing]);
     const isControlled = value !== undefined;
     const { theme } = useUnistyles();
     const textareaRef = React.useRef<HTMLTextAreaElement>(null);
@@ -191,6 +196,8 @@ export const MultiTextInput = React.forwardRef<MultiTextInputHandle, MultiTextIn
             <TextareaAutosize
                 ref={textareaRef}
                 style={{
+                    // The textarea is a scroll container: allow long-draft scrolling while editing.
+                    touchAction: setComposerEditing && !focused ? 'none' : 'auto',
                     width: '100%',
                     padding: '0',
                     fontSize: `${MULTI_TEXT_INPUT_FONT_SIZE}px`,
@@ -209,8 +216,12 @@ export const MultiTextInput = React.forwardRef<MultiTextInputHandle, MultiTextIn
                 }}
                 placeholder={placeholder}
                 aria-label={accessibilityLabel}
+                aria-description={props.accessibilityHint}
+                aria-keyshortcuts={props.accessibilityActions?.some(action => action.name === 'collapse') ? 'Shift+Escape' : undefined}
                 data-testid={testID}
                 {...(isControlled ? { value } : { defaultValue })}
+                onFocus={() => { setFocused(true); setComposerEditing?.(true); }}
+                onBlur={() => { setFocused(false); setComposerEditing?.(false); }}
                 onChange={handleChange}
                 onSelect={handleSelect}
                 onKeyDown={handleKeyDown}
