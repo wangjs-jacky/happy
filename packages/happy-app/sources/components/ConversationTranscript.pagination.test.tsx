@@ -1,3 +1,4 @@
+import { FloatingComposerInsetContext } from './FloatingComposerContext';
 // @vitest-environment jsdom
 import * as React from 'react';
 import { act } from 'react';
@@ -130,6 +131,22 @@ describe('ConversationTranscript older history pagination', () => {
         vi.unstubAllGlobals();
         (Platform as any).OS = 'web';
         delete (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT;
+    });
+
+    it.each(['web', 'android'])('keeps the newest message and jump control above the floating input on %s', async (platform) => {
+        (Platform as any).OS = platform;
+        liveState.renderEdges = true;
+        const render = (inset: number) => <FloatingComposerInsetContext.Provider value={inset}>
+            <ConversationTranscript metadata={null} messages={[userMessage('last')]} isAtLatest={false} />
+        </FloatingComposerInsetContext.Provider>;
+        let renderer: any;
+        await act(async () => { renderer = TestRenderer.create(render(240)); });
+        expect(byId(renderer, 'floating-composer-reading-space').props.style.height).toBe(240);
+        expect(byId(renderer, 'conversation-scroll-to-bottom').parent.props.style[1].bottom).toBe(256);
+        await act(async () => renderer.update(render(52)));
+        expect(byId(renderer, 'floating-composer-reading-space').props.style.height).toBe(52);
+        expect(byId(renderer, 'conversation-scroll-to-bottom').parent.props.style[1].bottom).toBe(68);
+        await act(async () => renderer.unmount());
     });
 
     it('keeps an overlapping folded group mounted when paging changes both boundary members', async () => {

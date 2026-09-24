@@ -785,6 +785,9 @@ export const zhHant: TranslationStructure = {
     },
 
     session: {
+        composerCollapse: 'Collapse input',
+        composerExpand: 'Expand input',
+        composerDragHint: 'Hold the handle to move the input. Drag right to tuck it away, or tap to collapse.',
         continueFresh: "Start a fresh session here",
         continueOpen: "Open continued session",
         continueCreating: "Creating new session…",

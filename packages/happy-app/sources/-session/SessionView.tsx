@@ -1,3 +1,4 @@
+import { FloatingComposerRevealContext } from '@/components/FloatingComposerContext';
 import { AgentContentView } from '@/components/AgentContentView';
 import { MessageComposer } from '@/components/MessageComposer';
 import type { SessionComposerDirectorySelectorConfig } from '@/components/SessionComposerDirectorySelector';
@@ -1306,6 +1307,7 @@ type ChatComposerProps = Omit<
 // Reads/clears on send go through the MultiTextInput handle imperatively.
 const ChatComposer = React.memo(function ChatComposer(props: ChatComposerProps) {
     const { sessionId, composerHandleRef, ...rest } = props;
+    const revealComposer = React.useContext(FloatingComposerRevealContext);
     // Synchronously hydrate the textarea with any saved draft so the user sees
     // their work-in-progress on session open without an extra round-trip.
     const initialDraft = React.useMemo(() => {
@@ -1338,10 +1340,10 @@ const ChatComposer = React.memo(function ChatComposer(props: ChatComposerProps) 
         setMessage: (text: string) => {
             updateDraft(text);
             inputHandleRef.current?.setTextAndSelection(text, { start: text.length, end: text.length });
-            inputHandleRef.current?.focus();
+            revealComposer(() => inputHandleRef.current?.focus());
             setMessage(text);
         },
-    }), [clearDraft, updateDraft]);
+    }), [clearDraft, updateDraft, revealComposer]);
 
     return (
         <MessageComposer

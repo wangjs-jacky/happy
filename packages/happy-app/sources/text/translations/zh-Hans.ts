@@ -831,6 +831,9 @@ export const zhHans: TranslationStructure = {
     },
 
     session: {
+        composerCollapse: '收起输入框',
+        composerExpand: '展开输入框',
+        composerDragHint: '长按底部把手可拖动，向右拖动收起；也可点击把手收起。',
         continueFresh: "新建 Session 接着聊",
         continueOpen: "打开接续会话",
         continueCreating: "正在创建新会话…",

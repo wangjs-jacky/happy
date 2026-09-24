@@ -1,3 +1,4 @@
+import { FloatingComposerInsetContext } from './FloatingComposerContext';
 import type { HistoryViewportReader } from '@/sync/historyWindowPolicy';
 import * as React from 'react';
 import { TranscriptReadOnlyContext } from './TranscriptReadOnlyContext';
@@ -138,6 +139,8 @@ export const ConversationTranscript = React.memo((props: ConversationTranscriptP
         [props.messages, browserProgress.runs]);
     const defaultItems = useGroupedMessages(props.scopedItems ? [] : transcriptMessages, props.groupToolCalls ?? true, groupingOptions);
     const displayItems = props.scopedItems ?? defaultItems;
+    const composerInset = React.useContext(FloatingComposerInsetContext);
+    const visualBottom = composerInset > 0 ? <View>{props.visualBottom}<View testID="floating-composer-reading-space" style={{ height: composerInset }} /></View> : props.visualBottom;
     const inverted = props.inverted ?? Platform.OS !== 'web';
     const invertedRef = React.useRef(inverted);
     invertedRef.current = inverted;
@@ -920,11 +923,11 @@ export const ConversationTranscript = React.memo((props: ConversationTranscriptP
                 ListHeaderComponent={Platform.OS === 'web' && !inverted ? <View>
                     <View testID="transcript-history-leading" style={{ height: spacers.leading }} />
                     <View onLayout={event => setWebHeaderHeight(event.nativeEvent.layout.height)}>{props.visualTop}</View>
-                </View> : (inverted ? props.visualBottom : props.visualTop) ?? undefined}
-                ListFooterComponent={Platform.OS === 'web' && !inverted && (props.visualBottom || spacers.trailing > 0) ? <View>
-                    {props.visualBottom}
+                </View> : (inverted ? visualBottom : props.visualTop) ?? undefined}
+                ListFooterComponent={Platform.OS === 'web' && !inverted && (visualBottom || spacers.trailing > 0) ? <View>
+                    {visualBottom}
                     <View testID="transcript-history-trailing" style={{ height: spacers.trailing }} />
-                </View> : (inverted ? props.visualTop : props.visualBottom) ?? undefined}
+                </View> : (inverted ? props.visualTop : visualBottom) ?? undefined}
                 onEndReached={() => loadBoundary(inverted ? 'older' : 'newer')}
                 onStartReached={!inverted ? () => {
                     if (Platform.OS !== 'web' || userScrollStarted.current) loadBoundary('older');
@@ -945,7 +948,7 @@ export const ConversationTranscript = React.memo((props: ConversationTranscriptP
                 <Animated.View
                     entering={FadeIn.duration(180)}
                     exiting={FadeOut.duration(260)}
-                    style={[styles.anchorPillContainer, { pointerEvents: 'box-none' }]}
+                    style={[styles.anchorPillContainer, { pointerEvents: 'box-none', bottom: 60 + composerInset }]}
                 >
                     <Pressable testID="conversation-anchors-button" accessibilityRole="button" onPress={openAnchorSheet} style={({ pressed }) => [styles.anchorPill, pressed && styles.anchorPillPressed]}>
                         <Octicons name="list-unordered" size={14} color={theme.colors.text} />
@@ -967,7 +970,7 @@ export const ConversationTranscript = React.memo((props: ConversationTranscriptP
                 </BaseModal>
             ) : null}
             {props.showScrollToBottom !== false && (showScrollButton || !isAtLatest) ? (
-                <View style={styles.scrollButtonContainer}>
+                <View style={[styles.scrollButtonContainer, { bottom: 16 + composerInset }]}>
                     <Pressable
                         testID="conversation-scroll-to-bottom"
                         accessibilityRole="button"

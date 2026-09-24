@@ -1,3 +1,4 @@
+vi.mock('@/components/FloatingComposer', () => ({ FloatingComposer: ({ children }: { children: React.ReactNode }) => children }));
 import * as React from 'react';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';

@@ -1,7 +1,9 @@
+import { FloatingComposer } from './FloatingComposer';
+import { FloatingComposerInsetContext } from './FloatingComposerContext';
 import { useHeaderHeight } from '@/utils/responsive';
 import * as React from 'react';
 import { View } from 'react-native';
-import { useKeyboardHandler, useReanimatedKeyboardAnimation } from 'react-native-keyboard-controller';
+import { useKeyboardState, useKeyboardHandler, useReanimatedKeyboardAnimation } from 'react-native-keyboard-controller';
 import Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -37,8 +39,12 @@ export const AgentContentView: React.FC<AgentContentViewProps> = React.memo(({ i
         paddingTop: height.progress.value === 1 ? height.height.value : 0,
         transform: [{ translateY: (height.height.value  + safeArea.bottom * height.progress.value) / 2 }]
     }), [safeArea.bottom]);
+    const keyboard = useKeyboardState();
+    const [size, setSize] = React.useState({ width: 0, height: 0 });
+    const [inset, setInset] = React.useState(0);
     return (
-        <View style={{ flexBasis:0, flexGrow:1 }}>
+        <FloatingComposerInsetContext.Provider value={inset}>
+        <View style={{ overflow: 'hidden', flexBasis:0, flexGrow:1 }} onLayout={event => setSize(event.nativeEvent.layout)}>
             <View style={{ flexBasis:0, flexGrow:1 }}>
                 {content && (
                     <Animated.View style={[{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }, animatedStyle]}>
@@ -56,15 +62,13 @@ export const AgentContentView: React.FC<AgentContentViewProps> = React.memo(({ i
                     </Animated.ScrollView>
                 )}
             </View>
-            <Animated.View style={[animatedInputStyle]}>
-                {input}
+            <Animated.View pointerEvents="box-none" style={[{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }, animatedInputStyle]}>
+                {input && <FloatingComposer width={size.width} height={Math.max(0, size.height - (keyboard.isVisible ? keyboard.height - safeArea.bottom : 0))}
+                    topInset={safeArea.top + headerHeight} keyboardVisible={keyboard.isVisible} onInsetChange={setInset}>
+                    {input}
+                </FloatingComposer>}
             </Animated.View>
         </View>
+        </FloatingComposerInsetContext.Provider>
     );
 });
-
-// const FallbackKeyboardAvoidingView: React.FC<AgentContentViewProps> = React.memo(({
-//     children,
-// }) => {
-    
-// });
