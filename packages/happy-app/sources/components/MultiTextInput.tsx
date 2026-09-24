@@ -2,7 +2,19 @@ import type { AccessibilityProps } from 'react-native';
 import * as React from 'react';
 import { Text, TextInput, Platform, View, NativeSyntheticEvent, TextInputKeyPressEventData, TextInputSelectionChangeEventData } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import { FloatingComposerPanContext, FloatingComposerDragActiveContext } from './FloatingComposerContext';
 import { Typography } from '@/constants/Typography';
+
+function ComposerNativeInput({ children }: { children: React.ReactElement }) {
+    const parentPan = React.useContext(FloatingComposerPanContext);
+    const dragging = React.useContext(FloatingComposerDragActiveContext);
+    const nativeGesture = React.useMemo(() => parentPan ? Gesture.Native().simultaneousWithExternalGesture(parentPan).enabled(!dragging) : null, [parentPan, dragging]);
+    // Share the initial native touch stream, then cancel text recognition once
+    // the card owns a long press. Otherwise EditTextHook treats a moving card's
+    // unchanged local pointer position as a tap and reopens the keyboard on UP.
+    return nativeGesture ? <GestureDetector gesture={nativeGesture}>{children}</GestureDetector> : children;
+}
 
 export type SupportedKey = 'Enter' | 'Escape' | 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight' | 'Tab';
 
@@ -250,7 +262,7 @@ export const MultiTextInput = React.memo(React.forwardRef<MultiTextInputHandle, 
     return (
         <View style={{ width: '100%' }}>
             {editable ? (
-                <TextInput
+                <ComposerNativeInput><TextInput
                     ref={inputRef}
                     accessibilityLabel={accessibilityLabel}
                     accessibilityActions={props.accessibilityActions}
@@ -273,7 +285,7 @@ export const MultiTextInput = React.memo(React.forwardRef<MultiTextInputHandle, 
                     autoComplete="off"
                     textContentType="none"
                     submitBehavior="newline"
-                />
+                /></ComposerNativeInput>
             ) : (
                 <View style={{ pointerEvents: 'none' }}>
                     <Text
