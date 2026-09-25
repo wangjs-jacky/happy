@@ -771,6 +771,20 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
                 styles.innerContainer,
                 { maxWidth: layout.maxWidth }
             ]} ref={composerContentRef} testID="message-composer-content">
+                {props.floating && collapseFloatingComposer && <View testID="floating-composer-toolbar" style={{ flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 6, paddingTop: 4, minHeight: 44 }}>
+                    {props.connectionStatus && <View testID="floating-composer-status" style={{ flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 10, backgroundColor: theme.colors.surfacePressed, maxWidth: '42%' }}>
+                        <StatusDot color={props.connectionStatus.dotColor} isPulsing={props.connectionStatus.isPulsing} size={5} />
+                        <Text numberOfLines={1} style={{ ...Typography.default(), flexShrink: 1, minWidth: 0, fontSize: 11, color: theme.colors.textSecondary }}>{props.connectionStatus.text}</Text>
+                    </View>}
+                    <View testID="floating-composer-drag-affordance" pointerEvents="none" style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 4, paddingHorizontal: 8 }}>
+                        <View style={{ width: 26, height: 3, borderRadius: 2, backgroundColor: theme.colors.textSecondary }} />
+                        <Text style={{ ...Typography.default(), fontSize: 11, color: theme.colors.textSecondary }}>{t('session.composerMove')}</Text>
+                    </View>
+                    <Pressable testID="floating-composer-collapse" accessibilityRole="button" accessibilityLabel={t('session.composerCollapse')} onPress={collapseFloatingComposer}
+                        style={({ pressed }) => ({ width: 44, height: 44, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: pressed ? theme.colors.surfacePressed : 'transparent' })}>
+                        <Ionicons name="chevron-forward" size={20} color={theme.colors.textSecondary} />
+                    </Pressable>
+                </View>}
                 {/* Autocomplete suggestions overlay */}
                 {suggestions.length > 0 && (
                     <View style={[
@@ -792,7 +806,7 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
                 {isSession && (
                     <>
                         <AgentInputStatusRow
-                            connectionStatus={props.connectionStatus}
+                            connectionStatus={props.floating && !props.connectionStatus?.cliStatus ? undefined : props.connectionStatus}
                             contextWarning={contextWarning}
                         />
 

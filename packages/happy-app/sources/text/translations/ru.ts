@@ -1010,9 +1010,10 @@ export const ru: TranslationStructure = {
     },
 
     session: {
+        composerMove: 'Удерживайте для перемещения',
         composerCollapse: 'Collapse input',
         composerExpand: 'Expand input',
-        composerDragHint: 'Hold the input card to move it. Drag to the right edge to tuck it into a slim rail; tap the rail to restore it.',
+        composerDragHint: 'Удерживайте поле для перемещения. Правая стрелка сворачивает его, боковая вкладка разворачивает.',
         continueFresh: "Start a fresh session here",
         continueOpen: "Open continued session",
         continueCreating: "Creating new session…",

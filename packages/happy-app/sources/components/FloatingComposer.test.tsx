@@ -198,13 +198,14 @@ describe('floating session composer', () => {
         act(() => find('floating-composer-expand').props.onPress()); finishMotion();
         expect(inset).toHaveBeenLastCalledWith(208);
     });
-    it('renders just a themed vertical line with a larger transparent hit target', () => {
+    it('renders a themed expand tab with an explicit icon and a larger hit target', () => {
         dockAccessibly(); finishMotion();
         const rail = find('floating-composer-expand');
         const line = rail.props.children({ pressed: false });
-        expect(line.props.style.width).toBe(5);
-        expect(line.props.style.height).toBe(44);
-        expect(line.props.style.backgroundColor).toBe('secondary-token');
+        expect(line.props.style.width).toBe(32);
+        expect(line.props.style.height).toBe(56);
+        expect(line.props.style.backgroundColor).toBe('surface-token');
+        expect(line.props.children.props.name).toBe('chevron-back');
         expect(rail.props.hitSlop.left).toBe(16);
         expect(find('floating-composer-panel').props.importantForAccessibility).toBe('no-hide-descendants');
     });

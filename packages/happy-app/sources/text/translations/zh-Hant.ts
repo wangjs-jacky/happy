@@ -785,9 +785,10 @@ export const zhHant: TranslationStructure = {
     },
 
     session: {
+        composerMove: '長按拖動',
         composerCollapse: 'Collapse input',
         composerExpand: 'Expand input',
-        composerDragHint: 'Hold the input card to move it. Drag to the right edge to tuck it into a slim rail; tap the rail to restore it.',
+        composerDragHint: '長按輸入框拖動；點擊右上角箭頭收起，點擊右側展開按鈕恢復。',
         continueFresh: "Start a fresh session here",
         continueOpen: "Open continued session",
         continueCreating: "Creating new session…",

@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { Ionicons } from '@expo/vector-icons';
 import { Keyboard, Platform, Pressable, View } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { DrawerGestureContext } from 'react-native-drawer-layout';
@@ -14,8 +15,8 @@ import { clampComposerLift, COMPOSER_EDGE_GAP, COMPOSER_HOLD_MS, shouldDockCompo
 const PICKUP = { damping: 24, stiffness: 400, mass: 0.6 };
 const MORPH = { duration: 420, easing: Easing.bezier(0.4, 0, 0.2, 1) };
 const SETTLE = { damping: 24, stiffness: 280, mass: 0.8 };
-const LINE_HEIGHT = 44;
-const LINE_WIDTH = 5;
+const TAB_HEIGHT = 56;
+const TAB_WIDTH = 32;
 function ComposerFocusGuard({ hidden, children }: { hidden: boolean; children: React.ReactNode }) {
     // Opacity preserves native layout for morphing; inert also removes hidden
     // web descendants from sequential focus without unmounting their drafts.
@@ -42,7 +43,7 @@ export function FloatingComposer({ children, width, height, topInset, keyboardVi
     const [lift, setLift] = React.useState(0);
     const safeLift = clampComposerLift(lift, height, panelHeight, topInset);
     const panelWidth = Math.min(Math.max(0, width - 24), layout.maxWidth);
-    const dockX = width / 2 - COMPOSER_EDGE_GAP - LINE_WIDTH / 2;
+    const dockX = width / 2 - TAB_WIDTH / 2;
     const x = useSharedValue(0);
     const y = useSharedValue(0);
     const pickup = useSharedValue(0);
@@ -178,11 +179,11 @@ export function FloatingComposer({ children, width, height, topInset, keyboardVi
 
     const panelMotion = useAnimatedStyle(() => ({
         opacity: interpolate(morph.value, [0, 0.94, 1], [1, 1, 0]),
-        backgroundColor: interpolateColor(morph.value, [0, 1], [theme.colors.input.background, theme.colors.textSecondary]),
+        backgroundColor: interpolateColor(morph.value, [0, 1], [theme.colors.input.background, theme.colors.surface]),
         transform: [
             { translateX: x.value }, { translateY: -Math.max(-y.value, keyboardInset?.value ?? 0) }, { rotateZ: `${lean.value}deg` },
-            { scaleX: (1 - pickup.value * 0.02) * interpolate(morph.value, [0, 1], [1, LINE_WIDTH / Math.max(1, panelWidth)]) },
-            { scaleY: (1 - pickup.value * 0.02) * interpolate(morph.value, [0, 1], [1, LINE_HEIGHT / Math.max(1, panelHeight)]) },
+            { scaleX: (1 - pickup.value * 0.02) * interpolate(morph.value, [0, 1], [1, TAB_WIDTH / Math.max(1, panelWidth)]) },
+            { scaleY: (1 - pickup.value * 0.02) * interpolate(morph.value, [0, 1], [1, TAB_HEIGHT / Math.max(1, panelHeight)]) },
         ],
     }));
     const contentMotion = useAnimatedStyle(() => ({ opacity: interpolate(morph.value, [0, 0.6, 1], [1, 0.7, 0]) }));
@@ -229,9 +230,12 @@ export function FloatingComposer({ children, width, height, topInset, keyboardVi
             <Pressable testID="floating-composer-expand" accessibilityRole="button" accessibilityLabel={t('session.composerExpand')}
                 accessibilityElementsHidden={phase !== 'docked'} importantForAccessibility={phase === 'docked' ? 'auto' : 'no-hide-descendants'}
                 disabled={phase !== 'docked'} hitSlop={{ left: 16, top: 4, bottom: 4 }} onPress={() => expand()}
-                style={{ flex: 1, alignItems: 'flex-end', justifyContent: 'center', paddingRight: COMPOSER_EDGE_GAP }}>
-                {({ pressed }) => <View style={{ width: LINE_WIDTH, height: LINE_HEIGHT, borderRadius: LINE_WIDTH / 2,
-                    backgroundColor: pressed ? theme.colors.text : theme.colors.textSecondary }} />}
+                style={{ flex: 1, alignItems: 'flex-end', justifyContent: 'center', paddingRight: 0 }}>
+                {({ pressed }) => <View style={{ width: TAB_WIDTH, height: TAB_HEIGHT, borderTopLeftRadius: 16, borderBottomLeftRadius: 16,
+                    alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderRightWidth: 0, borderColor: theme.colors.divider,
+                    backgroundColor: pressed ? theme.colors.surfacePressed : theme.colors.surface }}>
+                    <Ionicons name="chevron-back" size={20} color={theme.colors.textSecondary} />
+                </View>}
             </Pressable>
         </Animated.View>
     </View>;

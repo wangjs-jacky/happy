@@ -785,9 +785,10 @@ export const ca: TranslationStructure = {
     },
 
     session: {
+        composerMove: 'Mantén per moure',
         composerCollapse: 'Collapse input',
         composerExpand: 'Expand input',
-        composerDragHint: 'Hold the input card to move it. Drag to the right edge to tuck it into a slim rail; tap the rail to restore it.',
+        composerDragHint: 'Mantén la targeta per moure-la. Toca la fletxa dreta per plegar i la pestanya lateral per obrir.',
         continueFresh: "Start a fresh session here",
         continueOpen: "Open continued session",
         continueCreating: "Creating new session…",

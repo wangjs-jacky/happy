@@ -182,6 +182,23 @@ describe('MessageComposer web image paste', () => {
         return event;
     }
 
+    it('shows a discoverable floating toolbar and collapses on one tap without sending', () => {
+        const collapse = vi.fn();
+        const send = vi.fn();
+        let renderer: any;
+        act(() => { renderer = TestRenderer.create(
+            <FloatingComposerCollapseContext.Provider value={collapse}>
+                <MessageComposer floating mode="session" initialValue="draft" placeholder="Message" onSend={send} connectionStatus={{ text: 'Completed', color: 'green', dotColor: 'green', isPulsing: false }} />
+            </FloatingComposerCollapseContext.Provider>
+        ); });
+        expect(renderer.root.findAllByProps({ testID: 'floating-composer-status' })).toHaveLength(1);
+        expect(renderer.root.findByProps({ testID: 'floating-composer-drag-affordance' })).toBeTruthy();
+        act(() => renderer.root.findByProps({ testID: 'floating-composer-collapse' }).props.onPress());
+        expect(collapse).toHaveBeenCalledOnce();
+        expect(send).not.toHaveBeenCalled();
+        act(() => renderer.unmount());
+    });
+
     it('adds one image once when two mounted composers share a draft', async () => {
         const added: unknown[] = [];
         const addImages = (images: unknown[]) => added.push(...images);

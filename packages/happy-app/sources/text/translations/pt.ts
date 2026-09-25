@@ -784,9 +784,10 @@ export const pt: TranslationStructure = {
     },
 
     session: {
+        composerMove: 'Segure para mover',
         composerCollapse: 'Collapse input',
         composerExpand: 'Expand input',
-        composerDragHint: 'Hold the input card to move it. Drag to the right edge to tuck it into a slim rail; tap the rail to restore it.',
+        composerDragHint: 'Segure o campo para mover. Toque na seta direita para recolher e na aba lateral para abrir.',
         continueFresh: "Start a fresh session here",
         continueOpen: "Open continued session",
         continueCreating: "Creating new session…",

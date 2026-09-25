@@ -802,9 +802,10 @@ export const pl: TranslationStructure = {
     },
 
     session: {
+        composerMove: 'Przytrzymaj i przesuń',
         composerCollapse: 'Collapse input',
         composerExpand: 'Expand input',
-        composerDragHint: 'Hold the input card to move it. Drag to the right edge to tuck it into a slim rail; tap the rail to restore it.',
+        composerDragHint: 'Przytrzymaj pole, aby je przesunąć. Dotknij prawej strzałki, aby zwinąć, a bocznej zakładki, aby rozwinąć.',
         continueFresh: "Start a fresh session here",
         continueOpen: "Open continued session",
         continueCreating: "Creating new session…",

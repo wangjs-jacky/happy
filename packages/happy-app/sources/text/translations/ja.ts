@@ -786,9 +786,10 @@ export const ja: TranslationStructure = {
     },
 
     session: {
+        composerMove: '長押しで移動',
         composerCollapse: 'Collapse input',
         composerExpand: 'Expand input',
-        composerDragHint: 'Hold the input card to move it. Drag to the right edge to tuck it into a slim rail; tap the rail to restore it.',
+        composerDragHint: '入力欄を長押しして移動。右の矢印で折りたたみ、端のタブで開きます。',
         continueFresh: "Start a fresh session here",
         continueOpen: "Open continued session",
         continueCreating: "Creating new session…",
