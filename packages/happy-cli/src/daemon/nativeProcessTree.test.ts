@@ -2,7 +2,29 @@ import { describe, expect, it } from 'vitest';
 import { nativeProcessTreeFromTable, nativeProcessTreeHasExited, sameNativeProcessTree } from './nativeProcessTree';
 
 const before = '100 1 100 Sun Nov 29 01:00:00 2026\n101 100 100 Sun Nov 29 01:00:01 2026\n102 101 102 Sun Nov 29 01:00:02 2026\n900 1 900 Sun Nov 29 00:00:00 2026';
+// Linux kernel processes may legitimately appear in the full ps table with PGID 0.
+const unrelatedLinuxProcesses = '2 0 0 Sun Nov 29 00:00:00 2026\n3 2 0 Sun Nov 29 00:00:00 2026';
 describe('authenticated candidate process lifetime evidence', () => {
+    it('captures and observes the authenticated subtree despite unrelated Linux PGID-zero processes', () => {
+        const tree = nativeProcessTreeFromTable(100, before + '\n' + unrelatedLinuxProcesses);
+        expect(tree).toEqual(nativeProcessTreeFromTable(100, before));
+        expect(nativeProcessTreeHasExited(tree, before + '\n' + unrelatedLinuxProcesses)).toBe(false);
+        expect(nativeProcessTreeHasExited(tree, unrelatedLinuxProcesses)).toBe(true);
+    });
+    it.each([
+        before.replace('100 1 100', '100 1 0'),
+        before.replace('102 101 102', '102 101 0'),
+    ])('refuses PGID-zero lifetimes in the captured subtree', table => {
+        expect(() => nativeProcessTreeFromTable(100, table)).toThrow();
+    });
+    it.each([
+        before.replace('100 1 100', '100 1 0'),
+        before.replace('102 101 102', '102 101 0'),
+        before + '\n103 101 0 Sun Nov 29 01:00:05 2026',
+    ])('keeps PGID-zero captured or new descendant observations unconfirmed', table => {
+        const tree = nativeProcessTreeFromTable(100, before);
+        expect(() => nativeProcessTreeHasExited(tree, table)).toThrow();
+    });
     it('captures only the full observed descendant subtree, including independently grouped sidecars', () => {
         const tree = nativeProcessTreeFromTable(100, before);
         expect(tree.processes.map(process => [process.pid, process.pgid])).toEqual([[100, 100], [101, 100], [102, 102]]);

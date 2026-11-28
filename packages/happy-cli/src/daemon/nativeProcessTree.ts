@@ -19,7 +19,7 @@ function parse(table: string): NativeProcessIdentity[] {
         if (!match) throw new Error('Native process lifetime evidence is incomplete.');
         const [pid, ppid, pgid] = match.slice(1, 4).map(Number);
         const startedAt = match[4].replace(/\s+/g, ' ');
-        if (![pid, ppid, pgid].every(Number.isSafeInteger) || pid <= 0 || ppid < 0 || pgid <= 0
+        if (![pid, ppid, pgid].every(Number.isSafeInteger) || pid <= 0 || ppid < 0 || pgid < 0
             || !Number.isFinite(Date.parse(startedAt)) || seen.has(pid)) throw new Error('Native process lifetime evidence is ambiguous.');
         seen.add(pid); rows.push({ pid, ppid, pgid, startedAt });
     }
@@ -39,7 +39,11 @@ export function nativeProcessTreeFromTable(pid: number, table: string): NativePr
     const rows = parse(table); const root = rows.find(row => row.pid === pid);
     if (!root || root.pgid !== pid) throw new Error('The authenticated candidate host lifetime cannot be captured.');
     const owned = descendants(new Set([pid]), rows);
-    return { rootPid: pid, processes: rows.filter(row => owned.has(row.pid)) };
+    const processes = rows.filter(row => owned.has(row.pid));
+    // Unrelated Linux kernel rows may use PGID 0; authenticated lifetime
+    // evidence still requires a positive process group for every member.
+    if (processes.some(row => row.pgid <= 0)) throw new Error('The authenticated candidate descendant lifetime cannot be captured.');
+    return { rootPid: pid, processes };
 }
 
 export function sameNativeProcessTree(a: NativeProcessTree, b: NativeProcessTree): boolean {
@@ -56,6 +60,7 @@ export function nativeProcessTreeHasExited(tree: NativeProcessTree, table: strin
     if (currentRoot && currentRoot.startedAt !== root.startedAt) throw new NativeProcessTreeIdentityError('root-reused', [currentRoot]);
     const alive = rows.filter(row => original.get(row.pid)?.startedAt === row.startedAt);
     const observed = descendants(new Set(alive.map(row => row.pid)), rows);
+    if (rows.some(row => observed.has(row.pid) && row.pgid <= 0)) throw new Error('Native process lifetime evidence is ambiguous.');
     const additional = rows.filter(row => observed.has(row.pid) && original.get(row.pid)?.startedAt !== row.startedAt);
     if (additional.length) throw new NativeProcessTreeIdentityError('new-descendant', additional);
     // A same-second reuse remains conservatively alive. Reparenting or exec
