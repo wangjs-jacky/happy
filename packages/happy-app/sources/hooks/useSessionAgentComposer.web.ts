@@ -117,11 +117,13 @@ export function useSessionAgentComposer(args: SessionAgentComposerArgs): Session
             Modal.alert(t('imageUpload.notSupportedTitle'), t('imageUpload.notSupportedMessage'));
             return false;
         }
+        const supportsPortableContext = ['claude', 'codex', 'opencode', 'antigravity'].includes(selected);
         return spawn.spawn({ machineId: machineId!, machine: machine!, path: directory, agent: selected,
             worktreeKey: null, ...selection, fastMode: choice?.fastMode === true && supportsCodexFast(modelMetadata, selection.modelMode),
             ...(useMagpie ? { magpieModel: selection.modelMode, expectedCodexAccountProfileId: null }
                 : selected === 'codex' ? { expectedCodexAccountProfileId: accountProfile } : {}),
-            prompt: submission.prompt, images: submission.images, continuationSourceSessionId: session.id,
+            prompt: submission.prompt, images: submission.images,
+            ...(continueInCurrentConversation || supportsPortableContext ? { continuationSourceSessionId: session.id } : {}),
             ...(continueInCurrentConversation ? { continueInCurrentConversation: true } : {}),
         }, false, continueInCurrentConversation ? submission.onQueued : args.flushDraft);
     };

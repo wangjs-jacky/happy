@@ -18,8 +18,8 @@ export async function cancelPersistedConversationCandidate(input: {
     /** Fresh reservation, scope, idle and complete no-user-delivery proof. */
     verify: () => Promise<ConversationLaunchSnapshot>;
     callSessionRpc: (sessionId: string, encryption: SessionEncryptionData, method: 'delegation-context' | 'killSession', body: object) => Promise<unknown>;
-    verifyProcessGroup: (pid: number) => Promise<boolean>;
-    awaitProcessGroupExit: (pid: number) => Promise<void>;
+    verifyProcessGroup: (pid: number) => Promise<boolean | readonly number[] | null>;
+    awaitProcessGroupExit: (groups: number | readonly number[]) => Promise<void>;
 }): Promise<void> {
     const stored = input.retained();
     const metadata = stored?.happySessionMetadataFromLocalWebhook;
@@ -68,7 +68,13 @@ export async function cancelPersistedConversationCandidate(input: {
         throw new Error('The encrypted conversation worker identity was not confirmed.');
     }
     await verifyCurrent();
-    if (!await input.verifyProcessGroup(pid)) throw new Error('The persisted native process group cannot be verified.');
+    const verifiedGroups = await input.verifyProcessGroup(pid);
+    if (!verifiedGroups || (Array.isArray(verifiedGroups) && verifiedGroups.length === 0)) {
+        throw new Error('The persisted native process group cannot be verified.');
+    }
+    const exitTargets = Array.isArray(verifiedGroups)
+        ? (verifiedGroups.length === 1 && verifiedGroups[0] === pid ? pid : verifiedGroups)
+        : pid;
     // Process inspection also awaits: do not kill after input/ownership changed
     // while ps or an encrypted identity request was in flight.
     await verifyCurrent();
@@ -78,5 +84,5 @@ export async function cancelPersistedConversationCandidate(input: {
     if (!acknowledgement.success) throw new Error('The persisted conversation worker did not acknowledge cancellation.');
     // killSession acknowledges before cleanup. Only a vanished isolated group
     // plus the caller's post-stop history proof can complete cancellation.
-    await input.awaitProcessGroupExit(pid);
+    await input.awaitProcessGroupExit(exitTargets);
 }

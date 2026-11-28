@@ -31,7 +31,7 @@ vi.mock('@/utils/spawnHappyCLI', () => ({ resolveHappyCLIEntrypoint: () => '/fak
   const child = Object.assign(new EventEmitter(), { pid: 987601, kill: vi.fn() }); state.children.push(child); state.spawned.push(options.env); return child;
 } }));
 vi.mock('./stopDetachedCodexWorker', () => ({ stopDetachedCodexWorker: vi.fn(async () => {}) }));
-vi.mock('./nativeProcessGroup', () => ({ verifyNativeProcessGroup: vi.fn(async () => true), awaitNativeProcessGroupExit: vi.fn(async () => {}) }));
+vi.mock('./nativeProcessGroup', () => ({ verifyNativeProcessGroup: vi.fn(async () => true), verifyNativeProcessGroups: vi.fn(async (pid: number) => [pid]), awaitNativeProcessGroupExit: vi.fn(async () => {}) }));
 import { stopDetachedCodexWorker } from './stopDetachedCodexWorker';
 import { startDaemon } from './run';
 import axios from 'axios';

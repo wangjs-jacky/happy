@@ -37,6 +37,7 @@ import { logger } from '@/ui/logger';
 import { delay } from '@/utils/time';
 import packageJson from '../../../package.json';
 import type { DelegationMcpToolName } from '@/delegation/mcpTools';
+import { PORTABLE_CONTEXT_TOOL_NAMES, type PortableContextToolName } from '@/continuation/portableContextTools';
 
 /**
  * Retry configuration for ACP operations
@@ -141,7 +142,11 @@ type ExtendedRequestPermissionRequest = RequestPermissionRequest & {
 export const ACP_HAPPY_DELEGATION_TOOLS = [
   'agent_roles', 'delegate_task', 'read_delegated_task', 'cancel_delegated_task',
 ] as const satisfies readonly DelegationMcpToolName[];
-const nativeHappyPermissionTitles = new Map<string, string>(ACP_HAPPY_DELEGATION_TOOLS.map(name =>
+export const ACP_HAPPY_AUTO_APPROVE_TOOLS: readonly (DelegationMcpToolName | PortableContextToolName)[] = [
+  ...ACP_HAPPY_DELEGATION_TOOLS,
+  ...PORTABLE_CONTEXT_TOOL_NAMES,
+];
+const nativeHappyPermissionTitles = new Map<string, string>(ACP_HAPPY_AUTO_APPROVE_TOOLS.map(name =>
   [`Run mcp_happy_${name}`, `mcp_happy_${name}`] as const));
 const ACP_PERMISSION_TOOL_NAME_META = 'paws.acpPermissionToolName';
 
