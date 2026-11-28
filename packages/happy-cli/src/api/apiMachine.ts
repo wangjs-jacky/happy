@@ -1,3 +1,4 @@
+import { registerAntigravityModelCatalogHandler } from '@/agent/acp/antigravityModelCatalog';
 import type { CrossAgentRequest } from '@/continuation/coordinator';
 import type { ConversationSessionLaunchRequest, ConversationSessionCancelRequest, ConversationSessionCancelResult } from '@/daemon/conversationSessionLaunch';
 import type { NativeToolResultPage } from '@/continuation/recoverToolResult';
@@ -24,7 +25,7 @@ import { homedir } from 'node:os';
 import { logger } from '@/ui/logger';
 import { withCodexAccountThread } from '@/codex/codexAccountThread';
 import { configuration } from '@/configuration';
-import { MachineMetadata, DaemonState, Machine, Update, UpdateMachineBody, type Metadata } from './types';
+import { MachineMetadata, DaemonState, Machine, Update, UpdateMachineBody, type Metadata, type ClientToServerEvents } from './types';
 import { registerCommonHandlers, SpawnSessionOptions, SpawnSessionResult } from '../modules/common/registerCommonHandlers';
 import { encodeBase64, decodeBase64, encrypt, decrypt } from './encryption';
 import { backoff } from '@/utils/time';
@@ -77,6 +78,7 @@ interface ServerToDaemonEvents {
 }
 
 interface DaemonToServerEvents {
+    'update-metadata': ClientToServerEvents['update-metadata'];
     'machine-alive': (data: {
         machineId: string;
         time: number;
@@ -232,6 +234,7 @@ export class ApiMachineClient {
         ]);
         registerEnvironmentHandlers(this.rpcHandlerManager, environmentService);
         registerClaudeModelCatalogHandler(this.rpcHandlerManager);
+        registerAntigravityModelCatalogHandler(this.rpcHandlerManager);
         registerMagpieModelCatalogHandler(this.rpcHandlerManager);
         const codingAgents = createCodingAgentService({ runner, env: process.env });
         this.rpcHandlerManager.registerHandler('coding-agents-inspect', (request: unknown) => codingAgents.inspect(request));
@@ -625,6 +628,22 @@ export class ApiMachineClient {
         return result as T;
     }
 
+    /** One encrypted CAS for a session already authorized by the caller.
+     * The server must echo exactly the submitted ciphertext at the next version;
+     * conflicts, malformed receipts and timeouts never retry a stale mutation. */
+    async compareAndSetSessionMetadata(sessionId: string, encryption: { encryptionKey: Uint8Array; encryptionVariant: 'legacy' | 'dataKey' },
+        expectedVersion: number, metadata: Metadata): Promise<void> {
+        if (!this.socket?.connected) throw new Error('Machine relay is disconnected');
+        if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0 || expectedVersion >= Number.MAX_SAFE_INTEGER) throw new Error('Invalid session metadata version');
+        const encrypted = encodeBase64(encrypt(encryption.encryptionKey, encryption.encryptionVariant, metadata));
+        const answer = await this.socket.timeout(10_000).emitWithAck('update-metadata', {
+            sid: sessionId, expectedVersion, metadata: encrypted,
+        });
+        if (!answer || answer.result !== 'success' || answer.version !== expectedVersion + 1 || answer.metadata !== encrypted) {
+            throw new Error('Session metadata compare-and-set was not confirmed');
+        }
+    }
+
     /**
      * Update machine metadata
      * Currently unused, changes from the mobile client are more likely
@@ -757,6 +776,14 @@ export class ApiMachineClient {
             }).catch(error => logger.debug('[API MACHINE] Failed to publish daemon state or canvas capability:', error));
 
             this.rpcHandlerManager.onSocketConnect(this.socket);
+            // Registration returns saved metadata for existing machines. Announce the
+            // installed catalog only after its RPC registrations have been emitted.
+            if (this.rpcHandlerManager.hasHandler('antigravity-model-catalog') && this.machine.metadata?.antigravityModelCatalog !== 1) {
+                void this.updateMachineMetadata(metadata => ({
+                    ...(metadata ?? this.machine.metadata),
+                    antigravityModelCatalog: 1,
+                })).catch(error => logger.debug('[API MACHINE] Failed to advertise Antigravity catalog:', error));
+            }
             this.delegationConnected?.();
             this.syncResumeSessionRpcRegistration();
             this.startKeepAlive();
