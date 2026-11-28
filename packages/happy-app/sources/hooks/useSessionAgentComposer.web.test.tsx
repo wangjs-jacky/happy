@@ -230,6 +230,31 @@ describe('Web composer Agent staging', () => {
  it('stages target permissions instead of writing source settings', async () => { mount();act(() => value.modeSelector.agentSwitcher.onSelect('claude'));await act(async () => value.permissionSelector.onLevelChange('confirm'));expect(mocks.update).not.toHaveBeenCalled();await act(async () => value.submit());expect(mocks.spawn).toHaveBeenCalledWith(expect.objectContaining({permissionMode:'default'}),false,expect.any(Function)); });
  it('rejects unsupported target attachments before creating a session and lets the user recover', async () => { mount();act(() => value.modeSelector.agentSwitcher.onSelect('opencode'));mocks.images=[{id:'pdf',kind:'file',uri:'file.pdf'}];await act(async () => value.submit());expect(mocks.spawn).not.toHaveBeenCalled();expect(mocks.alert).toHaveBeenCalledOnce();mocks.images=[];await act(async () => value.submit());expect(mocks.spawn).toHaveBeenCalledOnce(); });
 
+ it('keeps OpenClaw independent new sessions unblocked without portable handoff while letting in-chat switch hit preflight', async () => {
+  const previousMachines = mocks.settings.codingAgentMachines;
+  const previousAvailability = mocks.machine.metadata.cliAvailability;
+  mocks.settings.codingAgentMachines = { m: ['codex', 'openclaw'] };
+  mocks.machine.metadata.cliAvailability = { ...previousAvailability, openclaw: true } as any;
+  try {
+   mount();
+   act(() => value.modeSelector.agentSwitcher.onSelect('openclaw'));
+   expect(value.pendingAgent).toBe('openclaw');
+   await act(async () => value.submitNewSession());
+   expect(mocks.spawn).toHaveBeenLastCalledWith(expect.not.objectContaining({
+    continuationSourceSessionId: expect.anything(),
+    continueInCurrentConversation: true,
+   }), false, mocks.flush);
+   expect(mocks.spawn).toHaveBeenLastCalledWith(expect.objectContaining({ agent: 'openclaw', prompt: 'keep this draft' }), false, mocks.flush);
+   await act(async () => value.submitInChat());
+   expect(mocks.spawn).toHaveBeenLastCalledWith(expect.objectContaining({
+    agent: 'openclaw', continuationSourceSessionId: 's', continueInCurrentConversation: true,
+   }), false, mocks.queued);
+  } finally {
+   mocks.settings.codingAgentMachines = previousMachines;
+   mocks.machine.metadata.cliAvailability = previousAvailability;
+  }
+ });
+
  it('keeps the current brand as the sole option when only one Agent is enabled', () => { const previous=mocks.settings.codingAgentMachines;mocks.settings.codingAgentMachines={m:['codex']};try {mount();expect(value.modeSelector.agentSwitcher.id).toBe('codex');expect(value.modeSelector.agentSwitcher.options.map((agent: any) => agent.key)).toEqual(['codex']);} finally {mocks.settings.codingAgentMachines=previous;} });
 
 });

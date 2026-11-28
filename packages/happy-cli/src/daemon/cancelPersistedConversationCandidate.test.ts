@@ -145,6 +145,13 @@ process.send({ready:true,pid:process.pid});\n`);
         expect(f.verifyProcessGroup).not.toHaveBeenCalled();
     });
 
+    it('awaits every captured self-rooted child process group before completing persisted cancellation', async () => {
+        const f = fixture();
+        f.verifyProcessGroup.mockResolvedValueOnce([4001, 4050, 4088] as any);
+        await cancelPersistedConversationCandidate(f.input);
+        expect(f.awaitProcessGroupExit).toHaveBeenCalledExactlyOnceWith([4001, 4050, 4088]);
+    });
+
     it('rechecks complete input and reservation proof after asynchronous process inspection', async () => {
         const f = fixture();
         f.verifyProcessGroup.mockImplementationOnce(async () => { f.deliverInput(); return true; });

@@ -1,7 +1,7 @@
 import { createCrossAgentContinuation } from '@/continuation/coordinator';
 import { createConversationSessionLauncher, assertConversationLaunchIdle, type ConversationNativeCandidate, type ConversationLaunchSnapshot } from './conversationSessionLaunch';
 import { readNativeConversationCoverage } from './nativeConversationCoverage';
-import { verifyNativeProcessGroup, awaitNativeProcessGroupExit } from './nativeProcessGroup';
+import { verifyNativeProcessGroup, verifyNativeProcessGroups, awaitNativeProcessGroupExit } from './nativeProcessGroup';
 import { cancelPersistedConversationCandidate } from './cancelPersistedConversationCandidate';
 import { readNativeToolResult } from '@/continuation/recoverToolResult';
 import { PortableContextStore, PORTABLE_CONTEXT_DIRECTORY_NAME } from '@/continuation/portableContextStore';
@@ -1508,7 +1508,7 @@ export async function startDaemon(): Promise<void> {
           if (!persistedCancellation) throw new Error('The previous native writer is still present.');
           await cancelPersistedConversationCandidate({ owner, machineId, retained: () => findTrackedSessionById(owner.id),
             verify: persistedCancellation, callSessionRpc: (id, encryption, method, body) => apiMachine.callSessionRpc(id, encryption, method, body),
-            verifyProcessGroup: verifyNativeProcessGroup, awaitProcessGroupExit: awaitNativeProcessGroupExit });
+            verifyProcessGroup: verifyNativeProcessGroups, awaitProcessGroupExit: awaitNativeProcessGroupExit });
         }
         return;
       }
@@ -1516,7 +1516,8 @@ export async function startDaemon(): Promise<void> {
       const child = tracked.childProcess;
       if (!child || tracked.startedBy !== 'daemon' || pid !== owner.metadata.hostPid) throw new Error('Cannot safely stop the previous native writer.');
       const previousLaunch = codexLaunches.get(pid);
-      if (!await verifyNativeProcessGroup(pid)) throw new Error('The previous native process group cannot be verified.');
+      const groups = await verifyNativeProcessGroups(pid);
+      if (!groups) throw new Error('The previous native process group cannot be verified.');
       if (child.exitCode == null && child.signalCode == null) {
         await new Promise<void>((resolve, reject) => {
           const finish = (error?: Error) => { clearTimeout(timer); child.removeListener('exit', exited); error ? reject(error) : resolve(); };
@@ -1527,7 +1528,7 @@ export async function startDaemon(): Promise<void> {
           catch { finish(new Error('Cannot stop the previous native writer.')); }
         });
       }
-      await awaitNativeProcessGroupExit(pid);
+      await awaitNativeProcessGroupExit(groups);
       await previousLaunch?.finish();
     };
     const assertNoConversationUserDelivery = async (target: ConversationLaunchSnapshot): Promise<void> => {

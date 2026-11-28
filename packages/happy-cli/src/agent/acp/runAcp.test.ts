@@ -1354,7 +1354,7 @@ describe('runAcp', () => {
     } finally { await mocks.getKillHandler()!(); await run; }
   });
 
-  it.each(['agent_roles', 'delegate_task', 'read_delegated_task', 'cancel_delegated_task'])('auto-approves native AGY Happy %s through normalization and transport with only the offered single-use grant', async name => {
+  it.each(['agent_roles', 'delegate_task', 'read_delegated_task', 'cancel_delegated_task', 'thread_read', 'thread_attachment'])('auto-approves native AGY Happy %s through normalization and transport with only the offered single-use grant', async name => {
     const run = runDelegationWorker();
     try {
       await vi.waitFor(() => expect(mocks.backendState.constructorArgs).not.toBeNull());
@@ -1385,6 +1385,9 @@ describe('runAcp', () => {
     { kind: 'other', title: 'Run mcp_other_delegate_task' },
     { kind: 'other', title: 'Run mcp_happy_fake_delegate_task' },
     { kind: 'other', title: 'Run mcp_happy_delegate_task_extra' },
+    { kind: 'other', title: 'Run mcp_happy_thread_read_extra' },
+    { kind: 'other', title: 'Run mcp_happy_thread_attachment; rm -rf /' },
+    { kind: 'read', title: 'Run mcp_happy_thread_read' },
     { kind: 'other', title: 'Run mcp_happy_delete_file' },
     { kind: 'other', title: 'Run mcp_happy_delegate_task\n' },
     { kind: 'other', title: 'Run mcp_happy_delegate_task; rm -rf /' },
@@ -1413,8 +1416,8 @@ describe('runAcp', () => {
     } finally { await mocks.getKillHandler()!(); await run; }
   });
 
-  it.each(['agent_roles', 'delegate_task', 'read_delegated_task', 'cancel_delegated_task'].flatMap(name =>
-    [name, `happy__${name}`, `mcp__happy__${name}`, `mcp_happy_${name}`]))('auto-approves the exact Happy delegation tool %s', async name => {
+  it.each(['agent_roles', 'delegate_task', 'read_delegated_task', 'cancel_delegated_task', 'thread_read', 'thread_attachment'].flatMap(name =>
+    [name, `happy__${name}`, `mcp__happy__${name}`, `mcp_happy_${name}`]))('auto-approves the exact Happy internal tool %s', async name => {
     const run = runDelegationWorker();
     try {
       await vi.waitFor(() => expect(mocks.backendState.constructorArgs).not.toBeNull());
