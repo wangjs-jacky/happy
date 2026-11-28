@@ -44,6 +44,10 @@
 
 ## 验证与发布
 
-合并后源码基点为 `f669ead6ff0af035fb03b6c491d2a43696468f2b`。独立代码评审未发现可确认的阻断缺陷；App 13 文件 245 项、CLI 11 文件 324 项、两端 typecheck、wire build、diff check 及 OTA/runtime 7 项契约通过。CLI 首次 typecheck 与构建清理依赖产物重叠而失败，构建完成后同源顺序复验通过，保留首次失败日志。native ACK 探针、候选封存、PR/CI、Web/OTA、CLI 激活与后续真实回归分别记录后补。此时未发布本轮补丁，不能标记整体验收完成。
+合并后源码基点为 `f669ead6ff0af035fb03b6c491d2a43696468f2b`。独立代码评审未发现可确认的阻断缺陷；App 14 文件 249 项（含独立 Codex 权限 4 项）、CLI 11 文件 324 项、两端 typecheck、wire build、diff check 及 OTA/runtime 7 项契约通过。CLI 首次 typecheck 与构建清理依赖产物重叠而失败，构建完成后同源顺序复验通过，保留首次失败日志。native ACK 探针、候选封存、PR/CI、Web/OTA、CLI 激活与后续真实回归分别记录后补。此时未发布本轮补丁，不能标记整体验收完成。
 
 专属会话、进程、截图回执及文件清单保存在被 Git 忽略的 `test-results/shared-conversation-20261128/`；公开报告不保存凭据或完整业务记录。实体手机、用户原浏览器窗口及其他执行机器未测。
+
+## 原生协议探针发现
+
+Codex 0.166.0 的真实空线程 start 配置确认通过。对含一个合成历史回合的专属 QA thread，首次 resume 接受配置；同连接再次 resume 时，返回旧配置，未应用新权限覆盖。严格 ACK 检查正确拒绝，未发送业务回合。该问题证明 mock 绿灯不能代替当前 native 协议兼容性。已通过专属历史线程的真实 settings/update→resume 探针确认受支持的修复路径；源码先补红例，再改用该原生 API 更新后沿同线程严格读回 ACK。新增配置并发、身份/进程/回合变化、原生不支持及迟到错误的回归，修复后完整 client 115 项通过。最终候选构建与实装路径复验仍待完成。探针未改写业务 rollout、未发送 turn/*，专用原生进程已退出。

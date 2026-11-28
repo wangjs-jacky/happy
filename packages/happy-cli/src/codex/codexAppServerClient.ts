@@ -103,6 +103,9 @@ type NativeThreadConfiguration = {
 };
 
 const JSON_RPC_INVALID_PARAMS = -32602;
+const sandboxPolicyTypes: Record<SandboxMode, string> = {
+    'read-only': 'readOnly', 'workspace-write': 'workspaceWrite', 'danger-full-access': 'dangerFullAccess',
+};
 const codexMcpAppAdapter = new CodexMcpAppAdapter();
 
 enum InitializeAttempt {
@@ -372,6 +375,7 @@ export class CodexAppServerClient {
     // Only a thread created here with no attempted mutations is safe to discard.
     // Resumed/forked threads and ambiguous failed sends may contain history.
     private replaceableEmptyThread = false;
+    private preparingThreadConfiguration = false;
     private threadDefaults: {
         model?: string;
         cwd?: string;
@@ -1654,26 +1658,50 @@ export class CodexAppServerClient {
     async prepareThreadConfiguration(opts: { model: string; effort: ReasoningEffort; approvalPolicy?: ApprovalPolicy; sandbox?: SandboxMode },
         assertCurrent: () => void): Promise<NativeThreadConfiguration & { reasoningEffort: ReasoningEffort }> {
         assertCurrent();
+        if (this.preparingThreadConfiguration) throw new Error('Native Codex configuration preparation is already in progress');
         const threadId = this._threadId;
-        if (!threadId || this._turnId || this.hasPendingTurnCompletion()) throw new Error('Native Codex thread must be idle before preparation');
+        const epoch = this.processEpoch;
+        const assertIdle = () => {
+            assertCurrent();
+            if (!threadId || this._threadId !== threadId || this.processEpoch !== epoch || this._turnId || this.hasPendingTurnCompletion()) {
+                throw new Error('Native Codex thread must remain idle before preparation');
+            }
+        };
+        assertIdle();
         // A fresh empty thread has no rollout to resume. Only this client's
         // unmodified new thread may be replaced; restored/forked history never is.
         const replaceEmpty = this.replaceableEmptyThread;
-        const prepared = replaceEmpty
-            ? await this.startThread({ ...this.threadDefaults, ...opts })
-            : await this.resumeThread({ threadId, ...opts });
-        assertCurrent();
-        const sandboxType = prepared.sandbox && typeof prepared.sandbox === 'object'
-            ? (prepared.sandbox as { type?: unknown }).type : undefined;
-        const sandboxTypes: Record<SandboxMode, string> = { 'read-only': 'readOnly', 'workspace-write': 'workspaceWrite', 'danger-full-access': 'dangerFullAccess' };
-        if ((!replaceEmpty && prepared.threadId !== threadId) || prepared.model !== opts.model || prepared.reasoningEffort !== opts.effort
-            || !['never', 'untrusted', 'on-request', 'on-failure'].includes(prepared.approvalPolicy)
-            || (opts.approvalPolicy !== undefined && prepared.approvalPolicy !== opts.approvalPolicy)
-            || !Object.values(sandboxTypes).includes(sandboxType as string)
-            || (opts.sandbox !== undefined && sandboxType !== sandboxTypes[opts.sandbox])) {
-            throw new Error('Native Codex configuration was not acknowledged');
-        }
-        return { ...prepared, reasoningEffort: opts.effort };
+        this.preparingThreadConfiguration = true;
+        try {
+            if (!replaceEmpty) {
+                if (this.processEnv.HAPPY_CODEX_ACCOUNT_PROFILE_ID) await this.assertAccountConfig(this.threadDefaults?.cwd ?? process.cwd());
+                assertIdle();
+                // Resume returns a loaded thread's current settings and ignores
+                // overrides. Apply them through the native settings API first;
+                // its empty response is never a configuration receipt.
+                await this.request('thread/settings/update', { threadId, model: opts.model, effort: opts.effort,
+                    ...(opts.approvalPolicy !== undefined ? { approvalPolicy: opts.approvalPolicy } : {}),
+                    ...(opts.sandbox !== undefined ? { sandboxPolicy: { type: sandboxPolicyTypes[opts.sandbox] } } : {}) });
+                assertIdle();
+            }
+            const prepared = replaceEmpty
+                ? await this.startThread({ ...this.threadDefaults, ...opts })
+                : await this.resumeThread({ threadId: threadId!, ...opts });
+            assertCurrent();
+            if (this.processEpoch !== epoch || this._threadId !== prepared.threadId || this._turnId || this.hasPendingTurnCompletion()) {
+                throw new Error('Native Codex thread changed while preparing configuration');
+            }
+            const sandboxType = prepared.sandbox && typeof prepared.sandbox === 'object'
+                ? (prepared.sandbox as { type?: unknown }).type : undefined;
+            if ((!replaceEmpty && prepared.threadId !== threadId) || prepared.model !== opts.model || prepared.reasoningEffort !== opts.effort
+                || !['never', 'untrusted', 'on-request', 'on-failure'].includes(prepared.approvalPolicy)
+                || (opts.approvalPolicy !== undefined && prepared.approvalPolicy !== opts.approvalPolicy)
+                || !Object.values(sandboxPolicyTypes).includes(sandboxType as string)
+                || (opts.sandbox !== undefined && sandboxType !== sandboxPolicyTypes[opts.sandbox])) {
+                throw new Error('Native Codex configuration was not acknowledged');
+            }
+            return { ...prepared, reasoningEffort: opts.effort };
+        } finally { this.preparingThreadConfiguration = false; }
     }
 
     async forkThread(opts: {
@@ -2152,17 +2180,7 @@ export class CodexAppServerClient {
 
         // Map sandbox mode to the camelCase policy format the server expects
         if (opts?.sandbox) {
-            switch (opts.sandbox) {
-                case 'workspace-write':
-                    params.sandboxPolicy = { type: 'workspaceWrite' };
-                    break;
-                case 'danger-full-access':
-                    params.sandboxPolicy = { type: 'dangerFullAccess' };
-                    break;
-                case 'read-only':
-                    params.sandboxPolicy = { type: 'readOnly' };
-                    break;
-            }
+            params.sandboxPolicy = { type: sandboxPolicyTypes[opts.sandbox] };
         }
 
         // turn/start returns immediately; turn completes via events.
