@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 import { readFileSync, renameSync } from 'node:fs';
 import { setCodexServiceTier } from './codexServiceTier';
+import { prepareCodexConversationConfiguration } from './codexConversationPreparation';
 import { isReasoningEffort } from './reasoningEffort';
 import { CODEX_ACCOUNT_CONFIG, CODEX_ACCOUNT_HTTP_PROVIDER, CODEX_ACCOUNT_PROVIDER, CODEX_ACCOUNT_OVERRIDES } from './codexAccountConfig';
 import { createServer, type Server } from 'node:http';
@@ -184,6 +185,67 @@ const sandboxConfig: SandboxConfig = {
 };
 
 describe('CodexAppServerClient sandbox integration', () => {
+    it.each(['fresh', 'restored'] as const)('confirms %s thread configuration without submitting a user turn', async source => {
+        const requests: MockRpcMessage[] = [];
+        let threadRequests = 0;
+        mockSpawn.mockImplementation(() => createMockProcess({ onRequest: (message, stdout) => {
+            requests.push(message);
+            if (!['thread/start', 'thread/resume'].includes(message.method ?? '')) return;
+            threadRequests++;
+            const prepared = threadRequests > 1;
+            pushJsonLine(stdout, { id: message.id, result: { thread: { id: source === 'fresh' && prepared ? 'prepared' : 'initial' },
+                model: prepared ? 'target-model' : 'startup-model', reasoningEffort: prepared ? 'high' : 'medium',
+                approvalPolicy: prepared ? 'never' : 'on-request', sandbox: { type: prepared ? 'readOnly' : 'workspaceWrite' } } });
+        } }));
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+        const client = new CodexAppServerClient(undefined, { type: 'spawn' }, {});
+        try {
+            await client.connect();
+            if (source === 'fresh') await client.startThread({ cwd: '/project', mcpServers: { happy: {} } });
+            else await client.resumeThread({ threadId: 'initial', cwd: '/project', mcpServers: { happy: {} } });
+            const prepared = await client.prepareThreadConfiguration({ model: 'target-model', effort: 'high', approvalPolicy: 'never', sandbox: 'read-only' }, () => {});
+            expect(prepared).toMatchObject({ threadId: source === 'fresh' ? 'prepared' : 'initial', model: 'target-model', reasoningEffort: 'high' });
+            expect(requests.filter(request => request.method === (source === 'fresh' ? 'thread/start' : 'thread/resume'))).toHaveLength(2);
+            expect(requests.filter(request => request.method?.startsWith('thread/')).at(-1)?.params).toMatchObject({
+                model: 'target-model', cwd: '/project', approvalPolicy: 'never', sandbox: 'read-only',
+                config: { model_reasoning_effort: 'high', mcp_servers: { happy: {} } },
+            });
+            expect(requests.some(request => request.method === 'turn/start')).toBe(false);
+        } finally { await client.disconnect(); }
+    });
+
+    it.each(['model', 'effort', 'permission', 'sandbox', 'missing-policy', 'missing-sandbox', 'thread'] as const)('rejects a native configuration acknowledgement with mismatched %s', async mismatch => {
+        const requests: MockRpcMessage[] = [];
+        let threadRequests = 0;
+        mockSpawn.mockImplementation(() => createMockProcess({ onRequest: (message, stdout) => {
+            requests.push(message);
+            if (message.method !== 'thread/resume') return;
+            threadRequests++;
+            const response: any = { thread: { id: 'initial' }, model: 'target-model', reasoningEffort: 'high', approvalPolicy: 'never', sandbox: { type: 'readOnly' } };
+            if (threadRequests > 1) {
+                if (mismatch === 'model') response.model = 'other';
+                if (mismatch === 'effort') response.reasoningEffort = 'medium';
+                if (mismatch === 'permission') response.approvalPolicy = 'on-request';
+                if (mismatch === 'sandbox') response.sandbox = { type: 'dangerFullAccess' };
+                if (mismatch === 'missing-policy') delete response.approvalPolicy;
+                if (mismatch === 'missing-sandbox') delete response.sandbox;
+                if (mismatch === 'thread') response.thread.id = 'replacement';
+            }
+            pushJsonLine(stdout, { id: message.id, result: response });
+        } }));
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+        const client = new CodexAppServerClient(undefined, { type: 'spawn' }, {});
+        const metadataAck = vi.fn(async () => {});
+        try {
+            await client.connect(); await client.resumeThread({ threadId: 'initial' });
+            await expect(prepareCodexConversationConfiguration({ model: 'target-model', effort: 'high', permissionMode: 'read-only' },
+                { client, assertCurrent: () => {}, acknowledge: metadataAck }))
+                .rejects.toThrow('Native Codex configuration was not acknowledged');
+            expect(metadataAck).not.toHaveBeenCalled();
+            expect(requests.some(request => request.method === 'turn/start')).toBe(false);
+        } finally { await client.disconnect(); }
+    });
+
     it('does not acknowledge a failed native turn as a successful artifact-producing completion', async () => {
         const { CodexAppServerClient } = await import('./codexAppServerClient');
         const client = new CodexAppServerClient();
