@@ -187,10 +187,11 @@ export function v3SessionRoutes(app: Fastify) {
         }
 
         const firstMessageByLocalId = new Map<string, (typeof messages)[number]>();
+        let hasConflictingDuplicates = false;
         for (const message of messages) {
             const previous = firstMessageByLocalId.get(message.localId);
             if (previous && (previous.content !== message.content || JSON.stringify(previous.conversationGuard) !== JSON.stringify(message.conversationGuard))) {
-                return reply.code(409).send({ error: 'message-local-id-conflict', messages: [] });
+                hasConflictingDuplicates = true;
             }
             if (!firstMessageByLocalId.has(message.localId)) {
                 firstMessageByLocalId.set(message.localId, message);
@@ -202,6 +203,14 @@ export function v3SessionRoutes(app: Fastify) {
 
         const responseMessages = await inTx(async (tx) => {
             const rows = await lockConversationRows(tx, userId, [sessionId]);
+            // Older SDKs re-encrypt retries. Preserve their first-localId ACK
+            // contract only on unregistered lanes without any explicit guard.
+            // Membership must be read under the same lock as message admission.
+            const exactContentRequired = Boolean(rows.get(sessionId)!.conversationWriteRootSessionId)
+                || messages.some(message => message.conversationGuard !== undefined);
+            if (exactContentRequired && hasConflictingDuplicates) {
+                return { status: 409, error: 'message-local-id-conflict', messages: [] };
+            }
 
             const localIds = uniqueMessages.map((message) => message.localId);
             const existing = await tx.sessionMessage.findMany({
@@ -227,7 +236,7 @@ export function v3SessionRoutes(app: Fastify) {
             }
 
             for (const message of existing) {
-                if (message.localId && !sameEncryptedContent(message.content, contentByLocalId.get(message.localId)!)) {
+                if (exactContentRequired && message.localId && !sameEncryptedContent(message.content, contentByLocalId.get(message.localId)!)) {
                     return { status: 409, error: 'message-local-id-conflict', messages: [] };
                 }
             }

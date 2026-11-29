@@ -188,11 +188,79 @@ describe('conversation write fences against migrated PostgreSQL (PGlite)', () =>
         expect(await state.database.sessionMessage.count({ where: { sessionId: source } })).toBe(1);
     });
 
-    it('does not accept same localId with different ciphertext within one batch', async () => {
+    it('preserves legacy SDK retries with renewed ciphertext only before enrollment and without guards', async () => {
+        const { accountId, root, source } = await setup();
+        const accepted = await post(accountId, source, [{ localId: 'legacy-sdk', content: 'first-nonce' }]);
+        expect(accepted.statusCode).toBe(200);
+        const before = await state.database.session.findUniqueOrThrow({ where: { id: source } });
+        const beforeMessage = await state.database.sessionMessage.findFirstOrThrow({ where: { sessionId: source, localId: 'legacy-sdk' } });
+        vi.mocked(eventRouter.emitUpdate).mockClear();
+        const retry = await post(accountId, source, [{ localId: 'legacy-sdk', content: 'renewed-nonce' }]);
+        expect(retry.statusCode).toBe(200);
+        expect(retry.json()).toEqual(accepted.json());
+        expect(await state.database.sessionMessage.findUniqueOrThrow({ where: { id: beforeMessage.id } })).toEqual(beforeMessage);
+        expect(await state.database.session.findUniqueOrThrow({ where: { id: source } })).toMatchObject({ seq: before.seq, updatedAt: before.updatedAt });
+        expect(await state.database.sessionMessage.count({ where: { sessionId: source } })).toBe(1);
+        expect(eventRouter.emitUpdate).not.toHaveBeenCalled();
+        const guard = { rootSessionId: source, rootMetadataVersion: 0, targetMetadataVersion: 0 };
+        expect((await post(accountId, source, [{ localId: 'legacy-sdk', content: 'renewed-nonce', conversationGuard: guard }])).statusCode).toBe(409);
+        // One guarded message makes the complete request strict, including its legacy-looking subset.
+        expect((await post(accountId, source, [{ localId: 'legacy-sdk', content: 'renewed-nonce' }, { localId: 'guarded-new', content: 'bytes', conversationGuard: guard }])).statusCode).toBe(409);
+        await enroll(accountId, root, [root, source]);
+        vi.mocked(eventRouter.emitUpdate).mockClear();
+        expect((await post(accountId, source, [{ localId: 'legacy-sdk', content: 'renewed-nonce' }])).statusCode).toBe(409);
+        expect((await post(accountId, source, [{ localId: 'legacy-sdk', content: 'first-nonce' }])).json()).toEqual(accepted.json());
+        expect((await post(accountId, source, [{ localId: 'new-legacy', content: 'bytes' }])).statusCode).toBe(428);
+        expect(await state.database.sessionMessage.count({ where: { sessionId: source } })).toBe(1);
+        expect((await state.database.session.findUniqueOrThrow({ where: { id: source } })).seq).toBe(before.seq);
+        expect(eventRouter.emitUpdate).not.toHaveBeenCalled();
+    });
+
+    it('keeps an entirely committed retry batch strict when only an existing message carries a guard', async () => {
         const { accountId, source } = await setup();
+        const accepted = await post(accountId, source, [{ localId: 'legacy-existing', content: 'first' }, { localId: 'guarded-existing', content: 'same' }]);
+        expect(accepted.statusCode).toBe(200);
+        const before = await state.database.sessionMessage.findMany({ where: { sessionId: source }, orderBy: { seq: 'asc' } });
+        vi.mocked(eventRouter.emitUpdate).mockClear();
+        const rejected = await post(accountId, source, [{ localId: 'legacy-existing', content: 'renewed-nonce' }, { localId: 'guarded-existing', content: 'same', conversationGuard: { rootSessionId: source, rootMetadataVersion: 0, targetMetadataVersion: 0 } }]);
+        expect(rejected.statusCode).toBe(409);
+        expect(await state.database.sessionMessage.findMany({ where: { sessionId: source }, orderBy: { seq: 'asc' } })).toEqual(before);
+        expect((await state.database.session.findUniqueOrThrow({ where: { id: source } })).seq).toBe(2);
+        expect(eventRouter.emitUpdate).not.toHaveBeenCalled();
+    });
+
+    it('preserves first-occurrence legacy batches but rejects different ciphertext within an enrolled batch', async () => {
+        const { accountId, root, source } = await setup();
+        const legacy = await post(accountId, source, [{ localId: 'legacy-batch', content: 'first' }, { localId: 'legacy-batch', content: 'second' }]);
+        expect(legacy.statusCode).toBe(200);
+        expect(legacy.json().messages).toHaveLength(1);
+        expect((await state.database.sessionMessage.findFirstOrThrow({ where: { sessionId: source, localId: 'legacy-batch' } })).content).toEqual({ t: 'encrypted', c: 'first' });
+        // A guard on a later duplicate still makes the request strict.
+        expect((await post(accountId, source, [{ localId: 'guarded-collision', content: 'a' }, { localId: 'guarded-collision', content: 'b', conversationGuard: { rootSessionId: source, rootMetadataVersion: 0, targetMetadataVersion: 0 } }])).statusCode).toBe(409);
+        await enroll(accountId, root, [root, source]);
         const response = await post(accountId, source, [{ localId: 'collision', content: 'a' }, { localId: 'collision', content: 'b' }]);
         expect(response.statusCode).toBe(409);
-        expect(await state.database.sessionMessage.count({ where: { sessionId: source } })).toBe(0);
+        expect(await state.database.sessionMessage.count({ where: { sessionId: source } })).toBe(1);
+    });
+
+    it('preserves unguarded account socket legacy receipts while keeping guarded, enrolled and producer retries strict', async () => {
+        const { accountId, root, source } = await setup();
+        const account = socket(accountId);
+        const accepted = await account('message', { sid: source, localId: 'legacy-socket', message: 'first' });
+        expect(accepted.result).toBe('success');
+        vi.mocked(eventRouter.emitUpdate).mockClear();
+        expect(await account('message', { sid: source, localId: 'legacy-socket', message: 'second' })).toEqual(accepted);
+        const guard = { rootSessionId: source, rootMetadataVersion: 0, targetMetadataVersion: 0 };
+        expect(await account('message', { sid: source, localId: 'legacy-socket', message: 'second', conversationGuard: guard })).toMatchObject({ result: 'error', status: 409 });
+        expect(await socket(accountId, source)('message', { sid: source, localId: 'legacy-socket', message: 'second' })).toMatchObject({ result: 'error', status: 409 });
+        await enroll(accountId, root, [root, source]);
+        vi.mocked(eventRouter.emitUpdate).mockClear();
+        expect(await account('message', { sid: source, localId: 'legacy-socket', message: 'second' })).toMatchObject({ result: 'error', status: 409 });
+        expect(await account('message', { sid: source, localId: 'legacy-socket', message: 'first' })).toEqual(accepted);
+        expect(await account('message', { sid: source, localId: 'new-legacy', message: 'bytes' })).toMatchObject({ result: 'error', status: 428 });
+        expect(await state.database.sessionMessage.count({ where: { sessionId: source } })).toBe(1);
+        expect((await state.database.session.findUniqueOrThrow({ where: { id: source } })).seq).toBe(1);
+        expect(eventRouter.emitUpdate).not.toHaveBeenCalled();
     });
 
     it('keeps enrollment sticky across opaque metadata updates and blocks legacy account metadata writers', async () => {

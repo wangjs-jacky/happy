@@ -181,7 +181,8 @@ export function sessionUpdateHandler(userId: string, socket: Socket, connection:
                     if (useLocalId) {
                         const existing = await tx.sessionMessage.findFirst({ where: { sessionId: sid, localId: useLocalId } });
                         if (existing) {
-                            if (!sameEncryptedContent(existing.content, message)) throw new ConversationWriteError(409, 'message-local-id-conflict');
+                            const exactContentRequired = nativeProducer || Boolean(rows.get(sid)!.conversationWriteRootSessionId) || guard !== undefined;
+                            if (exactContentRequired && !sameEncryptedContent(existing.content, message)) throw new ConversationWriteError(409, 'message-local-id-conflict');
                             return { msg: existing, created: false };
                         }
                     }
