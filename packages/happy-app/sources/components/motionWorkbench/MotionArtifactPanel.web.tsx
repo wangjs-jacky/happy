@@ -43,13 +43,14 @@ export function MotionArtifactPanel({ sessionId, mode = 'summary', onCreateProje
     const [open, setOpen] = React.useState(false), [busy, setBusy] = React.useState(false);
     const [error, setError] = React.useState(''), [notice, setNotice] = React.useState('');
     const [query, setQuery] = React.useState('');
+    const [projectPath, setProjectPath] = React.useState('');
     const [projects, setProjects] = React.useState<MotionProject[]>([]);
     const [truncated, setTruncated] = React.useState(false);
     const current = (id: number, owner: string) => mounted.current && sequence.current === id
         && scopeRef.current === owner && accountRuntimeCurrent();
     React.useEffect(() => { mounted.current = true; return () => { mounted.current = false; sequence.current++; }; }, []);
     React.useEffect(() => {
-        sequence.current++; working.current = false; setOpen(false); setBusy(false); setError(''); setNotice(''); setQuery(''); setProjects([]); setTruncated(false);
+        sequence.current++; working.current = false; setOpen(false); setBusy(false); setError(''); setNotice(''); setQuery(''); setProjectPath(''); setProjects([]); setTruncated(false);
     }, [scope]);
     const perform = async (operation: (id: number, owner: string) => Promise<void>) => {
         if (working.current || !connectedRef.current || !accountRuntimeCurrent()) return;
@@ -71,7 +72,8 @@ export function MotionArtifactPanel({ sessionId, mode = 'summary', onCreateProje
         const previous = previousTurn.current; previousTurn.current = { scope, terminal };
         if (open && terminal && previous.scope === scope && previous.terminal !== terminal) void load();
     }, [scope, terminal, open, mode]);
-    if (!workspace?.enabled || workspace.readOnly || !sessionId || !root || !workspace.openMotionProject) return null;
+    // The film drawer also works when the persistent desktop file panel is unavailable.
+    if (!workspace || workspace.readOnly || !sessionId || !root || !workspace.openMotionProject) return null;
     const close = () => { sequence.current++; working.current = false; setOpen(false); setBusy(false); setError(''); };
     const openLibrary = () => { setOpen(true); void load(); };
     const openProject = (project: Pick<MotionProject, 'projectId' | 'projectPath' | 'title'>) => perform(async (id, owner) => {
@@ -92,6 +94,19 @@ export function MotionArtifactPanel({ sessionId, mode = 'summary', onCreateProje
         if (verified.projectId !== project.projectId) throw new Error(copy('工程身份已变化，请刷新列表。', 'The project identity changed. Refresh the list.'));
         await linkMotionProject(sessionId, verified);
         if (current(id, owner)) setNotice(copy('已关联到本会话；还未选择为本次修改对象。', 'Associated with this conversation; not selected as the current edit target.'));
+    });
+    const associatePath = () => perform(async (id, owner) => {
+        const path = projectPath.trim();
+        if (!/^(\/|[A-Za-z]:[\\/])/.test(path) || path.replaceAll('\\', '/').split('/').some(part => part === '.' || part === '..')) {
+            throw new Error(copy('请输入执行机上的工程绝对路径。', 'Enter an absolute project path on the execution machine.'));
+        }
+        const project = await motionWorkbenchRequest(sessionId, 'motionWorkbenchRegister', { projectPath: path, allowExternal: true });
+        if (!current(id, owner) || !connectedRef.current) return;
+        await linkMotionProject(sessionId, project);
+        if (!current(id, owner)) return;
+        setProjects(values => [project, ...values.filter(value => value.projectId !== project.projectId)]);
+        setProjectPath('');
+        setNotice(copy('已关联到本会话；还未选择为本次修改对象。', 'Associated with this conversation; not selected as the current edit target.'));
     });
     const setTarget = (project: MotionArtifactLink) => perform(async (id, owner) => {
         const snapshot = await motionWorkbenchRequest(sessionId, 'motionWorkbenchInspect', { projectPath: project.projectPath });
@@ -130,7 +145,10 @@ export function MotionArtifactPanel({ sessionId, mode = 'summary', onCreateProje
     </>;
     const filtered = projects.filter(project => project.title.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
     const library = <View style={{ gap: 12, padding: 14, minWidth: 0, maxHeight: '100%' }}>
-        <Text style={{ color: theme.colors.textSecondary, fontSize: 12 }}>{copy('当前目录中的影片是可关联候选，不会自动加入会话。文档与导出视频可从项目文件查看。', 'Films in this workspace are candidates, not automatic conversation references. Documents and exported videos remain in project files.')}</Text>
+        <Text style={{ color: theme.colors.textSecondary, fontSize: 12 }}>{copy('可以关联当前目录的影片，也可以填写同一执行机上其他目录的工程路径。关联只授权这个影片工程，不改变会话工作目录。', 'Associate a film from this workspace or enter a project path elsewhere on the same execution machine. This grants access to that film project and keeps the conversation working directory.')}</Text>
+        <TextInput testID="motion-artifacts-project-path" accessibilityLabel={copy('影片工程绝对路径', 'Absolute film project path')} placeholder={copy('工程目录的绝对路径', 'Absolute project directory path')} value={projectPath} onChangeText={setProjectPath} editable={!busy}
+            placeholderTextColor={theme.colors.input.placeholder} style={{ ...Typography.default(), padding: 10, borderRadius: 8, backgroundColor: theme.colors.input.background, color: theme.colors.input.text, borderWidth: 1, borderColor: theme.colors.divider }} />
+        <Button label={copy('授权并关联此工程', 'Grant access and associate project')} icon="link-outline" disabled={busy || !connected || !projectPath.trim()} testID="motion-artifacts-associate-path" onPress={() => { void associatePath(); }} />
         <TextInput accessibilityLabel={t('motionWorkbench.searchProjects')} placeholder={t('motionWorkbench.searchProjects')} value={query} onChangeText={setQuery}
             placeholderTextColor={theme.colors.input.placeholder} style={{ ...Typography.default(), padding: 10, borderRadius: 8, backgroundColor: theme.colors.input.background, color: theme.colors.input.text, borderWidth: 1, borderColor: theme.colors.divider }} />
         {busy && <ActivityIndicator color={theme.colors.textSecondary} />}
@@ -151,7 +169,7 @@ export function MotionArtifactPanel({ sessionId, mode = 'summary', onCreateProje
         {truncated && <Text style={{ fontSize: 12, color: theme.colors.textSecondary }}>{t('motionWorkbench.limitedProjects')}</Text>}
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
             {onCreateProject && <Button label={t('motionWorkbench.createProject')} icon="add-outline" disabled={busy || !connected} testID="motion-artifacts-create" onPress={createProject} />}
-            <Button label={copy('查看项目文件', 'View project files')} icon="folder-open-outline" disabled={busy || !connected} testID="motion-artifacts-files" onPress={() => { void openFiles(); }} />
+            {workspace.enabled && <Button label={copy('查看项目文件', 'View project files')} icon="folder-open-outline" disabled={busy || !connected} testID="motion-artifacts-files" onPress={() => { void openFiles(); }} />}
             <Button label={t('fileWorkspace.refresh')} icon="refresh-outline" disabled={busy || !connected} testID="motion-artifacts-refresh" onPress={() => { void load(); }} />
         </View>
     </View>;

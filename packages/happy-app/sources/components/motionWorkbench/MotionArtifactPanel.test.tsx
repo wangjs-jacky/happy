@@ -3,13 +3,13 @@ import { act } from 'react';
 // @ts-expect-error react-test-renderer has no declarations.
 import TestRenderer from 'react-test-renderer';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-const state = vi.hoisted(() => ({ current: true, online: true, sessionId: 'session', rpc: vi.fn(), open: vi.fn(), files: vi.fn(), setReference: vi.fn(), link: vi.fn(), unlink: vi.fn(), confirm: vi.fn(), session: { metadata: { machineId: 'machine', path: '/work', motionProjectLinks: [] as any[] } } }));
+const state = vi.hoisted(() => ({ current: true, online: true, workspaceEnabled: true, sessionId: 'session', rpc: vi.fn(), open: vi.fn(), files: vi.fn(), setReference: vi.fn(), link: vi.fn(), unlink: vi.fn(), confirm: vi.fn(), session: { metadata: { machineId: 'machine', path: '/work', motionProjectLinks: [] as any[] } } }));
 vi.mock('react-native', () => ({ View: 'View', ScrollView: 'ScrollView', ActivityIndicator: 'ActivityIndicator', TextInput: 'TextInput' }));
 vi.mock('react-native-unistyles', () => ({ useUnistyles: () => ({ theme: { colors: { text: 'text', textSecondary: 'secondary', textDestructive: 'error', divider: 'divider', surface: 'surface', input: { background: 'input', text: 'text' } } } }) }));
 vi.mock('@/components/StyledText', () => ({ Text: 'Text' }));
 vi.mock('@/components/DesktopDialogFrame', () => ({ DesktopDialogFrame: ({ visible, ...props }: any) => visible ? React.createElement('Dialog', props) : null }));
 vi.mock('@/components/fileWorkspace/WorkspaceButton', () => ({ WorkspaceButton: 'Button' }));
-vi.mock('@/components/fileWorkspace/context', () => ({ useFileWorkspace: () => ({ sessionId: state.sessionId, root: '/work', enabled: true, openMotionProject: state.open, openReference: state.files, setReference: state.setReference }) }));
+vi.mock('@/components/fileWorkspace/context', () => ({ useFileWorkspace: () => ({ sessionId: state.sessionId, root: '/work', enabled: state.workspaceEnabled, openMotionProject: state.open, openReference: state.files, setReference: state.setReference }) }));
 vi.mock('@/auth/accountRuntime', () => ({ accountRuntimeCurrent: () => state.current, getRuntimeAccountSelection: () => ({ key: 'account', generation: 'g1' }) }));
 vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => 'https://paws.test' }));
 vi.mock('@/sync/storage', () => ({ useSession: () => state.session, useSocketStatus: () => ({ status: state.online ? 'connected' : 'disconnected' }), storage: { getState: () => ({ sessions: { [state.sessionId]: state.session } }) } }));
@@ -24,7 +24,7 @@ const movie = { projectId: 'a'.repeat(64), projectPath: '/work/film', title: 'Na
 const linked = { ...movie, workspaceRoot: '/work', linkedAt: 1 };
 let renderer: any;
 beforeEach(() => {
- (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true; state.current = true; state.online = true; state.sessionId = 'session'; state.session = { metadata: { machineId: 'machine', path: '/work', motionProjectLinks: [] } };
+ (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true; state.current = true; state.online = true; state.workspaceEnabled = true; state.sessionId = 'session'; state.session = { metadata: { machineId: 'machine', path: '/work', motionProjectLinks: [] } };
  state.rpc.mockReset().mockImplementation(async (_session, method) => method === 'motionWorkbenchList' ? { projects: [movie], truncated: false } : method === 'motionWorkbenchInspect' ? { ...movie, documentRevision: 7, buildId: 'build', markerVersion: 'markers', snapshotHash: 'b'.repeat(64) } : movie);
  state.open.mockReset().mockResolvedValue(undefined); state.files.mockReset().mockResolvedValue(undefined); state.setReference.mockReset(); state.link.mockReset().mockResolvedValue(linked); state.unlink.mockReset().mockResolvedValue(undefined); state.confirm.mockReset().mockResolvedValue(true);
 });
@@ -73,3 +73,44 @@ it('does not open after its conversation changes during validation', async () =>
  state.sessionId = 'other'; await act(async () => renderer.update(<MotionArtifactPanel sessionId="other" />)); await act(async () => { finish(movie); }); expect(state.open).not.toHaveBeenCalled();
 });
 it('disables the generic entry while the execution session is offline', async () => { state.online = false; await mount(); expect(button('motion-artifacts-open').props.disabled).toBe(true); expect(state.rpc).not.toHaveBeenCalled(); });
+
+it('explicitly grants and associates an external project without opening or selecting it', async () => {
+ const outside = { ...movie, projectPath: '/other-project/film' };
+ await library();
+ await act(async () => button('motion-artifacts-project-path').props.onChangeText(outside.projectPath));
+ expect(state.rpc).not.toHaveBeenCalledWith('session', 'motionWorkbenchRegister', expect.anything());
+ state.rpc.mockResolvedValueOnce(outside);
+ await act(async () => button('motion-artifacts-associate-path').props.onPress());
+ expect(state.rpc).toHaveBeenLastCalledWith('session', 'motionWorkbenchRegister', { projectPath: outside.projectPath, allowExternal: true });
+ expect(state.link).toHaveBeenCalledExactlyOnceWith('session', outside);
+ expect(state.open).not.toHaveBeenCalled(); expect(state.setReference).not.toHaveBeenCalled();
+ expect(button('motion-artifacts-project-path').props.value).toBe('');
+});
+it('shows failed external authorization without associating a project', async () => {
+ await library(); await act(async () => button('motion-artifacts-project-path').props.onChangeText('/other/film'));
+ state.rpc.mockRejectedValueOnce(new Error('Project authorization failed'));
+ await act(async () => button('motion-artifacts-associate-path').props.onPress());
+ expect(state.link).not.toHaveBeenCalled(); expect(state.open).not.toHaveBeenCalled();
+ expect(JSON.stringify(renderer.toJSON())).toContain('Project authorization failed');
+ expect(button('motion-artifacts-project-path').props.value).toBe('/other/film');
+});
+it.each(['relative/film', '/other/../film'])('rejects an ambiguous project path %s before authorization', async path => {
+ await library(); await act(async () => button('motion-artifacts-project-path').props.onChangeText(path));
+ state.rpc.mockClear(); await act(async () => button('motion-artifacts-associate-path').props.onPress());
+ expect(state.rpc).not.toHaveBeenCalled(); expect(state.link).not.toHaveBeenCalled();
+});
+it('ignores an external authorization result after switching conversations', async () => {
+ await library(); await act(async () => button('motion-artifacts-project-path').props.onChangeText('/other/film'));
+ let finish!: (value: unknown) => void; state.rpc.mockReturnValueOnce(new Promise(done => { finish = done; }));
+ await act(async () => { void button('motion-artifacts-associate-path').props.onPress(); });
+ state.sessionId = 'other'; await act(async () => renderer.update(<MotionArtifactPanel sessionId="other" />));
+ await act(async () => { finish({ ...movie, projectPath: '/other/film' }); });
+ expect(state.link).not.toHaveBeenCalled(); expect(state.open).not.toHaveBeenCalled();
+});
+
+it('keeps the film entry available in the narrow Web drawer without enabling the persistent file panel', async () => {
+ state.workspaceEnabled = false; await library();
+ expect(button('motion-artifacts-associate-path')).toBeDefined();
+ expect(button('motion-candidate:' + movie.projectId)).toBeDefined();
+ expect(renderer.root.findAllByProps({ testID: 'motion-artifacts-files' })).toHaveLength(0);
+});

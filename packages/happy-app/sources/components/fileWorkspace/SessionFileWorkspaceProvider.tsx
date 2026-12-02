@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { Platform } from 'react-native';
 import { useDesktopWorkspaceLayout } from '@/hooks/useDesktopWorkspaceLayout';
+import { verifyMotionProjectAccess } from '@/components/motionWorkbench/verifyMotionProjectAccess';
 import { useSession, useSocketStatus, useMachine } from '@/sync/storage';
 import { accountRuntimeCurrent, getRuntimeAccountSelection } from '@/auth/accountRuntime';
 import { getServerUrl } from '@/sync/serverConfig';
@@ -199,9 +200,17 @@ function FileWorkspaceOwner({ sessionId, root, enabled, scope, binding, children
     const openMotionProject = React.useCallback(async (projectPath: string) => {
         if (!sessionId || binding?.readOnly) return false;
         const resolved = resolveSessionFilePath(projectPath.replace(/\/$/, '') + '/mh.json', root);
-        if (!resolved?.withinSessionRoot) throw new Error(t('fileWorkspace.rootUnavailable'));
-        if (!await prepareLeave()) return false;
+        if (!resolved) throw new Error(t('fileWorkspace.rootUnavailable'));
         const normalizedProjectPath = resolved.absolutePath.replace(/\/mh\.json$/, '');
+        const token = lifetime.current;
+        const isCurrent = () => !!token && lifetime.current === token && transportSession.current === sessionId && accountRuntimeCurrent();
+        if (!isCurrent()) return false;
+        if (!resolved.withinSessionRoot) {
+            if (Platform.OS !== 'web' || await verifyMotionProjectAccess(sessionId, normalizedProjectPath) !== normalizedProjectPath) {
+                throw new Error(t('fileWorkspace.rootUnavailable'));
+            }
+        }
+        if (!isCurrent() || !await prepareLeave() || !isCurrent()) return false;
         controller.setOpen(false);
         setMotionProjectRequest({ id: ++motionProjectSequence.current, sessionId, projectPath: normalizedProjectPath });
         return true;
