@@ -1,3 +1,4 @@
+import { MotionProjectReferenceSchema } from '@slopus/happy-wire';
 import * as React from 'react';
 import { act } from 'react';
 // @ts-expect-error react-test-renderer has no declarations.
@@ -211,6 +212,7 @@ describe('workbench ownership and AI submission', () => {
             projectPath: '/owned/movie', projectId: snapshot.projectId, snapshotHash: snapshot.snapshotHash, markers: [{ id: 'note', requestVersion: 1 }],
         }]]);
         expect(state.queue).toHaveBeenCalledExactlyOnceWith('selected', 'verified instructions', undefined, 'queue', expect.objectContaining({ displayText: expect.stringContaining('只改工程名') }));
+        expect(MotionProjectReferenceSchema.safeParse(state.queue.mock.calls[0][4].fileReference.motion).success).toBe(true);
     });
     it('opens a project and review without invoking AI until a conversation is explicitly chosen and sent', async () => {
         await mount(); await ready(); await openReview();
@@ -299,7 +301,10 @@ describe('workbench ownership and AI submission', () => {
         const exportButton = renderer.root.findAllByType('WorkspaceButton').find((node: any) => node.props.label === 'motionWorkbench.export');
         await act(async () => exportButton.props.onPress());
         expect(state.rpc).toHaveBeenCalledExactlyOnceWith('selected', 'motionWorkbenchInspect', { projectPath: '/owned/movie' });
-        if (result === 'current') expect(state.queue).toHaveBeenCalledExactlyOnceWith('selected', expect.stringContaining(snapshot.projectId), undefined, 'queue', expect.any(Object));
+        if (result === 'current') {
+            expect(state.queue).toHaveBeenCalledExactlyOnceWith('selected', expect.stringContaining(snapshot.projectId), undefined, 'queue', expect.any(Object));
+            expect(MotionProjectReferenceSchema.safeParse(state.queue.mock.calls[0][4].fileReference.motion).success).toBe(true);
+        }
         else expect(state.queue).not.toHaveBeenCalled();
     });
     it('keeps the chosen session and prepared prompt frozen when the current view is hidden or its input target changes', async () => {
@@ -497,15 +502,15 @@ it('uses the current conversation when its film reference is established after t
  expect(JSON.stringify(renderer.toJSON())).toContain('协作会话：Viewing conversation');
 });
 
-it('stops the current film from the workbench menu after saving and keeps its reference', async () => {
+it('releases this view from the workbench menu after saving and keeps its reference', async () => {
  const close = vi.fn(); state.workspace.reference = { motion: { projectPath: '/owned/movie' } };
  await mount(false, undefined, close); await ready();
  await act(async () => button('motion-actions-open').props.onPress());
  await act(async () => button('motion-service-stop').props.onPress());
- expect(state.rpc).toHaveBeenCalledWith('session', 'motionWorkbenchStop', { bindingId: state.clients[0].getBindingId() });
+ expect(state.rpc).toHaveBeenCalledWith('session', 'motionWorkbenchClose', { bindingId: state.clients[0].getBindingId() });
  expect(close).toHaveBeenCalledOnce(); expect(state.workspace.reference.motion.projectPath).toBe('/owned/movie');
 });
-it('keeps the editor and reference when another device prevents a service stop', async () => {
+it('keeps the editor and reference when releasing the view fails', async () => {
  const close = vi.fn(); await mount(false, undefined, close); await ready();
  state.rpc.mockRejectedValueOnce(new Error('Another device is using this film'));
  await act(async () => button('motion-actions-open').props.onPress());

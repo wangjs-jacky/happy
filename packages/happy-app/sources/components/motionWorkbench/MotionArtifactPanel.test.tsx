@@ -3,13 +3,13 @@ import { act } from 'react';
 // @ts-expect-error react-test-renderer has no declarations.
 import TestRenderer from 'react-test-renderer';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-const state = vi.hoisted(() => ({ current: true, online: true, workspaceEnabled: true, otherSessions: [] as any[], associationRequest: undefined as any, reference: null as any, prepareLeave: vi.fn(), consume: vi.fn(), sessionId: 'session', rpc: vi.fn(), open: vi.fn(), files: vi.fn(), setReference: vi.fn(), link: vi.fn(), unlink: vi.fn(), confirm: vi.fn(), session: { metadata: { machineId: 'machine', path: '/work', motionProjectLinks: [] as any[] } } }));
+const state = vi.hoisted(() => ({ current: true, online: true, workspaceEnabled: true, otherSessions: [] as any[], associationRequest: undefined as any, reference: null as any, sharedSelection: false, selectionGeneration: 0, prepareLeave: vi.fn(), consume: vi.fn(), sessionId: 'session', rpc: vi.fn(), open: vi.fn(), files: vi.fn(), setReference: vi.fn(), link: vi.fn(), unlink: vi.fn(), confirm: vi.fn(), session: { metadata: { machineId: 'machine', path: '/work', motionProjectLinks: [] as any[] } } }));
 vi.mock('react-native', () => ({ View: 'View', ScrollView: 'ScrollView', ActivityIndicator: 'ActivityIndicator', TextInput: 'TextInput' }));
 vi.mock('react-native-unistyles', () => ({ useUnistyles: () => ({ theme: { colors: { text: 'text', textSecondary: 'secondary', textDestructive: 'error', divider: 'divider', surface: 'surface', input: { background: 'input', text: 'text' } } } }) }));
 vi.mock('@/components/StyledText', () => ({ Text: 'Text' }));
 vi.mock('@/components/DesktopDialogFrame', () => ({ DesktopDialogFrame: ({ visible, ...props }: any) => visible ? React.createElement('Dialog', props) : null }));
 vi.mock('@/components/fileWorkspace/WorkspaceButton', () => ({ WorkspaceButton: 'Button' }));
-vi.mock('@/components/fileWorkspace/context', () => ({ useFileWorkspace: () => ({ sessionId: state.sessionId, motionAssociationRequest: state.associationRequest, consumeMotionAssociationRequest: state.consume, reference: state.reference, prepareLeave: state.prepareLeave, root: '/work', enabled: state.workspaceEnabled, openMotionProject: state.open, openReference: state.files, setReference: state.setReference }) }));
+vi.mock('@/components/fileWorkspace/context', () => ({ useFileWorkspace: () => ({ sessionId: state.sessionId, motionAssociationRequest: state.associationRequest, consumeMotionAssociationRequest: state.consume, ...(state.sharedSelection ? { beginMotionSelection: () => { const id = ++state.selectionGeneration; return { isCurrent: () => id === state.selectionGeneration, setReference: (value: any) => { if (id !== state.selectionGeneration) return false; state.setReference(value); return true; } }; } } : {}), reference: state.reference, prepareLeave: state.prepareLeave, root: '/work', enabled: state.workspaceEnabled, openMotionProject: state.open, openReference: state.files, setReference: state.setReference }) }));
 vi.mock('@/auth/accountRuntime', () => ({ accountRuntimeCurrent: () => state.current, getRuntimeAccountSelection: () => ({ key: 'account', generation: 'g1' }) }));
 vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => 'https://paws.test' }));
 vi.mock('@/sync/storage', () => ({ useSession: () => state.session, useAllSessions: () => state.otherSessions, useSocketStatus: () => ({ status: state.online ? 'connected' : 'disconnected' }), storage: { getState: () => ({ sessions: { [state.sessionId]: state.session } }) } }));
@@ -24,7 +24,7 @@ const movie = { projectId: 'a'.repeat(64), projectPath: '/work/film', title: 'Na
 const linked = { ...movie, workspaceRoot: '/work', linkedAt: 1 };
 let renderer: any;
 beforeEach(() => {
- (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true; state.current = true; state.online = true; state.workspaceEnabled = true; state.otherSessions = []; state.associationRequest = undefined; state.reference = null; state.prepareLeave.mockReset().mockResolvedValue(true); state.consume.mockReset().mockImplementation((id: number) => { if (state.associationRequest?.id !== id) return false; state.associationRequest = undefined; return true; }); state.sessionId = 'session'; state.session = { metadata: { machineId: 'machine', path: '/work', motionProjectLinks: [] } };
+ (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true; state.current = true; state.online = true; state.workspaceEnabled = true; state.otherSessions = []; state.associationRequest = undefined; state.reference = null; state.sharedSelection = false; state.selectionGeneration = 0; state.prepareLeave.mockReset().mockResolvedValue(true); state.consume.mockReset().mockImplementation((id: number) => { if (state.associationRequest?.id !== id) return false; state.associationRequest = undefined; return true; }); state.sessionId = 'session'; state.session = { metadata: { machineId: 'machine', path: '/work', motionProjectLinks: [] } };
  state.rpc.mockReset().mockImplementation(async (_session, method) => method === 'motionWorkbenchList' ? { projects: [movie], truncated: false } : method === 'motionWorkbenchInspect' ? { ...movie, documentRevision: 7, buildId: 'build', markerVersion: 'markers', snapshotHash: 'b'.repeat(64) } : movie);
  state.open.mockReset().mockResolvedValue(undefined); state.files.mockReset().mockResolvedValue(undefined); state.setReference.mockReset().mockImplementation((value: any) => { state.reference = typeof value === 'function' ? value(state.reference) : value; }); state.link.mockReset().mockResolvedValue(linked); state.unlink.mockReset().mockResolvedValue(undefined); state.confirm.mockReset().mockResolvedValue(true);
 });
@@ -204,4 +204,25 @@ it('does not roll back a newer user target when an older open is cancelled', asy
  const newer = { path: '/work/new/mh.json', hash: 'new', motion: { projectId: 'd'.repeat(64), projectPath: '/work/new' } };
  state.reference = newer;
  await act(async () => finish(false)); expect(state.reference).toBe(newer);
+});
+
+it('ignores a deferred association after another panel selects a different film', async () => {
+ state.sharedSelection = true;
+ const other = { ...movie, projectId: 'c'.repeat(64), projectPath: '/work/other-film', title: 'Other film' };
+ state.session.metadata.motionProjectLinks = [{ ...other, workspaceRoot: '/work', linkedAt: 1 }];
+ let finish!: (value: any) => void;
+ state.rpc.mockImplementation(async (_session, method, input) => {
+  if (method === 'motionWorkbenchList') return { projects: [movie], truncated: false };
+  if (method === 'motionWorkbenchRegister') return movie;
+  if (input.projectPath === movie.projectPath) return new Promise(done => { finish = done; });
+  return { ...other, documentRevision: 7, buildId: 'build', markerVersion: 'markers', snapshotHash: 'b'.repeat(64) };
+ });
+ await act(async () => { renderer = TestRenderer.create(<><MotionArtifactPanel sessionId="session" mode="library"/><MotionArtifactPanel sessionId="session"/></>); });
+ const panels = renderer.root.findAllByType(MotionArtifactPanel);
+ await act(async () => panels[0].findByProps({ testID: 'motion-artifacts-open' }).props.onPress());
+ await act(async () => panels[0].findByProps({ testID: 'motion-artifact-link:' + movie.projectId }).props.onPress());
+ await act(async () => panels[1].findByProps({ testID: 'motion-artifact-target:' + other.projectId }).props.onPress());
+ await act(async () => finish({ ...movie, documentRevision: 7, buildId: 'build', markerVersion: 'markers', snapshotHash: 'b'.repeat(64) }));
+ expect(state.reference.motion.projectPath).toBe(other.projectPath);
+ expect(state.open).not.toHaveBeenCalled();
 });

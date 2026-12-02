@@ -12,7 +12,7 @@ import { stageSessionMessage } from '@/sync/messageStagingQueueRuntime';
 import { storage, useAllSessions, useMachine, useSession, useSocketStatus } from '@/sync/storage';
 import { getCurrentLanguage, t } from '@/text';
 import { DesktopDialogFrame } from '@/components/DesktopDialogFrame';
-import { useFileWorkspace } from '@/components/fileWorkspace/context';
+import { useFileWorkspace, type FileReference } from '@/components/fileWorkspace/context';
 import { resolveSessionFilePath } from '@/utils/sessionFileLinks';
 import { machineSpawnNewSession } from '@/sync/ops';
 import { sync } from '@/sync/sync';
@@ -151,6 +151,9 @@ const MotionWorkbenchOwner = React.forwardRef<MotionWorkbenchHandle, MotionWorkb
             return () => { if (owner.current === token) owner.current = null; };
         }
         client.current = lease.client; startup.current = lease;
+        const lost = lease.client.onBindingLost?.(message => {
+            if (current()) { setPhase('error'); setError(message); port.current?.postMessage({ type: 'connection', connected: false }); }
+        });
         const ready = (event: MessageEvent) => {
             if (!current() || event.source !== iframe.current?.contentWindow || event.data?.type !== 'paws-motion-frame-ready' || event.data.nonce !== channelNonce.current || event.ports.length !== 1) return;
             connectFrameRef.current(event.ports[0]);
@@ -167,7 +170,7 @@ const MotionWorkbenchOwner = React.forwardRef<MotionWorkbenchHandle, MotionWorkb
         return () => {
             if (owner.current === token) owner.current = null;
             if (liveOwners.get(storageKey) === token) liveOwners.delete(storageKey);
-            window.removeEventListener('message', ready);
+            window.removeEventListener('message', ready); lost?.();
             port.current?.postMessage({ type: 'dispose' }); port.current?.close(); port.current = null;
             for (const control of controls.current.values()) { clearTimeout(control.timer); control.resolve(false); }
             controls.current.clear(); initial.current = null;
@@ -367,6 +370,11 @@ const MotionWorkbenchOwner = React.forwardRef<MotionWorkbenchHandle, MotionWorkb
         } catch (failure) { if (owner.current === token) setError(messageOf(failure)); }
         finally { if (owner.current === token) { sending.current = false; setWorking(false); } }
     };
+    const referenceFor = (snapshot: MotionWorkbenchSnapshot): FileReference => ({
+        path: snapshot.projectPath.replace(/\/$/, '') + '/mh.json', hash: snapshot.snapshotHash,
+        motion: { projectId: snapshot.projectId, projectPath: snapshot.projectPath, title: projectTitle || 'MotionHarness',
+            documentRevision: snapshot.documentRevision, buildId: snapshot.buildId, markerVersion: snapshot.markerVersion, snapshotHash: snapshot.snapshotHash },
+    });
     const sendReview = async () => {
         if (sending.current || !review || reviewStale || !selected.length || !connected || !targetId || !canUseTarget(targetId)) return;
         sending.current = true; setWorking(true); setError(''); const token = owner.current, frozenTarget = targetId;
@@ -383,7 +391,7 @@ const MotionWorkbenchOwner = React.forwardRef<MotionWorkbenchHandle, MotionWorkb
             if (targetSnapshot.projectId !== review.projectId || targetSnapshot.projectPath !== review.projectPath
                 || targetSnapshot.snapshotHash !== review.snapshotHash) throw new Error('The project changed. Refresh the annotations before sending.');
             rememberTarget(frozenTarget);
-            await stageSessionMessage(frozenTarget, prepared.prompt, undefined, 'queue', { draftText: display, displayText: display, fileReference: { path: projectPath.replace(/\/$/, '') + '/mh.json', hash: targetSnapshot.snapshotHash, motion: { ...targetSnapshot, title: projectTitle || 'MotionHarness' } } });
+            await stageSessionMessage(frozenTarget, prepared.prompt, undefined, 'queue', { draftText: display, displayText: display, fileReference: referenceFor(targetSnapshot) });
             if (owner.current === token) { setQueued(true); setSelected([]); }
         } catch (failure) { if (owner.current === token) { setError(messageOf(failure)); if (failure instanceof MotionWorkbenchRpcError && failure.code === 'STALE_REVIEW') setReviewStale(true); } }
         finally { if (owner.current === token) { sending.current = false; setWorking(false); } }
@@ -415,7 +423,7 @@ const MotionWorkbenchOwner = React.forwardRef<MotionWorkbenchHandle, MotionWorkb
                 throw new Error('The project changed. Refresh before exporting.');
             }
             rememberTarget(frozenTarget);
-            await stageSessionMessage(frozenTarget, prompt, undefined, 'queue', { draftText: t('motionWorkbench.export'), displayText: t('motionWorkbench.export'), fileReference: { path: projectPath.replace(/\/$/, '') + '/mh.json', hash: targetSnapshot.snapshotHash, motion: { ...targetSnapshot, title: projectTitle || 'MotionHarness' } } });
+            await stageSessionMessage(frozenTarget, prompt, undefined, 'queue', { draftText: t('motionWorkbench.export'), displayText: t('motionWorkbench.export'), fileReference: referenceFor(targetSnapshot) });
             if (owner.current === token) setQueued(true);
         } catch (failure) { if (owner.current === token) setError(messageOf(failure)); }
         finally { if (owner.current === token) { sending.current = false; setWorking(false); } }
@@ -429,7 +437,7 @@ const MotionWorkbenchOwner = React.forwardRef<MotionWorkbenchHandle, MotionWorkb
             const current = storage.getState();
             const related = Object.values(current.sessions).filter(row => row.id === sessionId || queuedTargets.includes(row.id));
             if (related.some(row => current.pendingMessageSessionIds?.has(row.id) || (row.agentState?.queuedMessages ?? 0) > 0 || row.agentState?.turnStatus?.status === 'running')) throw new Error(zh ? '影片还有 AI 任务正在执行或排队，请等任务结束后再停止。' : 'This film still has an active AI task. Wait for it to finish.');
-            await motionWorkbenchRequest(sessionId, 'motionWorkbenchStop', { bindingId });
+            await motionWorkbenchRequest(sessionId, 'motionWorkbenchClose', { bindingId });
             if (owner.current === token && accountRuntimeCurrent()) onClose();
         } catch (failure) { if (owner.current === token) setError(messageOf(failure)); }
         finally { if (owner.current === token) { sending.current = false; setWorking(false); } }
@@ -441,8 +449,8 @@ const MotionWorkbenchOwner = React.forwardRef<MotionWorkbenchHandle, MotionWorkb
     return <View testID="motion-workbench" style={{ flex: 1, minWidth: 0, minHeight: 0, display: visible ? 'flex' : 'none', backgroundColor: theme.colors.surface }}>
         <DesktopDialogFrame visible={actionsOpen} title={zh ? '影片操作' : 'Film actions'} onClose={() => setActionsOpen(false)} testID="motion-actions-dialog" maxWidth={460}>
             <View style={{ padding: 16, gap: 12 }}>
-                <Text style={{ color: theme.colors.textSecondary, fontSize: 12 }}>{zh ? '停止后会保留影片、导出和会话引用。其他窗口正在使用或有任务未完成时，会继续保持运行。' : 'Stopping preserves the film, exports and conversation reference. Other viewers and unfinished work keep the service running.'}</Text>
-                <Button label={zh ? '停止当前影片服务' : 'Stop this film service'} testID="motion-service-stop" disabled={working || !connected || phase !== 'ready'} onPress={() => { void stopFilmService(); }} />
+                <Text style={{ color: theme.colors.textSecondary, fontSize: 12 }}>{zh ? '释放本窗口占用并关闭工作台，保留影片、导出和会话引用。最后一个查看者与任务离开后，影片空闲30分钟自动停止。' : 'Release this window and close its workbench, preserving the film, exports and reference. The film stops after its last viewer and task leave and it is idle for30minutes.'}</Text>
+                <Button label={zh ? '释放当前影片占用' : 'Release this film view'} testID="motion-service-stop" disabled={working || !connected || phase !== 'ready'} onPress={() => { void stopFilmService(); }} />
             </View>
         </DesktopDialogFrame>
         <DesktopDialogFrame visible={targetChooser} title={zh ? '选择协作会话' : 'Choose a conversation'} onClose={() => setTargetChooser(false)} testID="motion-target-dialog" maxWidth={580}>

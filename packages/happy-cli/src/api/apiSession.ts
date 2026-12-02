@@ -190,7 +190,7 @@ export class ApiSessionClient extends EventEmitter {
     private motionEditor: ReturnType<typeof registerMotionEditorHandlers>;
     private motionActivityEnabled = false;
     private motionActivity = createMotionActivityReporter(async busy => {
-        await this.motionEditor?.activity(busy);
+        await this.motionEditor?.activity(busy, this.metadata?.motionProjectLinks?.map(link => link.projectPath) ?? []);
         await notifyDaemonMotionActivity({ sessionId: this.sessionId, busy, workerPid: process.pid });
     });
     private goalBoardSnapshotSequence = 0;
@@ -274,7 +274,7 @@ export class ApiSessionClient extends EventEmitter {
                 motionWorkbenchChanges: [...(metadata.motionWorkbenchChanges ?? []).filter(change => change.bindingId !== bindingId), { bindingId, sequence }].slice(-2),
             })),
         });
-        this.rpcHandlerManager.registerHandler('motionWorkbenchContext', input => readMotionProjectContext(motionHandlers, this.motionEditor!, input));
+        this.rpcHandlerManager.registerHandler('motionWorkbenchContext', input => readMotionProjectContext(motionHandlers, this.motionEditor!, input, () => this.metadata?.motionProjectLinks));
         this.goalBoardController = registerGoalBoardHandlers(this.rpcHandlerManager, this.metadata.path, {
             homeDirectory: this.metadata.homeDir,
             initialFeaturePath: this.metadata.goalBoard?.featurePath,

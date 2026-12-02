@@ -24,3 +24,17 @@ it('ignores inert drafts and definite send failures without a turn barrier', () 
  lifetime.update({ messages: [{ ...queued(), manualRecovery: { kind: 'conversation-switch', rootSessionId: 'root' } }, { ...queued(), status: 'failed' }], barriers: {} });
  expect(attach).not.toHaveBeenCalled();
 });
+
+it('reacquires a queue-owned film on definitive binding loss without replaying a message', async () => {
+ const leases: any[] = [];
+ const attach = vi.fn(() => {
+  const listeners = new Set<(message: string) => void>();
+  const lease = { detach: vi.fn(), result: Promise.resolve(), client: { onBindingLost: (f: (message: string) => void) => { listeners.add(f); return () => { listeners.delete(f); }; } }, lose: () => [...listeners].forEach(f => f('Binding expired')) };
+  leases.push(lease); return lease;
+ });
+ const lifetime = createMotionQueueLifetime(attach, () => 'scope');
+ lifetime.update({ messages: [queued()], barriers: {} }); await leases[0].result;
+ leases[0].lose(); await Promise.resolve();
+ expect(attach).toHaveBeenCalledTimes(2); expect(leases[0].detach).toHaveBeenCalledOnce();
+ lifetime.update({ messages: [], barriers: {} }); expect(leases[1].detach).toHaveBeenCalledOnce();
+});

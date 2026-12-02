@@ -108,10 +108,10 @@ export const MotionWorkbenchRequests = {
     // Only explicit registration can grant access to one project outside the session root.
     motionWorkbenchRegister: MotionWorkbenchInspectRequestSchema.extend({ allowExternal: z.literal(true).optional() }).strict(),
     motionWorkbenchInspect: MotionWorkbenchInspectRequestSchema,
-    motionWorkbenchContext: MotionWorkbenchInspectRequestSchema.extend({ bindingId: bindingId.optional() }).strict(),
+    motionWorkbenchContext: MotionWorkbenchInspectRequestSchema.extend({ bindingId: bindingId.optional(), leaseProtocol: z.literal(1).optional() }).strict(),
     motionWorkbenchView: z.object({ bindingId, view: MotionEditorViewSchema.nullable() }).strict(),
     motionWorkbenchPrepareReview: MotionWorkbenchReviewRequestSchema,
-    motionWorkbenchOpen: MotionWorkbenchInspectRequestSchema.extend({ bindingId: bindingId.optional() }).strict(),
+    motionWorkbenchOpen: MotionWorkbenchInspectRequestSchema.extend({ bindingId: bindingId.optional(), leaseProtocol: z.literal(1).optional() }).strict(),
     motionWorkbenchState: z.object({ bindingId }).strict(),
     motionWorkbenchResource: z.object({ bindingId, resourceId: z.string().regex(/^(bundle|asset:[a-f0-9]{64})$/), offset: z.number().int().nonnegative().safe() }).strict(),
     motionWorkbenchOperation: z.object({ bindingId, route: z.string().min(1).max(256), body: z.record(z.string(), z.unknown()).optional() }).strict(),

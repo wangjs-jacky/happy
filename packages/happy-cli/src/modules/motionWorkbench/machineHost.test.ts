@@ -29,7 +29,7 @@ async function fixture(limits?: { sessions?: number; bindings?: number }) {
         createEditor: vi.fn((directory: string, options: Parameters<typeof createMotionEditor>[1]) => {
             const editor = { root: directory, changed: options?.onChange,
                 open: vi.fn(async (input: { bindingId: string }) => open ? open(input) : ok({ bindingId: input.bindingId })),
-                close: vi.fn(async () => ok({ closed: true })), state: vi.fn(async () => ok({ document: 'saved' })),
+                retain: vi.fn(async () => ok({ retained: true })), close: vi.fn(async () => ok({ closed: true })), state: vi.fn(async () => ok({ document: 'saved' })),
                 resource: vi.fn(async () => ok({ dataBase64: 'YQ==', offset: 0, totalBytes: 1, done: true })),
                 operation: vi.fn(async () => ok({ document: 'edited' })), activity: vi.fn(async () => ok({ updated: true })), dispose: vi.fn(),
             } as unknown as (typeof editors)[number];
@@ -195,7 +195,7 @@ it('accepts task activity only from the current worker and releases that owner a
  expect(await f.host.activity({ sessionId: 'one', busy: true, workerPid: 999 })).toMatchObject({ ok: false });
  expect(f.editors).toHaveLength(0);
  expect(await f.host.activity({ sessionId: 'one', busy: true, workerPid: 123 })).toMatchObject({ ok: true });
- expect(f.editors[0].activity).toHaveBeenCalledWith(true);
+ expect(f.editors[0].activity).toHaveBeenCalledWith(true, []);
  f.sessions.one.metadata.lifecycleState = 'archived';
  expect(await f.host.activity({ sessionId: 'one', busy: false, workerPid: 123 })).toMatchObject({ ok: true });
  expect(f.editors[0].activity).toHaveBeenLastCalledWith(false);
@@ -218,4 +218,26 @@ it('does not evict a task lease after its last viewer closes when the runtime ca
  await f.host.activity({ sessionId: 'one', busy: false, workerPid: 123 });
  expect(await f.call('two', 'motionWorkbenchList')).toMatchObject({ ok: true });
  expect(f.editors[0].dispose).toHaveBeenCalledOnce();
+});
+
+it('renews only the retained in-memory owner without filesystem checks', async () => {
+ const f = await fixture(); await f.openProject();
+ await rename(f.root, f.root + '-moved');
+ const reads = f.resolve.mock.calls.length;
+ for (let index = 0; index < 3; index++) expect(await f.call('one', 'motionWorkbenchRetain', { bindingId: binding(1) })).toMatchObject({ ok: true });
+ expect(f.resolve).toHaveBeenCalledTimes(reads);
+ expect(await f.call('one', 'motionWorkbenchState', { bindingId: binding(1) })).toMatchObject({ ok: false, error: { code: 'PROJECT_NOT_ALLOWED' } });
+});
+it('cannot make a replacement worker evictable when an earlier idle release finishes late', async () => {
+ const f = await fixture({ sessions: 1 }); f.sessions.one.metadata.hostPid = 123;
+ await f.openProject(); await f.host.activity({ sessionId: 'one', busy: true, workerPid: 123 });
+ await f.call('one', 'motionWorkbenchClose', { bindingId: binding(1) });
+ let finish!: () => void, started!: () => void; const began = new Promise<void>(done => { started = done; });
+ f.editors[0].activity = vi.fn(async (active: boolean) => { if (!active) { started(); await new Promise<void>(done => { finish = done; }); } return { ok: true as const, value: { updated: true as const } }; });
+ const idle = f.host.activity({ sessionId: 'one', busy: false, workerPid: 123 }); await began;
+ f.sessions.one.metadata.hostPid = 456;
+ expect(await f.host.activity({ sessionId: 'one', busy: true, workerPid: 456 })).toMatchObject({ ok: true });
+ finish(); await idle;
+ expect(await f.call('two', 'motionWorkbenchList')).toMatchObject({ ok: false, error: { code: 'BUSY' } });
+ expect(f.editors[0].dispose).not.toHaveBeenCalled();
 });

@@ -22,6 +22,8 @@ async function hash(bytes: Uint8Array): Promise<string> {
 }
 
 export function createStudioClient(sessionId: string, isCurrent: () => boolean, rpc: typeof motionWorkbenchRequest, options: StudioClientOptions = {}) {
+    const lostListeners = new Set<(message: string) => void>();
+    let bindingError: string | undefined;
     let leaseTimer: ReturnType<typeof setInterval> | undefined;
     let descriptor: MotionStudioOpen | undefined, closed = false, loadedBytes = 0, started = false;
     let cached: StudioResourceCacheLease | undefined;
@@ -32,6 +34,7 @@ export function createStudioClient(sessionId: string, isCurrent: () => boolean, 
     const releaseCached = () => { const lease = cached; cached = undefined; lease?.release(); };
     const active = () => {
         if (options.cacheScope && !options.cacheScope.isCurrent()) { releaseCached(); throw new Error('Motion project owner changed'); }
+        if (bindingError) throw new Error(bindingError);
         if (closed || !isCurrent()) throw new Error('Motion project owner changed');
     };
     let resourceRequests = 0;
@@ -117,7 +120,7 @@ export function createStudioClient(sessionId: string, isCurrent: () => boolean, 
                 active();
                 started = true;
                 // Always authorize a new binding and read current state/manifests, even on a warm reopen.
-                const opened = MotionStudioOpenSchema.parse(await rpc(sessionId, 'motionWorkbenchOpen', { projectPath, bindingId: plannedBindingId }));
+                const opened = MotionStudioOpenSchema.parse(await rpc(sessionId, 'motionWorkbenchOpen', { projectPath, bindingId: plannedBindingId, leaseProtocol: 1 }));
                 if (opened.bindingId !== plannedBindingId) throw new Error('Editor binding does not match this owner');
                 if (closed || !isCurrent()) { void rpc(sessionId, 'motionWorkbenchClose', { bindingId: plannedBindingId }).catch(() => {}); active(); }
                 const projectId = await hash(new TextEncoder().encode(JSON.stringify(['motionharness', opened.projectPath])));
@@ -127,7 +130,14 @@ export function createStudioClient(sessionId: string, isCurrent: () => boolean, 
                 // Connection renewal only: this does not query project state or progress.
                 leaseTimer = setInterval(() => {
                     if (closed || !isCurrent()) { clearInterval(leaseTimer); return; }
-                    void rpc(sessionId, 'motionWorkbenchRetain', { bindingId: plannedBindingId }).catch(() => { clearInterval(leaseTimer); });
+                    void rpc(sessionId, 'motionWorkbenchRetain', { bindingId: plannedBindingId }).catch(error => {
+                        // Temporary disconnection must not permanently disable connection renewal.
+                        if (!['BINDING_NOT_FOUND', 'PROJECT_NOT_ALLOWED', 'UNSUPPORTED'].includes(error?.code) || bindingError || closed) return;
+                        bindingError = error instanceof Error ? error.message : 'The film connection has closed';
+                        clearInterval(leaseTimer); releaseCached();
+                        for (const listener of lostListeners) { try { listener(bindingError); } catch { /* Notify every owner even if another owner fails. */ } }
+                        lostListeners.clear();
+                    });
                 }, 15000);
                 (leaseTimer as unknown as { unref?(): void }).unref?.();
                 const scope = options.cacheScope;
@@ -168,10 +178,14 @@ export function createStudioClient(sessionId: string, isCurrent: () => boolean, 
             await rpc(sessionId, 'motionWorkbenchView', { bindingId: descriptor.bindingId, view: view as import('@slopus/happy-wire').MotionEditorView | null });
             active();
         },
+        onBindingLost(listener: (message: string) => void) {
+            if (bindingError) queueMicrotask(() => listener(bindingError!)); else lostListeners.add(listener);
+            return () => { lostListeners.delete(listener); };
+        },
         getDescriptor: () => descriptor,
         getBindingId: () => plannedBindingId,
         async close() {
-            if (closed) return true; closed = true; clearInterval(leaseTimer); assets.clear();
+            if (closed) return true; closed = true; clearInterval(leaseTimer); lostListeners.clear(); assets.clear();
             releaseCached();
             if (!started) return true;
             try { await rpc(sessionId, 'motionWorkbenchClose', { bindingId: plannedBindingId }); return true; } catch { return false; }

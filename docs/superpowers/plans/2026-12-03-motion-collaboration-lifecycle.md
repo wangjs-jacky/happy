@@ -75,3 +75,8 @@
 - [ ] Activate required local CLI/daemon via established safe release process without stopping unrelated workers; use Ego only for actual page acceptance and session-bound key-frame receipts.
 - [ ] Verify daily entry association/reference/auto-open, two real AI context reads, close/reopen, manual stop and sharing. Clearly separate current-device access gap if present.
 - [ ] Update task/OPS evidence; finish only when core functionality is available or an explicit external blocker is reported.
+
+
+## Native capability ruling from final review
+
+MotionHarness0.1.8 cannot atomically close only an unchanged viewer set. The implemented menu releases its own saved view into the confirmed native idle policy; immediate stop returns UNSUPPORTED. No native force-close is used in product code. Modern open negotiates leaseProtocol1; legacy requests keep their previous lifecycle until refreshed. This narrows the original immediate-stop implementation proposal to satisfy its shared-viewer safety requirement. Review fixes and RED/GREEN evidence are recorded in docs/validation/motion-collaboration-lifecycle.md.

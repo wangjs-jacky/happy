@@ -11,20 +11,20 @@ import { createMotionWorkbenchHandlers } from './bridge';
 import { createMotionEditor } from './editor';
 import { motionActivityIsBusy } from './activity';
 import type { MotionProjectActivity } from './contextTools';
-import { readMotionProjectContext } from './projectContext';
+import { readMotionProjectContext, hasMotionContextAccess } from './projectContext';
 import { MotionWorkbenchError } from './errors';
 
 export type MotionMachineSession = {
     id: string;
     /** A non-secret fingerprint of the server, machine and retained record encryption identity. */
     authority: string;
-    metadata: { machineId?: string; path?: string; lifecycleState?: string; conversationDeletePlan?: unknown; hostPid?: number };
+    metadata: { machineId?: string; path?: string; lifecycleState?: string; conversationDeletePlan?: unknown; hostPid?: number; motionProjectLinks?: Array<{ projectPath: string; projectId: string }> };
     agentState?: { turnStatus?: { status?: string }; requests?: Record<string, unknown>; queuedMessages?: number } | null;
 };
-type Owner = { workerPid?: number; busy: boolean; sessionId: string; path: string; root: string; stamp: string; authority: string };
+type Owner = { links?: MotionMachineSession['metadata']['motionProjectLinks']; workerPid?: number; busy: boolean; sessionId: string; path: string; root: string; stamp: string; authority: string };
 type Handlers = ReturnType<typeof createMotionWorkbenchHandlers>;
 type Editor = ReturnType<typeof createMotionEditor>;
-type Runtime = Owner & { handlers: Handlers; editor: Editor; bindings: Set<string>; requests: number; activeWork: boolean; used: number; disposed: boolean };
+type Runtime = Owner & { handlers: Handlers; editor: Editor; bindings: Set<string>; requests: number; activeWork: boolean; activityGeneration: number; used: number; disposed: boolean };
 type Binding = { runtime: Runtime; phase: 'opening' | 'ready'; projectPath: string };
 type Options = {
     machineId: string;
@@ -80,7 +80,7 @@ export function createMotionMachineHost(options: Options) {
         const directory = await directoryIdentity(metadata.path);
         if (options.currentAuthority && options.currentAuthority(sessionId) !== session.authority) throw failure('PROJECT_NOT_ALLOWED', 'The retained conversation encryption owner changed.');
         return { sessionId, path: metadata.path, root: directory.root, authority: session.authority,
-            workerPid: metadata.hostPid,
+            workerPid: metadata.hostPid, links: metadata.motionProjectLinks,
             busy: motionActivityIsBusy(session.agentState),
             stamp: digest([sessionId, options.machineId, session.authority, metadata.path, directory]) };
     }
@@ -133,7 +133,7 @@ export function createMotionMachineHost(options: Options) {
         }
         // Separate session grants as well as native bindings, within the account-scoped private directory.
         const catalogDirectory = join(options.catalogDirectory, digest([owner.sessionId, owner.authority]));
-        const runtime = { ...owner, bindings: new Set<string>(), requests: 0, activeWork: false, used: ++clock, disposed: false } as Runtime;
+        const runtime = { ...owner, bindings: new Set<string>(), requests: 0, activeWork: false, activityGeneration: 0, used: ++clock, disposed: false } as Runtime;
         runtime.handlers = (options.createHandlers ?? createMotionWorkbenchHandlers)(owner.root, options.executable, catalogDirectory);
         runtime.editor = (options.createEditor ?? createMotionEditor)(owner.root, {
             executable: options.executable, catalogDirectory,
@@ -205,13 +205,16 @@ export function createMotionMachineHost(options: Options) {
                 case 'motionWorkbenchRegister': result = await runtime.handlers.register(request.input); break;
                 case 'motionWorkbenchInspect': result = await runtime.handlers.inspect(request.input); break;
                 case 'motionWorkbenchContext': {
-                    result = await readMotionProjectContext(runtime.handlers, runtime.editor, request.input);
+                    result = await readMotionProjectContext(runtime.handlers, runtime.editor, request.input, () => owner.links);
                     break;
                 }
                 case 'motionWorkbenchPrepareReview': result = await runtime.handlers.prepareReview(request.input); break;
             }
             assertCurrent(runtime);
-            if (result.ok) await freshOwner(request.sessionId, runtime);
+            if (result.ok) {
+                const owner = await freshOwner(request.sessionId, runtime);
+                if (request.method === 'motionWorkbenchContext' && !hasMotionContextAccess(owner.links, (result.value as { snapshot: { projectId: string; projectPath: string } }).snapshot)) throw failure('PROJECT_NOT_ALLOWED', 'The film association changed while reading its context.');
+            }
             return result;
         } finally { runtime.requests--; }
     }
@@ -225,6 +228,12 @@ export function createMotionMachineHost(options: Options) {
                 try { return await runtime.editor.close(request.input); }
                 finally { if (bindings.get(request.input.bindingId) === binding) bindings.delete(request.input.bindingId); runtime.bindings.delete(request.input.bindingId); }
             }
+            if (request.method === 'motionWorkbenchRetain') {
+                retainedOwner(runtime);
+                const result = await runtime.editor.retain(request.input);
+                assertCurrent(runtime);
+                return result;
+            }
             await localOwner(runtime);
             let result: MotionWorkbenchResult<unknown>;
             if (request.method === 'motionWorkbenchStop') {
@@ -236,9 +245,6 @@ export function createMotionMachineHost(options: Options) {
                     if (result.ok) { if (bindings.get(request.input.bindingId) === binding) bindings.delete(request.input.bindingId); runtime.bindings.delete(request.input.bindingId); }
                 } finally { stoppingProjects.delete(binding.projectPath); }
                 return result;
-            } else if (request.method === 'motionWorkbenchRetain') {
-                result = await runtime.editor.retain(request.input);
-                assertCurrent(runtime);
             } else if (request.method === 'motionWorkbenchView') {
                 result = await runtime.editor.view(request.input);
                 assertCurrent(runtime);
@@ -265,15 +271,17 @@ export function createMotionMachineHost(options: Options) {
                 const retained = runtimes.get(request.sessionId);
                 if (!request.busy && !retained) return { ok: true, value: { updated: true } };
                 if (!request.busy && retained?.workerPid === request.workerPid) {
+                    const generation = ++retained.activityGeneration;
                     const result = await retained.editor.activity(false);
-                    if (result.ok) retained.activeWork = false;
+                    if (result.ok && current(retained) && retained.workerPid === request.workerPid && retained.activityGeneration === generation) retained.activeWork = false;
                     return result;
                 }
                 const owner = await freshOwner(request.sessionId);
                 if (!owner.workerPid || owner.workerPid !== request.workerPid) throw failure('PROJECT_NOT_ALLOWED', 'The film task worker changed.');
                 const runtime = runtimeFor(owner);
+                runtime.activityGeneration++;
                 runtime.activeWork = request.busy;
-                return await runtime.editor.activity(request.busy);
+                return await runtime.editor.activity(request.busy, owner.links?.map(link => link.projectPath) ?? []);
             } catch { return { ok: false, error: { code: 'PROJECT_NOT_ALLOWED', message: 'The film task worker could not be verified.' } }; }
         },
         async handle(input: unknown): Promise<MotionWorkbenchResult<unknown>> {

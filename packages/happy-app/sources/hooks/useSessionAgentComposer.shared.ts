@@ -160,6 +160,7 @@ export function useSessionAgentComposer(args: SessionAgentComposerArgs): Session
                 ...(useMagpie ? { magpieModel: selection.modelMode, expectedCodexAccountProfileId: null }
                     : selected === 'codex' ? { expectedCodexAccountProfileId: accountProfile } : {}),
                 prompt: submission.prompt, images: submission.images, continuationSourceSessionId: session.id,
+                ...(submission.fileReference?.motion ? { motionReference: submission.fileReference } : {}),
                 ...(continueInCurrentConversation ? { continueInCurrentConversation: true } : {}),
             }, false, continueInCurrentConversation ? async () => {
                 // This is the actual first-prompt ACK, even if the view remounted

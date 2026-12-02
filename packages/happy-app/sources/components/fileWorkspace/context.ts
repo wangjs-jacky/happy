@@ -2,6 +2,7 @@ import * as React from 'react';
 import type { VersionController, RestoreSelection } from './versionController';
 import type { FileWorkspaceController, FileWorkspaceSnapshot } from './controller';
 export type FileReference = { path: string; hash: string; quote?: string; motion?: import('@slopus/happy-wire').MotionProjectReference; artifact?: { workspaceId: string; artifactId: string; expectedRevision: string; versionId?: string } };
+export type MotionSelectionIntent = { isCurrent(): boolean; setReference: React.Dispatch<React.SetStateAction<FileReference | null>> };
 export type MotionProjectRequest = { id: number; sessionId: string; projectPath: string };
 export type FileWorkspaceContextValue = {
     sessionId: string;
@@ -21,7 +22,8 @@ export type FileWorkspaceContextValue = {
     requestMotionAssociation?: () => void;
     consumeMotionAssociationRequest?: (id: number) => boolean;
     motionAssociationRequest?: { id: number; sessionId: string };
-    openMotionProject?: (projectPath: string, expectedProjectId?: string) => Promise<boolean>;
+    beginMotionSelection?: () => MotionSelectionIntent;
+    openMotionProject?: (projectPath: string, expectedProjectId?: string, selection?: MotionSelectionIntent) => Promise<boolean>;
     motionProjectRequest?: MotionProjectRequest;
     motionProjectOpening?: boolean;
     motionProjectOpenError?: string;
