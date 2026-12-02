@@ -418,3 +418,55 @@ it('does not hand a direct movie workspace request to a different conversation i
         expect(value.motionProjectRequest).toBeUndefined();
     } finally { await act(async () => { renderer.unmount(); }); }
 });
+
+it.each([true, false])('requests film association without opening files or changing context (persistent panel: %s)', async persistentPanel => {
+    mocks.socket = 'connected'; mocks.rightPanelAvailable = persistentPanel; mocks.uiTabs = [];
+    let renderer: any;
+    await act(async () => { renderer = TestRenderer.create(node()); await tick(); });
+    try {
+        const snapshot = value.snapshot;
+        expect(value.motionAssociationRequest).toBeUndefined();
+        await act(async () => value.requestMotionAssociation!());
+        expect(value.motionAssociationRequest).toEqual({ id: 1, sessionId: 'session' });
+        expect(value.snapshot).toBe(snapshot); expect(value.motionProjectRequest).toBeUndefined();
+        expect(mocks.reads).not.toHaveBeenCalled(); expect(mocks.writes).not.toHaveBeenCalled(); expect(mocks.verifyMotion).not.toHaveBeenCalled();
+        await act(async () => value.requestMotionAssociation!());
+        expect(value.motionAssociationRequest).toEqual({ id: 2, sessionId: 'session' });
+        expect(mocks.session.metadata.path).toBe('/work');
+    } finally { await act(async () => renderer.unmount()); }
+});
+
+it('clears association intent on session switch and ignores its former session callback', async () => {
+    mocks.socket = 'connected'; mocks.uiTabs = [];
+    const binding = { root: '/work', scope: 'shared-project', machineId: 'machine', readBytes: vi.fn(), readText: vi.fn(), writeText: vi.fn() };
+    const render = (id: string) => <SessionFileWorkspaceProvider sessionId={id} binding={binding}><Probe /></SessionFileWorkspaceProvider>;
+    let renderer: any;
+    await act(async () => { renderer = TestRenderer.create(render('one')); await tick(); });
+    try {
+        const staleRequest = value.requestMotionAssociation!;
+        await act(async () => staleRequest());
+        expect(value.motionAssociationRequest?.sessionId).toBe('one');
+        await act(async () => { renderer.update(render('two')); await tick(); });
+        expect(value.motionAssociationRequest).toBeUndefined();
+        await act(async () => staleRequest());
+        expect(value.motionAssociationRequest).toBeUndefined();
+        await act(async () => value.requestMotionAssociation!());
+        expect(value.motionAssociationRequest?.sessionId).toBe('two');
+    } finally { await act(async () => renderer.unmount()); }
+});
+
+it('consumes an association intent exactly once in the provider so remounts cannot replay it', async () => {
+ mocks.socket = 'connected'; mocks.uiTabs = []; let renderer: any;
+ await act(async () => { renderer = TestRenderer.create(node()); await tick(); });
+ try {
+  await act(async () => value.requestMotionAssociation!());
+  const first = value.motionAssociationRequest!;
+  await act(async () => { expect(value.consumeMotionAssociationRequest!(first.id)).toBe(true); });
+  expect(value.motionAssociationRequest).toBeUndefined();
+  expect(value.consumeMotionAssociationRequest!(first.id)).toBe(false);
+  await act(async () => renderer.update(node()));
+  expect(value.motionAssociationRequest).toBeUndefined();
+  await act(async () => value.requestMotionAssociation!());
+  expect(value.motionAssociationRequest!.id).toBeGreaterThan(first.id);
+ } finally { await act(async () => renderer.unmount()); }
+});

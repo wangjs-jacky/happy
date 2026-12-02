@@ -13,6 +13,7 @@ import { storage, useAllSessions, useSession, useSocketStatus } from '@/sync/sto
 import { getCurrentLanguage, t } from '@/text';
 import { DesktopDialogFrame } from '@/components/DesktopDialogFrame';
 import { useFileWorkspace } from '@/components/fileWorkspace/context';
+import { resolveSessionFilePath } from '@/utils/sessionFileLinks';
 import { machineSpawnNewSession } from '@/sync/ops';
 import { sync } from '@/sync/sync';
 import { linkMotionProject } from './motionArtifactLinks.web';
@@ -312,7 +313,8 @@ const MotionWorkbenchOwner = React.forwardRef<MotionWorkbenchHandle, MotionWorkb
             if (!token || owner.current !== token || !targetCurrent() || !accountRuntimeCurrent()) return;
             // The click authorizes one project, independently of the target's cwd.
             // Listing conversations and merely opening the chooser never grant access.
-            const registered = await motionWorkbenchRequest(id, 'motionWorkbenchRegister', { projectPath: snapshot.projectPath, allowExternal: true });
+            const external = !resolveSessionFilePath(snapshot.projectPath.replace(/\/$/, '') + '/mh.json', storage.getState().sessions[id]?.metadata?.path)?.withinSessionRoot;
+            const registered = await motionWorkbenchRequest(id, 'motionWorkbenchRegister', { projectPath: snapshot.projectPath, ...(external ? { allowExternal: true as const } : {}) });
             if (!token || owner.current !== token || !targetCurrent() || !accountRuntimeCurrent()) return;
             if (registered.projectId !== snapshot.projectId || registered.projectPath !== snapshot.projectPath) throw new Error('The project identity changed. Reopen the project.');
             await linkMotionProject(id, { projectId: snapshot.projectId, projectPath: snapshot.projectPath, title: projectTitle || 'MotionHarness' });
