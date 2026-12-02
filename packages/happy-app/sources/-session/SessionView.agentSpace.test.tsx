@@ -830,7 +830,7 @@ describe('SessionView Agent-space boundary', () => {
         for (const prompt of ['First film request', 'Second film request']) {
             editor.text = prompt;
             if (destination === 'agent-switch') {
-                const submission = mocks.agentComposerArgs.readSubmission();
+                const submission = await mocks.agentComposerArgs.readSubmission();
                 expect(submission.prompt).toContain('/synthetic/film');
                 await act(async () => submission.onQueued());
             } else {

@@ -17,6 +17,7 @@ import { FileWorkspaceController, type FileWorkspaceIO } from './controller';
 import { EventRefreshQueue } from './eventRefreshQueue';
 import { readWorkspaceText, writeWorkspaceText } from './fileIO';
 import { FileWorkspaceContext, type FileReference, type FileWorkspaceContextValue } from './context';
+import { refreshMotionReference } from './motionReferenceContext';
 import { motionProjectIntentStore } from './motionProjectIntentStore';
 
 export type FileWorkspaceBinding = {
@@ -264,5 +265,17 @@ function FileWorkspaceOwner({ sessionId, root, enabled, scope, binding, children
         setMotionAssociationRequest(undefined);
         return true;
     }, [sessionId]);
-    return <FileWorkspaceContext.Provider value={{ sessionId, readOnly: binding?.readOnly, readBytes: binding?.readBytes, openRequestId, locationRequest, motionRequest, requestMotionAssociation, consumeMotionAssociationRequest, motionAssociationRequest, openMotionProject, motionProjectRequest, motionProjectOpening: motionIntent.opening, motionProjectOpenError: motionIntent.error, closeMotionProject, registerMotionLeaveGuard, prepareLeave, versions, versionSnapshot, restoreVersion, draftCacheError: draftCacheError || referenceCacheError, enabled, root, controller, snapshot, reference, setReference, openReference, chatWidth, chatWidthCustomized, setChatWidth, maximized, setMaximized }}>{children}</FileWorkspaceContext.Provider>;
+    const motionContextReaders = React.useRef(new Map<string, () => Promise<string | false>>());
+    const registerMotionContextReader = React.useCallback((projectPath: string, reader: () => Promise<string | false>) => {
+        motionContextReaders.current.set(projectPath, reader);
+        return () => { if (motionContextReaders.current.get(projectPath) === reader) motionContextReaders.current.delete(projectPath); };
+    }, []);
+    const prepareMotionContext = React.useCallback((reference: FileReference) => {
+        const token = lifetime.current;
+        return refreshMotionReference(sessionId, reference, {
+            isCurrent: () => !!token && lifetime.current === token && transportSession.current === sessionId && intentCurrent(),
+            readView: reference.motion ? motionContextReaders.current.get(reference.motion.projectPath) : undefined,
+        });
+    }, [sessionId, intentCurrent]);
+    return <FileWorkspaceContext.Provider value={{ sessionId, readOnly: binding?.readOnly, readBytes: binding?.readBytes, openRequestId, locationRequest, motionRequest, requestMotionAssociation, consumeMotionAssociationRequest, motionAssociationRequest, openMotionProject, motionProjectRequest, motionProjectOpening: motionIntent.opening, motionProjectOpenError: motionIntent.error, closeMotionProject, registerMotionLeaveGuard, prepareLeave, prepareMotionContext, registerMotionContextReader, versions, versionSnapshot, restoreVersion, draftCacheError: draftCacheError || referenceCacheError, enabled, root, controller, snapshot, reference, setReference, openReference, chatWidth, chatWidthCustomized, setChatWidth, maximized, setMaximized }}>{children}</FileWorkspaceContext.Provider>;
 }

@@ -3,13 +3,13 @@ import { act } from 'react';
 // @ts-expect-error react-test-renderer has no declarations.
 import TestRenderer from 'react-test-renderer';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-const state = vi.hoisted(() => ({ current: true, online: true, workspaceEnabled: true, otherSessions: [] as any[], associationRequest: undefined as any, consume: vi.fn(), sessionId: 'session', rpc: vi.fn(), open: vi.fn(), files: vi.fn(), setReference: vi.fn(), link: vi.fn(), unlink: vi.fn(), confirm: vi.fn(), session: { metadata: { machineId: 'machine', path: '/work', motionProjectLinks: [] as any[] } } }));
+const state = vi.hoisted(() => ({ current: true, online: true, workspaceEnabled: true, otherSessions: [] as any[], associationRequest: undefined as any, reference: null as any, prepareLeave: vi.fn(), consume: vi.fn(), sessionId: 'session', rpc: vi.fn(), open: vi.fn(), files: vi.fn(), setReference: vi.fn(), link: vi.fn(), unlink: vi.fn(), confirm: vi.fn(), session: { metadata: { machineId: 'machine', path: '/work', motionProjectLinks: [] as any[] } } }));
 vi.mock('react-native', () => ({ View: 'View', ScrollView: 'ScrollView', ActivityIndicator: 'ActivityIndicator', TextInput: 'TextInput' }));
 vi.mock('react-native-unistyles', () => ({ useUnistyles: () => ({ theme: { colors: { text: 'text', textSecondary: 'secondary', textDestructive: 'error', divider: 'divider', surface: 'surface', input: { background: 'input', text: 'text' } } } }) }));
 vi.mock('@/components/StyledText', () => ({ Text: 'Text' }));
 vi.mock('@/components/DesktopDialogFrame', () => ({ DesktopDialogFrame: ({ visible, ...props }: any) => visible ? React.createElement('Dialog', props) : null }));
 vi.mock('@/components/fileWorkspace/WorkspaceButton', () => ({ WorkspaceButton: 'Button' }));
-vi.mock('@/components/fileWorkspace/context', () => ({ useFileWorkspace: () => ({ sessionId: state.sessionId, motionAssociationRequest: state.associationRequest, consumeMotionAssociationRequest: state.consume, root: '/work', enabled: state.workspaceEnabled, openMotionProject: state.open, openReference: state.files, setReference: state.setReference }) }));
+vi.mock('@/components/fileWorkspace/context', () => ({ useFileWorkspace: () => ({ sessionId: state.sessionId, motionAssociationRequest: state.associationRequest, consumeMotionAssociationRequest: state.consume, reference: state.reference, prepareLeave: state.prepareLeave, root: '/work', enabled: state.workspaceEnabled, openMotionProject: state.open, openReference: state.files, setReference: state.setReference }) }));
 vi.mock('@/auth/accountRuntime', () => ({ accountRuntimeCurrent: () => state.current, getRuntimeAccountSelection: () => ({ key: 'account', generation: 'g1' }) }));
 vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => 'https://paws.test' }));
 vi.mock('@/sync/storage', () => ({ useSession: () => state.session, useAllSessions: () => state.otherSessions, useSocketStatus: () => ({ status: state.online ? 'connected' : 'disconnected' }), storage: { getState: () => ({ sessions: { [state.sessionId]: state.session } }) } }));
@@ -24,9 +24,9 @@ const movie = { projectId: 'a'.repeat(64), projectPath: '/work/film', title: 'Na
 const linked = { ...movie, workspaceRoot: '/work', linkedAt: 1 };
 let renderer: any;
 beforeEach(() => {
- (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true; state.current = true; state.online = true; state.workspaceEnabled = true; state.otherSessions = []; state.associationRequest = undefined; state.consume.mockReset().mockImplementation((id: number) => { if (state.associationRequest?.id !== id) return false; state.associationRequest = undefined; return true; }); state.sessionId = 'session'; state.session = { metadata: { machineId: 'machine', path: '/work', motionProjectLinks: [] } };
+ (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true; state.current = true; state.online = true; state.workspaceEnabled = true; state.otherSessions = []; state.associationRequest = undefined; state.reference = null; state.prepareLeave.mockReset().mockResolvedValue(true); state.consume.mockReset().mockImplementation((id: number) => { if (state.associationRequest?.id !== id) return false; state.associationRequest = undefined; return true; }); state.sessionId = 'session'; state.session = { metadata: { machineId: 'machine', path: '/work', motionProjectLinks: [] } };
  state.rpc.mockReset().mockImplementation(async (_session, method) => method === 'motionWorkbenchList' ? { projects: [movie], truncated: false } : method === 'motionWorkbenchInspect' ? { ...movie, documentRevision: 7, buildId: 'build', markerVersion: 'markers', snapshotHash: 'b'.repeat(64) } : movie);
- state.open.mockReset().mockResolvedValue(undefined); state.files.mockReset().mockResolvedValue(undefined); state.setReference.mockReset(); state.link.mockReset().mockResolvedValue(linked); state.unlink.mockReset().mockResolvedValue(undefined); state.confirm.mockReset().mockResolvedValue(true);
+ state.open.mockReset().mockResolvedValue(undefined); state.files.mockReset().mockResolvedValue(undefined); state.setReference.mockReset().mockImplementation((value: any) => { state.reference = typeof value === 'function' ? value(state.reference) : value; }); state.link.mockReset().mockResolvedValue(linked); state.unlink.mockReset().mockResolvedValue(undefined); state.confirm.mockReset().mockResolvedValue(true);
 });
 afterEach(async () => { if (renderer) await act(async () => renderer.unmount()); renderer = null; });
 async function mount(mode: 'summary' | 'library' | 'request' = 'summary') { await act(async () => { renderer = TestRenderer.create(<MotionArtifactPanel sessionId={state.sessionId} mode={mode} />); }); }
@@ -186,4 +186,22 @@ it('preserves the linked reference if initial editor opening fails, so the user 
  await act(async () => button('motion-artifact-link:' + movie.projectId).props.onPress());
  expect(state.setReference).toHaveBeenCalledWith(expect.objectContaining({ motion: expect.objectContaining({ projectId: movie.projectId }) }));
  expect(state.unlink).not.toHaveBeenCalled(); expect(JSON.stringify(renderer.toJSON())).toContain('Editor connection failed');
+});
+
+it.each(['association', 'linked-open'])('restores the previous target if the second save guard cancels %s', async action => {
+ const previous = { path: '/work/old/mh.json', hash: 'old', motion: { projectId: 'c'.repeat(64), projectPath: '/work/old' } };
+ state.reference = previous;
+ if (action === 'linked-open') state.session.metadata.motionProjectLinks = [linked];
+ await library(); state.open.mockResolvedValueOnce(false);
+ await act(async () => button((action === 'association' ? 'motion-artifact-link:' : 'motion-candidate-open:') + movie.projectId).props.onPress());
+ expect(state.reference).toBe(previous);
+ expect(button('motion-artifacts-open').props.expanded).toBe(true);
+});
+it('does not roll back a newer user target when an older open is cancelled', async () => {
+ await library(); let finish!: (value: boolean) => void;
+ state.open.mockReturnValueOnce(new Promise(done => { finish = done; }));
+ await act(async () => button('motion-artifact-link:' + movie.projectId).props.onPress());
+ const newer = { path: '/work/new/mh.json', hash: 'new', motion: { projectId: 'd'.repeat(64), projectPath: '/work/new' } };
+ state.reference = newer;
+ await act(async () => finish(false)); expect(state.reference).toBe(newer);
 });

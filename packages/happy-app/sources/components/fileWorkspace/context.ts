@@ -28,6 +28,8 @@ export type FileWorkspaceContextValue = {
     closeMotionProject?: () => void;
     registerMotionLeaveGuard?: (guard: () => Promise<boolean>, cancelStartup?: () => Promise<void> | void) => () => void;
     prepareLeave?: () => Promise<boolean>;
+    registerMotionContextReader?: (projectPath: string, reader: () => Promise<string | false>) => () => void;
+    prepareMotionContext?: (reference: FileReference) => Promise<FileReference>;
     chatWidth: number; chatWidthCustomized?: boolean; setChatWidth: (width: number) => void;
     maximized: boolean; setMaximized: (value: boolean) => void;
 };

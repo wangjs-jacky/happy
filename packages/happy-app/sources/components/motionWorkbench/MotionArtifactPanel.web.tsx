@@ -5,7 +5,7 @@ import type { MotionProject } from '@slopus/happy-wire';
 import { Text } from '@/components/StyledText';
 import { DesktopDialogFrame } from '@/components/DesktopDialogFrame';
 import { WorkspaceButton as Button } from '@/components/fileWorkspace/WorkspaceButton';
-import { useFileWorkspace } from '@/components/fileWorkspace/context';
+import { useFileWorkspace, type FileReference } from '@/components/fileWorkspace/context';
 import { Typography } from '@/constants/Typography';
 import { accountRuntimeCurrent, getRuntimeAccountSelection } from '@/auth/accountRuntime';
 import { getServerUrl } from '@/sync/serverConfig';
@@ -102,13 +102,17 @@ export function MotionArtifactPanel({ sessionId, mode = 'summary', onCreateProje
     const openLibrary = () => { setOpen(true); void load(); };
     const openProject = (project: Pick<MotionProject, 'projectId' | 'projectPath' | 'title'>) => perform(async (id, owner) => {
         // The workspace owns validation and startup so navigation cannot discard the request.
+        const previous = workspaceRef.current?.reference ?? null;
+        let selected: FileReference | undefined;
         if (links.some(link => link.projectId === project.projectId)) {
             if (await workspaceRef.current?.prepareLeave?.() === false || !current(id, owner)) return;
-            if (!await establishReference(project, id, owner)) return;
+            selected = await establishReference(project, id, owner);
+            if (!selected) return;
         }
         const opened = await workspaceRef.current?.openMotionProject?.(project.projectPath, project.projectId);
         if (!current(id, owner)) return;
         if (opened === false) {
+            if (selected) workspaceRef.current?.setReference(value => value === selected ? previous : value);
             setNotice(copy('当前影片工作台有未保存内容，已取消切换。', 'The current film workspace has unsaved changes, so the switch was cancelled.'));
             return;
         }
@@ -116,12 +120,13 @@ export function MotionArtifactPanel({ sessionId, mode = 'summary', onCreateProje
     }, true);
     const establishReference = async (project: Pick<MotionProject, 'projectId' | 'projectPath' | 'title'>, id: number, owner: string) => {
         const snapshot = await motionWorkbenchRequest(sessionId, 'motionWorkbenchInspect', { projectPath: project.projectPath });
-        if (!current(id, owner) || !connectedRef.current) return false;
+        if (!current(id, owner) || !connectedRef.current) return undefined;
         if (snapshot.projectId !== project.projectId || snapshot.projectPath !== project.projectPath) throw new Error(copy('工程身份已变化，请刷新列表。', 'The project identity changed. Refresh the list.'));
-        workspaceRef.current?.setReference({ path: filePath(snapshot.projectPath), hash: snapshot.snapshotHash,
+        const reference: FileReference = { path: filePath(snapshot.projectPath), hash: snapshot.snapshotHash,
             motion: { projectId: snapshot.projectId, projectPath: snapshot.projectPath, title: project.title,
-                documentRevision: snapshot.documentRevision, buildId: snapshot.buildId, markerVersion: snapshot.markerVersion, snapshotHash: snapshot.snapshotHash } });
-        return true;
+                documentRevision: snapshot.documentRevision, buildId: snapshot.buildId, markerVersion: snapshot.markerVersion, snapshotHash: snapshot.snapshotHash } };
+        workspaceRef.current?.setReference(reference);
+        return reference;
     };
     const associateAndOpen = async (project: MotionProject, id: number, owner: string) => {
         // Inspect before persisting anything; a changed native identity is never selected.
@@ -130,15 +135,18 @@ export function MotionArtifactPanel({ sessionId, mode = 'summary', onCreateProje
         if (snapshot.projectId !== project.projectId || snapshot.projectPath !== project.projectPath) throw new Error(copy('工程身份已变化，请刷新列表。', 'The project identity changed. Refresh the list.'));
         await linkMotionProject(sessionId, project);
         if (!current(id, owner) || !connectedRef.current) return;
-        workspaceRef.current?.setReference({ path: filePath(snapshot.projectPath), hash: snapshot.snapshotHash,
+        const previous = workspaceRef.current?.reference ?? null;
+        const selected: FileReference = { path: filePath(snapshot.projectPath), hash: snapshot.snapshotHash,
             motion: { projectId: snapshot.projectId, projectPath: snapshot.projectPath, title: project.title,
-                documentRevision: snapshot.documentRevision, buildId: snapshot.buildId, markerVersion: snapshot.markerVersion, snapshotHash: snapshot.snapshotHash } });
+                documentRevision: snapshot.documentRevision, buildId: snapshot.buildId, markerVersion: snapshot.markerVersion, snapshotHash: snapshot.snapshotHash } };
+        workspaceRef.current?.setReference(selected);
         setProjects(values => [project, ...values.filter(value => value.projectId !== project.projectId)]);
         setProjectPath('');
         setNotice(copy('已关联到当前会话，正在打开影片。输入要求后再发送给 AI。', 'Associated with this conversation. Opening the film; send your instructions when ready.'));
         const opened = await workspaceRef.current?.openMotionProject?.(project.projectPath, project.projectId);
         if (!current(id, owner)) return;
         if (opened === false) {
+            workspaceRef.current?.setReference(value => value === selected ? previous : value);
             setNotice(copy('当前影片工作台有未保存内容，已取消切换。', 'The current film workspace has unsaved changes, so the switch was cancelled.'));
             return;
         }

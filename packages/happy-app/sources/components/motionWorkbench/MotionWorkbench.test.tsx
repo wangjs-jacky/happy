@@ -5,7 +5,7 @@ import TestRenderer from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({
-    current: true, nonce: '', clients: [] as any[], session: {} as any, sessions: {} as Record<string, any>,
+    pending: new Set<string>(), current: true, nonce: '', clients: [] as any[], session: {} as any, sessions: {} as Record<string, any>,
     machines: {} as Record<string, any>, machineBinding: null as { machineId: string; daemonStartedAt: number } | null,
     workspace: { reference: null as any, setReference: vi.fn() },
     rpc: vi.fn(), queue: vi.fn(), link: vi.fn(), spawn: vi.fn(), hydrate: vi.fn(), openWait: null as Promise<void> | null,
@@ -18,7 +18,7 @@ vi.mock('@/components/fileWorkspace/WorkspaceButton', () => ({ WorkspaceButton: 
 vi.mock('@/auth/accountRuntime', () => ({ accountRuntimeCurrent: () => state.current, getRuntimeAccountSelection: () => ({ key: 'account', scope: 'account-scope', generation: state.generation }) }));
 vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => state.serverUrl }));
 vi.mock('@/utils/sessionUtils', () => ({ resolveSessionState: (session: any) => ({ isConnected: session?.connected !== false }), getSessionName: (session: any) => session.title ?? session.id }));
-vi.mock('@/sync/storage', () => ({ useSession: (id: string) => state.sessions[id], useMachine: (id: string) => state.machines[id], useAllSessions: () => Object.values(state.sessions), useSocketStatus: () => ({ status: 'connected' }), storage: { getState: () => ({ sessions: state.sessions }) } }));
+vi.mock('@/sync/storage', () => ({ useSession: (id: string) => state.sessions[id], useMachine: (id: string) => state.machines[id], useAllSessions: () => Object.values(state.sessions), useSocketStatus: () => ({ status: 'connected' }), storage: { getState: () => ({ sessions: state.sessions, pendingMessageSessionIds: state.pending }) } }));
 vi.mock('@/sync/motionWorkbench.web', () => ({ getMotionWorkbenchBindingMachine: () => state.machineBinding, motionWorkbenchRequest: state.rpc, MotionWorkbenchRpcError: class extends Error { code = 'STALE_REVIEW'; } }));
 vi.mock('@/sync/messageStagingQueueRuntime', () => ({ stageSessionMessage: state.queue }));
 vi.mock('@/text', () => ({ t: (key: string) => key, getCurrentLanguage: () => 'zh-Hans' }));
@@ -47,7 +47,7 @@ const ports: any[] = [];
 const button = (testID: string) => renderer.root.findByProps({ testID });
 beforeEach(() => {
     (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-    state.current = true; state.clients.length = 0; state.nonce = ''; state.openWait = null;
+    state.current = true; state.pending.clear(); state.clients.length = 0; state.nonce = ''; state.openWait = null;
     state.generation = 'account-generation'; state.serverUrl = 'https://paws.invalid';
     state.machineBinding = null; state.machines = { machine: { active: true, metadata: { motionWorkbench: { version: 1, daemonStartedAt: 10 } }, daemonState: { status: 'running', startedAt: 10 } } };
     state.session = { id: 'session', title: 'Viewing conversation', connected: true, metadata: { path: '/owned', machineId: 'machine', flavor: 'codex', motionWorkbenchChanges: [] as any[] }, agentState: undefined };
@@ -495,4 +495,30 @@ it('uses the current conversation when its film reference is established after t
  await openReview();
  expect(button('motion-review-send').props.disabled).toBe(false);
  expect(JSON.stringify(renderer.toJSON())).toContain('协作会话：Viewing conversation');
+});
+
+it('stops the current film from the workbench menu after saving and keeps its reference', async () => {
+ const close = vi.fn(); state.workspace.reference = { motion: { projectPath: '/owned/movie' } };
+ await mount(false, undefined, close); await ready();
+ await act(async () => button('motion-actions-open').props.onPress());
+ await act(async () => button('motion-service-stop').props.onPress());
+ expect(state.rpc).toHaveBeenCalledWith('session', 'motionWorkbenchStop', { bindingId: state.clients[0].getBindingId() });
+ expect(close).toHaveBeenCalledOnce(); expect(state.workspace.reference.motion.projectPath).toBe('/owned/movie');
+});
+it('keeps the editor and reference when another device prevents a service stop', async () => {
+ const close = vi.fn(); await mount(false, undefined, close); await ready();
+ state.rpc.mockRejectedValueOnce(new Error('Another device is using this film'));
+ await act(async () => button('motion-actions-open').props.onPress());
+ await act(async () => button('motion-service-stop').props.onPress());
+ expect(close).not.toHaveBeenCalled(); expect(JSON.stringify(renderer.toJSON())).toContain('Another device');
+});
+
+it.each(['local-staging', 'worker-queue'])('keeps the film running for %s even between completed AI turns', async kind => {
+ const close = vi.fn(); await mount(false, undefined, close); await ready();
+ if (kind === 'local-staging') state.pending.add('session');
+ else state.session.agentState = { turnStatus: { status: 'completed' }, queuedMessages: 1 };
+ await act(async () => button('motion-actions-open').props.onPress());
+ await act(async () => button('motion-service-stop').props.onPress());
+ expect(state.rpc.mock.calls.some((call: any[]) => call[1] === 'motionWorkbenchStop')).toBe(false);
+ expect(close).not.toHaveBeenCalled(); expect(JSON.stringify(renderer.toJSON())).toContain('正在执行或排队');
 });

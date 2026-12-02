@@ -22,6 +22,7 @@ async function hash(bytes: Uint8Array): Promise<string> {
 }
 
 export function createStudioClient(sessionId: string, isCurrent: () => boolean, rpc: typeof motionWorkbenchRequest, options: StudioClientOptions = {}) {
+    let leaseTimer: ReturnType<typeof setInterval> | undefined;
     let descriptor: MotionStudioOpen | undefined, closed = false, loadedBytes = 0, started = false;
     let cached: StudioResourceCacheLease | undefined;
     const cache = options.resourceCache ?? studioResourceCache;
@@ -123,6 +124,12 @@ export function createStudioClient(sessionId: string, isCurrent: () => boolean, 
                 active();
                 if (projectId !== opened.projectId) throw new Error('Editor project identity does not match its path');
                 descriptor = opened;
+                // Connection renewal only: this does not query project state or progress.
+                leaseTimer = setInterval(() => {
+                    if (closed || !isCurrent()) { clearInterval(leaseTimer); return; }
+                    void rpc(sessionId, 'motionWorkbenchRetain', { bindingId: plannedBindingId }).catch(() => { clearInterval(leaseTimer); });
+                }, 15000);
+                (leaseTimer as unknown as { unref?(): void }).unref?.();
                 const scope = options.cacheScope;
                 if (scope && [scope.serverUrl, scope.accountKey, scope.accountScope, scope.accountGeneration, scope.machineId, scope.sessionRoot].every(value => !!value)) {
                     cached = cache.acquire(JSON.stringify([scope.serverUrl, scope.accountKey, scope.accountScope, scope.accountGeneration,
@@ -156,10 +163,15 @@ export function createStudioClient(sessionId: string, isCurrent: () => boolean, 
             const value = await rpc(sessionId, 'motionWorkbenchOperation', { ...request, bindingId: descriptor.bindingId });
             active(); return { value, assets: await prepareState(value) };
         },
+        async view(view: unknown) {
+            active(); if (!descriptor) throw new Error('Editor is not open');
+            await rpc(sessionId, 'motionWorkbenchView', { bindingId: descriptor.bindingId, view: view as import('@slopus/happy-wire').MotionEditorView | null });
+            active();
+        },
         getDescriptor: () => descriptor,
         getBindingId: () => plannedBindingId,
         async close() {
-            if (closed) return true; closed = true; assets.clear();
+            if (closed) return true; closed = true; clearInterval(leaseTimer); assets.clear();
             releaseCached();
             if (!started) return true;
             try { await rpc(sessionId, 'motionWorkbenchClose', { bindingId: plannedBindingId }); return true; } catch { return false; }

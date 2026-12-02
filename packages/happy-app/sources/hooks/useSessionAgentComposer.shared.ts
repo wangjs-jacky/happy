@@ -134,8 +134,8 @@ export function useSessionAgentComposer(args: SessionAgentComposerArgs): Session
             // In-chat switches use their own durable, tab-owned snapshot. A shared
             // source-draft write must not arbitrate two independent reservations.
             if (!continueInCurrentConversation) args.flushDraft();
-            let submission: ReturnType<SessionAgentComposerArgs['readSubmission']>;
-            try { submission = args.readSubmission(); }
+            let submission: Awaited<ReturnType<SessionAgentComposerArgs['readSubmission']>>;
+            try { const prepared = args.readSubmission(); submission = prepared instanceof Promise ? await prepared : prepared; }
             catch (error) { Modal.alert(t('common.error'), error instanceof Error ? error.message : String(error)); return false; }
             const attachments = submission.images ?? [];
             if (continueInCurrentConversation && !submission.prompt.trim() && !attachments.length) return false;

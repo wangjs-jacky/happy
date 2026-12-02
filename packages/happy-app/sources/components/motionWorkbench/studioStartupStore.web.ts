@@ -68,7 +68,10 @@ export function createStudioStartupStore<Client extends Closeable, Result>(maxEn
                     owned.viewers.delete(viewer);
                     if (!owned.options.isCurrent() || (!owned.viewers.size && owned.settled)) void dispose(owned).catch(() => {});
                 },
-                cancel() { return dispose(owned); },
+                cancel() {
+                    owned.viewers.delete(viewer);
+                    return owned.viewers.size && owned.options.isCurrent() ? Promise.resolve() : dispose(owned);
+                },
             };
         },
     };
