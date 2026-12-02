@@ -8,7 +8,7 @@ import { sync, type LocalMessageQueueReceipt } from '@/sync/sync';
 import { storage } from '@/sync/storage';
 import { resolveAgentDefaultConfig } from '@/sync/agentDefaults';
 import { isTaskPermissionModeSelectable } from '@/utils/taskPermissionModes';
-import { machineSpawnNewSession, machineSpawnConversationSession, machineCancelConversationLaunch, sessionPrepareConversation, type SpawnSessionResult } from '@/sync/ops';
+import { machineSpawnNewSession, machineSpawnConversationSession, machineCancelConversationLaunch, sessionPrepareConversation, sessionSetPermissionMode, type SpawnSessionResult } from '@/sync/ops';
 import { resolveAbsolutePath } from '@/utils/pathUtils';
 import { isMachineOnline } from '@/utils/machineUtils';
 import { useNavigateToSession } from '@/hooks/useNavigateToSession';
@@ -368,6 +368,26 @@ export function useSpawnSession() {
                 }
             }
             const attachments = pending.args.images?.length ? pending.args.images : undefined;
+            if (!pending.conversation && pending.args.agent === 'antigravity' && !pending.args.prompt && !attachments) {
+                // An empty independent session has no first message to apply its
+                // launch policy. Obtain the worker's ACK before opening it, rather
+                // than displaying confirmation and silently granting more on send.
+                const worker = storage.getState().sessions[pending.sessionId]?.metadata;
+                if (worker?.flavor !== 'antigravity' || typeof worker.hostPid !== 'number' || !Number.isSafeInteger(worker.hostPid) || worker.hostPid <= 0) {
+                    throw new Error('Antigravity launch worker is unavailable');
+                }
+                const mode = pending.args.permissionMode
+                    ?? resolveAgentDefaultConfig(storage.getState().settings?.agentDefaultOverrides, 'antigravity').permissionMode;
+                const workerIdentity = [worker.hostPid, worker.machineId, worker.path];
+                if (!await sessionSetPermissionMode(pending.sessionId, mode)) throw new Error('Antigravity launch permission was not acknowledged');
+                if (!mountedRef.current || pendingHydration.current !== pending) return false;
+                const current = storage.getState().sessions[pending.sessionId]?.metadata;
+                if (!current || current.flavor !== 'antigravity' || current.hostPid !== workerIdentity[0]
+                    || current.machineId !== workerIdentity[1] || current.path !== workerIdentity[2]
+                    || current.conversationDeletePlan || ['archived', 'archiveRequested'].includes(current.lifecycleState ?? '')) {
+                    throw new Error('Antigravity launch worker changed');
+                }
+            }
             if (pending.args.prompt || attachments) {
                 try {
                     if (pending.handoff?.context) await pending.handoff.context.verifyCurrent?.();
