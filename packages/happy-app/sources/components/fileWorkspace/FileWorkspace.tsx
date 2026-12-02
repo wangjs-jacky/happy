@@ -25,6 +25,7 @@ import { WorkspaceButton as Button } from './WorkspaceButton';
 import { documentBodyStyle, documentScrollStyle, workspaceChatMinWidth, workspaceResizeWidth } from './documentPresentation';
 
 const language = (path: string) => ({ md: 'markdown', mdx: 'markdown', html: 'html', htm: 'html', js: 'javascript', jsx: 'jsx', ts: 'typescript', tsx: 'tsx', css: 'css', json: 'json', yml: 'yaml', yaml: 'yaml', py: 'python', sh: 'bash', svg: 'xml' }[path.split('.').pop()?.toLowerCase() ?? ''] ?? null);
+const reportMotionCloseFailure = (failure: unknown) => Modal.alert(t('motionWorkbench.title'), failure instanceof Error ? failure.message : String(failure));
 export function FileWorkspace({ sessionId, fileTreeExpanded, onToggleFileTree, framed = false, readingSurface = 'wide' }: { sessionId: string; fileTreeExpanded?: boolean; onToggleFileTree?: () => void; framed?: boolean; readingSurface?: 'wide' | 'compact' | 'inherited' }) {
     const workspace = useFileWorkspace();
     const { theme } = useUnistyles();
@@ -40,9 +41,18 @@ export function FileWorkspace({ sessionId, fileTreeExpanded, onToggleFileTree, f
     const [motionPath, setMotionPath] = React.useState<string | null>(null);
     const [motionTitles, setMotionTitles] = React.useState<Record<string, string>>({});
     const motionEditor = React.useRef<MotionWorkbenchHandle>(null);
+    const stopMotion = React.useCallback(async () => {
+        const editor = motionEditor.current;
+        if (!await (editor?.prepareClose() ?? Promise.resolve(true))) return false;
+        await editor?.cancelStartup?.();
+        return true;
+    }, []);
     React.useEffect(() => {
         if (!motionPath || !workspace?.snapshot.open) return;
-        return workspace.registerMotionLeaveGuard?.(() => motionEditor.current?.prepareClose() ?? Promise.resolve(true));
+        return workspace.registerMotionLeaveGuard?.(
+            () => motionEditor.current?.prepareClose() ?? Promise.resolve(true),
+            () => motionEditor.current?.cancelStartup?.(),
+        );
     }, [motionPath, workspace?.snapshot.open, workspace?.registerMotionLeaveGuard]);
     const motionOpenSequence = React.useRef(0);
     const handledMotionRequest = React.useRef(0);
@@ -71,15 +81,18 @@ export function FileWorkspace({ sessionId, fileTreeExpanded, onToggleFileTree, f
             if (sequence !== motionOpenSequence.current || controller.getSnapshot().active !== active) return;
             setMotionPath(config); setModes(value => ({ ...value, [config]: true })); closeHistory(); void controller.open(config);
         };
-        if (motionPath && motionPath !== config) void (motionEditor.current?.prepareClose() ?? Promise.resolve(true)).then(ready => {
+        if (motionPath && motionPath !== config) void stopMotion().then(ready => {
             if (ready) show();
             else if (sequence === motionOpenSequence.current && controller.getSnapshot().active === active) {
                 void controller.open(motionPath);
                 Modal.alert(t('motionWorkbench.title'), t('motionWorkbench.closeBlocked'));
             }
+        }).catch(failure => {
+            if (sequence === motionOpenSequence.current && controller.getSnapshot().active === active) void controller.open(motionPath);
+            reportMotionCloseFailure(failure);
         });
         else show();
-    }, [availableController, motionPath, closeHistory]);
+    }, [availableController, motionPath, closeHistory, stopMotion]);
     React.useEffect(() => {
         const request = workspace?.motionRequest;
         const explicit = !!request && request.sessionId === sessionId && request.path === path && request.id !== handledMotionRequest.current;
@@ -129,14 +142,14 @@ export function FileWorkspace({ sessionId, fileTreeExpanded, onToggleFileTree, f
     };
     const close = (files: string[]) => {
         if (motionPath && files.includes(motionPath)) {
-            void (motionEditor.current?.prepareClose() ?? Promise.resolve(true)).then(ready => { if (ready) { setMotionPath(null); closeFiles(files); } });
+            void stopMotion().then(ready => { if (ready) { setMotionPath(null); closeFiles(files); } }).catch(reportMotionCloseFailure);
         } else closeFiles(files);
     };
     const motionVisible = motionPath === path && historyPath !== path;
     const motionLabel = (file: string) => `${motionTitles[file] || file.split('/').slice(-2, -1)[0] || t('motionWorkbench.title')} · ${t('motionWorkbench.title')}`;
     const showCode = () => {
         const show = () => { motionOpenSequence.current++; setMotionPath(null); setModes(value => ({ ...value, [path]: false })); };
-        if (motionVisible) void (motionEditor.current?.prepareClose() ?? Promise.resolve(true)).then(ready => { if (ready) show(); }); else show();
+        if (motionPath) void stopMotion().then(ready => { if (ready) show(); }).catch(reportMotionCloseFailure); else show();
     };
     const refresh = async () => {
         if (dirty && !await Modal.confirm(t('fileWorkspace.refresh'), t('fileWorkspace.reloadConfirm'))) return;
@@ -173,7 +186,7 @@ export function FileWorkspace({ sessionId, fileTreeExpanded, onToggleFileTree, f
             {!readOnly && /\.(md|markdown|html?)$/i.test(path) && <Button label={t('fileWorkspace.history')} icon="time-outline" compact={workspaceWidth > 0 && workspaceWidth < 400} testID="workspace-history-open" onPress={() => setHistoryPath(path)} />}
             {onToggleFileTree && <Button label={fileTreeExpanded ? t('fileWorkspace.hideFileTree') : t('fileWorkspace.showFileTree')} icon={fileTreeExpanded ? 'chevron-forward-outline' : 'folder-open-outline'} compact testID="workspace-toggle-file-tree" onPress={onToggleFileTree} />}
             <Button label={workspace.maximized ? t('fileWorkspace.restore') : t('fileWorkspace.maximize')} icon={workspace.maximized ? 'contract-outline' : 'expand-outline'} compact onPress={() => workspace.setMaximized(!workspace.maximized)} />
-            <Button label={t('fileWorkspace.close')} icon="close-outline" compact onPress={() => { void (motionEditor.current?.prepareClose() ?? Promise.resolve(true)).then(ready => { if (ready) controller.setOpen(false); }); }} />
+            <Button label={t('fileWorkspace.close')} icon="close-outline" compact onPress={() => { void stopMotion().then(ready => { if (ready) controller.setOpen(false); }).catch(reportMotionCloseFailure); }} />
         </View>
         {!motionVisible && <View style={{ flexDirection: 'row', alignItems: 'center', padding: 8, gap: 4, backgroundColor: readingSurface === 'inherited' ? 'transparent' : photoSkin ? 'transparent' : theme.colors.surface, borderBottomWidth: 1, borderColor: theme.colors.divider, flexWrap: 'wrap' }}>
             <Text numberOfLines={1} selectable style={{ flexGrow: 1, flexShrink: 1, fontSize: 12, color: theme.colors.textSecondary }}>{motionVisible ? motionLabel(path) : path.startsWith(workspace.root + '/') ? path.slice(workspace.root.length + 1).replaceAll('/', ' / ') : path}</Text>
