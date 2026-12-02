@@ -55,6 +55,7 @@ function mount(data){
   let studioTheme=data.theme||'dark',lastViewSignature;
   const onContextChange=value=>{
     project?.setContext(value);
+    if(data.viewProtocol!==1)return;
     const view={revision:value.revision,buildId:value.buildId,documentRevision:value.documentRevision,generation:value.generation,playback:{time:value.playback.time,playing:value.playback.playing},selection:value.selection};
     const signature=JSON.stringify([view.revision,view.buildId,view.documentRevision,view.selection,view.playback.playing,view.playback.playing?null:view.playback.time]);
     if(signature===lastViewSignature)return;lastViewSignature=signature;

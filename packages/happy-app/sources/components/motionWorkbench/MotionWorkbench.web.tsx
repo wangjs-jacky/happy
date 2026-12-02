@@ -242,7 +242,7 @@ const MotionWorkbenchOwner = React.forwardRef<MotionWorkbenchHandle, MotionWorkb
                 }
             } finally { requests--; }
         };
-        incoming.postMessage({ type: 'paws-motion-connect', ...data, theme: theme.dark ? 'dark' : 'light' });
+        incoming.postMessage({ type: 'paws-motion-connect', ...data, viewProtocol: 1, theme: theme.dark ? 'dark' : 'light' });
         initial.current = null;
     }, [theme.dark, acceptTitle, resumeTime, viewStorageKey]);
     connectFrameRef.current = connectFrame;

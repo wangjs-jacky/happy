@@ -202,7 +202,7 @@ describe('workbench ownership and AI submission', () => {
     it('never sends project data to a foreign frame or nonce and accepts one owned child channel', async () => {
         await mount(); const wrongSource = connect(state.nonce, {}), wrongNonce = connect('00000000-0000-4000-8000-000000000999');
         expect(wrongSource.postMessage).not.toHaveBeenCalled(); expect(wrongNonce.postMessage).not.toHaveBeenCalled();
-        const owned = connect(); expect(owned.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'paws-motion-connect' }));
+        const owned = connect(); expect(owned.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'paws-motion-connect', viewProtocol: 1 }));
         const duplicate = connect(); expect(duplicate.close).toHaveBeenCalledOnce(); expect(duplicate.postMessage).not.toHaveBeenCalled();
     });
     it('queues the exact revalidated review once even when send is clicked twice', async () => {
