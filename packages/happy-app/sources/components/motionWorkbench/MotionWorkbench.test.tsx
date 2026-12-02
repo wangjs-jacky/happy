@@ -487,3 +487,12 @@ describe('workbench ownership and AI submission', () => {
         expect(button('motion-reopen')).toBeDefined(); expect(JSON.stringify(renderer.toJSON())).toContain('Keep native draft');
     });
 });
+
+it('uses the current conversation when its film reference is established after the editor opens', async () => {
+ await mount(); await ready();
+ state.workspace.reference = { path: '/owned/movie/mh.json', hash: snapshot.snapshotHash, motion: { ...snapshot, title: 'Current film' } };
+ await act(async () => renderer.update(<MotionWorkbench sessionId="session" projectPath="/owned/movie" visible onClose={() => {}} />));
+ await openReview();
+ expect(button('motion-review-send').props.disabled).toBe(false);
+ expect(JSON.stringify(renderer.toJSON())).toContain('协作会话：Viewing conversation');
+});

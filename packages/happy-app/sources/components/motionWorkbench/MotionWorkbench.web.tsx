@@ -297,7 +297,11 @@ const MotionWorkbenchOwner = React.forwardRef<MotionWorkbenchHandle, MotionWorkb
     }, [connected, phase]);
 
     React.useEffect(() => {
-        if (targetId === sessionId && workspace && workspace.reference?.motion?.projectPath !== projectPath) setTargetId(null);
+        const currentProject = workspace?.reference?.motion?.projectPath === projectPath;
+        if (currentProject && targetId === null && canTarget(sessionId)) {
+            targetBinding.current = { id: sessionId, scope: targetScope(sessionId) };
+            setTargetId(sessionId);
+        } else if (targetId === sessionId && workspace && !currentProject) setTargetId(null);
     }, [workspace?.reference, sessionId, projectPath]);
     const chooseTarget = async (id: string) => {
         if (sending.current || !canTarget(id)) return;

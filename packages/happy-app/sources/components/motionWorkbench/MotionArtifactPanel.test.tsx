@@ -57,8 +57,13 @@ it('keeps the project picker open when the current film workspace blocks switchi
  expect(button('motion-artifacts-open').props.expanded).toBe(true);
  expect(JSON.stringify(renderer.toJSON())).toContain('当前影片工作台有未保存内容');
 });
-it('associates only on explicit action and does not make it the AI target', async () => {
- await library(); await act(async () => button('motion-artifact-link:' + movie.projectId).props.onPress()); expect(state.link).toHaveBeenCalledExactlyOnceWith('session', movie); expect(state.setReference).not.toHaveBeenCalled(); expect(state.open).not.toHaveBeenCalled(); expect(JSON.stringify(renderer.toJSON())).toContain('还未选择为本次修改对象');
+it('associates a selected film, establishes its fresh reference and opens the editor once', async () => {
+ await library(); await act(async () => button('motion-artifact-link:' + movie.projectId).props.onPress());
+ expect(state.link).toHaveBeenCalledExactlyOnceWith('session', movie);
+ expect(state.setReference).toHaveBeenCalledExactlyOnceWith({ path: movie.projectPath + '/mh.json', hash: 'b'.repeat(64), motion: { projectId: movie.projectId, projectPath: movie.projectPath, title: movie.title, documentRevision: 7, buildId: 'build', markerVersion: 'markers', snapshotHash: 'b'.repeat(64) } });
+ expect(state.open).toHaveBeenCalledExactlyOnceWith(movie.projectPath, movie.projectId);
+ await act(async () => renderer.update(<MotionArtifactPanel sessionId="session" mode="library" />));
+ expect(state.open).toHaveBeenCalledTimes(1);
 });
 it('freezes the freshly inspected native version into the current target', async () => {
  state.session.metadata.motionProjectLinks = [linked]; await mount(); await act(async () => button('motion-artifact-target:' + movie.projectId).props.onPress());
@@ -86,17 +91,17 @@ it('shows startup feedback immediately on a linked film before validation finish
 });
 it('disables the generic entry while the execution session is offline', async () => { state.online = false; await mount(); expect(button('motion-artifacts-open').props.disabled).toBe(true); expect(state.rpc).not.toHaveBeenCalled(); });
 
-it('explicitly grants and associates an external project without opening or selecting it', async () => {
+it('explicitly grants an external film and selects and opens that exact film', async () => {
  const outside = { ...movie, projectPath: '/other-project/film' };
  await library();
  await act(async () => button('motion-artifacts-project-path').props.onChangeText(outside.projectPath));
  expect(state.rpc).not.toHaveBeenCalledWith('session', 'motionWorkbenchRegister', expect.anything());
- state.rpc.mockResolvedValueOnce(outside);
+ state.rpc.mockResolvedValueOnce(outside).mockResolvedValueOnce({ ...outside, documentRevision: 7, buildId: 'build', markerVersion: 'markers', snapshotHash: 'b'.repeat(64) });
  await act(async () => button('motion-artifacts-associate-path').props.onPress());
- expect(state.rpc).toHaveBeenLastCalledWith('session', 'motionWorkbenchRegister', { projectPath: outside.projectPath, allowExternal: true });
+ expect(state.rpc).toHaveBeenCalledWith('session', 'motionWorkbenchRegister', { projectPath: outside.projectPath, allowExternal: true });
  expect(state.link).toHaveBeenCalledExactlyOnceWith('session', outside);
- expect(state.open).not.toHaveBeenCalled(); expect(state.setReference).not.toHaveBeenCalled();
- expect(button('motion-artifacts-project-path').props.value).toBe('');
+ expect(state.open).toHaveBeenCalledExactlyOnceWith(outside.projectPath, outside.projectId);
+ expect(state.setReference).toHaveBeenCalledWith(expect.objectContaining({ motion: expect.objectContaining({ projectPath: outside.projectPath }) }));
 });
 it('shows failed external authorization without associating a project', async () => {
  await library(); await act(async () => button('motion-artifacts-project-path').props.onChangeText('/other/film'));
@@ -135,11 +140,12 @@ it('offers known same-machine films without scanning other workspaces or authori
  expect(renderer.root.findAllByProps({ testID: 'motion-candidate:' + 'd'.repeat(64) })).toHaveLength(0);
  expect(state.rpc).toHaveBeenCalledExactlyOnceWith('session', 'motionWorkbenchList', {});
  expect(state.link).not.toHaveBeenCalled();
- state.rpc.mockResolvedValueOnce(other);
+ state.rpc.mockResolvedValueOnce(other).mockResolvedValueOnce({ ...other, documentRevision: 7, buildId: 'build', markerVersion: 'markers', snapshotHash: 'b'.repeat(64) });
  await act(async () => button('motion-artifact-link:' + other.projectId).props.onPress());
- expect(state.rpc).toHaveBeenLastCalledWith('session', 'motionWorkbenchRegister', { projectPath: other.projectPath, allowExternal: true });
+ expect(state.rpc).toHaveBeenCalledWith('session', 'motionWorkbenchRegister', { projectPath: other.projectPath, allowExternal: true });
  expect(state.link).toHaveBeenCalledExactlyOnceWith('session', other);
- expect(button('motion-candidate-open:' + other.projectId)).toBeDefined();
+ expect(state.open).toHaveBeenCalledExactlyOnceWith(other.projectPath, other.projectId);
+ expect(button('motion-artifacts-open').props.expanded).toBe(false);
 });
 it('opens the existing association dialog once for the current conversation add-menu request', async () => {
  await mount('request'); state.associationRequest = { id: 1, sessionId: 'session' };
@@ -167,5 +173,17 @@ it('does not replay a consumed association request after closing and remounting 
 });
 it('keeps root-contained registration compatible with existing workers', async () => {
  await library(); await act(async () => button('motion-artifact-link:' + movie.projectId).props.onPress());
- expect(state.rpc).toHaveBeenLastCalledWith('session', 'motionWorkbenchRegister', { projectPath: movie.projectPath });
+ expect(state.rpc).toHaveBeenCalledWith('session', 'motionWorkbenchRegister', { projectPath: movie.projectPath });
+});
+
+it('does not establish a target or open when the selected snapshot identifies another project', async () => {
+ await library(); state.rpc.mockImplementationOnce(async () => movie).mockImplementationOnce(async () => ({ ...movie, projectId: 'c'.repeat(64) }));
+ await act(async () => button('motion-artifact-link:' + movie.projectId).props.onPress());
+ expect(state.link).not.toHaveBeenCalled(); expect(state.setReference).not.toHaveBeenCalled(); expect(state.open).not.toHaveBeenCalled();
+});
+it('preserves the linked reference if initial editor opening fails, so the user can reopen it', async () => {
+ await library(); state.open.mockRejectedValueOnce(new Error('Editor connection failed'));
+ await act(async () => button('motion-artifact-link:' + movie.projectId).props.onPress());
+ expect(state.setReference).toHaveBeenCalledWith(expect.objectContaining({ motion: expect.objectContaining({ projectId: movie.projectId }) }));
+ expect(state.unlink).not.toHaveBeenCalled(); expect(JSON.stringify(renderer.toJSON())).toContain('Editor connection failed');
 });

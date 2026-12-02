@@ -102,6 +102,10 @@ export function MotionArtifactPanel({ sessionId, mode = 'summary', onCreateProje
     const openLibrary = () => { setOpen(true); void load(); };
     const openProject = (project: Pick<MotionProject, 'projectId' | 'projectPath' | 'title'>) => perform(async (id, owner) => {
         // The workspace owns validation and startup so navigation cannot discard the request.
+        if (links.some(link => link.projectId === project.projectId)) {
+            if (await workspaceRef.current?.prepareLeave?.() === false || !current(id, owner)) return;
+            if (!await establishReference(project, id, owner)) return;
+        }
         const opened = await workspaceRef.current?.openMotionProject?.(project.projectPath, project.projectId);
         if (!current(id, owner)) return;
         if (opened === false) {
@@ -110,31 +114,62 @@ export function MotionArtifactPanel({ sessionId, mode = 'summary', onCreateProje
         }
         setOpen(false);
     }, true);
+    const establishReference = async (project: Pick<MotionProject, 'projectId' | 'projectPath' | 'title'>, id: number, owner: string) => {
+        const snapshot = await motionWorkbenchRequest(sessionId, 'motionWorkbenchInspect', { projectPath: project.projectPath });
+        if (!current(id, owner) || !connectedRef.current) return false;
+        if (snapshot.projectId !== project.projectId || snapshot.projectPath !== project.projectPath) throw new Error(copy('工程身份已变化，请刷新列表。', 'The project identity changed. Refresh the list.'));
+        workspaceRef.current?.setReference({ path: filePath(snapshot.projectPath), hash: snapshot.snapshotHash,
+            motion: { projectId: snapshot.projectId, projectPath: snapshot.projectPath, title: project.title,
+                documentRevision: snapshot.documentRevision, buildId: snapshot.buildId, markerVersion: snapshot.markerVersion, snapshotHash: snapshot.snapshotHash } });
+        return true;
+    };
+    const associateAndOpen = async (project: MotionProject, id: number, owner: string) => {
+        // Inspect before persisting anything; a changed native identity is never selected.
+        const snapshot = await motionWorkbenchRequest(sessionId, 'motionWorkbenchInspect', { projectPath: project.projectPath });
+        if (!current(id, owner) || !connectedRef.current) return;
+        if (snapshot.projectId !== project.projectId || snapshot.projectPath !== project.projectPath) throw new Error(copy('工程身份已变化，请刷新列表。', 'The project identity changed. Refresh the list.'));
+        await linkMotionProject(sessionId, project);
+        if (!current(id, owner) || !connectedRef.current) return;
+        workspaceRef.current?.setReference({ path: filePath(snapshot.projectPath), hash: snapshot.snapshotHash,
+            motion: { projectId: snapshot.projectId, projectPath: snapshot.projectPath, title: project.title,
+                documentRevision: snapshot.documentRevision, buildId: snapshot.buildId, markerVersion: snapshot.markerVersion, snapshotHash: snapshot.snapshotHash } });
+        setProjects(values => [project, ...values.filter(value => value.projectId !== project.projectId)]);
+        setProjectPath('');
+        setNotice(copy('已关联到当前会话，正在打开影片。输入要求后再发送给 AI。', 'Associated with this conversation. Opening the film; send your instructions when ready.'));
+        const opened = await workspaceRef.current?.openMotionProject?.(project.projectPath, project.projectId);
+        if (!current(id, owner)) return;
+        if (opened === false) {
+            setNotice(copy('当前影片工作台有未保存内容，已取消切换。', 'The current film workspace has unsaved changes, so the switch was cancelled.'));
+            return;
+        }
+        setOpen(false);
+    };
+    const canAssociate = async (id: number, owner: string) => {
+        if (await workspaceRef.current?.prepareLeave?.() === false) {
+            if (current(id, owner)) setNotice(copy('当前影片工作台有未保存内容，已取消切换。', 'The current film workspace has unsaved changes, so the switch was cancelled.'));
+            return false;
+        }
+        return current(id, owner) && connectedRef.current;
+    };
     const link = (project: MotionProject) => perform(async (id, owner) => {
+        if (!await canAssociate(id, owner)) return;
         const external = !resolveSessionFilePath(filePath(project.projectPath), session?.metadata?.path ?? root)?.withinSessionRoot;
         const verified = await motionWorkbenchRequest(sessionId, 'motionWorkbenchRegister', { projectPath: project.projectPath, ...(external ? { allowExternal: true as const } : {}) });
         if (!current(id, owner) || !connectedRef.current) return;
         if (verified.projectId !== project.projectId || verified.projectPath !== project.projectPath) throw new Error(copy('工程身份已变化，请刷新列表。', 'The project identity changed. Refresh the list.'));
-        await linkMotionProject(sessionId, verified);
-        if (current(id, owner)) {
-            setProjects(values => [verified, ...values.filter(value => value.projectId !== verified.projectId)]);
-            setNotice(copy('已关联到本会话；还未选择为本次修改对象。', 'Associated with this conversation; not selected as the current edit target.'));
-        }
-    });
+        await associateAndOpen(verified, id, owner);
+    }, true);
     const associatePath = () => perform(async (id, owner) => {
         const path = projectPath.trim();
         if (!/^(\/|[A-Za-z]:[\\/])/.test(path) || path.replaceAll('\\', '/').split('/').some(part => part === '.' || part === '..')) {
             throw new Error(copy('请输入执行机上的工程绝对路径。', 'Enter an absolute project path on the execution machine.'));
         }
+        if (!await canAssociate(id, owner)) return;
         const external = !resolveSessionFilePath(filePath(path), session?.metadata?.path ?? root)?.withinSessionRoot;
         const project = await motionWorkbenchRequest(sessionId, 'motionWorkbenchRegister', { projectPath: path, ...(external ? { allowExternal: true as const } : {}) });
         if (!current(id, owner) || !connectedRef.current) return;
-        await linkMotionProject(sessionId, project);
-        if (!current(id, owner)) return;
-        setProjects(values => [project, ...values.filter(value => value.projectId !== project.projectId)]);
-        setProjectPath('');
-        setNotice(copy('已关联到本会话；还未选择为本次修改对象。', 'Associated with this conversation; not selected as the current edit target.'));
-    });
+        await associateAndOpen(project, id, owner);
+    }, true);
     const setTarget = (project: MotionArtifactLink) => perform(async (id, owner) => {
         const snapshot = await motionWorkbenchRequest(sessionId, 'motionWorkbenchInspect', { projectPath: project.projectPath });
         if (!current(id, owner) || !connectedRef.current) return;

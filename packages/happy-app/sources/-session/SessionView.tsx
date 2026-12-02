@@ -2139,7 +2139,7 @@ function SessionViewLoaded({
                         || composerHandleRef.current !== composer) return;
                     let cleanupFailed = false;
                     try { annotated.commit(); } catch { cleanupFailed = true; }
-                    if (fileMessage.fileReference) fileWorkspace?.setReference(current => current === submittedReference ? null : current);
+                    if (fileMessage.fileReference && !fileMessage.fileReference.motion) fileWorkspace?.setReference(current => current === submittedReference ? null : current);
                     if (composerHandleRef.current === composer) {
                         if (composer?.getMessage() === liveMessage) composer.clearMessage();
                         for (const attachment of submittedImages) removeImage(attachment.id);
@@ -2230,7 +2230,7 @@ function SessionViewLoaded({
                     }
                     if (!accountRuntimeCurrent() || getActiveAccountKey() !== account || sync.getCredentials() !== credentials
                         || composerHandleRef.current !== composer) return;
-                    if (fileMessage.fileReference) fileWorkspace?.setReference(current => current === submittedReference ? null : current);
+                    if (fileMessage.fileReference && !fileMessage.fileReference.motion) fileWorkspace?.setReference(current => current === submittedReference ? null : current);
                     let cleanupFailed = false;
                     try { annotated.commit(); } catch { cleanupFailed = true; }
                     if (Platform.OS === 'web') setFollowLatestRequest(value => value + 1);
