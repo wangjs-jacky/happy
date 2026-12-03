@@ -91,6 +91,7 @@ afterEach(async () => {
   await rm(sourceHome, { recursive: true, force: true });
 });
 describe('real daemon Codex spawn paths', () => {
+  const relaySnapshot = (session: Record<string, unknown>) => ({ data: { session, sessions: [session] } });
   async function beginPendingSleepResume(request: { expectedWorkerPid?: number; expectedWorkerLifecycleToken?: string } = { expectedWorkerLifecycleToken: 'checkpoint-sleep' }, local: { marker?: boolean; exited?: boolean } = {}) {
     const workerLifecycle = { state: 'hibernating', token: 'checkpoint-sleep', pid: 987601, since: 10,
       reason: 'idle-timeout', resumeAfterSeq: 17 };
@@ -159,6 +160,51 @@ describe('real daemon Codex spawn paths', () => {
     expect(stopDetachedCodexWorker).not.toHaveBeenCalled();
     state.children[1].emit('exit', 1);
     await expect(resuming).resolves.toMatchObject({ type: 'error' });
+  });
+
+  it('waits for cooperative sleep exit before redeeming and restoring the old App resume request', async () => {
+    const first = state.handlers.spawnSession({ directory: sourceHome, agent: 'codex', codexSessionGrant: 'a'.repeat(43) });
+    await vi.waitFor(() => expect(state.spawned).toHaveLength(1));
+    const originalHome = state.spawned[0].CODEX_HOME;
+    const metadata = { machineId: 'machine-1', hostPid: 987601, flavor: 'codex', startedBy: 'daemon', path: sourceHome,
+      codexThreadId: 'cooperative-thread', workerLifecycle: { state: 'hibernating', token: 'cooperative-sleep', pid: 987601,
+        since: 10, reason: 'idle-timeout', resumeAfterSeq: 17 } };
+    const encryption = { encryptionKey: new Uint8Array(32), encryptionVariant: 'legacy' as const,
+      seq: 17, metadataVersion: 1, agentStateVersion: 1 };
+    state.control.onHappySessionWebhook('cooperative-session', { ...metadata, workerLifecycle: undefined }, encryption);
+    await first;
+    const relative = join('sessions', 'rollout-cooperative-thread.jsonl');
+    const native = JSON.stringify({ type: 'session_meta', payload: { id: 'cooperative-thread' } }) + '\n';
+    await mkdir(join(originalHome, 'sessions')); await writeFile(join(originalHome, relative), native);
+    const encrypted = (value: unknown) => encodeBase64(encrypt(encryption.encryptionKey, 'legacy', value));
+    vi.mocked(axios.get).mockResolvedValue(relaySnapshot({ id: 'cooperative-session', active: false,
+      metadata: encrypted(metadata), seq: 200, metadataVersion: 2, agentStateVersion: 1,
+      agentState: encrypted({ turnStatus: { status: 'completed', updatedAt: 1, turnId: 'old-turn' } }) }));
+    const resuming = state.handlers.resumeSession('cooperative-session', { expectedWorkerPid: 987601, codexSessionGrant: 'b'.repeat(43) });
+    let settled = false; void resuming.then(() => { settled = true; });
+    await vi.waitFor(() => expect(vi.mocked(axios.get).mock.calls.some(([url]) => String(url).endsWith('/v2/sessions/cooperative-session'))).toBe(true));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(settled).toBe(false);
+    expect(state.spawned).toHaveLength(1);
+    expect(state.api.redeemCodexSessionGrant).toHaveBeenCalledTimes(1);
+    expect(state.children[0].kill).not.toHaveBeenCalled();
+    expect(stopDetachedCodexWorker).not.toHaveBeenCalled();
+
+    vi.mocked(process.kill).mockImplementation(pid => {
+      if (pid === 987601) throw Object.assign(new Error('cooperative worker exited'), { code: 'ESRCH' });
+      return true;
+    });
+    state.children[0].emit('exit', 0);
+    await vi.waitFor(() => expect(state.spawned).toHaveLength(2));
+    expect(state.api.redeemCodexSessionGrant).toHaveBeenCalledTimes(2);
+    await expect(stat(originalHome)).rejects.toThrow();
+    expect(await readFile(join(state.spawned[1].CODEX_HOME, relative), 'utf8')).toBe(native);
+    expect(state.spawned[1]).toMatchObject({ HAPPY_RECONNECT_RECEIVE_SEQ: '17', HAPPY_RECONNECT_SEQ: '200' });
+    expect(state.children[0].kill).not.toHaveBeenCalled();
+    expect(stopDetachedCodexWorker).not.toHaveBeenCalled();
+    state.control.onHappySessionWebhook('cooperative-session', { ...metadata, workerLifecycle: undefined }, { ...encryption, seq: 200 });
+    await expect(resuming).resolves.toEqual({ type: 'success', sessionId: 'cooperative-session' });
+    state.children[1].emit('exit', 0);
   });
 
   it.each(['pid', 'session', 'token', 'key', 'variant', 'thread', 'machine', 'marker-cursor', 'encryption-cursor'] as const)
@@ -395,6 +441,12 @@ describe('real daemon Codex spawn paths', () => {
     const encryption = { encryptionKey: new Uint8Array(32), encryptionVariant: 'legacy' as const, seq: 17, metadataVersion: 1, agentStateVersion: 1 };
     state.control.onHappySessionWebhook('paws-session', metadata, encryption); await first;
     await mkdir(join(home, 'sessions')); await writeFile(join(home, 'sessions', 'rollout-thread-source.jsonl'), 'source-native-thread');
+    // The original lifetime has ended, but its Node exit callback has not yet
+    // run. The daemon must reap it and retain history before credential prep.
+    vi.mocked(process.kill).mockImplementation(pid => {
+      if (pid === workerLifecycle.pid) throw Object.assign(new Error('sleeping worker exited'), { code: 'ESRCH' });
+      return true;
+    });
     const encrypted = (value: unknown) => encodeBase64(encrypt(encryption.encryptionKey, 'legacy', value));
     const newer = scenario === 'different-token' ? { ...metadata, workerLifecycle: { ...workerLifecycle, token: 'sleep-2' } }
       : scenario === 'archived' ? { ...metadata, lifecycleState: 'archived' }
@@ -438,8 +490,8 @@ describe('real daemon Codex spawn paths', () => {
     state.control.onHappySessionWebhook('paws-session', metadata, encryption); await first;
     await mkdir(join(home, 'sessions')); await writeFile(join(home, 'sessions', 'rollout-thread-source.jsonl'), 'source-native-thread');
     const encrypted = (value: unknown) => encodeBase64(encrypt(encryption.encryptionKey, 'legacy', value));
-    const snapshot = (status: string) => ({ data: { sessions: [{ id: 'paws-session', active, metadata: encrypted(metadata), seq: 4, metadataVersion: 2,
-      agentState: encrypted({ turnStatus: { status, updatedAt: 1, turnId: 'turn' } }) }] } });
+    const snapshot = (status: string) => relaySnapshot({ id: 'paws-session', active, metadata: encrypted(metadata), seq: 4, metadataVersion: 2,
+      agentState: encrypted({ turnStatus: { status, updatedAt: 1, turnId: 'turn' } }) });
     vi.mocked(axios.get).mockResolvedValueOnce(snapshot('completed')).mockResolvedValue(snapshot('running'));
     const result = await state.handlers.resumeSession('paws-session', { codexSessionGrant: 'b'.repeat(43), expectedWorkerPid: 987601 });
     expect(result).toEqual({ type: 'success', sessionId: 'paws-session' });
@@ -460,8 +512,8 @@ describe('real daemon Codex spawn paths', () => {
     state.children[0].emit('exit', 0);
     await vi.waitFor(async () => { await expect(stat(home)).rejects.toThrow(); });
     const encrypted = (value: unknown) => encodeBase64(encrypt(encryption.encryptionKey, 'legacy', value));
-    vi.mocked(axios.get).mockResolvedValue({ data: { sessions: [{ id: 'paws-session', active: false, metadata: encrypted(metadata), seq: 200, metadataVersion: 2,
-      agentState: encrypted({ turnStatus: { status: 'completed', updatedAt: 1, turnId: 'old-turn' } }) }] } });
+    vi.mocked(axios.get).mockResolvedValue(relaySnapshot({ id: 'paws-session', active: false, metadata: encrypted(metadata), seq: 200, metadataVersion: 2,
+      agentState: encrypted({ turnStatus: { status: 'completed', updatedAt: 1, turnId: 'old-turn' } }) }));
     const resumed = state.handlers.resumeSession('paws-session', { codexSessionGrant: 'b'.repeat(43), expectedWorkerPid: 987601 });
     await vi.waitFor(() => expect(state.spawned).toHaveLength(2));
     expect(state.workerArgs[1]).toContain('thread-source');
@@ -481,8 +533,8 @@ describe('real daemon Codex spawn paths', () => {
     state.control.onHappySessionWebhook('paws-session', metadata, encryption); await first;
     await mkdir(join(home, 'sessions')); await writeFile(join(home, 'sessions', 'rollout-thread-source.jsonl'), 'source-native-thread');
     const encrypted = (value: unknown) => encodeBase64(encrypt(encryption.encryptionKey, 'legacy', value));
-    const snapshot = (active: boolean) => ({ data: { sessions: [{ id: 'paws-session', active, metadata: encrypted(metadata), seq: 200, metadataVersion: 2,
-      agentState: encrypted({ turnStatus: { status: 'completed', updatedAt: 1, turnId: 'old-turn' } }) }] } });
+    const snapshot = (active: boolean) => relaySnapshot({ id: 'paws-session', active, metadata: encrypted(metadata), seq: 200, metadataVersion: 2,
+      agentState: encrypted({ turnStatus: { status: 'completed', updatedAt: 1, turnId: 'old-turn' } }) });
     vi.mocked(axios.get).mockResolvedValueOnce(snapshot(active)).mockResolvedValue(snapshot(true));
     await expect(state.handlers.resumeSession('paws-session', { codexSessionGrant: 'b'.repeat(43), expectedWorkerPid: 987601 }))
       .resolves.toEqual({ type: 'success', sessionId: 'paws-session' });

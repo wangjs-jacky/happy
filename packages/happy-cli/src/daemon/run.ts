@@ -60,6 +60,7 @@ import { isUnusedCodexSession } from './emptyCodexSession';
 import { HibernatedSessionWake, readHibernatedWorkerMarker } from './hibernatedSessionWake';
 import { WorkerLifecycleManager } from './workerLifecycleManager';
 import { isWorkerLifetimeAlive } from './workerLifecycleSocket';
+import { WorkerExitWaiter } from './workerExitWaiter';
 import { stopDetachedCodexWorker } from './stopDetachedCodexWorker';
 import { encodeBase64, decodeBase64, decrypt, encrypt } from '@/api/encryption';
 import { CODEX_ACCOUNT_UNSET_ENV, withCodexAccountLaunch, type CodexAccountLaunch } from './codexAccountLaunch';
@@ -294,6 +295,7 @@ export async function startDaemon(): Promise<void> {
     // final credential sync/history retention/home removal still blocks exit.
     const codexFinalizers = new Set<Promise<void>>();
     const codexFinalizersByPid = new Map<number, Promise<void>>();
+    const idleWorkerExits = new WorkerExitWaiter();
     const drainCodexFinalizers = async () => {
       while (codexFinalizers.size) await Promise.allSettled([...codexFinalizers]);
     };
@@ -993,6 +995,7 @@ export async function startDaemon(): Promise<void> {
           tracked.encryption.encryptionVariant,
           !!options?.expectedWorkerLifecycleToken || !!options?.expectedWorkerPid || !!retainedSleep,
         );
+        if (tracked.happySessionId !== happySessionId) return { type: 'error', errorMessage: 'Worker ownership changed during recovery' };
         const currentSleep = serverSnapshot && readHibernatedWorkerMarker(serverSnapshot.metadata, machineId);
         // Existing clients resume an offline account-bound executor before
         // posting input and know only its old PID. Adopt the durable sleep
@@ -1008,10 +1011,14 @@ export async function startDaemon(): Promise<void> {
             : { type: 'error', errorMessage: 'Cannot verify the idle checkpoint' };
         }
         if (options?.expectedWorkerLifecycleToken && currentSleep) {
-          if (await isWorkerLifetimeAlive(currentSleep.pid, currentSleep.processIdentity)) return { type: 'error', errorMessage: 'Idle worker is still stopping' };
-          if (pidToTrackedSession.get(currentSleep.pid) === tracked) onChildExited(currentSleep.pid);
+          if (await isWorkerLifetimeAlive(currentSleep.pid, currentSleep.processIdentity)
+              && !await idleWorkerExits.wait(currentSleep.pid, () => isWorkerLifetimeAlive(currentSleep.pid, currentSleep.processIdentity))) {
+            return { type: 'error', errorMessage: 'Idle worker is still stopping' };
+          }
+          if (pidToTrackedSession.get(currentSleep.pid) === tracked && tracked.happySessionId === happySessionId) onChildExited(currentSleep.pid);
           await codexFinalizersByPid.get(currentSleep.pid);
         }
+        if (tracked.happySessionId !== happySessionId) return { type: 'error', errorMessage: 'Worker ownership changed during recovery' };
         const serverRetired = retiredAgentMessage(serverSnapshot?.metadata.flavor);
         if (serverRetired) return { type: 'error', errorMessage: serverRetired };
         if (options?.expectedWorkerPid && serverSnapshot
@@ -1270,6 +1277,7 @@ export async function startDaemon(): Promise<void> {
         codexFinalizersByPid.set(pid, finalizer);
       }
       const session = pidToTrackedSession.get(pid);
+      idleWorkerExits.exited(pid);
       if (session?.happySessionId && session.encryption) {
         sessionIdToFinishedSession.set(session.happySessionId, session);
         logger.debug(`[DAEMON RUN] Process PID ${pid} exited, preserved session ${session.happySessionId} for resume`);
@@ -1409,7 +1417,7 @@ export async function startDaemon(): Promise<void> {
         // A socket closure is not exit evidence. Never terminate a still-live
         // worker to satisfy a late wake; normal child exit/heartbeat owns that.
         if (await isWorkerLifetimeAlive(marker.pid, marker.processIdentity)) return { type: 'error', errorMessage: 'Idle worker is still stopping' };
-        if (pidToTrackedSession.get(marker.pid)?.happySessionId === sessionId) onChildExited(marker.pid);
+        if (pidToTrackedSession.get(marker.pid) === retained && retained.happySessionId === sessionId) onChildExited(marker.pid);
         // The last login rotation and rollout retention belong to this exact
         // exited worker. A new source-account grant must follow that handoff.
         await codexFinalizersByPid.get(marker.pid);
@@ -1445,9 +1453,12 @@ export async function startDaemon(): Promise<void> {
       disconnected: record => {
         // Adopted workers are not our ChildProcess objects. Check once after
         // closure; existing daemon liveness reconciliation handles slower exits.
+        const expectedWorker = pidToTrackedSession.get(record.pid);
         const deadline = setTimeout(() => {
-          try { process.kill(record.pid, 0); }
-          catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') onChildExited(record.pid); }
+          void isWorkerLifetimeAlive(record.pid, record).then(alive => {
+            if (!alive && expectedWorker?.happySessionId === record.sessionId
+                && pidToTrackedSession.get(record.pid) === expectedWorker) onChildExited(record.pid);
+          }).catch(() => {});
         }, 100);
         deadline.unref();
       },
@@ -2006,6 +2017,7 @@ export async function startDaemon(): Promise<void> {
         await drainCodexFinalizers();
         await nativeHooks.dispose();
         workerLifecycleManager?.dispose();
+        idleWorkerExits.dispose();
         wakeBroker?.dispose();
         delegationRuntime?.dispose();
         apiMachine.shutdown();
@@ -2092,6 +2104,7 @@ export async function startDaemon(): Promise<void> {
 
       await nativeHooks.dispose();
       workerLifecycleManager?.dispose();
+      idleWorkerExits.dispose();
       wakeBroker?.dispose();
       delegationRuntime?.dispose();
       apiMachine.shutdown();
