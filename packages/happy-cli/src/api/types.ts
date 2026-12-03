@@ -465,6 +465,15 @@ export type Metadata = {
   // Lifecycle state management
   lifecycleState?: 'running' | 'archiveRequested' | 'archived' | string,
   lifecycleStateSince?: number,
+  /** Cooperative executor sleep; does not archive the conversation. */
+  workerLifecycle?: {
+    state: 'hibernating' | 'hibernated';
+    token: string;
+    pid: number;
+    since: number;
+    reason: 'idle-timeout' | 'idle-limit' | 'orphan-guard';
+    resumeAfterSeq: number;
+  },
   archivedBy?: string,
   archiveReason?: string,
   flavor?: string

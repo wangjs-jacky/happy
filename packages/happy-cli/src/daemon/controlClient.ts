@@ -97,6 +97,19 @@ export async function notifyDaemonMotionActivity(request: MotionProjectActivity)
 }
 
 const SESSION_STARTED_RETRY_TIMEOUT_MS = 3000;
+/** Event-triggered handoff check, never a polling heartbeat. Old daemons fail closed. */
+export async function daemonWorkerWakeReady(): Promise<boolean> {
+  const result = await daemonPost('/worker-wake-ready', {}, 3000);
+  return result?.protocol === 1 && result.ready === true;
+}
+
+/** Failed automatic startup checkpoint; deliberately does not announce ready. */
+export async function notifyDaemonWorkerCheckpoint(sessionId: string, metadata: Metadata, encryption: {
+  encryptionKey: string; encryptionVariant: 'legacy' | 'dataKey'; seq: number; metadataVersion: number; agentStateVersion: number;
+}): Promise<boolean> {
+  const result = await daemonPost('/worker-checkpoint', { sessionId, metadata, encryption }, 10_000);
+  return result?.accepted === true;
+}
 const SESSION_STARTED_RETRY_INTERVAL_MS = 100;
 
 export async function notifyDaemonSessionStarted(

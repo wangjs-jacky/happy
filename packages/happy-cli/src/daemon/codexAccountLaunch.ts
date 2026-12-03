@@ -14,7 +14,7 @@ import type { SpawnSessionOptions, SpawnSessionResult } from '@/modules/common/r
 import { CODEX_ACCOUNT_UNSET_ENV } from '@/codex/codexAccountConfig';
 import type { CodexAccountRateLimitsResponse } from '@/codex/codexAppServerClient';
 import { writeCodexAccountLaunchState, type CodexAccountLaunchState } from '@/codex/codexAccountLaunchState';
-import { createCodexSessionHome, preserveFinishedCodexSession } from '@/codex/codexSessionHome';
+import { createCodexSessionHome, hasCodexNativeExitUnconfirmed, preserveFinishedCodexSession } from '@/codex/codexSessionHome';
 import { readCodexCredentialAdoption } from '@/codex/codexCredentialAdoption';
 export { CODEX_ACCOUNT_UNSET_ENV } from '@/codex/codexAccountConfig';
 
@@ -53,6 +53,7 @@ export class CodexAccountLaunch {
   private identityInvalid = false;
   private catalogWatcher?: FSWatcher;
   private catalogPending: Promise<void> = Promise.resolve();
+  private nativeExitUnconfirmed = false;
 
   private constructor(private readonly api: AccountApi, private readonly machineId: string, readonly home: string, state: CodexAccountLaunchState, private readonly historyRoot: string) {
     this.profileId = state.profileId; this.launchId = state.launchId;
@@ -71,10 +72,15 @@ export class CodexAccountLaunch {
   }
 
   private async publishModelCache(): Promise<void> {
+    if (await this.isNativeExitUnconfirmed()) return;
     if (this.identityInvalid || this.writeDisabled) return;
     const auth = await readCodexAccountAuth(this.home).catch(() => undefined);
     if (!auth || identityFingerprint(this.launchId, auth.tokens.account_id) !== this.accountFingerprint) return;
-    await new CodexModelCache(this.historyRoot, this.profileId, auth.tokens.account_id).publish(this.home);
+    if (!await this.isNativeExitUnconfirmed()) await new CodexModelCache(this.historyRoot, this.profileId, auth.tokens.account_id).publish(this.home);
+  }
+
+  private async isNativeExitUnconfirmed(): Promise<boolean> {
+    return this.nativeExitUnconfirmed || (this.nativeExitUnconfirmed = await hasCodexNativeExitUnconfirmed(this.home));
   }
 
   /** Only the surviving worker may recover this observer, after daemon death. */
@@ -82,7 +88,8 @@ export class CodexAccountLaunch {
     return new CodexAccountLaunch(api, state.machineId, home, state, state.historyRoot);
   }
 
-  private checkpoint(): Promise<void> {
+  private async checkpoint(): Promise<void> {
+    if (await this.isNativeExitUnconfirmed()) return;
     return writeCodexAccountLaunchState(this.home, {
       schemaVersion: 1, daemonPid: this.daemonPid, machineId: this.machineId,
       profileId: this.profileId, launchId: this.launchId, credentialVersion: this.credentialVersion,
@@ -170,12 +177,14 @@ export class CodexAccountLaunch {
 
   /** A probe has no Happy session, but Codex may still rotate its OAuth token. */
   async syncProbeCredential(): Promise<void> {
+    if (await this.isNativeExitUnconfirmed()) return;
     const auth = await readCodexAccountAuth(this.home).catch(() => undefined);
     if (!auth) throw new Error('Codex quota probe could not read its refreshed login');
     if (identityFingerprint(this.launchId, auth.tokens.account_id) !== this.accountFingerprint) throw new Error('Codex quota probe identity changed unexpectedly');
     await this.publishModelCache();
     if (fingerprint(auth) === this.authFingerprint) return;
     if (!this.api.updateCodexAccountCredential) throw new Error('This Paws daemon cannot save a refreshed Codex login');
+    if (await this.isNativeExitUnconfirmed()) return;
     const result = await this.api.updateCodexAccountCredential(this.profileId, {
       machineId: this.machineId, launchId: this.launchId, expectedVersion: this.currentVersion, auth,
     });
@@ -203,6 +212,7 @@ export class CodexAccountLaunch {
   }
 
   async reportStatus(status: 'needs-refresh' | 'invalid'): Promise<void> {
+    if (await this.isNativeExitUnconfirmed()) return;
     if (!this.sourceSessionId || this.writeDisabled) return;
     try {
       await this.api.reportCodexAccountStatus(this.profileId, { machineId: this.machineId, launchId: this.launchId, credentialVersion: this.currentVersion, status });
@@ -217,11 +227,13 @@ export class CodexAccountLaunch {
 
   /** Copy the live rollout into the profile cache before an attributed usage scan. */
   async retainUsageHistory(): Promise<void> {
+    if (await this.isNativeExitUnconfirmed()) return;
     if (!this.sourceSessionId || this.identityInvalid) return;
     await retainCodexAccountHistory(this.historyRoot, this.profileId, this.home);
   }
 
   private async syncOnce(): Promise<void> {
+    if (await this.isNativeExitUnconfirmed()) return;
     if (!this.sourceSessionId) return;
     // A stale writer still owns quota observations, so identity validation must
     // continue independently of whether it is allowed to update credentials.
@@ -256,6 +268,7 @@ export class CodexAccountLaunch {
       }
     }
     if (!this.identityInvalid && !this.writeDisabled && auth && fingerprint(auth) !== this.authFingerprint) {
+      if (await this.isNativeExitUnconfirmed()) return;
       try {
         const result = await this.api.updateCodexAccountCredential(this.profileId, { machineId: this.machineId, launchId: this.launchId, expectedVersion: this.currentVersion, auth });
         this.currentVersion = result.profile.credentialVersion;
@@ -277,6 +290,7 @@ export class CodexAccountLaunch {
       if (!Number.isFinite(reset.getTime()) || reset.getTime() <= Date.parse(observed)) return;
       const signature = JSON.stringify([weekly.usedPercent, weekly.resetsAt, observed]);
       if (signature === this.lastQuota) return;
+      if (await this.isNativeExitUnconfirmed()) return;
       await this.api.reportCodexAccountQuota(this.profileId, {
         machineId: this.machineId, launchId: this.launchId, sourceSessionId: this.sourceSessionId,
         credentialVersion: this.credentialVersion, weeklyUsedPercent: weekly.usedPercent,
@@ -289,31 +303,38 @@ export class CodexAccountLaunch {
   finish(): Promise<void> {
     if (!this.finishing) {
       clearInterval(this.timer);
+      this.timer = undefined;
       this.catalogWatcher?.close();
-      this.finishing = Promise.allSettled([this.pending, this.attaching, this.catalogPending]).then(() => this.sourceSessionId
-        ? this.syncOnce()
-        : !this.writeDisabled ? this.syncProbeCredential() : undefined).catch(() => undefined)
-        .then(async () => {
-          if (!await lstat(this.home).then(() => true).catch(error => {
-            if (error.code === 'ENOENT') return false;
-            throw error;
-          })) return; // Another lifecycle owner already completed cleanup.
-          try {
-            // Persist the last acknowledged version before any later process retries.
-            await this.checkpoint();
-            const auth = await readCodexAccountAuth(this.home).catch(() => undefined);
-            if (this.sourceSessionId && !this.identityInvalid) await retainCodexAccountHistory(this.historyRoot, this.profileId, this.home);
-            if (auth && !this.identityInvalid && fingerprint(auth) === this.authFingerprint) {
-              await rm(this.home, { recursive: true, force: true });
-            } else {
-              await preserveFinishedCodexSession(this.home);
-            }
-          } catch (error) {
-            // A history/checkpoint failure must not destroy the only refreshed login either.
-            await preserveFinishedCodexSession(this.home).catch(() => undefined);
-            throw error;
+      this.catalogWatcher = undefined;
+      this.finishing = (async () => {
+        if (await this.isNativeExitUnconfirmed()) return;
+        await Promise.allSettled([this.pending, this.attaching, this.catalogPending]);
+        if (await this.isNativeExitUnconfirmed()) return;
+        await (this.sourceSessionId ? this.syncOnce() : !this.writeDisabled ? this.syncProbeCredential() : Promise.resolve()).catch(() => undefined);
+        if (await this.isNativeExitUnconfirmed()) return;
+        if (!await lstat(this.home).then(() => true).catch(error => {
+          if (error.code === 'ENOENT') return false;
+          throw error;
+        })) return; // Another lifecycle owner already completed cleanup.
+        try {
+          // Persist the last acknowledged version before any later process retries.
+          await this.checkpoint();
+          if (await this.isNativeExitUnconfirmed()) return;
+          const auth = await readCodexAccountAuth(this.home).catch(() => undefined);
+          if (await this.isNativeExitUnconfirmed()) return;
+          if (this.sourceSessionId && !this.identityInvalid) await retainCodexAccountHistory(this.historyRoot, this.profileId, this.home);
+          if (await this.isNativeExitUnconfirmed()) return;
+          if (auth && !this.identityInvalid && fingerprint(auth) === this.authFingerprint) {
+            await rm(this.home, { recursive: true, force: true });
+          } else {
+            await preserveFinishedCodexSession(this.home);
           }
-        });
+        } catch (error) {
+          // A history/checkpoint failure must not destroy the only refreshed login either.
+          await preserveFinishedCodexSession(this.home).catch(() => undefined);
+          throw error;
+        }
+      })();
     }
     return this.finishing;
   }

@@ -31,7 +31,12 @@ export function mergeReconnectMetadata(
 }
 
 /** metadata 版本冲突后仍以当前 worker 的身份与恢复能力完成重连。 */
-export function applyCodexReconnectUpdate(current: Metadata, worker: Metadata): Metadata {
+export function applyCodexReconnectUpdate(current: Metadata, worker: Metadata, expectedSleepToken?: string): Metadata {
+    if (expectedSleepToken && (current.workerLifecycle?.token !== expectedSleepToken
+        || current.lifecycleState === 'archived' || current.lifecycleState === 'archiveRequested'
+        || (current as Metadata & { conversationDeletePlan?: unknown }).conversationDeletePlan)) {
+        throw new Error('Idle wake was superseded by a lifecycle change');
+    }
     return {
         ...current,
         hostPid: worker.hostPid,
@@ -43,5 +48,6 @@ export function applyCodexReconnectUpdate(current: Metadata, worker: Metadata): 
         codexPawsOriginToken: current.codexPawsOriginToken ?? worker.codexPawsOriginToken,
         lifecycleState: 'running',
         archivedBy: undefined,
+        workerLifecycle: undefined,
     };
 }

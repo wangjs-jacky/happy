@@ -46,7 +46,7 @@ import {
 import { InvalidateSync } from '@/utils/sync';
 import { readImageSize } from './imageSize';
 import type { PendingAttachment } from '@/utils/MessageQueue2';
-import axios from 'axios';
+import axios, { type AxiosResponse } from 'axios';
 import { resolveMediaArtifact } from './mediaArtifact';
 import { applyPersistedTurnStatus, clearStaleRunningTurnStatus } from './sessionTurnStatus';
 import { compactAgentState } from './agentStateBudget';
@@ -55,6 +55,26 @@ import { publishPreviewWorkspace } from '@/previews/previewApi';
 import type { ResolvedPreviewWorkspace } from '@/previews/previewWorkspace';
 import { PortableContextStore, PORTABLE_CONTEXT_DIRECTORY_NAME, type PortableThreadReadInput, type PortableThreadAttachmentInput } from '@/continuation/portableContextStore';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { SessionUnavailableError, sessionUnavailableFromResponse } from './sessionUnavailable';
+
+export function reconnectReceiveCursor(session: Session, environment: NodeJS.ProcessEnv = process.env): number | undefined {
+    const raw = environment.HAPPY_RECONNECT_RECEIVE_SEQ;
+    const token = environment.HAPPY_RECONNECT_WORKER_TOKEN;
+    if (raw === undefined && token === undefined) return undefined;
+    const cursor = raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : NaN;
+    if (!Number.isSafeInteger(cursor) || cursor < 0 || !token || token !== session.metadata.workerLifecycle?.token
+        || cursor !== session.metadata.workerLifecycle.resumeAfterSeq) {
+        throw new Error('Invalid worker resume checkpoint');
+    }
+    return cursor;
+}
+
+export class MetadataUpdateTimeoutError extends Error {
+    constructor(readonly timeoutMs: number) {
+        super(`Timed out waiting for session metadata after ${timeoutMs}ms`);
+        this.name = 'MetadataUpdateTimeoutError';
+    }
+}
 
 function redactPresignedUrl(url: string): string {
     return url.replace(/([?&](?:X-Amz-Signature|Signature)=)[^&]+/g, '$1<redacted>');
@@ -203,16 +223,24 @@ export class ApiSessionClient extends EventEmitter {
     private pendingOutbox: Array<{ content: string; localId: string }> = [];
     private readonly sendSync: InvalidateSync;
     private readonly receiveSync: InvalidateSync;
+    private unavailableError: SessionUnavailableError | null = null;
+    private closed = false;
+    private workerHibernating = false;
+    private activeRpcRequests = 0;
 
     constructor(token: string, session: Session, startupLifecycle?: WorkerSessionStartupLifecycle, artifactIdentity?: Uint8Array) {
         super()
+        const resumeCursor = reconnectReceiveCursor(session);
         this.startupLifecycle = startupLifecycle;
         this.token = token;
         this.sessionId = session.id;
         const delegatedLaunch = delegationLaunchContext();
         this.delegatedBinding = delegatedLaunch ? { taskId: delegatedLaunch.taskId, parentSessionId: delegatedLaunch.parentSessionId } : undefined;
         this.delegationReporter = delegatedLaunch ? createDelegationReporter({ descriptor: delegatedLaunch, sessionId: session.id }) : null;
-        this.initialMessageSeq = session.seq;
+        this.initialMessageSeq = resumeCursor ?? session.seq;
+        // A cooperative wake must install its fenced cursor before connect can
+        // catch up. The server snapshot may already contain the wake-up input.
+        if (resumeCursor !== undefined) this.lastSeq = resumeCursor;
         this.metadata = session.metadata;
         this.portableContextBoundary = session.metadata.portableContextBoundary;
         this.metadataVersion = session.metadataVersion;
@@ -327,6 +355,7 @@ export class ApiSessionClient extends EventEmitter {
         //
 
         this.socket.on('connect', () => {
+            if (this.closed || this.unavailableError) { this.socket.close(); return; }
             logger.debug('Socket connected successfully');
             this.startupLifecycle?.socketReady(this.sessionId, this.metadata?.machineId);
             if (this.reconnectInterval) {
@@ -342,7 +371,18 @@ export class ApiSessionClient extends EventEmitter {
 
         // Set up global RPC request handler
         this.socket.on('rpc-request', async (data: { method: string, params: string }, callback: (response: string) => void) => {
-            callback(await this.rpcHandlerManager.handleRequest(data));
+            if (this.workerHibernating) {
+                callback(encodeBase64(encrypt(this.encryptionKey, this.encryptionVariant, { error: 'Worker is hibernating' })));
+                return;
+            }
+            this.activeRpcRequests++;
+            this.emit('worker-activity');
+            try {
+                callback(await this.rpcHandlerManager.handleRequest(data));
+            } finally {
+                this.activeRpcRequests--;
+                this.emit('worker-activity');
+            }
         })
 
         this.socket.on('disconnect', (reason) => {
@@ -368,6 +408,7 @@ export class ApiSessionClient extends EventEmitter {
                 }
 
                 if (data.body.t === 'new-message') {
+                    if (this.workerHibernating || this.unavailableError || this.closed) return;
                     const messageSeq = data.body.message?.seq;
                     if (this.lastSeq === 0) {
                         this.receiveSync.invalidate();
@@ -487,6 +528,29 @@ export class ApiSessionClient extends EventEmitter {
         return this.pendingUserInputIds.size > 0 || this.pendingInputMessages.length > 0;
     }
 
+    hasPendingAttachments(): boolean {
+        return this.pendingDownloads.length > 0 || this.pendingInputMessages.some(item => item.type === 'file');
+    }
+
+    hasPendingWorkerActivity(): boolean {
+        return this.activeRpcRequests > 0 || this.activeRootTurnId !== undefined
+            || this.agentState?.turnStatus?.status === 'running' || Object.keys(this.agentState?.requests ?? {}).length > 0
+            || this.hasPendingUserInputs() || this.hasPendingAttachments();
+    }
+
+    /** Freeze before taking the resume cursor. Late input stays on the server
+     * beyond that cursor; it must be owned by the replacement worker. */
+    beginWorkerHibernation(): void {
+        this.workerHibernating = true;
+    }
+
+    cancelWorkerHibernation(): void {
+        if (!this.workerHibernating) return;
+        this.workerHibernating = false;
+        this.flushPendingInputMessages();
+        this.receiveSync.invalidate();
+    }
+
     discardUserInputs(localIds: readonly string[]) {
         for (const localId of localIds) {
             this.pendingUserInputIds.delete(localId);
@@ -496,6 +560,7 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     private flushPendingInputMessages() {
+        if (this.workerHibernating || this.unavailableError || this.closed) return;
         const pending = this.pendingInputMessages;
         this.pendingInputMessages = [];
         for (const item of pending) {
@@ -674,6 +739,7 @@ export class ApiSessionClient extends EventEmitter {
      */
     trackAttachmentDownload(promise: Promise<PendingAttachment | null>): void {
         this.pendingDownloads.push(promise);
+        this.emit('worker-activity');
     }
 
     /**
@@ -698,6 +764,7 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     private routeIncomingMessage(message: unknown, localId?: string | null, seq?: number) {
+        if (this.workerHibernating || this.unavailableError || this.closed) return;
         const userResult = UserMessageSchema.safeParse(message);
         if (userResult.success) {
             // Never trust a localId supplied inside encrypted user content.
@@ -729,17 +796,24 @@ export class ApiSessionClient extends EventEmitter {
     private async fetchMessages() {
         let afterSeq = this.lastSeq;
         while (true) {
-            const response = await axios.get<V3GetSessionMessagesResponse>(
-                `${configuration.serverUrl}/v3/sessions/${encodeURIComponent(this.sessionId)}/messages`,
-                {
-                    params: {
-                        after_seq: afterSeq,
-                        limit: 100
-                    },
-                    headers: this.authHeaders(),
-                    timeout: 60000
-                }
-            );
+            if (this.workerHibernating || this.unavailableError || this.closed) return;
+            let response: AxiosResponse<V3GetSessionMessagesResponse>;
+            try {
+                response = await axios.get<V3GetSessionMessagesResponse>(
+                    `${configuration.serverUrl}/v3/sessions/${encodeURIComponent(this.sessionId)}/messages`,
+                    {
+                        params: { after_seq: afterSeq, limit: 100 },
+                        headers: this.authHeaders(),
+                        timeout: 60000
+                    }
+                );
+            } catch (error) {
+                const unavailable = sessionUnavailableFromResponse(error, this.sessionId);
+                if (!unavailable) throw error;
+                this.markSessionUnavailable(unavailable);
+                return;
+            }
+            if (this.workerHibernating || this.unavailableError || this.closed) return;
 
             const messages = Array.isArray(response.data.messages) ? response.data.messages : [];
             let maxSeq = afterSeq;
@@ -794,10 +868,19 @@ export class ApiSessionClient extends EventEmitter {
             // Server seq follows persistence order. Keep turn-start, text/tools,
             // and turn-end in producer order even when a reconnect built a backlog.
             while (this.pendingOutbox.length > 0) {
+                if (this.unavailableError) return;
                 const batchSize = Math.min(this.pendingOutbox.length, ApiSessionClient.MAX_OUTBOX_BATCH_SIZE);
                 const batch = this.pendingOutbox.slice(0, batchSize);
 
-                await this.postOutboxBatch(batch);
+                try {
+                    await this.postOutboxBatch(batch);
+                } catch (error) {
+                    // The sync is stopped, so settle its command without
+                    // retrying or acknowledging this undeliverable batch.
+                    if (error instanceof SessionUnavailableError) return;
+                    throw error;
+                }
+                if (this.unavailableError) return;
 
                 // Do not advance the receive cursor from POST acknowledgements.
                 // Outbound agent messages can receive higher seq values while an
@@ -810,14 +893,32 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     private async postOutboxBatch(batch: Array<{ content: string; localId: string }>): Promise<void> {
-        await axios.post<V3PostSessionMessagesResponse>(
-            `${configuration.serverUrl}/v3/sessions/${encodeURIComponent(this.sessionId)}/messages`,
-            { messages: batch },
-            {
-                headers: this.authHeaders(),
-                timeout: 60000
-            }
-        );
+        if (this.unavailableError) throw this.unavailableError;
+        try {
+            await axios.post<V3PostSessionMessagesResponse>(
+                `${configuration.serverUrl}/v3/sessions/${encodeURIComponent(this.sessionId)}/messages`,
+                { messages: batch },
+                { headers: this.authHeaders(), timeout: 60000 }
+            );
+        } catch (error) {
+            const unavailable = sessionUnavailableFromResponse(error, this.sessionId);
+            if (!unavailable) throw error;
+            this.markSessionUnavailable(unavailable);
+            throw unavailable;
+        }
+    }
+
+    private markSessionUnavailable(error: SessionUnavailableError): void {
+        if (this.unavailableError) return;
+        this.unavailableError = error;
+        this.sendSync.stop();
+        this.receiveSync.stop();
+        if (this.reconnectInterval) {
+            clearInterval(this.reconnectInterval);
+            this.reconnectInterval = null;
+        }
+        this.socket.close();
+        this.emit('session-unavailable', error.detail);
     }
 
     private encodeOutboxMessage(content: unknown, localId: string): { content: string; localId: string } {
@@ -828,6 +929,7 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     private enqueueMessage(content: unknown, invalidate: boolean = true, localId: string = randomUUID()) {
+        if (this.unavailableError) return;
         this.pendingOutbox.push(this.encodeOutboxMessage(content, localId));
         if (invalidate) {
             this.sendSync.invalidate();
@@ -941,6 +1043,7 @@ export class ApiSessionClient extends EventEmitter {
                 for (const localId of envelope.ev.localIds ?? []) this.pendingUserInputIds.delete(localId);
                 this.hasObservedRootTurnLifecycle = true;
                 this.persistTurnStatus('running', envelope.time, envelope.turn);
+                this.emit('worker-activity');
             } else if (envelope.ev.t === 'turn-end') {
                 if (this.activeRootTurnId === envelope.turn) {
                     this.activeRootTurnId = undefined;
@@ -948,6 +1051,7 @@ export class ApiSessionClient extends EventEmitter {
                 }
                 this.hasObservedRootTurnLifecycle = true;
                 this.persistTurnStatus(envelope.ev.status, envelope.time, envelope.turn);
+                this.emit('worker-activity');
             }
         }
     }
@@ -1230,15 +1334,31 @@ export class ApiSessionClient extends EventEmitter {
         this.ignoreArchiveSignal = true;
     }
 
-    skipExistingMessages() {
+    getReceiveCursor(): number {
+        return this.lastSeq;
+    }
+
+    getResumeCheckpoint() {
+        return { encryptionKey: encodeBase64(this.encryptionKey), encryptionVariant: this.encryptionVariant,
+            seq: this.lastSeq, metadataVersion: this.metadataVersion, agentStateVersion: this.agentStateVersion };
+    }
+
+    skipExistingMessages(resumeAfterSeq?: number) {
+        if (resumeAfterSeq !== undefined && (!Number.isSafeInteger(resumeAfterSeq) || resumeAfterSeq < 0)) {
+            throw new Error('Invalid session receive cursor');
+        }
         // The daemon captured this snapshot before starting the replacement
         // worker. Skip only that history, not new input arriving during startup
         // or a failed first fetch. Both HTTP and live events use this cursor.
-        this.lastSeq = Math.max(this.lastSeq, this.initialMessageSeq);
+        this.lastSeq = Math.max(this.lastSeq, resumeAfterSeq ?? this.initialMessageSeq);
     }
 
     updateMetadata(handler: (metadata: Metadata) => Metadata) {
-        void this.updateMetadataAndAwait(handler);
+        // Fire-and-forget producers may race deletion and graceful cleanup.
+        // Awaiting callers still receive the terminal error from the strict API.
+        void this.updateMetadataAndAwait(handler).catch(() => {
+            logger.debug('[API] Metadata update failed', { errorCode: 'session-metadata-update-failed' });
+        });
     }
 
     /** Call only after this worker has installed all three delegation RPCs. */
@@ -1315,23 +1435,64 @@ export class ApiSessionClient extends EventEmitter {
         return true;
     }
 
-    async updateMetadataAndAwait(handler: (metadata: Metadata) => Metadata): Promise<void> {
-        await this.metadataLock.inLock(async () => {
-            await backoff(async () => {
-                const updated = this.retainWorkerDelegationMetadata(handler(this.metadata!));
-                if (updated === this.metadata) return;
-                const answer = await this.socket.emitWithAck('update-metadata', { sid: this.sessionId, expectedVersion: this.metadataVersion, metadata: encodeBase64(encrypt(this.encryptionKey, this.encryptionVariant, updated)) });
-                if (answer.result === 'success') {
-                    // A newer live snapshot may have arrived while this ACK was in flight.
-                    this.acceptMetadata(answer.version, answer.metadata);
-                } else if (answer.result === 'version-mismatch') {
-                    this.acceptMetadata(answer.version, answer.metadata);
-                    throw new Error('Metadata version mismatch');
-                } else if (answer.result === 'error') {
-                    // Hard error - ignore
-                }
-            });
+    async updateMetadataAndAwait(handler: (metadata: Metadata) => Metadata, options?: { timeoutMs?: number }): Promise<void> {
+        const timeoutMs = options?.timeoutMs;
+        if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 2_147_483_647)) {
+            throw new RangeError('Invalid metadata update timeout');
+        }
+        const expiresAt = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
+        const timeoutError = timeoutMs === undefined ? undefined : new MetadataUpdateTimeoutError(timeoutMs);
+        let expired = false;
+        let timer: NodeJS.Timeout | undefined;
+        const deadline = timeoutMs === undefined ? undefined : new Promise<never>((_, reject) => {
+            timer = setTimeout(() => { expired = true; reject(timeoutError); }, timeoutMs);
         });
+        const isExpired = () => expiresAt !== undefined && (expired || Date.now() >= expiresAt);
+
+        const operation = this.metadataLock.inLock(async () => {
+            const retrying = backoff(async (): Promise<Error | undefined> => {
+                // A queued write or sleeping retry can outlive its caller's
+                // deadline. It must never call the handler or send a late CAS.
+                if (isExpired()) return timeoutError;
+                if (this.unavailableError) return this.unavailableError;
+                const updated = this.retainWorkerDelegationMetadata(handler(this.metadata!));
+                if (isExpired()) return timeoutError;
+                if (updated === this.metadata) return;
+                try {
+                    const acknowledgement = this.socket.emitWithAck('update-metadata', { sid: this.sessionId, expectedVersion: this.metadataVersion, metadata: encodeBase64(encrypt(this.encryptionKey, this.encryptionVariant, updated)) });
+                    const answer = await (deadline ? Promise.race([acknowledgement, deadline]) : acknowledgement);
+                    // A timed-out server request may still commit remotely.
+                    // Ignore its late ACK; an authoritative live update may
+                    // reconcile that commit, and a rollback uses its new CAS.
+                    if (isExpired()) return timeoutError;
+                    if (answer.result === 'success') {
+                        // A newer live snapshot may have arrived while this ACK was in flight.
+                        this.acceptMetadata(answer.version, answer.metadata);
+                    } else if (answer.result === 'version-mismatch') {
+                        this.acceptMetadata(answer.version, answer.metadata);
+                        throw new Error('Metadata version mismatch');
+                    } else if (answer.result === 'error') {
+                        // Hard error - ignore
+                    }
+                } catch (error) {
+                    // Returning the deadline failure exits generic backoff;
+                    // throwing it here would retry forever.
+                    if (isExpired()) return timeoutError;
+                    throw error;
+                }
+                return undefined;
+            });
+            // Release the lock immediately even if generic backoff is in its
+            // delay. Its next callback sees the expired guard and sends nothing.
+            const failure = await (deadline ? Promise.race([retrying, deadline]) : retrying);
+            if (failure) throw failure;
+        });
+        try {
+            // The deadline also covers waiting behind an earlier metadata write.
+            await (deadline ? Promise.race([operation, deadline]) : operation);
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
     }
 
     /**
@@ -1341,6 +1502,7 @@ export class ApiSessionClient extends EventEmitter {
     updateAgentState(handler: (metadata: AgentState) => AgentState): Promise<void> {
         const update = this.agentStateLock.inLock(async () => {
             const failure = await backoff(async (): Promise<Error | undefined> => {
+                if (this.unavailableError) return this.unavailableError;
                 const current = this.agentState || {};
                 // Compact even no-op updates: resumed workers can inherit an old unbounded cache.
                 const updated = compactAgentState(handler(current));
@@ -1365,6 +1527,7 @@ export class ApiSessionClient extends EventEmitter {
                     if (this.motionActivityEnabled) this.motionActivity.report(motionActivityIsBusy(observed));
                     this.scheduledRunTracker.waitingForInput(Object.keys(this.agentState?.requests ?? {}).length > 0, this.agentState?.turnStatus?.turnId);
                     this.delegationReporter?.waitingForInput(Object.keys(this.agentState?.requests ?? {}).length > 0, this.activeRootTurnId);
+                    this.emit('worker-activity');
                 } else if (answer.result === 'version-mismatch') {
                     if (answer.version > this.agentStateVersion) {
                         this.agentStateVersion = answer.version;
@@ -1393,6 +1556,7 @@ export class ApiSessionClient extends EventEmitter {
      * Wait for socket buffer to flush
      */
     async flush(): Promise<void> {
+        if (this.unavailableError) return;
         await this.scheduledRunTracker.flush();
         await Promise.race([
             this.sendSync.invalidateAndAwait(),
@@ -1417,6 +1581,7 @@ export class ApiSessionClient extends EventEmitter {
      * cursor when the outbox may still contain undelivered envelopes.
      */
     async flushOutboxAndAwait(timeoutMs = 60_000): Promise<void> {
+        if (this.unavailableError) throw this.unavailableError;
         let timeout: NodeJS.Timeout | undefined;
         try {
             await Promise.race([
@@ -1427,12 +1592,15 @@ export class ApiSessionClient extends EventEmitter {
                     }, timeoutMs);
                 }),
             ]);
+            if (this.unavailableError) throw this.unavailableError;
         } finally {
             if (timeout) clearTimeout(timeout);
         }
     }
 
     async close() {
+        if (this.closed) return;
+        this.closed = true;
         this.portableContextEnabled = false;
         await this.portableContextStore.dispose();
         this.delegationReporter?.processorStartupFailed();
@@ -1459,7 +1627,7 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     private startSmartReconnect() {
-        if (this.reconnectInterval) return;
+        if (this.reconnectInterval || this.closed || this.unavailableError) return;
 
         this.reconnectInterval = setInterval(() => {
             if (this.socket.connected) {
@@ -1477,7 +1645,7 @@ export class ApiSessionClient extends EventEmitter {
 
         if (shouldReconnect()) {
             logger.debug('[API] Network up + lid open — reconnecting in 1s');
-            setTimeout(() => { if (!this.socket.connected) this.socket.connect() }, 1000);
+            setTimeout(() => { if (!this.socket.connected && !this.closed && !this.unavailableError) this.socket.connect() }, 1000);
         }
     }
 }

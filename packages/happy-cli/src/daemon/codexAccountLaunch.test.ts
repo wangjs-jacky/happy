@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, writeFile, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CodexAccountLaunch, withCodexAccountLaunch } from './codexAccountLaunch';
@@ -28,6 +28,35 @@ function api() {
   };
 }
 describe('Codex account launch lifecycle', () => {
+  it('retains an unconfirmed native writer home without credential sync, checkpoint, history copy or deletion', async () => {
+    const a = api();
+    const historyRoot = await home();
+    const launch = await CodexAccountLaunch.prepare(a, 'machine-1', 'g'.repeat(43), { sourceHome: await home(), historyRoot });
+    await launch.attach('session-1');
+    const checkpointPath = join(launch.home, '.paws-account-launch.json');
+    const checkpoint = await readFile(checkpointPath, 'utf8');
+    const rotated = JSON.stringify({ tokens: { ...auth.tokens, refresh_token: 'still-being-written' } });
+    await writeFile(join(launch.home, 'auth.json'), rotated);
+    await mkdir(join(launch.home, 'sessions'), { recursive: true });
+    await writeFile(join(launch.home, 'sessions', 'live-rollout.jsonl'), 'native writer still owns this file\n');
+    await writeFile(join(launch.home, '.paws-native-exit-unconfirmed'), JSON.stringify({ schemaVersion: 1, pid: 99_999_999, recordedAt: Date.now() }), { mode: 0o600 });
+    const cachedHistory = await readdir(historyRoot, { recursive: true });
+    await launch.sync();
+    await launch.retainUsageHistory();
+    await launch.finish();
+    expect(a.updateCodexAccountCredential).not.toHaveBeenCalled();
+    expect(a.reportCodexAccountQuota).not.toHaveBeenCalled();
+    expect(a.reportCodexAccountStatus).not.toHaveBeenCalled();
+    expect(await readFile(checkpointPath, 'utf8')).toBe(checkpoint);
+    expect(await readFile(join(launch.home, 'auth.json'), 'utf8')).toBe(rotated);
+    await expect(stat(join(launch.home, '.paws-session-finished'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readdir(historyRoot, { recursive: true })).toEqual(cachedHistory);
+    const recovered = CodexAccountLaunch.recover(a, launch.home, await readCodexAccountLaunchState(launch.home));
+    await recovered.finish();
+    expect(await readFile(join(launch.home, 'auth.json'), 'utf8')).toBe(rotated);
+    expect(a.updateCodexAccountCredential).not.toHaveBeenCalled();
+  });
+
   it('isolates gateway model configuration while preserving account capabilities and source files', async () => {
     const sourceHome = await home();
     const config = `model = "group/daily-auto"
