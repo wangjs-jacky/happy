@@ -25,8 +25,9 @@
 - [x] Add tested daemon wake listener with reconnect catch-up and frozen receive cursor.
 - [x] Integrate Codex graceful idle retirement, signal cleanup and authoritative deletion exit.
 - [x] Implement and test one-shot legacy audit/cooperative guard and reversible launchd installation.
-- [ ] Run relevant regressions, typecheck, build and independent review; then verify actual runtime in authorized scope.
+- [x] Run CLI regressions, typecheck, build and initial independent review.
+- [ ] Verify the combined local runtime and actual sleep/wake through Paws before retiring the fallback.
 
 Initial scope intentionally auto-retires only Codex workers with verified durable native history. Claude/Antigravity and legacy workers remain protected until their own durable wake and shutdown contracts are demonstrated. This is a correctness boundary, not evidence that all resource growth is solved.
 
-Validation: final CLI typecheck and build passed; full unit suite3127 passed/9 conditionally skipped, guard19 passed. Final independent review, current-head CI and real runtime wake/exit acceptance remain separate gates.
+Validation evidence is recorded in the PR and private runtime receipts. Current-head CI, final combined-runtime review and real wake/exit acceptance remain separate gates. The latest combined review also protects cross-agent and continuation workers throughout their lifetime, because worker-local metadata does not prove the root conversation committed its switch.

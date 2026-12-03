@@ -8,6 +8,10 @@ clients use this path without an app update.
 The initial implementation covers ordinary daemon-started Codex workers with a
 verified durable rollout. Active turns, queued input, approvals, attachments,
 RPCs, subagents, application bindings and delegated tasks prevent retirement.
+Cross-agent and continuation workers also remain protected for their lifetime:
+their launch binding can still belong to an uncommitted conversation switch,
+even after runtime preparation or a native turn completes. A target-local root
+hint does not prove that the root conversation committed its active pointer.
 Other providers, legacy workers and uncertain identities remain protected. This
 does not impose a total machine-memory limit. Session file/tool RPCs require a
 live executor; dormant sessions wake on user input.

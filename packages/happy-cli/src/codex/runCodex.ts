@@ -28,6 +28,7 @@ import { stat as statFile } from 'node:fs/promises';
 import { createWorkerLifecycleSocket, readWorkerProcessIdentity } from '@/daemon/workerLifecycleSocket';
 import { daemonWorkerWakeReady, notifyDaemonWorkerCheckpoint } from '@/daemon/controlClient';
 import { retireIdleCodexWorker } from './idleRetirement';
+import { createCodexIdleMetadataEligibility } from './idleMetadata';
 import { EventRetriedIdleRollback } from './idleRollback';
 import { retainFailedAutomaticWake } from './automaticWakeStartup';
 import { markCodexNativeExitUnconfirmed } from './codexSessionHome';
@@ -524,6 +525,7 @@ export async function runCodex(opts: {
             && basename(process.env.CODEX_HOME).startsWith('happy-codex-home-')) },
         codexPawsOriginToken,
     };
+    const idleMetadataEligible = createCodexIdleMetadataEligibility(metadata, crossAgentRequestId);
 
     let response: ApiSession | null;
     if (reconnectSessionId && reconnectKeyBase64 && reconnectVariant) {
@@ -555,6 +557,10 @@ export async function runCodex(opts: {
     let idleLifecycle: Awaited<ReturnType<typeof createWorkerLifecycleSocket>> | undefined;
     let workerHibernating = false;
     let refreshIdleEligibility = () => {};
+    const observeIdleMetadata = (current: Metadata | null) => {
+        idleMetadataEligible(current);
+        refreshIdleEligibility();
+    };
     let idleRollback: EventRetriedIdleRollback | undefined;
     const recheckIdleWake = () => {
         void idleRollback?.connectionEvent().then(refreshIdleEligibility).catch(error =>
@@ -586,7 +592,10 @@ export async function runCodex(opts: {
         state,
         response,
         onSessionSwap: (newSession) => {
+            session?.off('metadata-updated', observeIdleMetadata);
             session = newSession;
+            newSession.on('metadata-updated', observeIdleMetadata);
+            observeIdleMetadata(newSession.getMetadata());
             if (automaticWakeMarker && !automaticWakeReadyConsumed) newSession.beginWorkerHibernation();
             void queuedMessageStatus.sync();
             // Update permission handler with new session to avoid stale reference
@@ -613,6 +622,8 @@ export async function runCodex(opts: {
         }
     });
     session = initialSession;
+    session.on('metadata-updated', observeIdleMetadata);
+    observeIdleMetadata(session.getMetadata());
     if (automaticWakeMarker) {
         workerHibernating = true;
         session.beginWorkerHibernation();
@@ -2071,12 +2082,10 @@ export async function runCodex(opts: {
         delegationPreparation.ready();
         session.reportDelegationReady();
 
-        const idleEligible = () => !shouldExit && !workerHibernating && !thinking && !pending
+        const idleEligible = () => idleMetadataEligible(session.getMetadata())
+            && !shouldExit && !workerHibernating && !thinking && !pending
             && messageQueue.size() === 0 && !session.hasPendingWorkerActivity()
-            && codexActiveSubagents.size === 0 && !applicationPolicy && !delegatedLaunch
-            && !session.getMetadata()?.delegatedTask && !session.getMetadata()?.application
-            && session.getMetadata()?.startedBy === 'daemon'
-            && !!session.getMetadata()?.codexThreadId;
+            && codexActiveSubagents.size === 0 && !applicationPolicy && !delegatedLaunch;
         if (!hasTTY && process.platform !== 'win32' && !applicationPolicy && !delegatedLaunch) {
             const configuredIdleMs = Number(process.env.HAPPY_WORKER_IDLE_MS ?? 4 * 60 * 60 * 1000);
             const idleMs = Number.isSafeInteger(configuredIdleMs) && configuredIdleMs >= 0 && configuredIdleMs <= 2_147_483_647
@@ -2369,6 +2378,7 @@ export async function runCodex(opts: {
         session.off('session-unavailable', onSessionUnavailable);
         session.off('archived', onWorkerTerminated);
         session.off('worker-activity', refreshIdleEligibility);
+        session.off('metadata-updated', observeIdleMetadata);
         session.off('connected', recheckIdleWake);
         messageQueue.close();
         if (abortInProgress) {
