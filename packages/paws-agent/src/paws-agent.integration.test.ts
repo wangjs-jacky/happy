@@ -989,7 +989,7 @@ describe('paws-agent integration', { timeout: 180_000 }, () => {
     });
 
     it('resolves a real approval RPC and normalizes a full-stack RPC timeout', async () => {
-        if (!activeMachineId || !integrationConfig || !agentHomeDir || !testProjectDir) {
+        if (!activeMachineId || !integrationConfig || !integrationEnvDir || !agentHomeDir || !testProjectDir) {
             throw new Error('Integration environment not initialized');
         }
         const serverUrl = `http://localhost:${integrationConfig.serverPort}`;
@@ -1006,6 +1006,20 @@ describe('paws-agent integration', { timeout: 180_000 }, () => {
         expect(spawned.type).toBe('success');
         if (spawned.type !== 'success') throw new Error('Expected fixture session to spawn');
         spawnedSessionIds.add(spawned.sessionId);
+
+        // This test replaces the worker's permission handler with a controlled
+        // real RPC endpoint. Give that fixture sole ownership of agent state:
+        // an idle Claude wrapper still publishes startup/thinking/mode updates
+        // and can race either of our synthetic approval states.
+        // Keep the real spawn path, and verify process death, not just stop ACK
+        // or removal from the daemon's tracking map, before taking ownership.
+        const daemonState = readDaemonState(integrationEnvDir);
+        if (!daemonState?.httpPort) throw new Error('Expected the isolated daemon control port');
+        const worker = (await listDaemonSessions(daemonState.httpPort))
+            .find(candidate => candidate.happySessionId === spawned.sessionId);
+        if (!worker) throw new Error('Expected the fixture session to be tracked by the isolated daemon');
+        expect(await stopDaemonSession(daemonState.httpPort, spawned.sessionId)).toBe(true);
+        await waitFor(async () => !isProcessAlive(worker.pid), 20_000, 'original approval fixture worker process to exit');
 
         const raw = await fetchRawSession(serverUrl, credentials.token, spawned.sessionId);
         const encryption = resolveRecordEncryption(raw, credentials, 'session');
