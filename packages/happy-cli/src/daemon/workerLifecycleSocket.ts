@@ -7,6 +7,14 @@ import { join } from 'node:path';
 import { WorkerIdleLifecycle, type IdleSnapshot, type IdleRetirementReason } from './workerLifecycle';
 
 const run = promisify(execFile);
+export type WorkerProcessIdentity = { startedAt: string; commandDigest: string };
+export function isWorkerProcessIdentity(value: unknown): value is WorkerProcessIdentity {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const identity = value as Partial<WorkerProcessIdentity>;
+    return typeof identity.startedAt === 'string' && identity.startedAt.length <= 128
+        && Number.isFinite(Date.parse(identity.startedAt)) && typeof identity.commandDigest === 'string'
+        && /^[a-f0-9]{64}$/.test(identity.commandDigest);
+}
 export type WorkerIdentity = {
     protocol: 1; pid: number; sessionId: string; generation: string;
     startedAt: string; commandDigest: string; socketPath: string;
@@ -17,10 +25,35 @@ export const lifecycleDirectory = (happyHome: string) => join(happyHome, 'worker
 export async function readWorkerProcessIdentity(pid: number) {
     if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('Worker lifetime cannot be verified');
     const { stdout } = await run('ps', ['-p', String(pid), '-o', 'lstart=,command='],
-        { timeout: 3000, maxBuffer: 256 * 1024, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } });
+        { timeout: 3000, maxBuffer: 256 * 1024, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } }).catch(error => {
+        // ps exits 1 with no output when this exact PID has no row. Tool,
+        // permission, timeout and malformed-table failures are not absence.
+        if (error.code === 1 && !String(error.stdout ?? '').trim() && !String(error.stderr ?? '').trim()) {
+            throw Object.assign(new Error('Worker process is absent'), { code: 'ESRCH' });
+        }
+        throw error;
+    });
     const match = /^\s*(\w+\s+\w+\s+\d+\s+\d+:\d+:\d+\s+\d+)\s+(.+?)\s*$/.exec(stdout);
     if (!match) throw new Error('Worker lifetime cannot be verified');
     return { startedAt: match[1].replace(/\s+/g, ' '), commandDigest: createHash('sha256').update(match[2].trim()).digest('hex'), command: match[2].trim() };
+}
+
+/** Probe the recorded lifetime, not whichever unrelated process now owns the
+ * numeric PID. Identity-aware checks never signal a process. */
+export async function isWorkerLifetimeAlive(pid: number, processIdentity?: WorkerProcessIdentity): Promise<boolean> {
+    if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('Worker lifetime cannot be verified');
+    if (processIdentity === undefined) {
+        try { process.kill(pid, 0); return true; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false; throw error; }
+    }
+    if (!isWorkerProcessIdentity(processIdentity)) throw new Error('Invalid worker process identity');
+    try {
+        const actual = await readWorkerProcessIdentity(pid);
+        return actual.startedAt === processIdentity.startedAt && actual.commandDigest === processIdentity.commandDigest;
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+        throw error;
+    }
 }
 
 async function clearStaleEndpoint(directory: string, identity: Awaited<ReturnType<typeof readWorkerProcessIdentity>>) {

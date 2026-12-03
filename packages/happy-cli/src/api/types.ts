@@ -473,6 +473,7 @@ export type Metadata = {
     since: number;
     reason: 'idle-timeout' | 'idle-limit' | 'orphan-guard';
     resumeAfterSeq: number;
+    processIdentity?: { startedAt: string; commandDigest: string };
   },
   archivedBy?: string,
   archiveReason?: string,

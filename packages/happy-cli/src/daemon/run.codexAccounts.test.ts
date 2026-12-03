@@ -103,6 +103,12 @@ describe('real daemon Codex spawn paths', () => {
     state.control.onHappySessionWebhook('checkpoint-session', metadata, encryption);
     await first;
     state.children[0].emit('exit', 0);
+    // This fixture's first fake worker has exited; the generic default mock
+    // otherwise reports every numeric PID alive, including that old lifetime.
+    vi.mocked(process.kill).mockImplementation(pid => {
+      if (pid === workerLifecycle.pid) throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+      return true;
+    });
     const encrypted = (value: unknown) => encodeBase64(encrypt(encryption.encryptionKey, 'legacy', value));
     vi.mocked(axios.get).mockResolvedValue({ data: { session: { id: 'checkpoint-session', active: false,
       metadata: encrypted(metadata), seq: 200, metadataVersion: 2, agentStateVersion: 1,

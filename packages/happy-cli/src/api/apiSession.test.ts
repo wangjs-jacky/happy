@@ -12,6 +12,7 @@ import { immediateCodexCommandEnvelopes } from '@/codex/codexImmediateCommand';
 import { z } from 'zod';
 import { DelegationRoleV1Schema, DelegatedTaskSummaryV1Schema, DelegationSnapshotV2Schema } from '@slopus/happy-wire';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
+import { WorkerIdleLifecycle } from '@/daemon/workerLifecycle';
 import { delegationLocalId, writeDelegationBinding } from '@/daemon/delegation/journal';
 
 const {
@@ -311,6 +312,25 @@ describe('ApiSessionClient v3 messages API migration', () => {
             const result = await client.withArtifactTurn('ordinary conversation', async () => ({ aborted: false, answer: 'done' }));
             expect(result).toEqual({ aborted: false, answer: 'done' });
         } finally { Object.defineProperty(process, 'platform', platform); }
+    });
+
+    it('rearms idle retirement when the last subagent ends after its root turn', async () => {
+        vi.useFakeTimers();
+        const client = new ApiSessionClient('fake-token', session);
+        const retire = vi.fn(async () => true);
+        const idle = new WorkerIdleLifecycle({ idleMs: 1000, retire });
+        let childActive = true;
+        client.on('worker-activity', () => idle.update(!childActive && !client.hasPendingWorkerActivity()));
+        client.sendSessionProtocolMessage({ id: 'root-start', time: 1, role: 'agent', turn: 'root', ev: { t: 'turn-start' } });
+        client.sendSessionProtocolMessage({ id: 'root-end', time: 2, role: 'agent', turn: 'root', ev: { t: 'turn-end', status: 'completed' } });
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(retire).not.toHaveBeenCalled();
+        childActive = false;
+        client.sendSessionProtocolMessage({ id: 'child-stop', time: 3, role: 'agent', turn: 'root', subagent: 'child', ev: { t: 'stop' } });
+        expect(idle.snapshot().phase).toBe('idle');
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(retire).toHaveBeenCalledExactlyOnceWith('idle-timeout');
+        idle.dispose();
     });
 
     it('registers core socket handlers and connects', () => {

@@ -25,9 +25,10 @@ import { ReasoningProcessor } from './utils/reasoningProcessor';
 import { DiffProcessor } from './utils/diffProcessor';
 import { randomUUID } from 'node:crypto';
 import { stat as statFile } from 'node:fs/promises';
-import { createWorkerLifecycleSocket } from '@/daemon/workerLifecycleSocket';
+import { createWorkerLifecycleSocket, readWorkerProcessIdentity } from '@/daemon/workerLifecycleSocket';
 import { daemonWorkerWakeReady, notifyDaemonWorkerCheckpoint } from '@/daemon/controlClient';
 import { retireIdleCodexWorker } from './idleRetirement';
+import { EventRetriedIdleRollback } from './idleRollback';
 import { retainFailedAutomaticWake } from './automaticWakeStartup';
 import { markCodexNativeExitUnconfirmed } from './codexSessionHome';
 import { execFileSync } from 'node:child_process';
@@ -554,6 +555,11 @@ export async function runCodex(opts: {
     let idleLifecycle: Awaited<ReturnType<typeof createWorkerLifecycleSocket>> | undefined;
     let workerHibernating = false;
     let refreshIdleEligibility = () => {};
+    let idleRollback: EventRetriedIdleRollback | undefined;
+    const recheckIdleWake = () => {
+        void idleRollback?.connectionEvent().then(refreshIdleEligibility).catch(error =>
+            logger.debug('[Codex] Idle rollback remains protected until the next connection event', error));
+    };
     // Permission handler declared here so it can be updated in onSessionSwap callback
     // (assigned later at line ~385 after client setup)
     let permissionHandler: CodexPermissionHandler;
@@ -2072,26 +2078,26 @@ export async function runCodex(opts: {
             && !!session.getMetadata()?.codexThreadId;
         if (!hasTTY && process.platform !== 'win32' && !applicationPolicy && !delegatedLaunch) {
             const configuredIdleMs = Number(process.env.HAPPY_WORKER_IDLE_MS ?? 4 * 60 * 60 * 1000);
-            const idleMs = Number.isSafeInteger(configuredIdleMs) && configuredIdleMs >= 0 ? configuredIdleMs : 4 * 60 * 60 * 1000;
+            const idleMs = Number.isSafeInteger(configuredIdleMs) && configuredIdleMs >= 0 && configuredIdleMs <= 2_147_483_647
+                ? configuredIdleMs : 4 * 60 * 60 * 1000;
             try {
+                idleRollback = new EventRetriedIdleRollback(async () => {
+                    // Force CAS even if a lost checkpoint ACK left our local
+                    // snapshot stale, then unfreeze only after the rollback ACK.
+                    await session.updateMetadataAndAwait(meta => ({ ...meta,
+                        workerLifecycle: meta.workerLifecycle?.pid === process.pid ? undefined : meta.workerLifecycle,
+                    }), { timeoutMs: 10_000 });
+                    workerHibernating = false;
+                    session.cancelWorkerHibernation();
+                    refreshIdleEligibility();
+                });
                 idleLifecycle = await createWorkerLifecycleSocket({ happyHome: configuration.happyHomeDir,
                     sessionId: session.sessionId, idleMs,
-                    reevaluate: () => idleLifecycle?.state.update(idleEligible()),
+                    reevaluate: () => { recheckIdleWake(); idleLifecycle?.state.update(idleEligible()); },
                     retire: reason => retireIdleCodexWorker({
                         idle: idleEligible,
                         freeze: () => { workerHibernating = true; session.beginWorkerHibernation(); },
-                        cancel: async () => {
-                            // A failed handoff may already have published its marker.
-                            // Clear it before accepting input, or a later wake could
-                            // replay work that this still-live worker has processed.
-                            // Always perform a versioned write, even if the local
-                            // snapshot has not seen a timed-out checkpoint yet.
-                            await session.updateMetadataAndAwait(meta => ({ ...meta,
-                                workerLifecycle: meta.workerLifecycle?.pid === process.pid ? undefined : meta.workerLifecycle,
-                            }), { timeoutMs: 10_000 });
-                            workerHibernating = false;
-                            session.cancelWorkerHibernation();
-                        },
+                        cancel: () => idleRollback!.request(),
                         cursor: () => session.getReceiveCursor(),
                         prepare: async () => {
                             if (!await daemonWorkerWakeReady()) return false;
@@ -2108,6 +2114,7 @@ export async function runCodex(opts: {
                             const token = randomUUID();
                             await session.updateMetadataAndAwait(meta => ({ ...meta, workerLifecycle: {
                                 state: 'hibernating', token, pid: process.pid, since: Date.now(), reason, resumeAfterSeq,
+                                processIdentity: { startedAt: idleLifecycle!.identity.startedAt, commandDigest: idleLifecycle!.identity.commandDigest },
                             } }), { timeoutMs: 10_000 });
                             if (session.getMetadata()?.workerLifecycle?.token !== token) throw new Error('Idle checkpoint was not acknowledged');
                         },
@@ -2120,6 +2127,7 @@ export async function runCodex(opts: {
                 });
                 refreshIdleEligibility = () => idleLifecycle?.state.update(idleEligible());
                 session.on('worker-activity', refreshIdleEligibility);
+                session.on('connected', recheckIdleWake);
             } catch (error) { logger.debug('[Codex] Cooperative idle retirement unavailable; worker retained', error); }
         }
 
@@ -2342,7 +2350,9 @@ export async function runCodex(opts: {
             session.beginWorkerHibernation();
             if (!stoppingForUnavailableSession) {
                 try {
+                    const workerIdentity = await readWorkerProcessIdentity(process.pid);
                     await retainFailedAutomaticWake({ session, source: metadata, marker: automaticWakeMarker, workerPid: process.pid,
+                        workerIdentity: { startedAt: workerIdentity.startedAt, commandDigest: workerIdentity.commandDigest },
                         readyConsumed: automaticWakeReadyConsumed,
                         checkpoint: async (checkpointMetadata, receiveCursor) => {
                             const accepted = await notifyDaemonWorkerCheckpoint(session.sessionId, checkpointMetadata,
@@ -2353,10 +2363,12 @@ export async function runCodex(opts: {
             }
         }
         idleLifecycle?.state.dispose();
+        idleRollback?.dispose();
         process.removeListener('SIGTERM', onWorkerTerminated);
         session.off('session-unavailable', onSessionUnavailable);
         session.off('archived', onWorkerTerminated);
         session.off('worker-activity', refreshIdleEligibility);
+        session.off('connected', recheckIdleWake);
         messageQueue.close();
         if (abortInProgress) {
             await abortInProgress.catch(error => logger.debug('[Codex] Abort failed during shutdown:', error));

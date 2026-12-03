@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { connect, createServer, type Socket } from 'node:net';
 import { once } from 'node:events';
+import { spawn } from 'node:child_process';
 import { mkdtemp, rm, mkdir, writeFile, readFile, lstat, chmod, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createWorkerLifecycleSocket, connectWorkerLifecycle, lifecycleDirectory, readWorkerProcessIdentity, readWorkerRecords,
-    type WorkerIdentity, type WorkerLifecycleSnapshot } from './workerLifecycleSocket';
+    isWorkerLifetimeAlive, type WorkerIdentity, type WorkerLifecycleSnapshot } from './workerLifecycleSocket';
 
 const cleanup: Array<() => Promise<unknown> | void> = [];
 afterEach(async () => { for (const action of cleanup.splice(0).reverse()) await action(); });
@@ -26,6 +27,41 @@ async function raw(path: string) {
     const client = connect(path); client.on('error', () => {}); cleanup.push(() => { client.destroy(); });
     await once(client, 'connect'); client.resume(); return client;
 }
+
+describe('durable worker process lifetime', () => {
+    it('recognizes PID reuse without signalling the unrelated live process', async () => {
+        const actual = await readWorkerProcessIdentity(process.pid);
+        const signal = vi.spyOn(process, 'kill');
+        try {
+            await expect(isWorkerLifetimeAlive(process.pid, actual)).resolves.toBe(true);
+            await expect(isWorkerLifetimeAlive(process.pid, { ...actual, commandDigest: '0'.repeat(64) })).resolves.toBe(false);
+            await expect(isWorkerLifetimeAlive(process.pid, { ...actual, startedAt: 'Mon Nov 30 00:00:00 2026' })).resolves.toBe(false);
+            expect(signal).not.toHaveBeenCalled();
+        } finally { signal.mockRestore(); }
+    });
+
+    it('reports a confirmed missing process while preserving the legacy no-identity probe', async () => {
+        const actual = await readWorkerProcessIdentity(process.pid);
+        const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+        await once(child, 'exit');
+        await expect(isWorkerLifetimeAlive(child.pid!, actual)).resolves.toBe(false);
+        await expect(isWorkerLifetimeAlive(process.pid)).resolves.toBe(true);
+        await expect(isWorkerLifetimeAlive(child.pid!)).resolves.toBe(false);
+    });
+
+    it('fails closed when the process table cannot be read', async () => {
+        const actual = await readWorkerProcessIdentity(process.pid);
+        const directory = await home();
+        await writeFile(join(directory, 'ps'), '#!/bin/sh\nexit 2\n', { mode: 0o700 });
+        const originalPath = process.env.PATH;
+        process.env.PATH = directory;
+        try {
+            await expect(isWorkerLifetimeAlive(process.pid, actual)).rejects.toThrow();
+        } finally {
+            if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath;
+        }
+    });
+});
 
 describe('private worker lifecycle socket', () => {
     it('publishes a private record bound to the actual process lifetime and initial snapshot', async () => {

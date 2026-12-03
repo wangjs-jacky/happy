@@ -14,6 +14,8 @@ live executor; dormant sessions wake on user input.
 
 Defaults are four idle hours and fifteen eligible idle workers. Optional daemon
 settings are `HAPPY_WORKER_IDLE_LIMIT` and worker `HAPPY_WORKER_IDLE_MS`.
+Timeout values must be integers between zero and 2,147,483,647 milliseconds;
+unsupported values use the four-hour default instead of Node's 1ms overflow.
 Zero disables the timeout only; the idle limit remains independent. Busy workers
 do not count toward the idle limit. Each deadline is a single timer reset by real
 activity; discovery and wake use filesystem/socket events.
@@ -24,6 +26,12 @@ crosses this boundary remains in the relay. Resume consumes that frozen cursor,
 rechecks the original token and account after credential preparation, and waits
 for native readiness before announcing startup. A failed startup retains its
 original input cursor without immediately retrying itself.
+
+Valid sleeping checkpoints survive the ordinary fourteen-day startup-cache
+expiry. The retirement acknowledgement follows a strict atomic persistence
+write; a failed write retains the executor. A rollback interrupted by a network
+outage retries only on a new connection/handoff event and unfreezes input after
+the rollback acknowledgement.
 
 The private `~/.happy/worker-lifecycle/` directory contains owner-only socket
 records bound to PID, process start time, command digest and generation. A new

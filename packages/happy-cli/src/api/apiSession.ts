@@ -1054,6 +1054,9 @@ export class ApiSessionClient extends EventEmitter {
                 this.emit('worker-activity');
             }
         }
+        // The final child can stop after the root is already complete. Its
+        // owner updates the active-child set before publishing this envelope.
+        if (envelope.subagent) this.emit('worker-activity');
     }
 
     private persistFinalSessionProtocolHistoryStatus(envelopes: readonly SessionEnvelope[]): Promise<void> {

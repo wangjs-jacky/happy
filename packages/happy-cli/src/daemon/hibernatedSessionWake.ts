@@ -4,6 +4,7 @@ import type { Metadata } from '@/api/types';
 import { decodeBase64, decrypt } from '@/api/encryption';
 import type { SpawnSessionResult } from '@/modules/common/registerCommonHandlers';
 import { logger } from '@/ui/logger';
+import { isWorkerLifetimeAlive, isWorkerProcessIdentity, type WorkerProcessIdentity } from './workerLifecycleSocket';
 
 export interface HibernatedWorkerMarker {
     state: 'hibernating' | 'hibernated';
@@ -13,6 +14,7 @@ export interface HibernatedWorkerMarker {
     reason: 'idle-timeout' | 'idle-limit' | 'orphan-guard';
     /** Last receive cursor before the old worker freezes incoming delivery. */
     resumeAfterSeq: number;
+    processIdentity?: WorkerProcessIdentity;
 }
 
 type Encryption = { encryptionKey: Uint8Array; encryptionVariant: 'legacy' | 'dataKey'; metadataVersion?: number };
@@ -32,7 +34,7 @@ type WakeOptions = {
     onReady?: () => void;
     /** Must revalidate the marker and original account before replacing the worker. */
     resume(sessionId: string, marker: HibernatedWorkerMarker): Promise<SpawnSessionResult>;
-    isWorkerAlive?: (pid: number) => boolean;
+    isWorkerAlive?: (pid: number, processIdentity?: WorkerProcessIdentity) => boolean | Promise<boolean>;
     waitForExitMs?: number;
     socketFactory?: (url: string, options: Parameters<typeof io>[1]) => WakeSocket;
     fetchMessages?: (sessionId: string, afterSeq: number, signal: AbortSignal) => Promise<MessagePage>;
@@ -50,6 +52,10 @@ type Entry = {
 };
 const object = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown> : undefined;
+const sameMarkerLifetime = (left: HibernatedWorkerMarker | undefined, right: HibernatedWorkerMarker | undefined): boolean =>
+    left?.token === right?.token && left?.pid === right?.pid
+    && left?.processIdentity?.startedAt === right?.processIdentity?.startedAt
+    && left?.processIdentity?.commandDigest === right?.processIdentity?.commandDigest;
 
 export function readHibernatedWorkerMarker(metadata: Metadata, machineId: string): HibernatedWorkerMarker | undefined {
     if (metadata.machineId !== machineId || metadata.flavor !== 'codex' || !metadata.codexThreadId
@@ -62,6 +68,7 @@ export function readHibernatedWorkerMarker(metadata: Metadata, machineId: string
         || metadata.hostPid !== marker.pid || !Number.isFinite(marker.since) || (marker.since as number) < 0
         || !['idle-timeout', 'idle-limit', 'orphan-guard'].includes(String(marker.reason))
         || !Number.isSafeInteger(marker.resumeAfterSeq) || (marker.resumeAfterSeq as number) < 0) return;
+    if (marker.processIdentity !== undefined && !isWorkerProcessIdentity(marker.processIdentity)) return;
     return marker as unknown as HibernatedWorkerMarker;
 }
 
@@ -121,7 +128,7 @@ export class HibernatedSessionWake {
         entry.version = version;
         this.entries.set(sessionId, entry);
         const marker = readHibernatedWorkerMarker(metadata, this.options.machineId);
-        if (previousMarker?.token !== marker?.token) {
+        if (!sameMarkerLifetime(previousMarker, marker)) {
             entry.waiter?.finish(false);
             entry.completedToken = undefined;
             entry.wakeRequestedToken = undefined;
@@ -163,7 +170,7 @@ export class HibernatedSessionWake {
     private current(sessionId: string, entry: Entry, marker: HibernatedWorkerMarker): boolean {
         if (this.disposed || this.entries.get(sessionId) !== entry) return false;
         const current = readHibernatedWorkerMarker(entry.metadata, this.options.machineId);
-        return current?.token === marker.token && current.pid === marker.pid;
+        return sameMarkerLifetime(current, marker);
     }
 
     private decryptValue(value: unknown, entry: Entry): unknown {
@@ -231,7 +238,10 @@ export class HibernatedSessionWake {
     private waitForExit(sessionId: string, entry: Entry, marker: HibernatedWorkerMarker): Promise<boolean> {
         if (entry.exitedToken === marker.token) return Promise.resolve(true);
         return new Promise(resolve => {
+            let settled = false;
             const finish = (exited: boolean) => {
+                if (settled) return;
+                settled = true;
                 clearTimeout(deadline);
                 if (entry.waiter?.finish === finish) entry.waiter = undefined;
                 resolve(exited);
@@ -239,13 +249,14 @@ export class HibernatedSessionWake {
             const deadline = setTimeout(() => finish(false), this.options.waitForExitMs ?? 30_000);
             deadline.unref();
             entry.waiter = { token: marker.token, pid: marker.pid, finish };
-            try {
-                const alive = this.options.isWorkerAlive ? this.options.isWorkerAlive(marker.pid) : (() => {
-                    try { process.kill(marker.pid, 0); return true; }
-                    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false; throw error; }
-                })();
-                if (!alive) finish(true);
-            } catch { finish(false); }
+            void (async () => {
+                try {
+                    const alive = await (this.options.isWorkerAlive ?? isWorkerLifetimeAlive)(marker.pid, marker.processIdentity);
+                    if (settled) return;
+                    if (!this.current(sessionId, entry, marker)) finish(false);
+                    else if (!alive) finish(true);
+                } catch { finish(false); }
+            })();
             if (!this.current(sessionId, entry, marker)) finish(false);
         });
     }

@@ -46,6 +46,8 @@ vi.mock('./delegation/DelegatedTaskGroup', () => ({ DelegatedTaskGroup: () => nu
 vi.mock('./MessageView', () => ({ MessageView: 'MessageView' }));
 vi.mock('./ToolGroupView', () => ({ AgentWorkGroupView: 'AgentWorkGroupView', ToolGroupView: 'ToolGroupView' }));
 vi.mock('./AttachmentGalleryView', () => ({ AttachmentGalleryView: 'AttachmentGalleryView' }));
+// Keep the shared divider real without bootstrapping its native SVG renderer.
+vi.mock('./codingAgents/CodingAgentIcon', () => ({ CodingAgentIcon: 'CodingAgentIcon' }));
 // The public transcript does not host the authenticated delegation inspector.
 vi.mock('./delegation/DelegatedTaskGroup', () => ({ DelegatedTaskGroup: () => null }));
 vi.mock('./AnchorListSheet', () => ({ AnchorListSheet: 'AnchorListSheet' }));

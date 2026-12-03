@@ -58,6 +58,8 @@ vi.mock('./ToolGroupView', () => ({
     ToolGroupView: ({ group }: any) => React.createElement('WorkRow', { id: group.id }),
 }));
 vi.mock('./AttachmentGalleryView', () => ({ AttachmentGalleryView: 'AttachmentGalleryView' }));
+// Keep transcript boundaries real while isolating native SVG/image rendering.
+vi.mock('./codingAgents/CodingAgentIcon', () => ({ CodingAgentIcon: 'CodingAgentIcon' }));
 vi.mock('./AnchorListSheet', () => ({ AnchorListSheet: 'AnchorListSheet' }));
 vi.mock('./haptics', () => ({ hapticsLight: vi.fn() }));
 vi.mock('./ChatFooter', () => ({ ChatFooter: () => null }));

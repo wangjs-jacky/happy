@@ -16,6 +16,28 @@ describe('failed automatic Codex startup checkpoint', () => {
         expect(source.hostPid).toBe(12);
     });
 
+    it('replaces the original lifetime with the failed replacement worker identity even when its PID is reused', () => {
+        const originalIdentity = { startedAt: 'Mon Nov 30 00:00:00 2026', commandDigest: 'a'.repeat(64) };
+        const workerIdentity = { startedAt: 'Tue Dec 1 00:00:00 2026', commandDigest: 'b'.repeat(64) };
+        const durableMarker = { ...marker, processIdentity: originalIdentity };
+        const durable = { ...source, workerLifecycle: durableMarker };
+        const restored = restoreAutomaticWakeMetadata(durable, durable, durableMarker, marker.pid, false, workerIdentity);
+        expect(restored.workerLifecycle?.processIdentity).toEqual(workerIdentity);
+        expect(durable.workerLifecycle.processIdentity).toEqual(originalIdentity);
+        expect(restoreAutomaticWakeMetadata(durable, durable, durableMarker, marker.pid, false)).toBe(durable);
+    });
+
+    it('does not checkpoint a reused PID when its replacement identity was never captured', async () => {
+        const durableMarker = { ...marker, processIdentity: { startedAt: 'Mon Nov 30 00:00:00 2026', commandDigest: 'a'.repeat(64) } };
+        const durable = { ...source, workerLifecycle: durableMarker };
+        let current = durable;
+        const checkpoint = vi.fn();
+        await expect(retainFailedAutomaticWake({ session: { getMetadata: () => current,
+            updateMetadataAndAwait: async update => { current = update(current) as typeof durable; } },
+            source: durable, marker: durableMarker, workerPid: marker.pid, readyConsumed: false, checkpoint })).resolves.toBe(false);
+        expect(checkpoint).not.toHaveBeenCalled();
+    });
+
     it.each(['archived', 'archiveRequested', 'new-token', 'new-host', 'new-thread', 'new-machine', 'removed-marker', 'delete-plan'])
         ('does not restore over a superseding %s', scenario => {
             const current = { ...source, workerLifecycle: { ...marker } };

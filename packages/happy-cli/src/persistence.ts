@@ -6,7 +6,8 @@
 
 import { FileHandle } from 'node:fs/promises'
 import { readFile, writeFile, mkdir, open, unlink, rename, stat } from 'node:fs/promises'
-import { existsSync, writeFileSync, readFileSync, unlinkSync, renameSync } from 'node:fs'
+import { existsSync, writeFileSync, readFileSync, unlinkSync, renameSync, openSync, closeSync, fsyncSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { configuration } from '@/configuration'
 import * as z from 'zod';
@@ -410,38 +411,117 @@ export type PersistedSession = {
 
 type SessionsFile = {
   sessions: Record<string, PersistedSession>;
+  [key: string]: unknown;
 };
 
 const SESSION_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+export type SessionPersistenceOptions = { strict?: boolean };
+const sessionObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+const nonnegativeInteger = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+const checkpointString = (value: unknown, limit = 256): value is string =>
+  typeof value === 'string' && value.trim().length > 0 && value.length <= limit && !/[\r\n]/.test(value);
 
-export function readPersistedSessions(): Record<string, PersistedSession> {
+function validPersistedSession(value: unknown): value is PersistedSession {
+  return sessionObject(value) && typeof value.encryptionKey === 'string' && value.encryptionKey.length > 0
+    && ['legacy', 'dataKey'].includes(String(value.encryptionVariant)) && nonnegativeInteger(value.seq)
+    && nonnegativeInteger(value.metadataVersion) && nonnegativeInteger(value.agentStateVersion)
+    && typeof value.savedAt === 'number' && Number.isFinite(value.savedAt) && value.savedAt >= 0
+    && sessionObject(value.metadata);
+}
+
+/** Startup hints expire; an ordinary sleeping worker's only local resume key must not. */
+function retainedHibernationCheckpoint(session: PersistedSession, now: number): boolean {
+  const metadata = session.metadata;
+  const marker = metadata.workerLifecycle;
+  if (metadata.flavor !== 'codex' || metadata.startedBy !== 'daemon' || !checkpointString(metadata.codexThreadId)
+    || !checkpointString(metadata.machineId) || !checkpointString(metadata.path, 32_768)
+    || metadata.application || metadata.delegatedTask || (metadata as Metadata & { conversationDeletePlan?: unknown }).conversationDeletePlan
+    || ['archived', 'archiveRequested'].includes(metadata.lifecycleState ?? '') || !sessionObject(marker)
+    || !['hibernating', 'hibernated'].includes(String(marker.state)) || !checkpointString(marker.token)
+    || !nonnegativeInteger(marker.pid) || marker.pid <= 0 || metadata.hostPid !== marker.pid
+    || typeof marker.since !== 'number' || !Number.isFinite(marker.since) || marker.since < 0 || marker.since > now
+    || !['idle-timeout', 'idle-limit', 'orphan-guard'].includes(String(marker.reason))
+    || !nonnegativeInteger(marker.resumeAfterSeq) || marker.resumeAfterSeq > session.seq
+    || !/^[A-Za-z0-9+/_-]{43}=?$/.test(session.encryptionKey) || decodeBase64(session.encryptionKey).length !== 32) return false;
+  if (marker.processIdentity !== undefined) {
+    const identity = marker.processIdentity;
+    if (!sessionObject(identity) || typeof identity.startedAt !== 'string' || !Number.isFinite(Date.parse(identity.startedAt))
+      || typeof identity.commandDigest !== 'string' || !/^[a-f0-9]{64}$/.test(identity.commandDigest)) return false;
+  }
+  return true;
+}
+
+function readSessionIndex(): { document: SessionsFile; raw?: string } {
+  let raw: string;
+  try { raw = readFileSync(configuration.sessionsFile, 'utf8'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { document: { sessions: {} } };
+    throw error;
+  }
+  let document: unknown;
+  try { document = JSON.parse(raw); }
+  catch { throw new Error('Persisted session index is not valid JSON'); }
+  if (!sessionObject(document) || !sessionObject(document.sessions)
+    || Object.values(document.sessions).some(value => !validPersistedSession(value))) {
+    throw new Error('Persisted session index has an invalid structure');
+  }
+  return { document: document as SessionsFile, raw };
+}
+
+function retainedSessions(document: SessionsFile): Record<string, PersistedSession> {
+  const now = Date.now();
+  return Object.fromEntries(Object.entries(document.sessions).filter(([, session]) =>
+    now - session.savedAt < SESSION_MAX_AGE_MS || retainedHibernationCheckpoint(session, now)));
+}
+
+export function readPersistedSessions(options: SessionPersistenceOptions = {}): Record<string, PersistedSession> {
   try {
-    if (!existsSync(configuration.sessionsFile)) return {};
-    const data = JSON.parse(readFileSync(configuration.sessionsFile, 'utf-8')) as SessionsFile;
-    if (!data?.sessions || typeof data.sessions !== 'object') return {};
-
-    const now = Date.now();
-    const sessions: Record<string, PersistedSession> = {};
-    for (const [id, session] of Object.entries(data.sessions)) {
-      if (now - session.savedAt < SESSION_MAX_AGE_MS) {
-        sessions[id] = session;
-      }
-    }
-    return sessions;
-  } catch {
+    return retainedSessions(readSessionIndex().document);
+  } catch (error) {
+    if (options.strict) throw error;
     return {};
   }
 }
 
-export function persistSession(sessionId: string, session: PersistedSession): void {
+export function persistSession(sessionId: string, session: PersistedSession, options: SessionPersistenceOptions = {}): void {
+  let temporary: string | undefined;
+  let temporaryCreated = false;
   try {
-    const existing = readPersistedSessions();
-    existing[sessionId] = session;
-    const tmpFile = configuration.sessionsFile + '.tmp';
-    writeFileSync(tmpFile, JSON.stringify({ sessions: existing }, null, 2), 'utf-8');
-    renameSync(tmpFile, configuration.sessionsFile);
+    if (!checkpointString(sessionId) || !validPersistedSession(session)) throw new Error('Invalid session checkpoint');
+    const target = JSON.stringify(session);
+    const checkpoint: unknown = JSON.parse(target);
+    if (!validPersistedSession(checkpoint)) throw new Error('Invalid serialized session checkpoint');
+    // Even quiet callers must not replace a corrupt/unreadable index with an
+    // empty cache. Strict callers receive the failure and must retain the worker.
+    const original = readSessionIndex();
+    const sessions = retainedSessions(original.document);
+    Object.defineProperty(sessions, sessionId, { value: checkpoint, enumerable: true, writable: true, configurable: true });
+    const encoded = JSON.stringify({ ...original.document, sessions }, null, 2);
+    temporary = `${configuration.sessionsFile}.${process.pid}.${randomUUID()}.tmp`;
+    const handle = openSync(temporary, 'wx', 0o600);
+    temporaryCreated = true;
+    try { writeFileSync(handle, encoded, 'utf8'); fsyncSync(handle); }
+    finally { closeSync(handle); }
+    if (readFileSync(temporary, 'utf8') !== encoded) throw new Error('Session checkpoint temporary readback failed');
+    let current: string | undefined;
+    try { current = readFileSync(configuration.sessionsFile, 'utf8'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    if (current !== original.raw) throw new Error('Session index changed before checkpoint replacement');
+    renameSync(temporary, configuration.sessionsFile);
+    temporaryCreated = false;
+    const stored = readSessionIndex().document.sessions;
+    if (!Object.hasOwn(stored, sessionId) || JSON.stringify(stored[sessionId]) !== target) {
+      throw new Error('Session checkpoint readback did not match target');
+    }
   } catch (error) {
-    logger.debug(`[PERSISTENCE] Failed to persist session ${sessionId}:`, error);
+    if (options.strict) throw error;
+    // Parsing failures can contain key material in their original messages.
+    logger.debug('[PERSISTENCE] Failed to persist session checkpoint', { errorCode: (error as NodeJS.ErrnoException)?.code ?? 'session-persistence-failed' });
+  } finally {
+    if (temporaryCreated && temporary) {
+      try { unlinkSync(temporary); } catch { /* Preserve an unremovable owned temp for diagnosis. */ }
+    }
   }
 }
 

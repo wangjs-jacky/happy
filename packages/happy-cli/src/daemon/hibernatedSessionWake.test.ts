@@ -2,7 +2,8 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { encrypt, encodeBase64 } from '@/api/encryption';
 import type { Metadata } from '@/api/types';
-import { HibernatedSessionWake, type HibernatedWorkerMarker } from './hibernatedSessionWake';
+import { HibernatedSessionWake, readHibernatedWorkerMarker, type HibernatedWorkerMarker } from './hibernatedSessionWake';
+import { readWorkerProcessIdentity, type WorkerProcessIdentity } from './workerLifecycleSocket';
 
 class FakeSocket extends EventEmitter {
     connected = false;
@@ -22,7 +23,8 @@ const emitMessage = (socket: FakeSocket, sid = 'session', seq = 10, role = 'user
 const resources: HibernatedSessionWake[] = [];
 afterEach(() => { for (const resource of resources.splice(0)) resource.dispose(); });
 
-function fixture(options: { alive?: boolean; messages?: unknown[]; resume?: () => Promise<any> } = {}) {
+function fixture(options: { alive?: boolean; messages?: unknown[]; resume?: () => Promise<any>;
+    isWorkerAlive?: (pid: number, identity?: WorkerProcessIdentity) => boolean | Promise<boolean> } = {}) {
     const socket = new FakeSocket();
     const fetchMessages = vi.fn(async () => ({ messages: options.messages ?? [], hasMore: false }));
     const resume = vi.fn(async (_sessionId: string, _marker: HibernatedWorkerMarker) => options.resume
@@ -30,7 +32,7 @@ function fixture(options: { alive?: boolean; messages?: unknown[]; resume?: () =
     const socketFactory = vi.fn(() => socket);
     const onReady = vi.fn();
     const wake = new HibernatedSessionWake({ serverUrl: 'http://relay', token: 'synthetic-test', machineId: 'machine',
-        resume, socketFactory, onReady, fetchMessages, isWorkerAlive: () => options.alive ?? false, waitForExitMs: 100 });
+        resume, socketFactory, onReady, fetchMessages, isWorkerAlive: options.isWorkerAlive ?? (() => options.alive ?? false), waitForExitMs: 100 });
     resources.push(wake);
     wake.track('session', encryption, metadata());
     wake.start();
@@ -38,6 +40,79 @@ function fixture(options: { alive?: boolean; messages?: unknown[]; resume?: () =
 }
 
 describe('event-driven hibernated session wake', () => {
+    it('wakes a durable marker whose original lifetime ended even though its PID is occupied again', async () => {
+        const socket = new FakeSocket();
+        const actual = await readWorkerProcessIdentity(process.pid);
+        const original = { ...marker('reused', process.pid), processIdentity: { startedAt: actual.startedAt, commandDigest: '0'.repeat(64) } };
+        const retained = { ...metadata(), hostPid: process.pid, workerLifecycle: original } as Metadata;
+        const resume = vi.fn(async () => ({ type: 'success' as const, sessionId: 'session' }));
+        const wake = new HibernatedSessionWake({ serverUrl: 'http://relay', token: 'synthetic', machineId: 'machine',
+            socketFactory: () => socket, fetchMessages: async () => ({ messages: [], hasMore: false }), resume });
+        resources.push(wake); wake.track('session', encryption, retained); wake.start();
+        const signal = vi.spyOn(process, 'kill');
+        try {
+            emitMessage(socket);
+            await vi.waitFor(() => expect(resume).toHaveBeenCalledExactlyOnceWith('session', original));
+            expect(signal).not.toHaveBeenCalled();
+        } finally { signal.mockRestore(); }
+    });
+
+    it('awaits an asynchronous lifetime probe and refuses an unreadable process table', async () => {
+        const probe = vi.fn(async () => false);
+        const first = fixture({ isWorkerAlive: probe });
+        emitMessage(first.socket);
+        await vi.waitFor(() => expect(first.resume).toHaveBeenCalledTimes(1));
+        const second = fixture({ isWorkerAlive: async () => { throw new Error('process table unreadable'); } });
+        emitMessage(second.socket);
+        for (let turn = 0; turn < 8; turn++) await Promise.resolve();
+        expect(second.resume).not.toHaveBeenCalled();
+    });
+
+    it.each(['dispose', 'replace'] as const)('ignores an asynchronous lifetime result after %s', async action => {
+        let finish!: (alive: boolean) => void;
+        const { wake, socket, resume } = fixture({ isWorkerAlive: () => new Promise(resolve => { finish = resolve; }) });
+        emitMessage(socket);
+        if (action === 'dispose') wake.dispose();
+        else wake.track('session', { ...encryption, metadataVersion: 2 }, metadata(marker('replacement')));
+        finish(false);
+        for (let turn = 0; turn < 8; turn++) await Promise.resolve();
+        expect(resume).not.toHaveBeenCalled();
+    });
+
+    it('ignores an old probe when the same sleep token and PID acquire a different durable lifetime', async () => {
+        let finish!: (alive: boolean) => void;
+        let probes = 0;
+        const { wake, socket, resume } = fixture({ isWorkerAlive: () => ++probes === 1
+            ? new Promise(resolve => { finish = resolve; }) : Promise.resolve(false) });
+        const firstIdentity = { startedAt: 'Mon Nov 30 00:00:00 2026', commandDigest: 'a'.repeat(64) };
+        const secondIdentity = { startedAt: 'Tue Dec 1 00:00:00 2026', commandDigest: 'b'.repeat(64) };
+        wake.track('session', { ...encryption, metadataVersion: 2 }, { ...metadata(), workerLifecycle: { ...marker(), processIdentity: firstIdentity } });
+        emitMessage(socket);
+        wake.track('session', { ...encryption, metadataVersion: 3 }, { ...metadata(), workerLifecycle: { ...marker(), processIdentity: secondIdentity } });
+        finish(false);
+        for (let turn = 0; turn < 12; turn++) await Promise.resolve();
+        expect(resume).not.toHaveBeenCalled();
+        emitMessage(socket, 'session', 11);
+        await vi.waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
+    });
+
+    it('does not transfer an old exit receipt to a replacement PID with the same sleep token', async () => {
+        const { wake, socket, resume } = fixture({ alive: true });
+        wake.workerExited('session', 123);
+        wake.track('session', { ...encryption, metadataVersion: 2 }, metadata(marker('sleep-1', 124)));
+        emitMessage(socket);
+        for (let turn = 0; turn < 8; turn++) await Promise.resolve();
+        expect(resume).not.toHaveBeenCalled();
+        wake.workerExited('session', 124);
+        await vi.waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
+    });
+
+    it.each([null, [], {}, { startedAt: 'Mon Nov 30 00:00:00 2026' }, { commandDigest: '0'.repeat(64) },
+        { startedAt: 'invalid', commandDigest: '0'.repeat(64) }, { startedAt: 'Mon Nov 30 00:00:00 2026', commandDigest: 'bad' }])
+        ('rejects a malformed persisted process identity %j', processIdentity => {
+            expect(readHibernatedWorkerMarker({ ...metadata(), workerLifecycle: { ...marker(), processIdentity } } as Metadata, 'machine')).toBeUndefined();
+        });
+
     it('uses one account listener and resumes on encrypted user input without client changes', async () => {
         const { wake, socket, resume, fetchMessages } = fixture();
         expect(wake.ready()).toBe(true);

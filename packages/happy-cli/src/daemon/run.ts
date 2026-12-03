@@ -59,6 +59,7 @@ import { retiredAgentMessage } from '@/utils/retiredAgent';
 import { isUnusedCodexSession } from './emptyCodexSession';
 import { HibernatedSessionWake, readHibernatedWorkerMarker } from './hibernatedSessionWake';
 import { WorkerLifecycleManager } from './workerLifecycleManager';
+import { isWorkerLifetimeAlive } from './workerLifecycleSocket';
 import { stopDetachedCodexWorker } from './stopDetachedCodexWorker';
 import { encodeBase64, decodeBase64, decrypt, encrypt } from '@/api/encryption';
 import { CODEX_ACCOUNT_UNSET_ENV, withCodexAccountLaunch, type CodexAccountLaunch } from './codexAccountLaunch';
@@ -291,6 +292,7 @@ export async function startDaemon(): Promise<void> {
     // Exited children leave the live map immediately, but their asynchronous
     // final credential sync/history retention/home removal still blocks exit.
     const codexFinalizers = new Set<Promise<void>>();
+    const codexFinalizersByPid = new Map<number, Promise<void>>();
     const drainCodexFinalizers = async () => {
       while (codexFinalizers.size) await Promise.allSettled([...codexFinalizers]);
     };
@@ -353,7 +355,7 @@ export async function startDaemon(): Promise<void> {
             agentStateVersion: encryption.agentStateVersion,
             metadata: sessionMetadata,
             savedAt: Date.now(),
-          });
+          }, { strict: !!sessionMetadata.workerLifecycle });
           // This local ACK is the retirement handoff. It also covers a marker
           // event lost while the broker's websocket was reconnecting.
           wakeBroker?.track(sessionId, encryption, sessionMetadata);
@@ -937,6 +939,9 @@ export async function startDaemon(): Promise<void> {
       try {
         if (properCleanupStarted) return { type: 'error', errorMessage: 'Daemon is shutting down' };
         const tracked = findTrackedSessionById(happySessionId);
+        const previousPid = tracked?.happySessionMetadataFromLocalWebhook?.hostPid ?? tracked?.pid;
+        if (previousPid) await codexFinalizersByPid.get(previousPid);
+        if (properCleanupStarted) return { type: 'error', errorMessage: 'Daemon is shutting down' };
         if (!tracked) {
           // Fallback for "imported" mirror sessions: sessions pushed directly to the
           // relay by push-to-happy.mjs are not tracked in this daemon's memory. We
@@ -1090,6 +1095,8 @@ export async function startDaemon(): Promise<void> {
             recoverySuperseded = true;
             return { type: 'error', errorMessage: 'Idle wake was superseded by a newer worker' };
           }
+          if (options?.expectedWorkerLifecycleToken && await isWorkerLifetimeAlive(latest.metadata.workerLifecycle!.pid,
+              latest.metadata.workerLifecycle!.processIdentity)) return { type: 'error', errorMessage: 'Idle worker is still stopping' };
           if (!options?.expectedWorkerLifecycleToken && (options?.expectedFailedTurn
             ? turn?.status === 'running' || (latest.active && (turn?.status !== 'failed' || failedTurnKey(turn) !== failedTurnKey(options.expectedFailedTurn)))
             : latest.metadata.hostPid !== options.expectedWorkerPid || turn?.status === 'running'
@@ -1113,6 +1120,7 @@ export async function startDaemon(): Promise<void> {
           }
         }
         if (liveEntry) {
+          if (options?.expectedWorkerLifecycleToken) return { type: 'error', errorMessage: 'Idle worker ownership has not finished exiting' };
           const [, liveSession] = liveEntry;
           if (!liveSession.childProcess) {
             return { type: 'error', errorMessage: 'This live session was not started by the Paws daemon, so it cannot be safely restarted remotely.' };
@@ -1126,7 +1134,7 @@ export async function startDaemon(): Promise<void> {
             return { type: 'error', errorMessage: 'The failed session did not stop cleanly, so Paws did not start a replacement.' };
           }
         }
-        if (!liveEntry && agent === 'codex' && !options?.scheduledPermissionMode) {
+        if (!liveEntry && agent === 'codex' && !options?.scheduledPermissionMode && !options?.expectedWorkerLifecycleToken) {
           await stopDetachedCodexWorker({ pid: metadata.hostPid, sessionId: happySessionId, machineId,
             profileId: metadata.codexAccountProfileId, homesRoot: join(configuration.happyHomeDir, 'codex-session-homes') });
         }
@@ -1241,8 +1249,9 @@ export async function startDaemon(): Promise<void> {
       if (codexLaunch) {
         const finalizer = codexLaunch.finish()
           .catch(() => logger.debug('[DAEMON RUN] Codex account home cleanup incomplete', { errorCode: 'codex-home-cleanup-failed' }))
-          .finally(() => { codexFinalizers.delete(finalizer); });
+          .finally(() => { codexFinalizers.delete(finalizer); codexFinalizersByPid.delete(pid); });
         codexFinalizers.add(finalizer);
+        codexFinalizersByPid.set(pid, finalizer);
       }
       const session = pidToTrackedSession.get(pid);
       if (session?.happySessionId && session.encryption) {
@@ -1311,11 +1320,11 @@ export async function startDaemon(): Promise<void> {
             || metadata.codexThreadId !== retained.happySessionMetadataFromLocalWebhook?.codexThreadId) return false;
         // Preserve recovery ownership and the child's exit receipt, but NEVER
         // resolve its startup awaiter: native readiness has not been achieved.
+        persistSession(sessionId, { encryptionKey: encodeBase64(encryption.encryptionKey), encryptionVariant: encryption.encryptionVariant,
+          seq: encryption.seq, metadataVersion: encryption.metadataVersion, agentStateVersion: encryption.agentStateVersion, metadata, savedAt: Date.now() }, { strict: true });
         child.happySessionId = sessionId;
         child.happySessionMetadataFromLocalWebhook = metadata;
         child.encryption = encryption;
-        persistSession(sessionId, { encryptionKey: encodeBase64(encryption.encryptionKey), encryptionVariant: encryption.encryptionVariant,
-          seq: encryption.seq, metadataVersion: encryption.metadataVersion, agentStateVersion: encryption.agentStateVersion, metadata, savedAt: Date.now() });
         wakeBroker?.track(sessionId, encryption, metadata);
         return true;
       },
@@ -1383,9 +1392,11 @@ export async function startDaemon(): Promise<void> {
         if (!current || current.token !== marker.token || current.pid !== marker.pid) return { type: 'error', errorMessage: 'Idle worker was superseded' };
         // A socket closure is not exit evidence. Never terminate a still-live
         // worker to satisfy a late wake; normal child exit/heartbeat owns that.
-        try { process.kill(marker.pid, 0); return { type: 'error', errorMessage: 'Idle worker is still stopping' }; }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
-        if (pidToTrackedSession.has(marker.pid)) onChildExited(marker.pid);
+        if (await isWorkerLifetimeAlive(marker.pid, marker.processIdentity)) return { type: 'error', errorMessage: 'Idle worker is still stopping' };
+        if (pidToTrackedSession.get(marker.pid)?.happySessionId === sessionId) onChildExited(marker.pid);
+        // The last login rotation and rollout retention belong to this exact
+        // exited worker. A new source-account grant must follow that handoff.
+        await codexFinalizersByPid.get(marker.pid);
         const grant = latest!.metadata.codexAccountProfileId
           ? (await api.createCodexSessionGrant({ machineId, sourceSessionId: sessionId })).grant : undefined;
         if (properCleanupStarted || !wakeBroker?.ready()) return { type: 'error', errorMessage: 'Wake listener is unavailable' };
