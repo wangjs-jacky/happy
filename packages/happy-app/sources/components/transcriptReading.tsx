@@ -127,6 +127,7 @@ export function useTranscriptReading(options: {
     const innerViewports = React.useRef(new Set<{ owner: string; reveal: (anchor: ReadingState) => boolean }>());
     const latest = React.useRef<ReadingState | null>(null);
     const pending = React.useRef<ReadingState | null>(null);
+    const innerCaptureRoot = React.useRef<HTMLElement | undefined>(undefined);
     const ready = React.useRef(false);
     const active = React.useRef(true);
     const readingOwner = React.useRef(options.adapter);
@@ -231,7 +232,10 @@ export function useTranscriptReading(options: {
         if (pending.current) return;
         const owner = generation.current;
         const epoch = ownershipEpoch.current;
-        const result = await measurements(false, within);
+        // Passive outer layout/settlement is not new reading intent. Retain
+        // the last user-scrolled inner owner until explicit outer navigation.
+        if (innerCaptureRoot.current?.isConnected === false) innerCaptureRoot.current = undefined;
+        const result = await measurements(false, within ?? innerCaptureRoot.current);
         if (!result || owner !== generation.current || epoch !== ownershipEpoch.current || adapter !== current.current.adapter
             || (!innerUserScroll && current.current.canCapture?.() === false)) return;
         const { viewport } = result;
@@ -280,6 +284,14 @@ export function useTranscriptReading(options: {
             }
             return;
         }
+        // Restoring a deep tool also restores its inner reading owner. A
+        // passive outer settle after cold mount must keep that same anchor.
+        if (row.depth > 0) {
+            const targetNode = [...nodes.current].find(([, marker]) => marker.id === row.id && marker.depth === row.depth)?.[0] as HTMLElement | undefined;
+            for (let parent = targetNode?.parentElement; parent; parent = parent.parentElement) {
+                if (parent.matches?.('[data-transcript-inner-scroll]')) { innerCaptureRoot.current = parent; break; }
+            }
+        }
         const correction = row.bounds.y - result.viewport.y - target.offset;
         offset.current = Math.max(0, offset.current + (inverted ? -correction : correction));
         listRef.current?.scrollToOffset({ offset: offset.current, animated: false });
@@ -289,6 +301,7 @@ export function useTranscriptReading(options: {
         const adapter = options.adapter;
         active.current = true;
         readingOwner.current = adapter;
+        innerCaptureRoot.current = undefined;
         const owner = ++generation.current;
         const epoch = ++ownershipEpoch.current;
         explicitLatest.current = null;
@@ -349,6 +362,7 @@ export function useTranscriptReading(options: {
         viewportUserScroll(viewport) {
             const adapter = options.adapter;
             if (!adapter || adapter !== current.current.adapter) return;
+            innerCaptureRoot.current = viewport;
             cancelFollowLatest();
             explicitLatest.current = null;
             ownershipEpoch.current += 1;
@@ -395,6 +409,7 @@ export function useTranscriptReading(options: {
             timer.current = setTimeout(() => { void capture(); }, 120);
         },
         cancelRestore(direction?: 'older' | 'newer') {
+            innerCaptureRoot.current = undefined;
             cancelFollowLatest();
             explicitLatest.current = null;
             ownershipEpoch.current += 1;
@@ -408,7 +423,7 @@ export function useTranscriptReading(options: {
             if (current.current.synchronousAnchoring) return;
             if (latest.current && latestEpoch.current === ownershipEpoch.current && !following.current) pending.current = latest.current;
         },
-        jumpLatest() { latestIntent.current += 1;
+        jumpLatest() { innerCaptureRoot.current = undefined; latestIntent.current += 1;
             explicitLatest.current = { adapter: current.current.adapter, epoch: ownershipEpoch.current };
             pending.current = null; following.current = true; userScrolling.current = false; cancelFollowLatest();
             if (latest.current) { latest.current.followLatest = true; persist(); } },

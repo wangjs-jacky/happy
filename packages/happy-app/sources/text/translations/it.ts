@@ -1995,8 +1995,8 @@ failedContinueTask: "Continua il lavoro in sospeso",
 
     tools: {
         fullView: {
-            originalLoading: 'Loading full tool content…',
-            originalLoadFailed: 'Full content could not be loaded. The preview is shown. Retry to load the original.',
+            originalLoading: 'Caricamento del contenuto completo dello strumento…',
+            originalLoadFailed: 'Impossibile caricare il contenuto completo. Viene mostrata l\'anteprima. Riprova per caricare l\'originale.',
             description: 'Descrizione',
             inputParams: 'Parametri di input',
             output: 'Output',

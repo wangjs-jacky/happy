@@ -79,12 +79,12 @@ it.each([[100, false], [1400, false], [100, true]] as const)
             const viewport = renderer.root.findAllByType('View').find((view: any) => view.props.testID === 'cold-tools');
             await act(async () => viewport.props.onScroll({ currentTarget: inner }));
             expect(savedState).toMatchObject({ anchorId: 'wire-200', anchorBlock: 'block-200', followLatest: false, offset: 100 });
-            showEarlierSibling = false;
-            await act(async () => renderer.update(<Harness />));
+            // Keep the earlier sibling mounted: passive outer settlement must
+            // preserve the inner viewport's latest explicit reading ownership.
             // An outer layout scroll at the live edge is not a new user intent.
             reading.scroll(mainOffset, 0);
             await reading.capture();
-            expect(savedState).toMatchObject({ followLatest: false });
+            expect(savedState).toMatchObject({ anchorId: 'wire-200', anchorBlock: 'block-200', offset: 100, followLatest: false });
             act(() => renderer.unmount());
             renderer = null;
             inner.scrollTop = 0; mainOffset = 0; isAtLatest = false;

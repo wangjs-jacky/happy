@@ -10,13 +10,15 @@
 
 ## Tasks and acceptance
 
-- [ ] History: first add regressions for overlap reuse, ownership races, protected near-capacity turns, both navigation directions, hard bound, and reload flags; implement cache and window changes; run sync/history suites.
-- [ ] Web group bodies: first test mounted-child bounds, inner scroll ownership, expansion persistence and prepend behavior; implement bounded variable-height viewport and include large activity strips; run component regressions.
-- [ ] Transcript: ignore inner wheel/keyboard/touch for outer history intent; retain actual layout measurements and verify anchor continuity rather than removing geometry checks indiscriminately.
-- [ ] CLI/wire: add optional JSON attachment descriptor, extract >8 KiB tool fields before encryption in ordered send queue; preserve semantic tools and fail back to original inline payload on upload failure; test provider shapes, ordering, failures and full roundtrip.
-- [ ] App: carry descriptor through normalization/reducer, download/decrypt/hash-check on opening detail, show loading/error/retry and retain preview; fence account/session changes; test integrity, cancellation and full input/output restoration.
-- [ ] Review actual diff independently, run relevant tests/typechecks and Web build. Use Ego for targeted real-session checks where the environment permits. Record observed metrics and explicit limitations; never substitute test results for current-device acceptance.
+- [x] History: first add regressions for overlap reuse, ownership races, protected near-capacity turns, both navigation directions, hard bound, and reload flags; implement cache and window changes; run sync/history suites.
+- [x] Web group bodies: first test mounted-child bounds, inner scroll ownership, expansion persistence and prepend behavior; implement bounded variable-height viewport and include large activity strips; run component regressions.
+- [x] Transcript: ignore inner wheel/keyboard/touch for outer history intent; retain actual layout measurements and verify anchor continuity rather than removing geometry checks indiscriminately.
+- [x] CLI/wire: add optional JSON attachment descriptor, extract >8 KiB tool fields before encryption in ordered send queue; preserve semantic tools and fail back to original inline payload on upload failure; test provider shapes, ordering, failures and full roundtrip.
+- [x] App: carry descriptor through normalization/reducer, download/decrypt/hash-check on opening detail, show loading/error/retry and retain preview; fence account/session changes; test integrity, cancellation and full input/output restoration.
+- [x] Review actual diff independently, run relevant tests/typechecks and Web build. Use Ego for targeted real-session checks where the environment permits. Record observed metrics and explicit limitations; never substitute test results for current-device acceptance.
 
 ## Review focus
 
 Out-of-order results, stale account responses, untrusted ref paths/oversized bytes, collapsed/expanded group anchors, nested scrolling at either end, and old-client preview compatibility require explicit checks. No FPS or latency target is claimed before a valid browser baseline.
+
+**Completed validation:** App 7,206 tests / CLI 121 focused tests / wire 32 tests, App and CLI typechecks/builds, independent approval, and real Ego paging plus focused inner-reading ownership. See `docs/validation/session-scroll-and-tool-payloads.md`. No production or CLI activation performed.

@@ -2013,8 +2013,8 @@ failedContinueTask: "Продолжить незавершённую задач�
 
     tools: {
         fullView: {
-            originalLoading: 'Loading full tool content…',
-            originalLoadFailed: 'Full content could not be loaded. The preview is shown. Retry to load the original.',
+            originalLoading: 'Загружается полное содержимое инструмента…',
+            originalLoadFailed: 'Не удалось загрузить полное содержимое. Показан предварительный просмотр. Повторите попытку, чтобы загрузить оригинал.',
             description: 'Описание',
             inputParams: 'Входные параметры',
             output: 'Результат',

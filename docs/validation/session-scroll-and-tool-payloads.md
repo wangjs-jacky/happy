@@ -14,11 +14,11 @@ Approved scope: ordinary scrolling and older-history paging both need improvemen
 
 ## Validation
 
-- Final full App suite: 711 files / 7,183 tests passed, including all restoration and full-original reachability fixes. App typecheck and final Web export passed.
-- CLI: 109 focused tests and typecheck passed. Final complete CLI packaging build passed; wire: 32 tests and build passed.
+- Final full App suite: 711 files / 7,206 tests passed, including all restoration and full-original reachability fixes. App typecheck and final Web export passed after rebasing to main `44e190e3d`.
+- CLI: 121 focused tests and typecheck passed. Final complete CLI packaging build passed; wire: 32 tests and build passed.
 - Regression cases were observed failing before fixes: protected viewport paging, repeated normalization, unbounded 300-row bodies, inner wheel/key/touch ownership, cold inner restoration, shallow outer-marker alias, hydration/display, authoritative permission arguments, bounded transfer retry and mutable history capture.
-- Independent cross-reviews checked CLI transport, App hydration and UI geometry. Findings were corrected before final review.
-- Ego opened the original real session and an isolated complete local App connected to the existing account. A user wheel advanced the older cursor from 3,583 to 2,956 without a history error while the first surviving work row remained at 416 px. Final-build browser results and limitations are recorded below after verification.
+- Independent cross-reviews and a fresh whole-branch review checked CLI transport, App hydration and UI geometry. All must-fix findings were corrected; the final reading-ownership patch was independently verified with 25 tests.
+- Ego opened the original real session and an isolated complete local App connected to the existing account. A user wheel advanced the older cursor from 3,583 to 2,956 without a history error while the first surviving work row remained at 416 px. The final build also passed two expanded groups: internal scroll 0→220 px, outer offset stayed at 2,711 px, and the durable anchor moved from sequence 3,682 in the earlier group to 3,934 in the actual scrolled group after passive settlement. Its height remained 288 px; mounted descendants were 113→146. Saved ownership stayed historical (`followLatest: false`).
 
 ## Rollout and limits
 
