@@ -91,7 +91,7 @@ afterEach(async () => {
   await rm(sourceHome, { recursive: true, force: true });
 });
 describe('real daemon Codex spawn paths', () => {
-  async function beginPendingSleepResume() {
+  async function beginPendingSleepResume(request: { expectedWorkerPid?: number; expectedWorkerLifecycleToken?: string } = { expectedWorkerLifecycleToken: 'checkpoint-sleep' }, local: { marker?: boolean; exited?: boolean } = {}) {
     const workerLifecycle = { state: 'hibernating', token: 'checkpoint-sleep', pid: 987601, since: 10,
       reason: 'idle-timeout', resumeAfterSeq: 17 };
     const metadata = { machineId: 'machine-1', hostPid: 987601, flavor: 'codex', startedBy: 'daemon', path: sourceHome,
@@ -100,9 +100,9 @@ describe('real daemon Codex spawn paths', () => {
       seq: 17, metadataVersion: 1, agentStateVersion: 1 };
     const first = state.handlers.spawnSession({ directory: sourceHome, agent: 'codex' });
     await vi.waitFor(() => expect(state.children).toHaveLength(1));
-    state.control.onHappySessionWebhook('checkpoint-session', metadata, encryption);
+    state.control.onHappySessionWebhook('checkpoint-session', local.marker === false ? { ...metadata, workerLifecycle: undefined } : metadata, encryption);
     await first;
-    state.children[0].emit('exit', 0);
+    if (local.exited !== false) state.children[0].emit('exit', 0);
     // This fixture's first fake worker has exited; the generic default mock
     // otherwise reports every numeric PID alive, including that old lifetime.
     vi.mocked(process.kill).mockImplementation(pid => {
@@ -113,7 +113,7 @@ describe('real daemon Codex spawn paths', () => {
     vi.mocked(axios.get).mockResolvedValue({ data: { session: { id: 'checkpoint-session', active: false,
       metadata: encrypted(metadata), seq: 200, metadataVersion: 2, agentStateVersion: 1,
       agentState: encrypted({ turnStatus: { status: 'completed', updatedAt: 1 } }) } } });
-    const resuming = state.handlers.resumeSession('checkpoint-session', { expectedWorkerLifecycleToken: workerLifecycle.token });
+    const resuming = state.handlers.resumeSession('checkpoint-session', request);
     let settled = false;
     void resuming.then(() => { settled = true; });
     await vi.waitFor(() => expect(state.children).toHaveLength(2));
@@ -135,6 +135,30 @@ describe('real daemon Codex spawn paths', () => {
     await expect(resuming).resolves.toEqual({ type: 'error', errorMessage: 'Session process exited before startup completed' });
     expect(state.persisted['checkpoint-session'].metadata.workerLifecycle.token).toBe('checkpoint-sleep');
     expect(state.persisted['checkpoint-session'].metadata.codexThreadId).toBe('original-checkpoint-thread');
+  });
+
+  it('accepts the existing send-time PID recovery request as a frozen checkpoint wake', async () => {
+    const { resuming } = await beginPendingSleepResume({ expectedWorkerPid: 987601 });
+    expect(vi.mocked(axios.get).mock.calls.some(([url]) => String(url).includes('/v2/sessions/checkpoint-session'))).toBe(true);
+    expect(stopDetachedCodexWorker).not.toHaveBeenCalled();
+    state.children[1].emit('exit', 1);
+    await expect(resuming).resolves.toMatchObject({ type: 'error' });
+  });
+
+  it('fetches a retained old session by exact ID when only the server has its sleep marker', async () => {
+    const { resuming } = await beginPendingSleepResume({ expectedWorkerPid: 987601 }, { marker: false });
+    expect(vi.mocked(axios.get).mock.calls.every(([url]) => !String(url).endsWith('/v1/sessions'))).toBe(true);
+    expect(stopDetachedCodexWorker).not.toHaveBeenCalled();
+    state.children[1].emit('exit', 1);
+    await expect(resuming).resolves.toMatchObject({ type: 'error' });
+  });
+
+  it('reaps a confirmed dead sleeping lifetime before its delayed exit callback without signaling it', async () => {
+    const { resuming } = await beginPendingSleepResume({ expectedWorkerPid: 987601 }, { exited: false });
+    expect(state.children[0].kill).not.toHaveBeenCalled();
+    expect(stopDetachedCodexWorker).not.toHaveBeenCalled();
+    state.children[1].emit('exit', 1);
+    await expect(resuming).resolves.toMatchObject({ type: 'error' });
   });
 
   it.each(['pid', 'session', 'token', 'key', 'variant', 'thread', 'machine', 'marker-cursor', 'encryption-cursor'] as const)

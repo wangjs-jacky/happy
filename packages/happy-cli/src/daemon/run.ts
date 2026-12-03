@@ -365,12 +365,12 @@ export async function startDaemon(): Promise<void> {
         // Check if we already have this PID (daemon-spawned)
         const existingSession = pidToTrackedSession.get(pid);
 
-        if (existingSession && existingSession.startedBy === 'daemon') {
+        if (existingSession && (existingSession.startedBy === 'daemon' || existingSession.happySessionId === sessionId)) {
           // Update daemon-spawned session with reported data
           existingSession.happySessionId = sessionId;
           existingSession.happySessionMetadataFromLocalWebhook = sessionMetadata;
           existingSession.encryption = encryption;
-          logger.debug(`[DAEMON RUN] Updated daemon-spawned session ${sessionId} with metadata`);
+          logger.debug(`[DAEMON RUN] Updated tracked session ${sessionId} with metadata`);
 
           // Resolve any awaiter for this PID
           const awaiter = pidToAwaiter.get(pid);
@@ -986,17 +986,31 @@ export async function startDaemon(): Promise<void> {
         // before resume so Codex history replay starts with the persisted sync
         // cursor instead of racing a later websocket update-session event.
         let metadata = tracked.happySessionMetadataFromLocalWebhook;
+        const retainedSleep = readHibernatedWorkerMarker(metadata, machineId);
         const serverSnapshot = await fetchServerSessionSnapshot(
           happySessionId,
           tracked.encryption.encryptionKey,
           tracked.encryption.encryptionVariant,
-          !!options?.expectedWorkerLifecycleToken,
+          !!options?.expectedWorkerLifecycleToken || !!options?.expectedWorkerPid || !!retainedSleep,
         );
+        const currentSleep = serverSnapshot && readHibernatedWorkerMarker(serverSnapshot.metadata, machineId);
+        // Existing clients resume an offline account-bound executor before
+        // posting input and know only its old PID. Adopt the durable sleep
+        // checkpoint here, including its frozen cursor and lifetime fence.
+        if (currentSleep && !options?.expectedWorkerLifecycleToken
+            && (!options?.expectedWorkerPid || options.expectedWorkerPid === currentSleep.pid)) {
+          options = { ...options, expectedWorkerPid: undefined, expectedWorkerLifecycleToken: currentSleep.token };
+        }
         if (options?.expectedWorkerLifecycleToken && (!serverSnapshot
             || serverSnapshot.metadata.workerLifecycle?.token !== options.expectedWorkerLifecycleToken
             || !readHibernatedWorkerMarker(serverSnapshot.metadata, machineId))) {
           return serverSnapshot ? { type: 'success', sessionId: happySessionId }
             : { type: 'error', errorMessage: 'Cannot verify the idle checkpoint' };
+        }
+        if (options?.expectedWorkerLifecycleToken && currentSleep) {
+          if (await isWorkerLifetimeAlive(currentSleep.pid, currentSleep.processIdentity)) return { type: 'error', errorMessage: 'Idle worker is still stopping' };
+          if (pidToTrackedSession.get(currentSleep.pid) === tracked) onChildExited(currentSleep.pid);
+          await codexFinalizersByPid.get(currentSleep.pid);
         }
         const serverRetired = retiredAgentMessage(serverSnapshot?.metadata.flavor);
         if (serverRetired) return { type: 'error', errorMessage: serverRetired };
