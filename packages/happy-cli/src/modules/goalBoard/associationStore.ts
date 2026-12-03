@@ -13,7 +13,15 @@ export class GoalAssociationError extends Error {
 }
 
 /** A revision is committed by one exclusive hard link. No mutable head, locks, timers or stale lock recovery. */
-export function createGoalAssociationStore(storage: string) {
+export function createGoalAssociationStore(storage: string, options: {
+    platform?: NodeJS.Platform;
+    syncDirectory?: (folder: string) => Promise<void>;
+} = {}) {
+    const platform = options.platform ?? process.platform;
+    const syncDirectory = options.syncDirectory ?? (async (folder: string) => {
+        const directoryHandle = await open(folder, 'r');
+        try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
+    });
     const root = join(storage, 'associations-v1');
     const directory = (sessionId: string) => join(root, hash(sessionId));
     const records = async (sessionId: string): Promise<Record[]> => {
@@ -84,7 +92,9 @@ export function createGoalAssociationStore(storage: string) {
             try { await link(temporary, path); }
             catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; collided = true; }
             finally { await rm(temporary, { force: true }); }
-            if (!collided) { const directoryHandle = await open(folder, 'r'); try { await directoryHandle.sync(); } finally { await directoryHandle.close(); } }
+            // Windows cannot FlushFileBuffers on a directory opened with Node's read-only flags.
+            // File bytes are synced before the exclusive link on every platform; POSIX also syncs the directory entry.
+            if (!collided && platform !== 'win32') await syncDirectory(folder);
             if (collided) {
                 const current = await records(input.sessionId), duplicate = current.find(x => x.requestId === input.requestId);
                 if (!duplicate) throw new GoalAssociationError('CONFLICT', 'Association changed while saving');

@@ -130,6 +130,35 @@ describe('Goal associations', () => {
         await f.service.change({ sessionId: 'session', requestId: 'unlink', expectedRevision: 1, target: null });
         expect((await f.service.change({ sessionId: 'session', requestId: 'auto-again', expectedRevision: 2, target: f.firstTarget, mode: 'automatic' }) as any).code).toBe('FORBIDDEN');
     });
+    it('commits and replays the first Windows association without attempting a directory sync', async () => {
+        const f = await fixture(), syncDirectory = vi.fn(async () => { throw new Error('Windows directory flush is unsupported'); });
+        const store = createGoalAssociationStore(f.storage, { platform: 'win32', syncDirectory });
+        const target = { ...f.firstTarget, title: 'First target', projectTitle: 'Project', featureTitle: 'Feature' };
+        const next = { sessionId: 'session', target, source: 'manual' as const, suppressAutomatic: false,
+            metadataBinding: { featurePath: f.feature, taskId: f.firstTarget.taskId }, updatedAt: 1 };
+        const input = { sessionId: 'session', requestId: 'windows-first', expectedRevision: 0, inputHash: 'windows-first' };
+        expect(await store.change(input, next)).toMatchObject({ replayed: false, appliedRevision: 1, association: { revision: 1, target } });
+        expect(syncDirectory).not.toHaveBeenCalled();
+        const restarted = createGoalAssociationStore(f.storage, { platform: 'win32', syncDirectory });
+        expect(await restarted.read('session')).toMatchObject({ revision: 1, target });
+        expect(await restarted.change(input, next)).toMatchObject({ replayed: true, appliedRevision: 1, association: { revision: 1, target } });
+        expect(syncDirectory).not.toHaveBeenCalled();
+        expect(await readdir(f.storage)).toEqual(['associations-v1']);
+    });
+    it('propagates POSIX directory-sync I/O failures after the exclusive revision commit', async () => {
+        const f = await fixture(), ioError = Object.assign(new Error('Directory I/O failure'), { code: 'EIO' });
+        const syncDirectory = vi.fn(async () => { throw ioError; });
+        const store = createGoalAssociationStore(f.storage, { platform: 'linux', syncDirectory });
+        const input = { sessionId: 'session', requestId: 'posix-first', expectedRevision: 0, inputHash: 'posix-first' };
+        const next = { sessionId: 'session', target: null, source: 'manual' as const, suppressAutomatic: true, metadataBinding: null, updatedAt: 1 };
+        await expect(store.change(input, next)).rejects.toBe(ioError);
+        expect(syncDirectory).toHaveBeenCalledTimes(1);
+        // The uncertain response is recoverable with the same request; the synced file is retained.
+        const restarted = createGoalAssociationStore(f.storage, { platform: 'linux', syncDirectory });
+        expect(await restarted.read('session')).toMatchObject({ revision: 1, target: null });
+        expect(await restarted.change(input, next)).toMatchObject({ replayed: true, appliedRevision: 1 });
+        expect(syncDirectory).toHaveBeenCalledTimes(1);
+    });
     it('arbitrates concurrent cross-instance changes by exclusive revision commit', async () => {
         const f = await fixture(), other = createGoalAssociationService(f);
         const answers: any[] = await Promise.all([f.service, other].map((service, i) => service.change({ sessionId: 'session', requestId: 'change-' + i, expectedRevision: 0, target: i ? f.secondTarget : f.firstTarget })));
