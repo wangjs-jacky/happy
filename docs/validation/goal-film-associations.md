@@ -21,12 +21,13 @@
 
 ## 代码验证
 
-- App：18 个相关文件、399 项测试全部通过（`/tmp/paws-goal-film-acceptance-final.log`）。首次整合发现 Home 测试仍 mock 旧 `.web` 导入路径，已同步平台入口并完整复验，未放宽断言。
+- App：整合最新主干后18个相关文件、400项测试全部通过（`/tmp/paws-goal-film-main-merge-app-tests.log`）；整合前399项也通过。首次整合发现 Home 测试仍 mock 旧 `.web` 导入路径，已同步平台入口并完整复验，未放宽断言。
 - CLI Goal：128 项通过、2 项原有 watcher 跳过；影片发现及现有 machine host/catalog：41 项通过。
 - Wire：Goal/Motion 共 21 项通过。
 - App 与 CLI 类型检查通过；最终 Web 导出构建通过；OTA 发布脚本契约4项通过。
 - 独立代码评审 PASS：7 个文件去重 41 项由 reviewer 独立复跑通过；修复了目录移动、跨端 revision 竞态、旧 schema 兼容、legacy task ID、键盘偏移、焦点归还与 IME Escape。
 - 补充独立评审 PASS：Windows目录同步、菜单打开前fresh canonical读取及Tab转焦点均完成窄修；补充14项由reviewer独立复跑通过。Windows仅注入分支回归，未做实机声明。
 - CI集成夹具修复：原approval用例存在真实worker和fixture双writer/双handler竞争。独占加密测试会话保留真实HTTP、认证、RPC及30秒超时，改单次CAS与版本1/2严格断言。修复全组10/10通过；最后清理边界精确2项通过、其余8项按筛选跳过。本地原样基线也通过，未宣称复现远端竞争的具体时序；最终head CI仍须另核对。
+- 并发主干整合：`8c73a06a0` 的15项CI通过后，正常合并因主干新增长历史与后台投递更新被阻止。合入 `5f1e13361` 时仅手动合并能力类型字段，保留双方三个字段；集成触点独立评审PASS，App400项、CLI API/Goal/后台投递92项及两包类型检查通过。合并后的新head仍须重新通过适用CI。
 
 正式 E2E 按用户既有决定在当前正式版本及服务中执行，不另建隔离后端、不以旧版本冒充新功能验收；须在目标版本发布及执行端能力可用后记录 A1–A8 的实际覆盖。代码和模拟 DOM 通过不等于正式页面或当前设备通过。
