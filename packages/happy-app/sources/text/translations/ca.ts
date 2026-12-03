@@ -1997,6 +1997,8 @@ failedContinueTask: "Continua la tasca pendent",
 
     tools: {
         fullView: {
+            originalLoading: 'Loading full tool content…',
+            originalLoadFailed: 'Full content could not be loaded. The preview is shown. Retry to load the original.',
             description: 'Descripció',
             inputParams: 'Paràmetres d\'entrada',
             output: 'Sortida',

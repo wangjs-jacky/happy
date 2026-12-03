@@ -2013,6 +2013,8 @@ failedContinueTask: "Kontynuuj niedokończone zadanie",
 
     tools: {
         fullView: {
+            originalLoading: 'Loading full tool content…',
+            originalLoadFailed: 'Full content could not be loaded. The preview is shown. Retry to load the original.',
             description: 'Opis',
             inputParams: 'Parametry wejściowe',
             output: 'Wyjście',

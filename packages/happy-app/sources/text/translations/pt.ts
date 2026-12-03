@@ -1996,6 +1996,8 @@ failedContinueTask: "Continuar tarefa pendente",
 
     tools: {
         fullView: {
+            originalLoading: 'Loading full tool content…',
+            originalLoadFailed: 'Full content could not be loaded. The preview is shown. Retry to load the original.',
             description: 'Descrição',
             inputParams: 'Parâmetros de entrada',
             output: 'Saída',

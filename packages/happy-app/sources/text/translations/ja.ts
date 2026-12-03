@@ -1998,6 +1998,8 @@ failedContinueTask: "未完了の作業を続ける",
 
     tools: {
         fullView: {
+            originalLoading: 'Loading full tool content…',
+            originalLoadFailed: 'Full content could not be loaded. The preview is shown. Retry to load the original.',
             description: '説明',
             inputParams: '入力パラメータ',
             output: '出力',
