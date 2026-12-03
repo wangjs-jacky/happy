@@ -12,6 +12,35 @@ const nativeModel: Model = {
 const nativeConfiguration = { models: [nativeModel], currentModel: nativeModel.model, currentEffort: 'high' as const };
 
 describe('Codex processor startup trace', () => {
+    it('consumes an automatic wake checkpoint only after native configuration ACK and before ready/report', async () => {
+        const order: string[] = [];
+        let release!: () => void;
+        const commit = new Promise<void>(resolve => { release = resolve; });
+        const session = { getMetadata: () => ({ currentModelCode: 'native-model', currentThoughtLevelCode: 'high' }),
+            updateMetadataAndAwait: vi.fn(async update => { update({}); order.push('configuration-ack'); }),
+            processorReady: vi.fn(() => order.push('ready-span')), sendSessionEvent: vi.fn(() => order.push('ready-event')) };
+        const startup = completeCodexProcessorStartup(session as any, async () => { order.push('native-ready'); return nativeConfiguration; },
+            async () => { order.push('daemon-ready'); }, { metadataTimeoutMs: 10_000, beforeReady: async () => {
+                order.push('checkpoint-start'); await commit; order.push('checkpoint-ack');
+            } });
+        await vi.waitFor(() => expect(order).toEqual(['native-ready', 'configuration-ack', 'checkpoint-start']));
+        expect(session.processorReady).not.toHaveBeenCalled();
+        release(); await startup;
+        expect(order).toEqual(['native-ready', 'configuration-ack', 'checkpoint-start', 'checkpoint-ack', 'ready-span', 'ready-event', 'daemon-ready']);
+        expect(session.updateMetadataAndAwait).toHaveBeenCalledWith(expect.any(Function), { timeoutMs: 10_000 });
+    });
+
+    it('keeps a superseded automatic wake unannounced when checkpoint consumption fails', async () => {
+        const session = { getMetadata: () => ({ currentModelCode: 'native-model', currentThoughtLevelCode: 'high' }),
+            updateMetadataAndAwait: vi.fn(async update => { update({}); }), processorReady: vi.fn(), sendSessionEvent: vi.fn() };
+        const reportReady = vi.fn();
+        await expect(completeCodexProcessorStartup(session as any, async () => nativeConfiguration, reportReady,
+            { beforeReady: async () => { throw new Error('archived meanwhile'); } })).rejects.toThrow('archived meanwhile');
+        expect(session.processorReady).not.toHaveBeenCalled();
+        expect(session.sendSessionEvent).not.toHaveBeenCalled();
+        expect(reportReady).not.toHaveBeenCalled();
+    });
+
     it('keeps default-model delegation waiting until the actual startup configuration is acknowledged', async () => {
         let acknowledge!: () => void;
         const acknowledgement = new Promise<void>(resolve => { acknowledge = resolve; });

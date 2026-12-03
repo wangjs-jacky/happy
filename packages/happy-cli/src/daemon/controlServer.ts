@@ -26,6 +26,9 @@ export function startDaemonControlServer({
   projectCanvas,
   motionProjectContext,
   motionProjectActivity,
+  workerResourceRetire,
+  workerWakeReady,
+  onWorkerCheckpoint,
   stopSession,
   spawnSession,
   requestShutdown,
@@ -37,6 +40,9 @@ export function startDaemonControlServer({
   projectCanvas?: ReturnType<typeof createProjectCanvasControlHandler>;
   motionProjectContext?: ReturnType<typeof createMotionContextControlHandler>;
   motionProjectActivity?: ReturnType<typeof createMotionActivityControlHandler>;
+  workerResourceRetire?: (request: { protocol: number; sessionId: string; pid: number; startedAt: string; commandDigest: string; quietSince: number; observedAt: number }) => Promise<boolean>;
+  workerWakeReady?: () => boolean;
+  onWorkerCheckpoint?: (sessionId: string, metadata: Metadata, encryption: SessionEncryptionData) => boolean;
   stopSession: (sessionId: string) => boolean;
   spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
   requestShutdown: () => void;
@@ -51,6 +57,20 @@ export function startDaemonControlServer({
     app.setValidatorCompiler(validatorCompiler);
     app.setSerializerCompiler(serializerCompiler);
     const typed = app.withTypeProvider<ZodTypeProvider>();
+
+    typed.post('/worker-wake-ready', async () => ({ protocol: 1, ready: workerWakeReady?.() === true }));
+    typed.post('/worker-checkpoint', { schema: { body: z.object({ sessionId: z.string().min(1), metadata: z.any(),
+      encryption: z.object({ encryptionKey: z.string().regex(/^[A-Za-z0-9+/]{43}=$/), encryptionVariant: z.enum(['legacy', 'dataKey']),
+        seq: z.number().int().nonnegative(), metadataVersion: z.number().int().nonnegative(), agentStateVersion: z.number().int().nonnegative() }),
+    }) } }, async request => ({ accepted: onWorkerCheckpoint?.(request.body.sessionId, request.body.metadata, {
+      ...request.body.encryption, encryptionKey: decodeBase64(request.body.encryption.encryptionKey),
+    }) === true }));
+    typed.post('/worker-resource-retire', {
+      schema: { body: z.object({ protocol: z.literal(1), sessionId: z.string().min(1), pid: z.number().int().positive(),
+        startedAt: z.string().min(1), commandDigest: z.string().regex(/^[a-f0-9]{64}$/),
+        quietSince: z.number().finite(), observedAt: z.number().finite() }) },
+    }, async request => ({ protocol: 1, pid: request.body.pid, sessionId: request.body.sessionId,
+      accepted: await workerResourceRetire?.(request.body) === true }));
 
     if (projectCanvas) app.post('/project-canvas', { bodyLimit: 2 * 1024 * 1024 }, async (request, reply) => {
       const { status, result } = await projectCanvas(request.headers.authorization, request.body);
