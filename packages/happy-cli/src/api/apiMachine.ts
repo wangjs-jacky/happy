@@ -7,6 +7,7 @@ import type { PortableContextExportPage } from '@/continuation/portableContextSt
 import { DelegationRequestSchema, MachineDelegationRolesRequestSchema, type DelegationRequest, type DelegationResponse, type MachineDelegationRolesRequest } from '@slopus/happy-wire';
 import { createCodingAgentService } from '@/environment/codingAgentService';
 import { createArtifactRuntime, authorizeArtifactRoot, watchArtifactChanges, artifactAccountScope } from '@/modules/artifacts/runtime';
+import { registerMotionAssociationCatalog } from '@/modules/motionWorkbench/associationCatalog';
 import { registerProjectGoalHandlers, type ProjectGoalDependencies } from '@/modules/goalBoard/projectService';
 import { projectGoalChangeState } from './projectGoalChangeState';
 import { motionContextToolError, type MotionProjectLocalRequest, type MotionProjectActivity } from '@/modules/motionWorkbench/contextTools';
@@ -172,6 +173,7 @@ export class ApiMachineClient {
     private rpcHandlerManager: RpcHandlerManager;
     private artifactWatcher: { dispose(): void };
     private getArtifactStore: () => Promise<import('@/modules/artifacts/store').ArtifactStore>;
+    private goalAssociationsAvailable = false;
     private projectGoals: ReturnType<typeof registerProjectGoalHandlers> | undefined;
     private motionWorkbench: ReturnType<typeof createMotionMachineHost> | undefined;
 
@@ -285,6 +287,7 @@ export class ApiMachineClient {
         this.motionWorkbench?.dispose();
         this.motionWorkbench = undefined;
         if (this.rpcHandlerManager.hasHandler('motion-workbench')) this.rpcHandlerManager.unregisterHandler('motion-workbench');
+        if (this.rpcHandlerManager.hasHandler('motion-association-catalog')) this.rpcHandlerManager.unregisterHandler('motion-association-catalog');
         if (resolveMotionSession && getMotionSessionAuthority) {
             const host = createMotionMachineHost({
                 machineId: this.machine.id,
@@ -298,6 +301,7 @@ export class ApiMachineClient {
                 },
             });
             this.motionWorkbench = host;
+            registerMotionAssociationCatalog(this.rpcHandlerManager, join(configuration.happyHomeDir, 'motion-machine-projects', artifactAccountScope(this.machine.encryptionKey, configuration.serverUrl, this.machine.id)));
             this.rpcHandlerManager.registerHandler('motion-workbench', input => host.handle(input));
         }
         if (this.socket?.connected) void this.advertiseMotionWorkbench().catch(error => logger.debug('[API MACHINE] Failed to advertise motion workspace:', error));
@@ -362,8 +366,9 @@ export class ApiMachineClient {
                 ...(params.textOffset !== undefined ? { textOffset: params.textOffset } : {}) });
         });
         this.projectGoals?.dispose();
+        this.goalAssociationsAvailable = !!projectGoals && !!resolveMotionSession;
         if (projectGoals) this.projectGoals = registerProjectGoalHandlers(this.rpcHandlerManager, {
-            ...projectGoals, spawn: spawnSession, workingDirectory: process.cwd(),
+            ...projectGoals, machineId: this.machine.id, readSession: resolveMotionSession ? async id => (await resolveMotionSession(id)).metadata as Metadata : undefined, spawn: spawnSession, workingDirectory: process.cwd(),
             getArtifactStore: this.getArtifactStore,
             storageDirectory: join(configuration.happyHomeDir, 'goal-projects', artifactAccountScope(this.machine.encryptionKey, configuration.serverUrl, this.machine.id)),
             changed: async (change) => { await this.updateDaemonState(state => projectGoalChangeState(state, change)); },
@@ -628,7 +633,8 @@ export class ApiMachineClient {
         await this.updateMachineMetadata(metadata => {
             if (this.motionWorkbench !== host || this.machine.daemonState?.startedAt !== expectedEpoch) return metadata ?? this.machine.metadata;
             return { ...(metadata ?? this.machine.metadata), motionWorkbench: host && this.rpcHandlerManager.hasHandler('motion-workbench')
-                ? { version: 1, daemonStartedAt: expectedEpoch } : undefined };
+                ? { version: 1, daemonStartedAt: expectedEpoch } : undefined,
+                motionAssociationCatalog: host && this.rpcHandlerManager.hasHandler('motion-association-catalog') ? 1 : undefined };
         });
     }
 
@@ -825,6 +831,7 @@ export class ApiMachineClient {
                 if (this.projectGoals) await this.updateMachineMetadata(metadata => ({
                     ...(metadata ?? this.machine.metadata),
                     projectCanvas: { version: 1, daemonStartedAt: startedAt, previewReceipts: true },
+                    goalAssociations: this.goalAssociationsAvailable ? 1 : undefined,
                 }));
                 await this.advertiseMotionWorkbench(startedAt);
             }).catch(error => logger.debug('[API MACHINE] Failed to publish daemon state or canvas capability:', error));

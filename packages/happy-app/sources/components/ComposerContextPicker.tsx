@@ -23,6 +23,7 @@ type Props = {
     sessionId?: string;
     canManageRoles?: boolean;
     canAssociateMotionProject?: boolean;
+    associationSection?: React.ReactNode;
     onSelect: (item: ContextItem) => void;
     onPickFiles?: () => void;
     onClose: (restoreFocus?: boolean) => void;
@@ -75,6 +76,7 @@ export const ComposerContextPicker = React.forwardRef<ComposerContextPickerHandl
     const scrollRef = React.useRef<ScrollView>(null);
     const rootRef = React.useRef<View>(null);
     const rowOffsets = React.useRef(new Map<string, number>());
+    const [associationHeight, setAssociationHeight] = React.useState(0);
     const keyboardSelection = React.useRef(false);
     React.useEffect(() => {
         if (pluginsStatus === 'idle') void refresh().catch(() => undefined);
@@ -145,13 +147,22 @@ export const ComposerContextPicker = React.forwardRef<ComposerContextPickerHandl
     }, [items, props.onSelect, props.onPickFiles, rolesScope, scope, account]);
     const handleKey = React.useCallback((event: KeyPressEvent) => {
         if (event.key === 'Escape') { props.onClose(); return true; }
+        // The + menu includes independent edit/remove controls. Tab enters its
+        // native focus order rather than selecting an unrelated autocomplete row.
+        if (event.key === 'Tab' && props.associationSection && Platform.OS === 'web') {
+            const root = rootRef.current as unknown as HTMLElement | null;
+            const controls = root?.querySelectorAll<HTMLElement>('button:not(:disabled), [role="button"]:not([aria-disabled="true"]), [tabindex="0"]');
+            const target = event.shiftKey ? controls?.[controls.length - 1] : controls?.[0];
+            if (target) { target.focus(); return true; }
+            return false;
+        }
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             keyboardSelection.current = true;
             setSelected((safeSelected + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % (items.length || 1)); return true;
         }
         if (event.key === 'Enter' || (event.key === 'Tab' && !event.shiftKey)) { if (items.length) select(safeSelected); return true; }
         return false;
-    }, [items.length, safeSelected, select, props.onClose]);
+    }, [items.length, safeSelected, select, props.onClose, props.associationSection]);
     React.useImperativeHandle(ref, () => ({ handleKey }), [handleKey]);
     useWebPopoverDismiss({
         enabled: true,
@@ -176,10 +187,11 @@ export const ComposerContextPicker = React.forwardRef<ComposerContextPickerHandl
         document.addEventListener('keydown', escape, true);
         return () => document.removeEventListener('keydown', escape, true);
     }, [props.ownerRef, props.onClose]);
-    let offset = 0;
+    let offset = props.associationSection ? associationHeight : 0;
     rowOffsets.current.clear();
     return <View ref={rootRef} style={styles.container} testID="composer-context-picker">
         <ScrollView ref={scrollRef} style={[styles.results, { maxHeight: resultsMaxHeight }]} keyboardShouldPersistTaps="handled" nestedScrollEnabled testID="composer-context-results" showsVerticalScrollIndicator>
+            {props.associationSection && <View onLayout={event => setAssociationHeight(event.nativeEvent.layout.height)}>{props.associationSection}</View>}
             {groups.map(group => {
                 const rows = items.filter(item => item.category === group);
                 if (!rows.length) return null;
