@@ -2034,10 +2034,10 @@ function SessionViewLoaded({
     const associations = useSessionAssociationControls({
         machineId, path: session.metadata?.path, sessionId,
         disabled: !isFocused || !!session.metadata?.conversationDeletePlan || ['archived', 'archiveRequested'].includes(session.metadata?.lifecycleState ?? ''),
-        onOpenGoal: () => {
-            if (!machineId || !associations.goal) return;
+        onOpenGoal: target => {
+            if (!machineId) return;
             composerHandleRef.current?.flushDraft();
-            router.navigate(goalAssociationWorkspaceRoute(sessionId, machineId, associations.goal));
+            router.navigate(goalAssociationWorkspaceRoute(sessionId, machineId, target));
         },
         onOpenFilm: projectId => {
             const film = associations.films.find(link => link.projectId === projectId);

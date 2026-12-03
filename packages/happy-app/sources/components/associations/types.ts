@@ -67,6 +67,6 @@ export type SessionAssociationControlsProps = {
     onChange?: (next: PendingSessionAssociations) => void | Promise<void>;
     pending?: boolean;
     disabled?: boolean;
-    onOpenGoal?: () => void;
+    onOpenGoal?: (target: GoalAssociationSelection) => void | Promise<void>;
     onOpenFilm?: (id: string) => void;
 };

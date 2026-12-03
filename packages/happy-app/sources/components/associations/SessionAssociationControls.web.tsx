@@ -8,6 +8,7 @@ import { AssociationMenuSection } from './AssociationMenuSection.web';
 import { GoalAssociationPicker } from './GoalAssociationPicker.web';
 import { FilmAssociationPicker } from './FilmAssociationPicker.web';
 import { replaceFilmAssociation } from './model';
+import { Modal } from '@/modal';
 import type { GoalAssociationState } from '@slopus/happy-wire';
 import type { AssociationMenuSectionProps, FilmAssociationSelection, GoalAssociationSelection, SessionAssociationControlsProps } from './types';
 
@@ -39,12 +40,13 @@ export function useSessionAssociationControls(props: SessionAssociationControlsP
             // A new metadata event owns the one follow-up read. A persistently
             // stale service response requires manual retry, never a read loop.
             if (!refreshAfterWork.current) setError('关联仍在同步，请重新读取最新关联。');
-            return;
+            return false;
         }
         acceptedRevision.current = result.revision;
         setGoal(result.target);
         setGoalUnavailableReason(result.available === false ? result.unavailableReason || '原关联已不可用，可编辑或移除关联。' : '');
         refreshAfterWork.current = false;
+        return true;
     };
     const finish = (token: number, owner: string) => {
         if (!current(token, owner)) return;
@@ -114,6 +116,27 @@ export function useSessionAssociationControls(props: SessionAssociationControlsP
             await onChange({ ...valueRef.current, films });
         }
     });
+    const openGoal = async () => {
+        const token = generation.current, owner = scopeRef.current;
+        try {
+            await change(async () => {
+                const { machineId, path, sessionId, onOpenGoal } = callbacks.current;
+                if (!machineId || !path || !sessionId || !onOpenGoal) throw new Error('当前会话关联尚未就绪，请重新打开。');
+                // Stable tasks can move without advancing the association's
+                // revision. Navigate only from this user-triggered fresh read.
+                const result = await readSessionGoalAssociation(sessionId, machineId, path);
+                if (!current(token, owner)) return;
+                if (!acceptGoal(result)) throw new Error('关联仍在同步，请重新读取最新关联。');
+                if (result.available === false) throw new Error(result.unavailableReason || '原关联已不可用，可编辑或移除关联。');
+                if (!result.target) throw new Error('该会话已解除关联，请重新选择。');
+                await onOpenGoal(result.target);
+            });
+        } catch (failure) {
+            // The Add menu has closed before opening; report failures in a
+            // visible dialog, while late replies from an old owner stay inert.
+            if (current(token, owner)) Modal.alert('无法打开关联', failure instanceof Error ? failure.message : String(failure));
+        }
+    };
     const begin = (kind: 'goal' | 'film', projectId?: string) => {
         if (scopeRef.current !== scope || disabled || working.current || props.pending || !accountRuntimeCurrent()) return;
         setError(''); setEditingFilm(projectId); setPicker(kind);
@@ -138,7 +161,7 @@ export function useSessionAssociationControls(props: SessionAssociationControlsP
     };
     const menuSection: React.ReactElement<AssociationMenuSectionProps> = <AssociationMenuSection goal={selectedGoal} films={films} pending={pending} disabled={disabled}
         error={error || goalUnavailableReason} onRetry={props.sessionId ? () => void reload() : undefined}
-        onAddGoal={() => begin('goal')} onEditGoal={() => begin('goal')} onRemoveGoal={() => { void changeGoal(null).catch(() => {}); }} onOpenGoal={goalUnavailableReason ? undefined : props.onOpenGoal}
+        onAddGoal={() => begin('goal')} onEditGoal={() => begin('goal')} onRemoveGoal={() => { void changeGoal(null).catch(() => {}); }} onOpenGoal={!goalUnavailableReason && props.onOpenGoal ? () => { void openGoal(); } : undefined}
         onAddFilm={() => begin('film')} onEditFilm={id => begin('film', id)} onRemoveFilm={id => { void changeFilm(null, id).catch(() => {}); }} onOpenFilm={props.onOpenFilm} />;
     const dialogs = scopeAvailable ? <>
         <GoalAssociationPicker visible={picker === 'goal'} machineId={props.machineId!} ownerKey={scope} selection={selectedGoal}

@@ -178,15 +178,25 @@ export const ComposerContextPicker = React.forwardRef<ComposerContextPickerHandl
         // The Add button and portalled menu can own focus, so Escape cannot
         // depend solely on the textarea's key handler. Keep other overlays' keys.
         const escape = (event: KeyboardEvent) => {
-            if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || !(event.target instanceof Node)) return;
+            if (event.defaultPrevented || event.isComposing || !(event.target instanceof Node)) return;
             const root = rootRef.current as unknown as HTMLElement | null;
             const owner = props.ownerRef?.current as unknown as HTMLElement | null;
             if (!root?.contains(event.target) && !owner?.contains(event.target)) return;
+            // Keyboard users can open + while its trigger retains focus.
+            // Enter the portalled menu directly, rather than tabbing through
+            // the remaining composer controls before reaching its actions.
+            if (event.key === 'Tab' && props.associationSection && !root?.contains(event.target)) {
+                if (handleKey({ key: 'Tab', shiftKey: event.shiftKey } as KeyPressEvent)) {
+                    event.preventDefault(); event.stopPropagation();
+                }
+                return;
+            }
+            if (event.key !== 'Escape') return;
             event.preventDefault(); event.stopPropagation(); props.onClose();
         };
         document.addEventListener('keydown', escape, true);
         return () => document.removeEventListener('keydown', escape, true);
-    }, [props.ownerRef, props.onClose]);
+    }, [props.ownerRef, props.onClose, props.associationSection, handleKey]);
     let offset = props.associationSection ? associationHeight : 0;
     rowOffsets.current.clear();
     return <View ref={rootRef} style={styles.container} testID="composer-context-picker">
