@@ -542,4 +542,5 @@ git tag cli-vX.Y.Z <发布时的 main tip> && git push origin cli-vX.Y.Z
 | foreground-push-notification.md | 让会话通知在 App 前台也弹 + 点通知跳转会话 | 改推送通知行为、排查「收不到通知」时 |
 | selfhost-server-deploy.md | 把服务端源码改动部署到阿里云 VPS（docker 离线叠层 + esbuild） | 部署/重建 happy-server、改服务端代码要上线时 |
 | selfhost-intranet-deploy.md | 内网自托管实操手册（Docker Standalone + PGlite + 三端客户端配置 + 验证） | 在公司内网/隔离环境部署 happy-server，让 CLI+App 连内网时 |
+| Features/Codex会话启动优化/功能说明.md | 独立目录、按需历史导入、启动锁与后台冒烟 | 排查新建卡住、恢复历史、核对PR #605本机部署边界时 |
 <!-- ob-index:end -->
