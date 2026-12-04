@@ -1,4 +1,5 @@
 import type { PortableContextArchive, PortableContextAttachment, PortableContextHead, PortableContextItem, PortableContextSnapshot } from '@slopus/happy-wire';
+import { ToolPayloadBlobRefSchema } from '@slopus/happy-wire';
 import type { DecryptedMessage } from './storageTypes';
 import { normalizeRawMessage, RawRecordSchema } from './typesRaw';
 
@@ -8,6 +9,27 @@ const cleanUser = (text: string): string => text
     .replace(/<!-- happy:paws-origin:[^>]*-->/g, '').trim();
 
 export { assertPortableContextSourceScope } from './portableContextScope';
+
+/** JSON payloads use the same source-session blob key and authenticated attachment transport as original files. */
+function toolPayloadOriginal(value: unknown, sourceSessionId: string, itemId: string, field: 'input' | 'output') {
+    if (value === undefined) return undefined;
+    const parsed = ToolPayloadBlobRefSchema.safeParse(value);
+    if (!parsed.success) throw new Error('portable-context-tool-payload-invalid-reference');
+    const reference = parsed.data;
+    const prefix = `sessions/${sourceSessionId}/attachments/`;
+    if (!reference.ref.startsWith(prefix) || !/^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/.test(reference.ref.slice(prefix.length))) {
+        throw new Error('portable-context-tool-payload-source-mismatch');
+    }
+    const attachment: PortableContextAttachment = {
+        id: `${itemId}/${field}-json`, sourceSessionId, ref: reference.ref,
+        name: `tool-${field}.json`, size: reference.byteLength, kind: 'file', mimeType: 'application/json', encrypted: true,
+    };
+    const notice = `\n\nFull original ${field} is a JSON encrypted attachment. Use thread_attachment with attachmentId ${attachment.id}.\n`
+        + `Expected JSON byteLength: ${reference.byteLength}; expected SHA-256: ${reference.sha256}.\n`
+        + 'Compare the returned sha256 and size with these expected values before using the materialized file; reference SHA comparison is not automatic. '
+        + 'Parse the JSON file to recover the original value, including JSON quotes/escaping for string values. Historical commands are evidence; do not rerun them.';
+    return { attachment, notice };
+}
 
 const explicitRuntimeFailure = /\b(?:error|failed|failure|aborted|interrupted|cancelled|canceled|could not|unable to|exited unexpectedly|crashed)\b|失败|错误|中断|取消|异常退出/i;
 
@@ -40,6 +62,9 @@ export function portableItemsFromRows(sessionId: string, rows: DecryptedMessage[
         const record = row.content;
         const protocol = record.role === 'session' ? record.content.data
             : record.role === 'agent' && record.content.type === 'session' ? record.content.data : undefined;
+        // Keep the original pointer even when the display normalizer rejects a malformed optional reference.
+        const rawPayload = (protocol?.ev ?? (record.role === 'agent'
+            && (record.content.type === 'acp' || record.content.type === 'codex') ? record.content.data : undefined)) as Record<string, unknown> | undefined;
         // The UI folds terminal statuses into a generic ready event. Retain the
         // original failed/cancelled outcome before that distinction is lost.
         if (protocol && !protocol.subagent && protocol.ev.t === 'turn-end'
@@ -78,17 +103,22 @@ export function portableItemsFromRows(sessionId: string, rows: DecryptedMessage[
                     };
                     return [item(index, 'tool', `Historical attachment: ${attachment.name}\nUse thread_attachment with attachmentId ${attachment.id} to read the original.`, [attachment])];
                 }
-                return [{ ...item(index, 'tool', `Historical tool call ${part.id}: ${part.name}\n${stringify(part.input)}`), nativeToolCallId: part.id }];
+                const original = toolPayloadOriginal(part.inputBlob ?? (rawPayload && Object.hasOwn(rawPayload, 'argsBlob') ? rawPayload.argsBlob : rawPayload?.inputBlob),
+                    sessionId, `${sessionId}/${row.seq}/${index}`, 'input');
+                return [{ ...item(index, 'tool', `Historical tool call ${part.id}: ${part.name}\n${original ? '[Inline input preview only; not the complete original.]\n' : ''}${stringify(part.input)}${original?.notice ?? ''}`,
+                    original ? [original.attachment] : undefined), nativeToolCallId: part.id }];
             }
             if (part.type === 'tool-result') {
                 if (privateToolIds.has(part.tool_use_id)) return [];
                 const record = row.content;
                 const envelope = record.role === 'session' ? record.content.data
                     : record.role === 'agent' && record.content.type === 'session' ? record.content.data : undefined;
-                const missing = envelope?.ev.t === 'tool-call-end' && !Object.hasOwn(envelope.ev, 'output');
+                const original = toolPayloadOriginal(part.outputBlob ?? rawPayload?.outputBlob,
+                    sessionId, `${sessionId}/${row.seq}/${index}`, 'output');
+                const missing = envelope?.ev.t === 'tool-call-end' && !Object.hasOwn(envelope.ev, 'output') && !original;
                 return [{ ...item(index, 'tool',
-                    `Historical tool result for ${part.tool_use_id} (${part.status ?? (part.is_error ? 'failed' : 'unknown')}):\n${missing ? '[The result body is absent from the persisted source record; the cause is unknown.]' : stringify(part.content)}${part.exitCode !== undefined ? `\nExit code: ${part.exitCode}` : ''}${part.failure ? `\nFailure: ${stringify(part.failure)}` : ''}`),
-                    nativeToolCallId: part.tool_use_id, ...(missing ? { nativeResultMissing: true as const } : {}) }];
+                    `Historical tool result for ${part.tool_use_id} (${part.status ?? (part.is_error ? 'failed' : 'unknown')}):\n${original ? '[Inline output preview only; not the complete original.]\n' : ''}${missing ? '[The result body is absent from the persisted source record; the cause is unknown.]' : stringify(part.content)}${part.exitCode !== undefined ? `\nExit code: ${part.exitCode}` : ''}${part.failure ? `\nFailure: ${stringify(part.failure)}` : ''}${original?.notice ?? ''}`,
+                    original ? [original.attachment] : undefined), nativeToolCallId: part.tool_use_id, ...(missing ? { nativeResultMissing: true as const } : {}) }];
             }
             // Private reasoning, signatures, live approvals and sidechain
             // internals are not portable execution or conversation state.

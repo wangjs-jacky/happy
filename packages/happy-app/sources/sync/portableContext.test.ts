@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { createToolPayloadPreparer } from '../../../happy-cli/src/api/toolPayload';
 import type { PortableContextArchive, PortableContextItem, PortableContextSnapshot } from '@slopus/happy-wire';
 import type { DecryptedMessage } from './storageTypes';
 import { assertPortableContextSourceScope, buildPortableContextPreview, portableItemsFromRows, truncatePortableForkArchive } from './portableContext';
@@ -274,5 +275,103 @@ describe('portable fork archive truncation', () => {
     it('does not retain source keys for plaintext attachments', () => {
         const input = archive(); input.snapshot.items[0] = withFile(item('ancestor', 3, 0, 'user', 'original goal'), 'ancestor', false);
         expect(truncatePortableForkArchive(input, { sessionId: 'selected', seq: 4, blockKey: 'text:0', retainSelectedTurn: false }).blobKeys).toEqual({});
+    });
+});
+
+
+describe('portable encrypted tool payload originals', () => {
+    const payloads = async (sessionId: string) => {
+        const paths = ['input.json.enc', 'output.json.enc'];
+        const prepare = createToolPayloadPreparer(async () => `sessions/${sessionId}/attachments/${paths.shift()}`);
+        const input = { command: 'already executed', detail: '源'.repeat(12000) };
+        const output = 'historical result ' + '中'.repeat(12000) + ' original tail';
+        const call = await prepare({ role: 'agent', content: { type: 'acp', provider: 'gemini', data: {
+            type: 'tool-call', id: 'call-message', callId: 'same-native-call', name: 'Bash', input,
+        } } }) as any;
+        const result = await prepare({ role: 'agent', content: { type: 'acp', provider: 'gemini', data: {
+            type: 'tool-result', id: 'result-message', callId: 'same-native-call', output, isError: false,
+        } } }) as any;
+        return { call, result, input, output };
+    };
+
+    it('retains real Gemini input/output blob references as separate encrypted JSON originals', async () => {
+        const { call, result, input, output } = await payloads('root');
+        const inputRef = call.content.data.inputBlob, outputRef = result.content.data.outputBlob;
+        expect(inputRef.byteLength).toBe(new TextEncoder().encode(JSON.stringify(input)).length);
+        expect(outputRef.byteLength).toBe(new TextEncoder().encode(JSON.stringify(output)).length);
+        const items = portableItemsFromRows('root', [row(1, call), row(2, result)]);
+        expect(items[0].attachments).toEqual([{ id: 'root/1/0/input-json', sourceSessionId: 'root', ref: inputRef.ref,
+            name: 'tool-input.json', size: inputRef.byteLength, kind: 'file', mimeType: 'application/json', encrypted: true }]);
+        expect(items[1].attachments).toEqual([{ id: 'root/2/0/output-json', sourceSessionId: 'root', ref: outputRef.ref,
+            name: 'tool-output.json', size: outputRef.byteLength, kind: 'file', mimeType: 'application/json', encrypted: true }]);
+        for (const [item, reference] of [[items[0], inputRef], [items[1], outputRef]] as const) {
+            expect(item.text).toContain('preview');
+            expect(item.text).toContain('thread_attachment');
+            expect(item.text).toContain(reference.sha256);
+            expect(item.text).toContain(String(reference.byteLength));
+            expect(item.text).toContain('Compare');
+            expect(item.text).toContain('JSON');
+        }
+        expect(items[1].nativeResultMissing).toBeUndefined();
+        expect(new Set(items.flatMap(item => item.attachments?.map(file => file.id) ?? [])).size).toBe(2);
+    });
+
+    it('retains session-protocol argsBlob and outputBlob without treating a missing inline body as a lost original', async () => {
+        const prepare = createToolPayloadPreparer(async () => 'sessions/root/attachments/session.json.enc');
+        const call = await prepare({ role: 'session', content: { id: 'call', time: 1, role: 'agent', turn: 'root-turn',
+            ev: { t: 'tool-call-start', call: 'tool-id', name: 'Bash', title: 'Historical command', description: 'Already executed', args: { command: 'x'.repeat(10000) } } } }) as any;
+        const result = await prepare({ role: 'session', content: { id: 'result', time: 2, role: 'agent', turn: 'root-turn',
+            ev: { t: 'tool-call-end', call: 'tool-id', status: 'completed', output: 'y'.repeat(10000) } } }) as any;
+        delete result.content.ev.output;
+        const protocolRow = (seq: number, content: any) => row(seq, { role: 'session', content: { type: 'session', data: content } });
+        const items = portableItemsFromRows('root', [protocolRow(1, call.content), protocolRow(2, result.content)]);
+        expect(items[0].attachments?.[0].ref).toBe(call.content.ev.argsBlob.ref);
+        expect(items[1].attachments?.[0].ref).toBe(result.content.ev.outputBlob.ref);
+        expect(items[1].nativeResultMissing).toBeUndefined();
+        expect(items[1].text).not.toContain('result body is absent');
+        expect(items[1].text).toContain('JSON');
+    });
+
+    it('rejects a payload reference outside its source session instead of attaching another source key', async () => {
+        const { call } = await payloads('different-session');
+        expect(() => portableItemsFromRows('root', [row(1, call)])).toThrow('portable-context-tool-payload');
+    });
+
+    it('fails closed when an existing payload reference fails schema validation', async () => {
+        const { call, result } = await payloads('root');
+        call.content.data.inputBlob.sha256 = 'invalid';
+        result.content.data.outputBlob.byteLength = 0;
+        for (const content of [call, result]) expect(() => portableItemsFromRows('root', [row(1, content)]))
+            .toThrow('portable-context-tool-payload');
+    });
+
+    it('rejects an explicit null session argsBlob instead of treating its preview as complete', () => {
+        const content = { role: 'session', content: { type: 'session', data: { id: 'call', time: 1, role: 'agent', turn: 'turn',
+            ev: { t: 'tool-call-start', call: 'c', name: 'Bash', title: 'Command', description: 'Historical command',
+                args: { command: 'inline preview' }, argsBlob: null },
+        } } };
+        expect(() => portableItemsFromRows('root', [row(1, content)])).toThrow('portable-context-tool-payload');
+    });
+
+    it('keeps private reasoning payload references outside portable text and manifests', async () => {
+        const { call, result } = await payloads('root');
+        call.content.data.name = 'GeminiReasoning';
+        const items = portableItemsFromRows('root', [row(1, call), row(2, result)]);
+        expect(items).toEqual([]);
+    });
+
+    it('retains only payload originals and keys within the selected fork prefix', async () => {
+        const selected = await payloads('root'), future = await payloads('future');
+        const items = [...portableItemsFromRows('root', [row(1, selected.call), row(2, selected.result),
+            row(3, acp('message', { message: 'selected answer' }))]),
+            ...portableItemsFromRows('future', [row(1, future.call), row(2, future.result)])];
+        const archive: PortableContextArchive = { snapshot: { ...snapshot(items), heads: [
+            { sessionId: 'root', afterSeq: 0, throughSeq: 3 }, { sessionId: 'future', afterSeq: 0, throughSeq: 2 },
+        ] }, blobKeys: { root: 'root-key', future: 'future-key', unused: 'unused-key' } };
+        const result = truncatePortableForkArchive(archive, { sessionId: 'root', seq: 3, blockKey: 'text:0' });
+        expect(result.snapshot.items.flatMap(item => item.attachments ?? []).map(file => file.ref)).toEqual([
+            'sessions/root/attachments/input.json.enc', 'sessions/root/attachments/output.json.enc',
+        ]);
+        expect(result.blobKeys).toEqual({ root: 'root-key' });
     });
 });
