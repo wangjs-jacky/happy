@@ -170,8 +170,10 @@ export function useTranscriptReading(options: {
             followLatestFrame.current = null;
             followLatestTimer.current = null;
             const { listRef, inverted } = current.current;
-            if (inverted || current.current.followLatestOnLayout === false || !following.current || !current.current.isAtLatest) return;
-            listRef.current?.scrollToEnd?.({ animated: false });
+            if (current.current.followLatestOnLayout === false || !following.current || !current.current.isAtLatest
+                || (inverted && userScrolling.current)) return;
+            if (inverted) listRef.current?.scrollToOffset?.({ offset: 0, animated: false });
+            else listRef.current?.scrollToEnd?.({ animated: false });
         };
         if (typeof requestAnimationFrame === 'function') followLatestFrame.current = requestAnimationFrame(run);
         else followLatestTimer.current = setTimeout(run, 0);
@@ -199,7 +201,7 @@ export function useTranscriptReading(options: {
     const layout = React.useCallback(async () => {
         const { adapter, items, listRef, inverted } = current.current;
         const target = pending.current;
-        if (!inverted && current.current.followLatestOnLayout !== false && !target && following.current && current.current.isAtLatest && (!adapter || ready.current)) {
+        if (current.current.followLatestOnLayout !== false && !target && following.current && current.current.isAtLatest && (!adapter || ready.current)) {
             scheduleFollowLatest();
             return;
         }
@@ -245,7 +247,7 @@ export function useTranscriptReading(options: {
             const shouldCapture = deferredCapture.current;
             deferredCapture.current = false;
             if (shouldCapture && !pending.current) void capture();
-            if (!current.current.inverted && following.current && !pending.current) void layout();
+            if (following.current && !pending.current) void layout();
         }).catch(() => {
             if (owner !== generation.current) return;
             ready.current = true;
@@ -276,7 +278,13 @@ export function useTranscriptReading(options: {
         scroll(y: number, distanceFromBottom: number) {
             const previousY = offset.current;
             offset.current = y;
-            if (current.current.inverted || userScrolling.current) {
+            if (userScrolling.current) {
+                // Elastic overscroll returning to zero is still the latest
+                // edge, not a gesture toward older messages.
+                const nativeDelta = Math.max(0, y) - Math.max(0, previousY);
+                if (current.current.inverted && Math.abs(nativeDelta) > 1) {
+                    userDirection.current = nativeDelta > 0 ? 'older' : 'newer';
+                }
                 // Web can deliver a layout-induced scroll event after the user
                 // has returned to the latest edge. Keep following when the
                 // offset did not move; only a real upward user movement should
@@ -300,6 +308,18 @@ export function useTranscriptReading(options: {
             following.current = false;
             userScrolling.current = true;
             userDirection.current = direction;
+        },
+        // Native distinguishes a gesture/momentum scroll from offsets changed
+        // by maintainVisibleContentPosition as the live header grows.
+        beginMomentumScroll() {
+            cancelFollowLatest();
+            userScrolling.current = true;
+        },
+        endScroll() {
+            userScrolling.current = false;
+            // Preserve intent across drag -> momentum, including Android's
+            // zero-motion momentum events. Only a new gesture resets it.
+            void layout();
         },
         pin() {
             if (current.current.synchronousAnchoring) return;

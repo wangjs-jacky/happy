@@ -998,6 +998,107 @@ describe('ConversationTranscript older history pagination', () => {
         act(() => renderer.unmount());
     });
 
+    it.each(['android', 'ios'])('follows native streaming growth, pauses for a drag, and resumes only at the latest edge (%s)', async platform => {
+        (Platform as any).OS = platform;
+        liveState.renderEdges = true;
+        sessionState.messages = [userMessage('stream-user')];
+        sessionState.isAtLatest = true;
+        sessionState.isLoaded = true;
+        sessionState.hasMoreOlder = false;
+        liveState.previews = [{ sessionId: 'session', turnId: 'turn', itemId: 'item', createdAt: 2, text: 'First' }];
+        const scrollToOffset = vi.fn(); let renderer: any;
+        const render = () => <ChatList session={{ id: 'session', metadata: null } as any} />;
+        await act(async () => { renderer = TestRenderer.create(render(), {
+            createNodeMock: (element: any) => element.type === 'FlatList' ? { scrollToOffset } : null,
+        }); });
+        await flushFrame();
+        scrollToOffset.mockClear();
+        const list = () => byId(renderer, 'conversation-transcript-list');
+        const event = (y: number) => ({ nativeEvent: {
+            contentOffset: { y }, contentSize: { height: 5000 }, layoutMeasurement: { height: 800 },
+        } });
+        liveState.previews = [{ ...liveState.previews[0], text: 'First second third' }];
+        await act(async () => renderer.update(render()));
+        act(() => {
+            // Native anchor maintenance may move offset when the live header grows.
+            list().props.onScroll(event(120));
+            list().props.onContentSizeChange(800, 5120);
+        });
+        await flushFrame();
+        expect(scrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
+
+        scrollToOffset.mockClear();
+        act(() => {
+            list().props.onScroll(event(0));
+            list().props.onScrollBeginDrag();
+            list().props.onScroll(event(20));
+            // Duplicate/measurement events must not re-enable the near-bottom
+            // threshold after the user has moved toward older content.
+            list().props.onScroll(event(20));
+            list().props.onContentSizeChange(800, 5200);
+        });
+        await flushFrame();
+        expect(scrollToOffset).not.toHaveBeenCalled();
+        expect(list().props.maintainVisibleContentPosition.autoscrollToTopThreshold).toBeUndefined();
+        act(() => list().props.onScrollEndDrag(event(20)));
+        act(() => list().props.onContentSizeChange(800, 5300));
+        await flushFrame();
+        expect(scrollToOffset).not.toHaveBeenCalled();
+
+        act(() => {
+            // Android emits momentum begin/end even for a slow drag with no fling.
+            list().props.onMomentumScrollBegin();
+            list().props.onMomentumScrollEnd(event(20));
+        });
+        await flushFrame();
+        expect(scrollToOffset).not.toHaveBeenCalled();
+
+        act(() => {
+            list().props.onScrollBeginDrag();
+            // The final drag event can be the first report of reaching bottom.
+            list().props.onScrollEndDrag(event(0));
+            list().props.onContentSizeChange(800, 5400);
+        });
+        await flushFrame();
+        expect(scrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
+        scrollToOffset.mockClear();
+        act(() => {
+            list().props.onScrollBeginDrag();
+            list().props.onScroll(event(100));
+            list().props.onScrollEndDrag(event(100));
+            list().props.onMomentumScrollBegin();
+            list().props.onScroll(event(200));
+            list().props.onContentSizeChange(800, 5500);
+        });
+        await flushFrame();
+        expect(scrollToOffset).not.toHaveBeenCalled();
+        act(() => list().props.onMomentumScrollEnd(event(200)));
+        await flushFrame();
+        expect(scrollToOffset).not.toHaveBeenCalled();
+        act(() => {
+            list().props.onScrollBeginDrag();
+            list().props.onScrollEndDrag(event(100));
+            list().props.onMomentumScrollBegin();
+            list().props.onMomentumScrollEnd(event(0));
+        });
+        await flushFrame();
+        expect(scrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
+        scrollToOffset.mockClear();
+        act(() => {
+            list().props.onScrollBeginDrag();
+            list().props.onScroll(event(100));
+            list().props.onScroll(event(-10));
+            list().props.onScrollEndDrag(event(-10));
+            list().props.onMomentumScrollBegin();
+            // iOS spring-back from negative overscroll is not an older gesture.
+            list().props.onScroll(event(-3));
+            list().props.onMomentumScrollEnd(event(0));
+        });
+        await flushFrame();
+        expect(scrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
+        act(() => renderer.unmount());
+    });
+
     it('drops a pending Web latest scroll when the user starts scrolling', async () => {
         const scrollToEnd = vi.fn(); let renderer: any;
         await act(async () => { renderer = TestRenderer.create(<ConversationTranscript metadata={null}

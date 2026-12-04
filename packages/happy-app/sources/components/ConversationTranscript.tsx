@@ -790,7 +790,7 @@ export const ConversationTranscript = React.memo((props: ConversationTranscriptP
                 getItemLayout={Platform.OS === 'web' ? getWebItemLayout : undefined}
                 {...(Platform.OS === 'web' ? { onAnchorOffsetChange: reading.adjustOffset } : {})}
                 maintainVisibleContentPosition={inverted
-                    ? { minIndexForVisible: 0, ...(isAtLatest ? { autoscrollToTopThreshold: 50 } : {}) }
+                    ? { minIndexForVisible: 0 }
                     : undefined}
                 keyboardShouldPersistTaps="handled"
                 keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'none'}
@@ -810,6 +810,9 @@ export const ConversationTranscript = React.memo((props: ConversationTranscriptP
                 }}
                 onScroll={handleScroll}
                 onScrollBeginDrag={claimScroll}
+                onScrollEndDrag={Platform.OS !== 'web' ? event => { handleScroll(event); reading.endScroll(); } : undefined}
+                onMomentumScrollBegin={Platform.OS !== 'web' ? reading.beginMomentumScroll : undefined}
+                onMomentumScrollEnd={Platform.OS !== 'web' ? event => { handleScroll(event); reading.endScroll(); } : undefined}
                 onContentSizeChange={onContentSizeChange}
                 scrollEventThrottle={16}
                 ListHeaderComponent={Platform.OS === 'web' && !inverted ? <View>
