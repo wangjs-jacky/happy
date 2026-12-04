@@ -1,4 +1,4 @@
-import type { PortableContextAttachment, PortableContextHead, PortableContextItem, PortableContextSnapshot } from '@slopus/happy-wire';
+import type { PortableContextArchive, PortableContextAttachment, PortableContextHead, PortableContextItem, PortableContextSnapshot } from '@slopus/happy-wire';
 import type { DecryptedMessage } from './storageTypes';
 import { normalizeRawMessage, RawRecordSchema } from './typesRaw';
 
@@ -128,4 +128,71 @@ export function buildPortableContextPreview(snapshot: PortableContextSnapshot, c
     const text = [...selected].sort((a, b) => a - b).map(index => formatItem(eligible[index])).join('\n\n');
     const attachmentCount = snapshot.items.reduce((n, item) => n + (item.attachments?.length ?? 0), 0);
     return `${preamble}\nTotal source items: ${snapshot.items.length}; selected: ${selected.size}; omitted from this import: ${eligible.length - selected.size}; already present in resumed native segments: ${snapshot.items.length - eligible.length}; attachments: ${attachmentCount}.\nUse thread_read to retrieve omitted history before making assumptions.\n\n${text}`;
+}
+
+
+export type PortableForkBoundary = {
+    sessionId: string;
+    seq: number;
+    blockKey?: string | null;
+    retainSelectedTurn?: boolean;
+};
+
+/** Keep only a verified prefix of the current source, including exact text blocks within a raw row. */
+export function truncatePortableForkArchive(archive: PortableContextArchive, boundary: PortableForkBoundary): PortableContextArchive {
+    const fail = (): never => { throw new Error('portable-context-fork-boundary-unverified'); };
+    const { snapshot } = archive;
+    if (boundary.sessionId !== snapshot.sourceSessionId || !Number.isSafeInteger(boundary.seq) || boundary.seq <= 0) fail();
+    const headIndexes = new Map<string, number>();
+    snapshot.heads.forEach((head, index) => {
+        if (headIndexes.has(head.sessionId) || !Number.isSafeInteger(head.afterSeq) || !Number.isSafeInteger(head.throughSeq)
+            || head.afterSeq < 0 || head.throughSeq < head.afterSeq) fail();
+        headIndexes.set(head.sessionId, index);
+    });
+    const boundaryHeadIndex = headIndexes.get(boundary.sessionId);
+    if (boundaryHeadIndex === undefined) return fail();
+
+    // A repeated identity or non-monotonic row order makes an ordinal ambiguous.
+    const seen = new Set<string>();
+    let previousHead = -1;
+    let previousSeq = 0;
+    snapshot.items.forEach(entry => {
+        const headIndex = headIndexes.get(entry.sourceSessionId);
+        if (headIndex === undefined) return fail();
+        const head = snapshot.heads[headIndex];
+        if (seen.has(entry.id) || !Number.isSafeInteger(entry.seq) || entry.seq <= head.afterSeq || entry.seq > head.throughSeq
+            || headIndex < previousHead || (headIndex === previousHead && entry.seq < previousSeq)) fail();
+        seen.add(entry.id);
+        previousHead = headIndex;
+        previousSeq = entry.seq;
+    });
+    const rowTextIndexes = snapshot.items.flatMap((entry, index) => entry.sourceSessionId === boundary.sessionId
+        && entry.seq === boundary.seq && (entry.role === 'user' || entry.role === 'assistant') ? [index] : []);
+    let selectedIndex: number;
+    if (boundary.blockKey == null) {
+        if (rowTextIndexes.length !== 1 || snapshot.items[rowTextIndexes[0]].role !== 'user') return fail();
+        selectedIndex = rowTextIndexes[0];
+    } else {
+        const match = /^text:(0|[1-9]\d*)$/.exec(boundary.blockKey);
+        const ordinal = match ? Number(match[1]) : -1;
+        if (!Number.isSafeInteger(ordinal) || ordinal < 0 || ordinal >= rowTextIndexes.length) return fail();
+        selectedIndex = rowTextIndexes[ordinal];
+    }
+    let end = selectedIndex + 1;
+    if (snapshot.items[selectedIndex].role === 'user' && (boundary.blockKey == null || boundary.retainSelectedTurn !== false)) {
+        while (end < snapshot.items.length && snapshot.items[end].sourceSessionId === boundary.sessionId
+            && snapshot.items[end].role !== 'user') end++;
+    }
+    const items = snapshot.items.slice(0, end);
+    const throughSeq = items[items.length - 1].seq;
+    const heads = snapshot.heads.slice(0, boundaryHeadIndex + 1).map((head, index) => index === boundaryHeadIndex
+        ? { ...head, throughSeq } : { ...head });
+    const blobKeys: PortableContextArchive['blobKeys'] = {};
+    for (const entry of items) for (const attachment of entry.attachments ?? []) {
+        if (!attachment.encrypted) continue;
+        const key = archive.blobKeys[attachment.sourceSessionId];
+        if (typeof key !== 'string' || !key) return fail();
+        blobKeys[attachment.sourceSessionId] = key;
+    }
+    return { ...archive, snapshot: { ...snapshot, heads, items }, blobKeys };
 }

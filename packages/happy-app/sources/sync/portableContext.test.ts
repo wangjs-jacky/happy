@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { PortableContextSnapshot } from '@slopus/happy-wire';
+import type { PortableContextArchive, PortableContextItem, PortableContextSnapshot } from '@slopus/happy-wire';
 import type { DecryptedMessage } from './storageTypes';
-import { assertPortableContextSourceScope, buildPortableContextPreview, portableItemsFromRows } from './portableContext';
+import { assertPortableContextSourceScope, buildPortableContextPreview, portableItemsFromRows, truncatePortableForkArchive } from './portableContext';
 
 const row = (seq: number, content: any): DecryptedMessage => ({ id: `wire-${seq}`, localId: null, createdAt: seq, seq, content });
 const acp = (type: string, data: object) => ({ role: 'agent', content: { type: 'acp', provider: 'opencode', data: { type, ...data } } });
@@ -174,4 +174,105 @@ it('excludes named synthetic reasoning calls and their bodies rather than mistak
         row(2, acp('tool-result', { id: 'r', callId: 'private', output: 'PRIVATE_BODY' })),
     ]);
     expect(items).toEqual([]);
+});
+
+
+describe('portable fork archive truncation', () => {
+    const item = (session: string, seq: number, index: number, role: PortableContextItem['role'], text: string): PortableContextItem => ({
+        id: `${session}/${seq}/${index}`, sourceSessionId: session, seq, role, text,
+    });
+    const withFile = (entry: PortableContextItem, source: string, encrypted = true): PortableContextItem => ({ ...entry, attachments: [{
+        id: `${entry.id}/file`, sourceSessionId: source, ref: `sessions/${source}/attachments/original.png`,
+        name: 'original.png', kind: 'image', size: 4, encrypted,
+    }] });
+    const archive = (): PortableContextArchive => ({ snapshot: { version: 1,
+        id: '9efc1c63-e694-44c6-b14e-3b1e6fae0706', rootSessionId: 'ancestor', sourceSessionId: 'selected',
+        heads: [{ sessionId: 'ancestor', afterSeq: 0, throughSeq: 8 }, { sessionId: 'selected', afterSeq: 2, throughSeq: 20 },
+            { sessionId: 'future', afterSeq: 0, throughSeq: 3 }],
+        items: [withFile(item('ancestor', 3, 0, 'user', 'original goal'), 'ancestor'),
+            item('ancestor', 8, 0, 'assistant', 'frozen parent answer'), item('selected', 4, 0, 'user', 'selected request'),
+            item('selected', 5, 0, 'tool', 'historical command'), item('selected', 6, 0, 'tool', 'historical result'),
+            item('selected', 7, 0, 'assistant', 'first visible block'), item('selected', 7, 1, 'tool', 'middle tool'),
+            item('selected', 7, 2, 'assistant', 'second visible block'), withFile(item('selected', 7, 3, 'tool', 'future attachment in same row'), 'selected'),
+            item('selected', 8, 0, 'assistant', 'turn final answer'), item('selected', 10, 0, 'user', 'next request'),
+            item('selected', 11, 0, 'assistant', 'future answer'), withFile(item('future', 1, 0, 'user', 'future segment'), 'future')],
+    }, blobKeys: { ancestor: 'ancestor-key', selected: 'selected-key', future: 'future-key', unused: 'unused-key' } });
+
+    it('cuts at the selected text ordinal inside one raw row without future text, attachments or keys', () => {
+        const result = truncatePortableForkArchive(archive(), { sessionId: 'selected', seq: 7, blockKey: 'text:0' });
+        expect(result.snapshot.items.map(entry => entry.text)).toEqual(['original goal', 'frozen parent answer', 'selected request',
+            'historical command', 'historical result', 'first visible block']);
+        expect(result.snapshot.heads).toEqual([{ sessionId: 'ancestor', afterSeq: 0, throughSeq: 8 },
+            { sessionId: 'selected', afterSeq: 2, throughSeq: 7 }]);
+        expect(result.blobKeys).toEqual({ ancestor: 'ancestor-key' });
+        expect(result.snapshot.sourceSessionId).toBe('selected');
+    });
+
+    it('counts text blocks separately from tools and includes the chosen assistant text', () => {
+        const result = truncatePortableForkArchive(archive(), { sessionId: 'selected', seq: 7, blockKey: 'text:1' });
+        expect(result.snapshot.items.slice(-3).map(entry => entry.text)).toEqual(['first visible block', 'middle tool', 'second visible block']);
+        expect(result.snapshot.items.some(entry => entry.attachments?.length)).toBe(true);
+        expect(result.blobKeys).toEqual({ ancestor: 'ancestor-key' });
+    });
+
+    it('retains the full selected user turn through tools and replies, stopping before the next user', () => {
+        const result = truncatePortableForkArchive(archive(), { sessionId: 'selected', seq: 4, blockKey: 'text:0' });
+        expect(result.snapshot.items.at(-1)?.text).toBe('turn final answer');
+        expect(result.snapshot.items.some(entry => entry.text === 'next request')).toBe(false);
+        expect(result.snapshot.heads.at(-1)).toEqual({ sessionId: 'selected', afterSeq: 2, throughSeq: 8 });
+        expect(result.blobKeys).toEqual({ ancestor: 'ancestor-key', selected: 'selected-key' });
+    });
+
+    it('accepts an unkeyed user sequence boundary and can retain just the user item explicitly', () => {
+        expect(truncatePortableForkArchive(archive(), { sessionId: 'selected', seq: 4 }).snapshot.items.at(-1)?.text)
+            .toBe('turn final answer');
+        const result = truncatePortableForkArchive(archive(), { sessionId: 'selected', seq: 4, blockKey: 'text:0', retainSelectedTurn: false });
+        expect(result.snapshot.items.at(-1)?.text).toBe('selected request');
+        expect(result.snapshot.heads.at(-1)?.throughSeq).toBe(4);
+        expect(result.blobKeys).toEqual({ ancestor: 'ancestor-key' });
+    });
+
+    it('preserves the frozen ancestor prefix, snapshot ID and caller input', () => {
+        const input = archive(), original = structuredClone(input);
+        const result = truncatePortableForkArchive(input, { sessionId: 'selected', seq: 7, blockKey: 'text:1' });
+        expect(input).toEqual(original);
+        expect(result).not.toBe(input);
+        expect(result.snapshot.id).toBe(original.snapshot.id);
+        expect(result.snapshot.rootSessionId).toBe('ancestor');
+        expect(result.snapshot.items.slice(0, 2)).toEqual(original.snapshot.items.slice(0, 2));
+        expect(result.snapshot.heads[0]).toEqual(original.snapshot.heads[0]);
+    });
+
+    it.each([
+        { sessionId: 'selected', seq: 99, blockKey: 'text:0' },
+        { sessionId: 'selected', seq: 7, blockKey: 'text:2' },
+        { sessionId: 'selected', seq: 7, blockKey: 'text:-1' },
+        { sessionId: 'selected', seq: 7, blockKey: 'tool:0' },
+        { sessionId: 'selected', seq: 7 },
+        { sessionId: 'selected', seq: 5 },
+        { sessionId: 'missing', seq: 4, blockKey: 'text:0' },
+        { sessionId: 'selected', seq: NaN, blockKey: 'text:0' },
+        { sessionId: 'ancestor', seq: 8, blockKey: 'text:0' },
+    ])('rejects an unknown or ambiguous boundary $seq / $blockKey', boundary => {
+        expect(() => truncatePortableForkArchive(archive(), boundary)).toThrow('portable-context-fork-boundary');
+    });
+
+    it('rejects missing or duplicate heads and source sequences outside the acknowledged head', () => {
+        const missing = archive(); missing.snapshot.heads = missing.snapshot.heads.filter(head => head.sessionId !== 'selected');
+        const duplicate = archive(); duplicate.snapshot.heads.push({ sessionId: 'selected', afterSeq: 2, throughSeq: 20 });
+        const cleared = archive(); cleared.snapshot.heads[1].afterSeq = 4;
+        for (const input of [missing, duplicate, cleared]) expect(() => truncatePortableForkArchive(input,
+            { sessionId: 'selected', seq: 4, blockKey: 'text:0' })).toThrow('portable-context-fork-boundary');
+    });
+
+    it('rejects duplicate selected item identities rather than choosing an arbitrary matching row', () => {
+        const input = archive(); input.snapshot.items.splice(6, 0, { ...input.snapshot.items[5] });
+        expect(() => truncatePortableForkArchive(input, { sessionId: 'selected', seq: 7, blockKey: 'text:0' }))
+            .toThrow('portable-context-fork-boundary');
+    });
+
+    it('does not retain source keys for plaintext attachments', () => {
+        const input = archive(); input.snapshot.items[0] = withFile(item('ancestor', 3, 0, 'user', 'original goal'), 'ancestor', false);
+        expect(truncatePortableForkArchive(input, { sessionId: 'selected', seq: 4, blockKey: 'text:0', retainSelectedTurn: false }).blobKeys).toEqual({});
+    });
 });
