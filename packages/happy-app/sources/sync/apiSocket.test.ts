@@ -65,6 +65,34 @@ function createApiSocket(encryption: Encryption): ApiSocket {
     return socket;
 }
 
+function getSocketHandler(event: string): () => void {
+    const registration = mocks.socket.on.mock.calls.find(([registeredEvent]) => registeredEvent === event);
+    if (!registration) throw new Error(`Missing socket handler for ${event}`);
+    return registration[1] as () => void;
+}
+
+describe('ApiSocket connection lifecycle', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        mocks.socket.connected = false;
+        mocks.socket.recovered = false;
+    });
+
+    it('notifies reconnected listeners only after a previous transport connection', () => {
+        const { encryption } = createEncryption();
+        const socket = createApiSocket(encryption);
+        const onReconnected = vi.fn();
+        socket.onReconnected(onReconnected);
+        const connect = getSocketHandler('connect');
+
+        connect();
+        expect(onReconnected).not.toHaveBeenCalled();
+
+        connect();
+        expect(onReconnected).toHaveBeenCalledTimes(1);
+    });
+});
+
 describe('ApiSocket RPC', () => {
     beforeEach(() => {
         vi.clearAllMocks();

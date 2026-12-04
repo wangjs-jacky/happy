@@ -118,4 +118,21 @@ describe('storage session lifecycle', () => {
         expect(result.hasReadyEvent).toBe(true);
         expect(storage.getState().sessions['session-1']?.thinking).toBe(true);
     });
+
+    it('clears only the requested session message cache', () => {
+        const first = { messages: [] };
+        const second = { messages: [] };
+        storage.setState({
+            sessionMessages: {
+                'session-1': first,
+                'session-2': second,
+            },
+        } as never);
+
+        storage.getState().clearSessionMessages('session-1');
+
+        expect(storage.getState().sessionMessages).toEqual({
+            'session-2': second,
+        });
+    });
 });

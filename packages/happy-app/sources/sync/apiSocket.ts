@@ -74,6 +74,7 @@ export class ApiSocket {
     private reconnectedListeners: Set<() => void> = new Set();
     private statusListeners: Set<(status: 'disconnected' | 'connecting' | 'connected' | 'error') => void> = new Set();
     private currentStatus: 'disconnected' | 'connecting' | 'connected' | 'error' = 'disconnected';
+    private hasConnectedOnce = false;
 
     //
     // Initialization
@@ -119,6 +120,7 @@ export class ApiSocket {
             this.socket.disconnect();
             this.socket = null;
         }
+        this.hasConnectedOnce = false;
         this.updateStatus('disconnected');
     }
 
@@ -319,7 +321,9 @@ export class ApiSocket {
                 console.log('🔌 SyncSocket: Socket ID:', this.socket?.id);
             }
             this.updateStatus('connected');
-            if (!this.socket?.recovered) {
+            const isReconnect = this.hasConnectedOnce;
+            this.hasConnectedOnce = true;
+            if (isReconnect && !this.socket?.recovered) {
                 this.reconnectedListeners.forEach(listener => listener());
             }
         });

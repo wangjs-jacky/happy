@@ -118,6 +118,68 @@ describe('ActivityUpdateAccumulator Smart Debounce', () => {
     });
 
     describe('debounced emission for timestamp-only changes', () => {
+        it('batches the initial socket snapshot after seeding session-list presence', () => {
+            const session1Initial: ApiEphemeralActivityUpdate = {
+                type: 'activity',
+                id: 'session1',
+                active: true,
+                activeAt: 1000,
+                thinking: false,
+            };
+            const session2Initial: ApiEphemeralActivityUpdate = {
+                type: 'activity',
+                id: 'session2',
+                active: true,
+                activeAt: 1000,
+                thinking: false,
+            };
+            accumulator.seed([session1Initial, session2Initial]);
+
+            const session1Heartbeat = { ...session1Initial, activeAt: 1100 };
+            const session2Heartbeat = { ...session2Initial, activeAt: 1100 };
+            accumulator.addUpdate(session1Heartbeat);
+            accumulator.addUpdate(session2Heartbeat);
+
+            expect(mockFlushHandler).not.toHaveBeenCalled();
+            vi.advanceTimersByTime(500);
+            expect(mockFlushHandler).toHaveBeenCalledTimes(1);
+            expect(mockFlushHandler).toHaveBeenCalledWith(new Map([
+                ['session1', session1Heartbeat],
+                ['session2', session2Heartbeat],
+            ]));
+        });
+
+        it('still emits a significant state change immediately after seeding', () => {
+            const initial: ApiEphemeralActivityUpdate = {
+                type: 'activity',
+                id: 'session1',
+                active: true,
+                activeAt: 1000,
+                thinking: false,
+            };
+            accumulator.seed([initial]);
+
+            const thinking = { ...initial, activeAt: 1100, thinking: true };
+            accumulator.addUpdate(thinking);
+
+            expect(mockFlushHandler).toHaveBeenCalledWith(new Map([
+                ['session1', thinking],
+            ]));
+        });
+
+        it('drops a queued heartbeat older than a newly fetched session snapshot', () => {
+            const initial: ApiEphemeralActivityUpdate = {
+                type: 'activity', id: 'session1', active: true, activeAt: 1000, thinking: false,
+            };
+            accumulator.addUpdate(initial);
+            accumulator.addUpdate({ ...initial, activeAt: 1200 });
+
+            accumulator.seed([{ ...initial, activeAt: 1300 }]);
+            vi.advanceTimersByTime(500);
+
+            expect(mockFlushHandler).toHaveBeenCalledTimes(1);
+        });
+
         it('should debounce when only activeAt timestamp changes', () => {
             const update1: ApiEphemeralActivityUpdate = {
                 type: 'activity',

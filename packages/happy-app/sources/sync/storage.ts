@@ -196,6 +196,7 @@ interface StorageState {
     applyReady: () => void;
     applyMessages: (sessionId: string, messages: NormalizedMessage[]) => { changed: string[], hasReadyEvent: boolean };
     applyMessagesLoaded: (sessionId: string) => void;
+    clearSessionMessages: (sessionId: string) => void;
     applyOlderMessagesPagination: (sessionId: string, info: { hasMore: boolean }) => void;
     applyOlderMessagesLoading: (sessionId: string, isLoading: boolean) => void;
     applySettings: (settings: Settings, version: number) => void;
@@ -849,6 +850,16 @@ export const storage = create<StorageState>()((set, get) => {
             }
 
             return result;
+        }),
+        clearSessionMessages: (sessionId: string) => set((state) => {
+            if (!state.sessionMessages[sessionId]) {
+                return state;
+            }
+            const { [sessionId]: _removed, ...remainingSessionMessages } = state.sessionMessages;
+            return {
+                ...state,
+                sessionMessages: remainingSessionMessages,
+            };
         }),
         applyOlderMessagesPagination: (sessionId: string, info: { hasMore: boolean }) => set((state) => {
             const existing = state.sessionMessages[sessionId];

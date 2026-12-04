@@ -1539,11 +1539,12 @@ function SessionViewLoaded({
     // Trigger session visibility and initialize git status sync
     React.useLayoutEffect(() => {
 
-        // Trigger session sync
-        sync.onSessionVisible(sessionId);
-
         // Mark session as currently being viewed (clears unread)
         storage.getState().setCurrentViewingSession(sessionId);
+
+        // Trigger session sync after visibility state is current, so socket
+        // updates cannot mistake this session for an off-screen cache.
+        sync.onSessionVisible(sessionId);
 
         // Initialize git status sync for this session
         gitStatusSync.getSync(sessionId);

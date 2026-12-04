@@ -11,6 +11,8 @@ import type { ApiEphemeralActivityUpdate } from './apiTypes';
 import { Session, Machine } from './storageTypes';
 import { InvalidateSync } from '@/utils/sync';
 import { ActivityUpdateAccumulator } from './reducer/activityUpdateAccumulator';
+import { SessionMessageRetention } from './sessionMessageRetention';
+import { SessionMessageLoadGate } from './sessionMessageLoadGate';
 import { randomUUID } from 'expo-crypto';
 import * as Notifications from 'expo-notifications';
 import { syncCurrentPushToken } from './pushRegistration';
@@ -145,6 +147,8 @@ type SendMessageOptions = {
     attachments?: AttachmentPreview[];
 };
 
+const SESSION_ACTIVITY_HEARTBEAT_FLUSH_MS = 60_000;
+
 class Sync {
     private static readonly BACKGROUND_SEND_TIMEOUT_MS = 30_000;
     encryption!: Encryption;
@@ -167,6 +171,8 @@ class Sync {
     private sessionQueueProcessing = new Set<string>();
     private sessionFallbackTitleInFlight = new Set<string>();
     private sessionMessageLocks = new Map<string, AsyncLock>();
+    private sessionMessageRetention = new SessionMessageRetention(3);
+    private sessionMessageLoadGate = new SessionMessageLoadGate();
     private sessionDataKeys = new Map<string, Uint8Array>(); // Store session data encryption keys internally
     private machineDataKeys = new Map<string, Uint8Array>(); // Store machine data encryption keys internally
     private artifactDataKeys = new Map<string, Uint8Array>(); // Store artifact data encryption keys internally
@@ -218,7 +224,10 @@ class Sync {
             await this.registerPushToken();
         }
         this.pushTokenSync = new InvalidateSync(registerPushToken);
-        this.activityAccumulator = new ActivityUpdateAccumulator(this.flushActivityUpdates.bind(this), 2000);
+        this.activityAccumulator = new ActivityUpdateAccumulator(
+            this.flushActivityUpdates.bind(this),
+            SESSION_ACTIVITY_HEARTBEAT_FLUSH_MS,
+        );
 
         // Listen for app state changes to refresh purchases
         AppState.addEventListener('change', (nextAppState) => {
@@ -258,7 +267,7 @@ class Sync {
                         this.pluginCatalogSync,
                     ],
                     currentViewingSessionId: storage.getState().currentViewingSessionId,
-                    onSessionVisible: this.onSessionVisible,
+                    onSessionVisible: this.refreshVisibleSession,
                 });
             } else {
                 log.log(`📱 App state changed to: ${nextAppState}`);
@@ -407,7 +416,16 @@ class Sync {
 
 
     onSessionVisible = (sessionId: string) => {
-        this.getMessagesSync(sessionId).invalidate();
+        for (const evictedSessionId of this.sessionMessageRetention.touch(sessionId)) {
+            this.releaseSessionMessageCache(evictedSessionId);
+        }
+
+        const loadEpoch = this.sessionMessageLoadGate.tryStart(sessionId);
+        if (loadEpoch !== null) {
+            void this.getMessagesSync(sessionId).invalidateAndAwait().finally(() => {
+                this.sessionMessageLoadGate.finish(sessionId, loadEpoch);
+            });
+        }
 
         // Also invalidate git status sync for this session
         gitStatusSync.getSync(sessionId).invalidate();
@@ -419,6 +437,11 @@ class Sync {
         }
     }
 
+    private refreshVisibleSession = (sessionId: string) => {
+        this.getMessagesSync(sessionId).invalidate();
+        gitStatusSync.getSync(sessionId).invalidate();
+    }
+
     ensureMessagesLoaded = async (sessionId: string): Promise<void> => {
         await this.getMessagesSync(sessionId).invalidateAndAwait();
     }
@@ -426,7 +449,8 @@ class Sync {
     private getMessagesSync(sessionId: string): InvalidateSync {
         let sync = this.messagesSync.get(sessionId);
         if (!sync) {
-            sync = new InvalidateSync(() => this.fetchMessages(sessionId));
+            const loadEpoch = this.sessionMessageLoadGate.currentEpoch(sessionId);
+            sync = new InvalidateSync(() => this.fetchMessages(sessionId, loadEpoch));
             this.messagesSync.set(sessionId, sync);
         }
         return sync;
@@ -1259,6 +1283,13 @@ class Sync {
 
         // Apply to storage
         this.applySessions(decryptedSessions, { replace: true });
+        this.activityAccumulator.seed(decryptedSessions.map((session) => ({
+            type: 'activity' as const,
+            id: session.id,
+            active: session.active,
+            activeAt: session.activeAt,
+            thinking: session.thinking ?? false,
+        })));
         log.log(`📥 fetchSessions completed - processed ${decryptedSessions.length} sessions`);
 
     }
@@ -2218,10 +2249,11 @@ class Sync {
         }
     }
 
-    private fetchMessages = async (sessionId: string) => {
+    private fetchMessages = async (sessionId: string, loadEpoch: number) => {
         log.log(`💬 fetchMessages starting for session ${sessionId} - acquiring lock`);
         const lock = this.getSessionMessageLock(sessionId);
         await lock.inLock(async () => {
+            if (!this.sessionMessageLoadGate.isCurrent(sessionId, loadEpoch)) return;
             const encryption = this.encryption.getSessionEncryption(sessionId);
             if (!encryption) {
                 log.log(`💬 fetchMessages: Session encryption not ready for ${sessionId}, will retry`);
@@ -2232,76 +2264,32 @@ class Sync {
             const isInitialLoad = knownLastSeq === undefined;
             if (isInitialLoad) {
                 // Initial load. Pull only the most recent page so the user can
-                // start chatting immediately. Older history streams in lazily
-                // through loadOlderMessages() when the user scrolls up — and
-                // also through a background prefetch kicked off below, so the
-                // history fills in even when the user doesn't scroll.
+                // start chatting immediately. Older history is fetched only
+                // through loadOlderMessages() when the user scrolls up.
                 //
                 // Previously this method walked forward from seq=0 until every
                 // page had been fetched and decrypted, which blocked the chat
                 // from displaying anything for sessions with thousands of
                 // messages. The user's reported pain point was "opening a long
                 // session feels frozen" — this is the fix.
-                await this.fetchInitialLatestPage(sessionId, encryption);
+                await this.fetchInitialLatestPage(sessionId, encryption, loadEpoch);
             } else {
                 // Forward incremental sync. Used after reconnect, invalidate,
                 // or any subsequent visit. Only pulls messages newer than what
                 // we already have, so it's bounded and fast in normal use.
-                await this.fetchForwardSince(sessionId, encryption, knownLastSeq);
+                await this.fetchForwardSince(sessionId, encryption, knownLastSeq, loadEpoch);
             }
 
+            if (!this.sessionMessageLoadGate.isCurrent(sessionId, loadEpoch)) return;
             storage.getState().applyMessagesLoaded(sessionId);
             log.log(`💬 fetchMessages completed for session ${sessionId}`);
-
-            if (isInitialLoad) {
-                // Fire-and-forget. The chat is interactive at this point;
-                // background pages stream in without blocking either the
-                // surrounding lock or the UI. loadOlderMessages takes the
-                // same lock internally, so the loop naturally serialises
-                // with on-scroll triggers and live socket updates.
-                void this.prefetchOlderMessagesInBackground(sessionId);
-            }
         });
-    }
-
-    private prefetchOlderMessagesInBackground = async (sessionId: string) => {
-        const SLEEP_BETWEEN_PAGES_MS = 250;
-        // While loadOlderMessages handles the actual work, this loop is what
-        // keeps it going without user input. We keep stepping until either:
-        //   - the server says there is no more older history, or
-        //   - the session is no longer present in the store (user navigated
-        //     away and the session was unloaded), or
-        //   - we hit seq = 1 (the very first message), or
-        //   - the encryption key is gone (logged out).
-        // The loop yields between pages to keep the UI thread responsive
-        // and to spread out server load.
-        while (true) {
-            const sessionMessages = storage.getState().sessionMessages[sessionId];
-            if (!sessionMessages || !sessionMessages.hasMoreOlder) {
-                return;
-            }
-            if (!this.encryption.getSessionEncryption(sessionId)) {
-                return;
-            }
-            const oldestSeq = this.sessionOldestSeq.get(sessionId);
-            if (oldestSeq === undefined || oldestSeq <= 1) {
-                return;
-            }
-
-            try {
-                await this.loadOlderMessages(sessionId);
-            } catch (error) {
-                log.log(`💬 prefetchOlderMessagesInBackground: error for ${sessionId}, stopping: ${String(error)}`);
-                return;
-            }
-
-            await new Promise((resolve) => setTimeout(resolve, SLEEP_BETWEEN_PAGES_MS));
-        }
     }
 
     private fetchInitialLatestPage = async (
         sessionId: string,
-        encryption: ReturnType<Encryption['getSessionEncryption']> & {}
+        encryption: ReturnType<Encryption['getSessionEncryption']> & {},
+        loadEpoch: number,
     ) => {
         const response = await apiSocket.request(
             `/v3/sessions/${sessionId}/messages?before_seq=${SEQ_BACKWARD_INITIAL_SENTINEL}&limit=100`
@@ -2312,7 +2300,8 @@ class Sync {
         const data = await response.json() as V3GetSessionMessagesResponse;
         const messages = Array.isArray(data.messages) ? data.messages : [];
 
-        await this.applyFetchedMessages(sessionId, encryption, messages);
+        await this.applyFetchedMessages(sessionId, encryption, messages, loadEpoch);
+        if (!this.sessionMessageLoadGate.isCurrent(sessionId, loadEpoch)) return;
 
         // Anchor both ends so future incremental forward sync resumes from
         // maxSeq, and loadOlderMessages can page backward from minSeq.
@@ -2334,10 +2323,12 @@ class Sync {
     private fetchForwardSince = async (
         sessionId: string,
         encryption: ReturnType<Encryption['getSessionEncryption']> & {},
-        fromSeq: number
+        fromSeq: number,
+        loadEpoch: number,
     ) => {
         let afterSeq = fromSeq;
         while (true) {
+            if (!this.sessionMessageLoadGate.isCurrent(sessionId, loadEpoch)) return;
             const response = await apiSocket.request(`/v3/sessions/${sessionId}/messages?after_seq=${afterSeq}&limit=100`);
             if (!response.ok) {
                 throw new Error(`Failed to forward-sync ${sessionId}: ${response.status}`);
@@ -2345,7 +2336,8 @@ class Sync {
             const data = await response.json() as V3GetSessionMessagesResponse;
             const messages = Array.isArray(data.messages) ? data.messages : [];
 
-            await this.applyFetchedMessages(sessionId, encryption, messages);
+            await this.applyFetchedMessages(sessionId, encryption, messages, loadEpoch);
+            if (!this.sessionMessageLoadGate.isCurrent(sessionId, loadEpoch)) return;
 
             let maxSeq = afterSeq;
             for (const message of messages) {
@@ -2365,10 +2357,12 @@ class Sync {
     private applyFetchedMessages = async (
         sessionId: string,
         encryption: ReturnType<Encryption['getSessionEncryption']> & {},
-        messages: ApiMessage[]
+        messages: ApiMessage[],
+        loadEpoch: number,
     ) => {
         if (messages.length === 0) return;
         const decryptedMessages = await encryption.decryptMessages(messages);
+        if (!this.sessionMessageLoadGate.isCurrent(sessionId, loadEpoch)) return;
         const normalizedMessages: NormalizedMessage[] = [];
         for (let i = 0; i < decryptedMessages.length; i++) {
             const decrypted = decryptedMessages[i];
@@ -2391,6 +2385,7 @@ class Sync {
      * older-fetch is already in flight for this session.
      */
     loadOlderMessages = async (sessionId: string) => {
+        const loadEpoch = this.sessionMessageLoadGate.currentEpoch(sessionId);
         const oldestSeq = this.sessionOldestSeq.get(sessionId);
         if (oldestSeq === undefined || oldestSeq <= 1) {
             return;
@@ -2404,6 +2399,7 @@ class Sync {
         const lock = this.getSessionMessageLock(sessionId);
         try {
             await lock.inLock(async () => {
+                if (!this.sessionMessageLoadGate.isCurrent(sessionId, loadEpoch)) return;
                 const encryption = this.encryption.getSessionEncryption(sessionId);
                 if (!encryption) {
                     log.log(`💬 loadOlderMessages: encryption not ready for ${sessionId}`);
@@ -2424,7 +2420,8 @@ class Sync {
                 const data = await response.json() as V3GetSessionMessagesResponse;
                 const messages = Array.isArray(data.messages) ? data.messages : [];
 
-                await this.applyFetchedMessages(sessionId, encryption, messages);
+                await this.applyFetchedMessages(sessionId, encryption, messages, loadEpoch);
+                if (!this.sessionMessageLoadGate.isCurrent(sessionId, loadEpoch)) return;
 
                 let minSeq = beforeSeq;
                 for (const message of messages) {
@@ -2577,6 +2574,7 @@ class Sync {
                     // Fast-path only on consecutive seq values, otherwise fetch from server.
                     const currentLastSeq = this.sessionLastSeq.get(updateData.body.sid);
                     const incomingSeq = updateData.body.message.seq;
+                    const isVisible = storage.getState().currentViewingSessionId === updateData.body.sid;
                     if (lastMessage && currentLastSeq !== undefined && incomingSeq === currentLastSeq + 1) {
                         this.enqueueMessages(updateData.body.sid, [lastMessage]);
                         this.sessionLastSeq.set(updateData.body.sid, incomingSeq);
@@ -2587,14 +2585,16 @@ class Sync {
                         if (hasMutableTool) {
                             gitStatusSync.invalidate(updateData.body.sid);
                         }
-                    } else {
+                    } else if (isVisible) {
                         this.getMessagesSync(updateData.body.sid).invalidate();
+                    } else {
+                        // Do not start a history sync for an off-screen session.
+                        // Drop a stale partial cache so the next visit starts
+                        // from one bounded latest-page request.
+                        this.releaseSessionMessageCache(updateData.body.sid);
                     }
                 }
             }
-
-            // Ping session
-            this.onSessionVisible(updateData.body.sid);
 
         } else if (updateData.body.t === 'new-session') {
             log.log('🆕 New session update received');
@@ -2685,7 +2685,9 @@ class Sync {
                     // This catches up on any messages that were exchanged while desktop had control
                     const wasControlledByUser = session.agentState?.controlledByUser;
                     const isNowControlledByUser = agentState?.controlledByUser;
-                    if (!wasControlledByUser && isNowControlledByUser) {
+                    if (!wasControlledByUser
+                        && isNowControlledByUser
+                        && storage.getState().currentViewingSessionId === updateData.body.id) {
                         log.log(`🔄 Control returned to mobile for session ${updateData.body.id}, re-fetching messages`);
                         this.onSessionVisible(updateData.body.id);
                     }
@@ -3145,9 +3147,21 @@ class Sync {
     private clearSessionRuntimeState(sessionId: string) {
         this.encryption?.removeSessionEncryption(sessionId);
         gitStatusSync.clearForSession(sessionId);
-        this.messagesSync.delete(sessionId);
         this.sendSync.delete(sessionId);
         this.pendingOutbox.delete(sessionId);
+        this.sessionMessageRetention.remove(sessionId);
+        this.clearSessionMessageRuntimeState(sessionId);
+    }
+
+    private releaseSessionMessageCache(sessionId: string) {
+        this.sessionMessageRetention.remove(sessionId);
+        this.clearSessionMessageRuntimeState(sessionId);
+        storage.getState().clearSessionMessages(sessionId);
+    }
+
+    private clearSessionMessageRuntimeState(sessionId: string) {
+        this.sessionMessageLoadGate.invalidate(sessionId);
+        this.messagesSync.delete(sessionId);
         this.sessionLastSeq.delete(sessionId);
         this.sessionOldestSeq.delete(sessionId);
         this.sessionMessageLocks.delete(sessionId);

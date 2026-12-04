@@ -10,6 +10,30 @@ export class ActivityUpdateAccumulator {
         private debounceDelay: number = 500
     ) {}
 
+    /**
+     * Establishes the presence state already delivered by the session-list
+     * snapshot. The socket sends the same state again on connect; treating it
+     * as a heartbeat lets those initial frames coalesce instead of rebuilding
+     * the complete session list once per frame.
+     */
+    seed(updates: Iterable<ApiEphemeralActivityUpdate>): void {
+        for (const update of updates) {
+            const pending = this.pendingUpdates.get(update.id);
+            if (pending && pending.activeAt <= update.activeAt) {
+                this.pendingUpdates.delete(update.id);
+            }
+            this.lastEmittedStates.set(update.id, {
+                active: update.active,
+                thinking: update.thinking ?? false,
+                activeAt: update.activeAt,
+            });
+        }
+        if (this.pendingUpdates.size === 0 && this.timeoutId) {
+            clearTimeout(this.timeoutId);
+            this.timeoutId = null;
+        }
+    }
+
     addUpdate(update: ApiEphemeralActivityUpdate): void {
         const sessionId = update.id;
         const lastState = this.lastEmittedStates.get(sessionId);
