@@ -13,6 +13,7 @@ const schema = z.object({
   authFingerprint: hash, accountFingerprint: hash,
   sourceSessionId: id.optional(), historyRoot: z.string().min(1).max(4096), startedAt: z.number().finite(),
   writeDisabled: z.boolean(), identityInvalid: z.boolean(), lastQuota: z.string().max(512).optional(),
+  needsRefreshReported: z.boolean().optional(),
 }).strict();
 export type CodexAccountLaunchState = z.infer<typeof schema>;
 const marker = '.paws-account-launch.json';

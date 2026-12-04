@@ -101,6 +101,21 @@ describe('Codex account launch lifecycle', () => {
       expect(a.updateCodexAccountCredential).not.toHaveBeenCalled();
     }
   });
+  it('restores availability when a temporarily unreadable login becomes readable again', async () => {
+    const a = api();
+    const launch = await CodexAccountLaunch.prepare(a, 'machine-1', 'g'.repeat(43), { sourceHome: await home() });
+    await launch.attach('session-1');
+    await writeFile(join(launch.home, 'auth.json'), '{');
+    await launch.sync();
+    expect(a.reportCodexAccountStatus).toHaveBeenCalledWith('profile-1', expect.objectContaining({ status: 'needs-refresh' }));
+
+    await writeFile(join(launch.home, 'auth.json'), JSON.stringify(auth));
+    await launch.sync();
+    expect(a.updateCodexAccountCredential).toHaveBeenCalledWith('profile-1', expect.objectContaining({ expectedVersion: 3, auth }));
+    await launch.sync();
+    expect(a.updateCodexAccountCredential).toHaveBeenCalledTimes(1);
+    await launch.finish();
+  });
   it('preserves orphan-exit rotation and immutable final quota attribution before cleanup', async () => {
     const a = api(); const sourceHome = await home();
     const launch = await CodexAccountLaunch.prepare(a, 'machine-1', 'g'.repeat(43), { sourceHome });

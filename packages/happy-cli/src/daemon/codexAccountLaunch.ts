@@ -47,6 +47,7 @@ export class CodexAccountLaunch {
   private readonly startedAt: number;
   private readonly daemonPid: number;
   private identityInvalid = false;
+  private needsRefreshReported = false;
 
   private constructor(private readonly api: AccountApi, private readonly machineId: string, readonly home: string, state: CodexAccountLaunchState, private readonly historyRoot: string) {
     this.profileId = state.profileId; this.launchId = state.launchId;
@@ -55,6 +56,7 @@ export class CodexAccountLaunch {
     this.startedAt = state.startedAt; this.daemonPid = state.daemonPid;
     this.sourceSessionId = state.sourceSessionId; this.writeDisabled = state.writeDisabled;
     this.identityInvalid = state.identityInvalid; this.lastQuota = state.lastQuota;
+    this.needsRefreshReported = state.needsRefreshReported ?? false;
   }
 
   /** Only the surviving worker may recover this observer, after daemon death. */
@@ -69,6 +71,7 @@ export class CodexAccountLaunch {
       currentVersion: this.currentVersion, authFingerprint: this.authFingerprint, accountFingerprint: this.accountFingerprint,
       sourceSessionId: this.sourceSessionId, historyRoot: this.historyRoot, startedAt: this.startedAt,
       writeDisabled: this.writeDisabled, identityInvalid: this.identityInvalid, lastQuota: this.lastQuota,
+      needsRefreshReported: this.needsRefreshReported,
     });
   }
 
@@ -176,11 +179,15 @@ export class CodexAccountLaunch {
     await this.attaching;
   }
 
-  async reportStatus(status: 'needs-refresh' | 'invalid'): Promise<void> {
-    if (!this.sourceSessionId || this.writeDisabled) return;
+  async reportStatus(status: 'needs-refresh' | 'invalid'): Promise<boolean> {
+    if (!this.sourceSessionId || this.writeDisabled) return false;
     try {
       await this.api.reportCodexAccountStatus(this.profileId, { machineId: this.machineId, launchId: this.launchId, credentialVersion: this.currentVersion, status });
-    } catch { /* Status cannot interrupt the running session; no raw error logging. */ }
+      return true;
+    } catch {
+      // Status reporting cannot interrupt the running session or expose provider errors.
+      return false;
+    }
   }
 
   sync(): Promise<void> {
@@ -201,14 +208,15 @@ export class CodexAccountLaunch {
     // continue independently of whether it is allowed to update credentials.
     let auth: CodexAccountAuth | undefined;
     try { auth = await readCodexAccountAuth(this.home); }
-    catch { await this.reportStatus('needs-refresh'); }
+    catch { this.needsRefreshReported = await this.reportStatus('needs-refresh') || this.needsRefreshReported; }
     if (auth && identityFingerprint(this.launchId, auth.tokens.account_id) !== this.accountFingerprint) {
       await this.reportStatus('invalid'); this.writeDisabled = true; this.identityInvalid = true;
-    } else if (!this.writeDisabled && auth && fingerprint(auth) !== this.authFingerprint) {
+    } else if (!this.writeDisabled && auth && (fingerprint(auth) !== this.authFingerprint || this.needsRefreshReported)) {
       try {
         const result = await this.api.updateCodexAccountCredential(this.profileId, { machineId: this.machineId, launchId: this.launchId, expectedVersion: this.currentVersion, auth });
         this.currentVersion = result.profile.credentialVersion;
         this.authFingerprint = fingerprint(auth);
+        this.needsRefreshReported = false;
       } catch (error) {
         if (error instanceof CodexAccountRequestError && ['credential-version-conflict', 'profile-not-found', 'launch-unavailable', 'credential-identity-mismatch'].includes(error.code)) this.writeDisabled = true;
       }
