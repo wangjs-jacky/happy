@@ -555,3 +555,14 @@ it('uses native automatic launch while the staged Antigravity snapshot belongs t
  await act(async () => { await value.submitInChat(); });
  expect(mocks.spawn).toHaveBeenCalledWith(expect.objectContaining({ agent: 'antigravity', modelMode: 'default', effortLevel: null }), false, expect.any(Function));
 });
+
+it('keeps reply relay native automatic when only another-directory Antigravity history exists', async () => {
+ mocks.settings.codingAgentMachines.m = ['codex', 'antigravity'];
+ mocks.reply = { id: 'answer', text: 'Completed answer', createdAt: 1 };
+ mocks.sessions = [{ id: 'old-agy', activeAt: 1, metadata: { path: '/other', machineId: 'm', flavor: 'antigravity',
+   currentModelCode: 'old-default', currentThoughtLevelCode: 'high',
+   models: [{ code: 'old-default', value: 'Old default', supportedEffortLevels: ['high'] }] } }];
+ mount();
+ await act(async () => { await value.replyRelay.onRelay('antigravity'); });
+ expect(mocks.spawn).toHaveBeenCalledWith(expect.objectContaining({ agent: 'antigravity', modelMode: 'default', effortLevel: null }), false, expect.any(Function));
+});

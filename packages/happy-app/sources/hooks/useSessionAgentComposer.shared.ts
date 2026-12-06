@@ -158,11 +158,11 @@ export function useSessionAgentComposer(args: SessionAgentComposerArgs): Session
             ? [{ key: 'default', name: t('agentInput.model.cliAutomatic'), description: null }]
             : getSuggestedModelModes(target, targetMetadata, t);
         const targetSelection = relay ? resolveNewSessionModeSelection({ agent: target, permissionMode: undefined, modelMode: undefined, effortLevel: undefined, agentDefaultOverrides: defaults, modelOptions: targetModels, effortMetadata: targetMetadata }) : { ...selection };
-        if (!relay && target === 'antigravity' && !antigravity.verified) {
+        if (target === 'antigravity' && (relay || !antigravity.verified)) {
             const configured = resolveAgentDefaultConfig(defaults, target);
             // Optimistic labels must not turn a different project's native default into an explicit launch setting.
-            if ((!choice?.modelMode || choice.modelMode === 'default') && configured.modelMode === 'default') targetSelection.modelMode = 'default';
-            if ((!choice?.effortLevel || choice.effortLevel === 'default') && (!configured.effortLevel || configured.effortLevel === 'default')) targetSelection.effortLevel = null;
+            if ((!targetChoice?.modelMode || targetChoice.modelMode === 'default') && configured.modelMode === 'default') targetSelection.modelMode = 'default';
+            if ((!targetChoice?.effortLevel || targetChoice.effortLevel === 'default') && (!configured.effortLevel || configured.effortLevel === 'default')) targetSelection.effortLevel = null;
         }
         const targetDisabled = relay ? !online || !base.online || !available.some(agent => agent.key === target)
             || (target === 'codex' && accountProfile === undefined) : disabled;

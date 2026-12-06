@@ -3,7 +3,7 @@ import { ANTIGRAVITY_MODEL_CATALOG_MAX_AGE_MS, type AntigravityModelCatalog } fr
 import { machineGetAntigravityModelCatalog } from '@/sync/ops';
 import { getFirstSubmissionScope, subscribeFirstSubmissionScope } from '@/sync/firstSubmissionScope';
 
-type Snapshot = { catalog: AntigravityModelCatalog; directory: string };
+type Snapshot = { catalog: AntigravityModelCatalog };
 // Account identities are replaced synchronously at logout/server change. Nothing is persisted.
 const accountSnapshots = new WeakMap<object, Map<string, Snapshot>>();
 const fresh = (catalog: AntigravityModelCatalog) => Date.now() - catalog.observedAt < ANTIGRAVITY_MODEL_CATALOG_MAX_AGE_MS;
@@ -31,33 +31,38 @@ export function useAntigravityModelCatalog(args: {
     const mounted = React.useRef(true);
     React.useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
     const [state, setState] = React.useState<{
-        scope: typeof scope; catalog: AntigravityModelCatalog | null; loading: boolean; error: boolean;
-    }>({ scope: null, catalog: null, loading: false, error: false });
+        scope: typeof scope; catalog: AntigravityModelCatalog | null; loading: boolean; error: boolean; verified: boolean;
+    }>({ scope: null, catalog: null, loading: false, error: false, verified: false });
     const pending = React.useRef<{ scope: NonNullable<typeof scope>; promise: Promise<void> } | null>(null);
     const read = React.useCallback((force: boolean): Promise<void> => {
         if (!scope) return Promise.reject(new Error('Antigravity model catalog is unavailable'));
         if (pending.current?.scope === scope) return pending.current.promise;
         const cached = snapshots.get(scope.machineId);
-        if (!force && cached?.directory === scope.directory && fresh(cached.catalog)) return Promise.resolve();
         const current = () => mounted.current && active.current === scope && getFirstSubmissionScope() === scope.account;
-        setState({ scope, catalog: cached?.catalog ?? null, loading: !cached, error: false });
+        // The daemon cheaply validates native account/config identity even when the browser's snapshot is fresh.
+        setState({ scope, catalog: cached?.catalog ?? null, loading: !cached, error: false, verified: false });
         const publish = (catalog: AntigravityModelCatalog) => {
             if (!current()) return;
-            snapshots.set(scope.machineId, { catalog, directory: catalog.directory ?? scope.directory });
-            setState({ scope, catalog, loading: false, error: false });
+            snapshots.set(scope.machineId, { catalog });
+            setState({ scope, catalog, loading: false, error: false, verified: (catalog.directory ?? scope.directory) === scope.directory });
         };
-        const promise = (force
+        // Directory provenance identifies daemons that support explicit/conditional refresh.
+        // Older daemons already perform native discovery for the legacy request.
+        const waitForRefresh = force && cached?.catalog.directory !== undefined;
+        const promise = (waitForRefresh
             ? machineGetAntigravityModelCatalog(scope.machineId, scope.directory, { refresh: true })
             : machineGetAntigravityModelCatalog(scope.machineId, scope.directory))
             .then(async catalog => {
                 publish(catalog);
                 // One refresh command returns its outcome. Never repeatedly query progress.
-                if (!force && current() && (!fresh(catalog) || (catalog.directory !== undefined && catalog.directory !== scope.directory))) {
-                    publish(await machineGetAntigravityModelCatalog(scope.machineId, scope.directory, { refresh: true }));
+                if (!waitForRefresh && current() && catalog.directory !== undefined && (force || !fresh(catalog) || catalog.directory !== scope.directory)) {
+                    publish(await machineGetAntigravityModelCatalog(scope.machineId, scope.directory, {
+                        refresh: true, ...(!force ? { expectedObservedAt: catalog.observedAt } : {}),
+                    }));
                 }
             })
             .catch(error => {
-                if (current()) setState(previous => ({ scope, catalog: previous.scope === scope ? previous.catalog : null, loading: false, error: true }));
+                if (current()) setState(previous => ({ scope, catalog: previous.scope === scope ? previous.catalog : null, loading: false, error: true, verified: previous.scope === scope && previous.verified }));
                 throw error;
             })
             .finally(() => { if (pending.current?.promise === promise) pending.current = null; });
@@ -82,7 +87,7 @@ export function useAntigravityModelCatalog(args: {
     const catalog = scope ? (state.scope === scope ? state.catalog : cached?.catalog ?? null) : null;
     return {
         catalog,
-        verified: !!scope && !!catalog && (catalog.directory ?? cached?.directory) === scope.directory,
+        verified: !!scope && state.scope === scope && state.verified,
         loading: !!scope && !catalog && (state.scope !== scope || state.loading),
         error: !!scope && state.scope === scope && state.error,
         refresh,
