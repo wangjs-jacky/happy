@@ -58,3 +58,9 @@ it('allows an explicit fresh read without allowing process overrides', () => {
     expect(AntigravityModelCatalogRequestSchema.parse({ directory: '/work', refresh: true })).toEqual({ directory: '/work', refresh: true });
     expect(() => AntigravityModelCatalogRequestSchema.parse({ directory: '/work', refresh: 'yes' })).toThrow();
 });
+
+it('supports a conditional refresh of an observed snapshot', () => {
+    expect(AntigravityModelCatalogRequestSchema.parse({ directory: '/work', refresh: true, expectedObservedAt: 1000 }))
+        .toEqual({ directory: '/work', refresh: true, expectedObservedAt: 1000 });
+    expect(() => AntigravityModelCatalogRequestSchema.parse({ directory: '/work', expectedObservedAt: 1000 })).toThrow();
+});
