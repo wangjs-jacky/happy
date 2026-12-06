@@ -29,10 +29,10 @@
 
 Files: `packages/happy-cli/src/agent/acp/antigravityModelCatalog.ts`, related tests, `AcpBackend.ts`, daemon registration.
 
-- [ ] Reproduce current no-cache and disposal delay with focused tests.
-- [ ] Add scoped snapshot reuse, serialized discovery, and once-only startup prewarm.
-- [ ] Return results before cleanup; retain bounded process cleanup.
-- [ ] Verify targeted CLI tests and typecheck/build; commit CLI work for integration.
+- [x] Reproduce current no-cache and disposal delay with focused tests.
+- [x] Add scoped snapshot reuse, serialized discovery, and once-only startup prewarm.
+- [x] Return results before cleanup; retain bounded process cleanup.
+- [x] Verify targeted CLI tests and typecheck/build; commit CLI work for integration.
 
 ### Task 2: Client freshness and selection
 
@@ -40,14 +40,22 @@ Files: `packages/happy-wire/src/antigravityModelCatalog.ts`, `sources/sync/ops.t
 
 Interface: optional RPC `refresh?: boolean`; default serves snapshot, `refresh: true` awaits native refresh. Shared freshness constant: five minutes.
 
-- [ ] Add failing regressions for same-machine directory reuse, menu-open deduplication, account isolation, stale refresh, and advertised default effort.
-- [ ] Implement freshness-aware hook and distinct open/explicit-refresh callbacks.
-- [ ] Retain same-machine historical options without writing fallback defaults as user picks.
-- [ ] Run affected client/wire tests, runtime contract and app typecheck.
+- [x] Add failing regressions for same-machine directory reuse, menu-open deduplication, account isolation, stale refresh, and advertised default effort.
+- [x] Implement freshness-aware hook and distinct open/explicit-refresh callbacks.
+- [x] Retain same-machine historical options without writing fallback defaults as user picks.
+- [x] Run affected client/wire tests, runtime contract and app typecheck.
 
 ### Task 3: Review and delivery
 
-- [ ] Integrate CLI commit and request independent whole-diff review.
+- [x] Integrate CLI commit and request independent whole-diff review.
 - [ ] Verify the new-session and pending-switch paths with the smallest practical interaction checks.
-- [ ] Record checks, actual evidence, untested device boundaries, and screenshot decision in `docs/validation/antigravity-catalog.md`.
+- [x] Record checks, actual evidence, untested device boundaries, and screenshot decision in `docs/validation/antigravity-catalog.md`.
 - [ ] Create reviewable PR using release-ops; preview OTA follows repository rules. Production merge/deployment requires its own authorized step.
+
+
+## Execution ledger
+
+- Task 1: native ACP fixture RED→GREEN for cached response, slow cleanup, serialized directories and conditional refresh. Real read-only agy: 5438ms cold, 1ms cached, one native read.
+- Task 2: App 7337/7337; targeted190; wire5; App typecheck pass. Legacy daemon compatibility, provenance validation and reply relay defaults have RED→GREEN regressions.
+- Final review: four Important findings fixed with regressions; no deferred minors. Provisional ENOENT finding was withdrawn after checking Node behavior, so no code change was made for it.
+- Evidence boundaries: daemon harness41 failures reported, representative teardown failure persists without prewarm. Screenshots were asked but unanswered; browser, phone and current-device acceptance not performed. Production merge/deployment and active daemon replacement are not part of this PR creation step.
