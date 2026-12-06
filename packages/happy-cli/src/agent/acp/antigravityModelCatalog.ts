@@ -23,6 +23,7 @@ import {
 // A returned catalog does not hold up its caller while the old child exits.
 // The next native probe still owns this gate only after cleanup has finished.
 let nativeProbeAvailable: Promise<void> = Promise.resolve();
+type CatalogReadOptions = { refresh?: boolean; expectedObservedAt?: number };
 
 /** Only initialize/session-new are used. No Happy session, prompt, MCP tools or configuration changes are published. */
 export async function readAntigravityModelCatalog(options: {
@@ -114,7 +115,7 @@ export function createAntigravityModelCatalogReader(
     read: (directory: string) => Promise<AntigravityModelCatalog>,
     options: { context?: () => Promise<string>; now?: () => number } = {},
 ) {
-    const inFlight = new Map<string, Promise<AntigravityModelCatalog>>();
+    const inFlight = new Map<string, { context: string; promise: Promise<AntigravityModelCatalog> }>();
     const snapshots = new Map<string, AntigravityModelCatalog>();
     let latest: AntigravityModelCatalog | undefined;
     let currentContext: string | undefined;
@@ -123,7 +124,7 @@ export function createAntigravityModelCatalogReader(
     const refresh = (directory: string, context: string): Promise<AntigravityModelCatalog> => {
         const key = JSON.stringify([context, directory]);
         const existing = inFlight.get(key);
-        if (existing) return existing;
+        if (existing) return existing.promise;
         const pending = queue.then(() => read(directory))
             .then(catalog => {
                 if (currentContext === context) {
@@ -138,10 +139,10 @@ export function createAntigravityModelCatalogReader(
                 inFlight.delete(key);
             });
         queue = pending.catch(() => {});
-        inFlight.set(key, pending);
+        inFlight.set(key, { context, promise: pending });
         return pending;
     };
-    return async (directory: string, request: { refresh?: boolean } = {}): Promise<AntigravityModelCatalog> => {
+    return async (directory: string, request: CatalogReadOptions = {}): Promise<AntigravityModelCatalog> => {
         const context = await (options.context?.() ?? Promise.resolve('native'));
         if (currentContext !== context) {
             currentContext = context;
@@ -149,13 +150,25 @@ export function createAntigravityModelCatalogReader(
             latest = undefined;
         }
         const snapshot = snapshots.get(directory);
-        if (request.refresh) return refresh(directory, context);
+        if (request.refresh) {
+            // The stale response and its automatic refresh can cross in transit.
+            // Only a newer, verified target-directory snapshot fulfils that read.
+            if (snapshot && request.expectedObservedAt !== undefined && snapshot.observedAt > request.expectedObservedAt) return snapshot;
+            return refresh(directory, context);
+        }
         if (snapshot && now() - snapshot.observedAt < ANTIGRAVITY_MODEL_CATALOG_MAX_AGE_MS) return snapshot;
+        const warming = [...inFlight.values()].find(entry => entry.context === context)?.promise;
         const pending = refresh(directory, context);
         const fallback = snapshot ?? latest;
         if (fallback) {
             void pending.catch(() => { /* Keep the last successful snapshot for the next user action. */ });
             return fallback;
+        }
+        if (warming) {
+            // Startup prewarm can finish before a second directory is verified.
+            // Its provenance lets the UI show options while joining this probe.
+            void pending.catch(() => {});
+            return warming.catch(() => pending);
         }
         return pending;
     };
@@ -167,16 +180,16 @@ export function registerAntigravityModelCatalogHandler(
         { context: readAntigravityModelCatalogContext },
     ),
 ) {
-    const readDirectory = async (directory: string, refresh?: boolean): Promise<AntigravityModelCatalog> => {
+    const readDirectory = async (directory: string, request: CatalogReadOptions = {}): Promise<AntigravityModelCatalog> => {
         if (!isAbsolute(directory)) throw new Error('Model catalog requires an absolute working directory');
         const target = await realpath(directory);
         if (!(await stat(target)).isDirectory()) throw new Error('Model catalog working directory is unavailable');
-        const catalog = AntigravityModelCatalogSchema.parse(await read(target, { refresh }));
+        const catalog = AntigravityModelCatalogSchema.parse(await read(target, request));
         return catalog.directory === target ? { ...catalog, directory } : catalog;
     };
     registrar.registerHandler('antigravity-model-catalog', async (raw: unknown) => {
-        const { directory, refresh } = AntigravityModelCatalogRequestSchema.parse(raw);
-        return readDirectory(directory, refresh);
+        const { directory, ...request } = AntigravityModelCatalogRequestSchema.parse(raw);
+        return readDirectory(directory, request);
     });
     let warmed = false;
     return async (): Promise<void> => {

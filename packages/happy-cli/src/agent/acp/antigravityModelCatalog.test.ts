@@ -140,6 +140,91 @@ it('returns stale data immediately, joins one background refresh, and retains th
     expect(reads).toBe(2);
     expect(await reader('/a')).toEqual(catalog('/a'));
 });
+it('reuses a completed background refresh for its observed snapshot and keeps explicit refresh forced', async () => {
+    let now = 1000;
+    let reads = 0;
+    const background = deferred<AntigravityModelCatalog>();
+    const reader = createAntigravityModelCatalogReader(async directory => {
+        reads++;
+        return reads === 2 ? background.promise : catalog(directory, now);
+    }, { now: () => now });
+    await reader('/a');
+    now = 302000;
+    expect((await reader('/a')).observedAt).toBe(1000);
+    const joining = reader('/a', { refresh: true, expectedObservedAt: 1000 });
+    background.resolve(catalog('/a', 302000));
+    expect((await joining).observedAt).toBe(302000);
+    expect((await reader('/a', { refresh: true, expectedObservedAt: 1000 })).observedAt).toBe(302000);
+    expect(reads).toBe(2);
+    await reader('/a', { refresh: true });
+    expect(reads).toBe(3);
+});
+it('never satisfies a conditional target-directory refresh from a more recent home snapshot', async () => {
+    const directories: string[] = [];
+    const reader = createAntigravityModelCatalogReader(async directory => {
+        directories.push(directory);
+        return catalog(directory, 3000);
+    }, { now: () => 3000 });
+    await reader('/home');
+    expect((await reader('/b', { refresh: true, expectedObservedAt: 1000 })).directory).toBe('/b');
+    expect(directories).toEqual(['/home', '/b']);
+});
+it('preserves the observed snapshot condition through the validated machine RPC handler', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'paws-agy-rpc-'));
+    roots.push(directory);
+    let reads = 0;
+    const reader = createAntigravityModelCatalogReader(async target => {
+        reads++;
+        return catalog(target, 3000);
+    }, { now: () => 3000 });
+    let handler!: (raw: unknown) => Promise<unknown>;
+    registerAntigravityModelCatalogHandler({ registerHandler: (_name: string, h: typeof handler) => { handler = h; } } as any, reader);
+    await handler({ directory });
+    const refreshed = await handler({ directory, refresh: true, expectedObservedAt: 1000 });
+    expect(refreshed).toMatchObject({ directory, observedAt: 3000 });
+    expect(reads).toBe(1);
+});
+it('shows a finishing home prewarm immediately while exact-directory discovery remains queued', async () => {
+    const home = deferred<AntigravityModelCatalog>();
+    const project = deferred<AntigravityModelCatalog>();
+    const directories: string[] = [];
+    const reader = createAntigravityModelCatalogReader(directory => {
+        directories.push(directory);
+        return directory === '/home' ? home.promise : project.promise;
+    }, { now: () => 1000 });
+    const prewarm = reader('/home');
+    const optimistic = reader('/b');
+    let verified = false;
+    const exact = reader('/b', { refresh: true }).then(result => { verified = true; return result; });
+    home.resolve(catalog('/home'));
+    await prewarm;
+    expect((await optimistic).directory).toBe('/home');
+    expect(verified).toBe(false);
+    project.resolve(catalog('/b'));
+    expect((await exact).directory).toBe('/b');
+    expect(directories).toEqual(['/home', '/b']);
+});
+it('does not borrow another account prewarm and falls through a failed same-account prewarm', async () => {
+    let context = 'account-a';
+    const home = deferred<AntigravityModelCatalog>();
+    const reader = createAntigravityModelCatalogReader(directory => directory === '/home' ? home.promise : Promise.resolve(catalog(directory)), {
+        context: async () => context, now: () => 1000,
+    });
+    const prewarm = reader('/home');
+    context = 'account-b';
+    const isolated = reader('/b');
+    home.resolve(catalog('/home'));
+    await prewarm;
+    expect((await isolated).directory).toBe('/b');
+
+    const failingHome = deferred<AntigravityModelCatalog>();
+    const recovering = createAntigravityModelCatalogReader(directory => directory === '/home' ? failingHome.promise : Promise.resolve(catalog(directory)), { now: () => 1000 });
+    const failed = recovering('/home');
+    const fallback = recovering('/b');
+    failingHome.reject(new Error('home unavailable'));
+    await expect(failed).rejects.toThrow('home unavailable');
+    expect((await fallback).directory).toBe('/b');
+});
 it('serializes different cold directories instead of rejecting busy and isolates account context changes', async () => {
     let context = 'account-a';
     const first = deferred<AntigravityModelCatalog>();
