@@ -53,3 +53,8 @@ it('bounds catalog size and restricts machine requests to the working directory'
         }),
     ).toThrow();
 });
+
+it('allows an explicit fresh read without allowing process overrides', () => {
+    expect(AntigravityModelCatalogRequestSchema.parse({ directory: '/work', refresh: true })).toEqual({ directory: '/work', refresh: true });
+    expect(() => AntigravityModelCatalogRequestSchema.parse({ directory: '/work', refresh: 'yes' })).toThrow();
+});
