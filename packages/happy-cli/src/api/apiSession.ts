@@ -10,7 +10,7 @@ import { logger } from '@/ui/logger'
 import { createScheduledRunTracker } from './scheduledRun';
 import { createDelegationReporter } from '@/daemon/delegation/journal';
 import { delegationLaunchContext } from '@/daemon/delegationLaunchContext';
-import { DelegationRoleSchema, DelegatedTaskSummarySchema } from '@slopus/happy-wire';
+import { DelegationRoleSchema, DelegatedTaskSummarySchema, type AgentId } from '@slopus/happy-wire';
 import { projectDelegationSnapshotV1 } from '@/delegation/compatibility';
 import { z } from 'zod';
 import { scheduleJournalDirectory } from '@/daemon/scheduledTasks/journal';
@@ -106,7 +106,7 @@ export type ACPMessageData =
     // Usage/metrics
     | { type: 'token_count';[key: string]: unknown };
 
-export type ACPProvider = 'gemini' | 'codex' | 'claude' | 'opencode';
+export type ACPProvider = AgentId;
 
 type V3SessionMessage = {
     id: string;
@@ -1087,7 +1087,7 @@ export class ApiSessionClient extends EventEmitter {
      * @param provider - The agent provider sending the message (e.g., 'gemini', 'codex', 'claude')
      * @param body - The message payload (type: 'message' | 'reasoning' | 'tool-call' | 'tool-result')
      */
-    sendAgentMessage(provider: 'gemini' | 'codex' | 'claude' | 'opencode' | 'antigravity' | 'openclaw', body: ACPMessageData) {
+    sendAgentMessage(provider: AgentId, body: ACPMessageData) {
         if (body.type === 'task_started') {
             this.hasObservedRootTurnLifecycle = true;
             this.persistTurnStatus('running', Date.now(), body.id);

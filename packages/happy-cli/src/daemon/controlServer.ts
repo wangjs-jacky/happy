@@ -13,7 +13,7 @@ import { TrackedSession, SessionEncryptionData } from './types';
 import type { CodexEffort, SpawnSessionOptions, SpawnSessionResult } from '@/modules/common/registerCommonHandlers';
 
 import { independentTaskSchema, delegationContextSchema, type DelegationContext, type IndependentTask, type IndependentTaskResult } from './independentSessions';
-import { DelegationRequestSchema, type DelegationRequest, type DelegationResponse } from '@slopus/happy-wire';
+import { AgentIdSchema, DelegationRequestSchema, type DelegationRequest, type DelegationResponse } from '@slopus/happy-wire';
 import type { createMotionContextControlHandler, createMotionActivityControlHandler } from '@/modules/motionWorkbench/contextTools';
 import type { createProjectCanvasControlHandler } from './projectCanvasLocal';
 
@@ -191,7 +191,7 @@ export function startDaemonControlServer({
         body: z.object({
           directory: z.string(),
           sessionId: z.string().optional(),
-          agent: z.enum(['claude', 'codex', 'gemini', 'opencode', 'antigravity', 'openclaw']).optional(),
+          agent: AgentIdSchema.optional(),
           model: z.string().min(1).optional(),
           effort: codexEffortSchema.optional(),
           environmentVariables: z.record(z.string(), z.string()).optional(),

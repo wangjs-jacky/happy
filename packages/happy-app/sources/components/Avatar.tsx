@@ -1,6 +1,7 @@
 import * as React from "react";
 import { View } from "react-native";
 import { Image } from "expo-image";
+import type { AgentId } from '@slopus/happy-wire';
 import { AvatarSkia } from "./AvatarSkia";
 import { AvatarGradient } from "./AvatarGradient";
 import { AvatarBrutalist } from "./AvatarBrutalist";
@@ -18,7 +19,7 @@ interface AvatarProps {
     thumbhash?: string | null;
 }
 
-const flavorIcons = {
+const flavorIcons: Record<AgentId, React.ComponentProps<typeof Image>['source']> = {
     claude: require('@/assets/images/icon-claude.png'),
     codex: require('@/assets/images/icon-gpt.png'),
     gemini: require('@/assets/images/icon-gemini.png'),

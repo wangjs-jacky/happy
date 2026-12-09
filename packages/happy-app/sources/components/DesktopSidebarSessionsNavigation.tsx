@@ -1,4 +1,4 @@
-import { supportedCodingAgentIds } from '@slopus/happy-wire';
+import { supportedCodingAgentIds, type AgentId } from '@slopus/happy-wire';
 import { useWebPopoverDismiss } from '@/hooks/useWebPopoverDismiss';
 import * as React from 'react';
 import {
@@ -82,7 +82,7 @@ const AGENT_LABEL_KEYS = {
     antigravity: 'agentInput.agent.antigravity',
     gemini: 'agentInput.agent.gemini',
     openclaw: 'agentInput.agent.openclaw',
-} as const;
+} as const satisfies Record<AgentId, string>;
 const COLOR_LABEL_KEYS: Record<SidebarListColor, 'sidebarLists.colors.blue' | 'sidebarLists.colors.green' | 'sidebarLists.colors.purple' | 'sidebarLists.colors.orange' | 'sidebarLists.colors.pink'> = {
     blue: 'sidebarLists.colors.blue',
     green: 'sidebarLists.colors.green',

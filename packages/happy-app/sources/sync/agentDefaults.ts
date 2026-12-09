@@ -1,10 +1,10 @@
 import * as z from 'zod';
-import { supportedCodingAgentIds } from '@slopus/happy-wire';
+import { isAgentId, supportedCodingAgentIds, type AgentId } from '@slopus/happy-wire';
 import { isRetiredAgentFlavor } from './retiredSessions';
 
 export const agentKeys = ['claude', ...supportedCodingAgentIds.filter(id => id !== 'claude')] as const;
 // Gemini remains a readable historical flavor, but is no longer a launch choice.
-export type AgentKey = typeof agentKeys[number] | 'gemini';
+export type AgentKey = AgentId;
 
 export const AgentDefaultOverrideSchema = z.object({
     permissionMode: z.string().optional(),
@@ -21,7 +21,7 @@ export const AgentDefaultOverridesSchema = z.object({
     opencode: AgentDefaultOverrideSchema.optional(),
     antigravity: AgentDefaultOverrideSchema.optional(),
     openclaw: AgentDefaultOverrideSchema.optional(),
-}).passthrough();
+} satisfies Record<AgentId, z.ZodOptional<typeof AgentDefaultOverrideSchema>>).passthrough();
 
 export type AgentDefaultOverride = z.infer<typeof AgentDefaultOverrideSchema>;
 export type AgentDefaultOverrides = z.infer<typeof AgentDefaultOverridesSchema>;
@@ -46,7 +46,7 @@ const codeAgentDefaults: Record<AgentKey, AgentDefaultConfig> = {
 
 export function normalizeAgentKey(flavor: string | null | undefined): AgentKey {
     if (isRetiredAgentFlavor(flavor)) throw new Error('personal-agent-retired');
-    if (flavor === 'codex' || flavor === 'gemini' || flavor === 'opencode' || flavor === 'antigravity' || flavor === 'openclaw') {
+    if (isAgentId(flavor)) {
         return flavor;
     }
     return 'claude';

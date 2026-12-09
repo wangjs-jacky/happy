@@ -9,6 +9,7 @@
 
 import os from 'node:os';
 import { resolve } from 'node:path';
+import type { AgentId } from '@slopus/happy-wire';
 
 import type { AgentState, Metadata } from '@/api/types';
 import { configuration } from '@/configuration';
@@ -19,7 +20,7 @@ import packageJson from '../../package.json';
 /**
  * Backend flavor identifier for session metadata.
  */
-export type BackendFlavor = 'claude' | 'codex' | 'gemini' | 'opencode' | 'antigravity' | 'openclaw' | 'acp';
+export type BackendFlavor = AgentId | 'acp';
 
 const CODEX_NATIVE_SLASH_COMMANDS = [
     'clear',

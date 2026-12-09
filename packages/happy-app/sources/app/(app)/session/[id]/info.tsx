@@ -22,7 +22,17 @@ import { Session } from '@/sync/storageTypes';
 import { useSessionQuickActions } from '@/hooks/useSessionQuickActions';
 import { copySessionMetadataToClipboard, copySessionMetadataAndLogsToClipboard } from '@/utils/copySessionMetadataToClipboard';
 import { resolveConversationRootSessionId, resolveConversationSessionId } from '@/sync/conversationSession';
+import { isAgentId, type AgentId } from '@slopus/happy-wire';
 import { repairCommittedConversationMembership } from '@/sync/conversationSwitch';
+
+const AI_PROVIDER_LABELS: Record<AgentId, string> = {
+    claude: 'Claude',
+    codex: 'Codex',
+    gemini: 'Gemini',
+    opencode: 'OpenCode',
+    antigravity: 'Antigravity',
+    openclaw: 'OpenClaw',
+};
 
 // Animated status dot component
 function StatusDot({ color, isPulsing, size = 8 }: { color: string; isPulsing?: boolean; size?: number }) {
@@ -416,12 +426,8 @@ function SessionInfoContent({ session, rootSession }: { session: Session; rootSe
                             title={t('sessionInfo.aiProvider')}
                             subtitle={(() => {
                                 const flavor = session.metadata.flavor || 'claude';
-                                if (flavor === 'claude') return 'Claude';
-                                if (flavor === 'gpt' || flavor === 'openai') return 'Codex';
-                                if (flavor === 'gemini') return 'Gemini';
-                                if (flavor === 'opencode') return 'OpenCode';
-                                if (flavor === 'openclaw') return 'OpenClaw';
-                                return flavor;
+                                if (flavor === 'gpt' || flavor === 'openai') return AI_PROVIDER_LABELS.codex;
+                                return isAgentId(flavor) ? AI_PROVIDER_LABELS[flavor] : flavor;
                             })()}
                             icon={<Ionicons name="sparkles-outline" size={29} color="#5856D6" />}
                             showChevron={false}

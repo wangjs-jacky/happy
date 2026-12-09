@@ -1,3 +1,4 @@
+import type { AgentId } from '@slopus/happy-wire/agent-ids';
 import type { PawsAgentError } from './errors';
 
 export type PawsCredentials = {
@@ -113,7 +114,7 @@ export type AgentRequest = {
     payload: unknown;
 };
 
-export type SupportedAgent = 'claude' | 'codex' | 'gemini' | 'opencode' | 'antigravity' | 'openclaw' | 'personal';
+export type SupportedAgent = AgentId | 'personal';
 
 /** Reasoning levels accepted by the Codex CLI. */
 export type CodexEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';

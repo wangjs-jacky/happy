@@ -1,6 +1,6 @@
 import { randomUUID } from 'expo-crypto';
 import { z } from 'zod';
-import { DelegationRoleSchema, type DelegationRole } from '@slopus/happy-wire';
+import { AgentIdSchema, DelegationRoleSchema, type DelegationRole } from '@slopus/happy-wire';
 import { MMKV, flushDeviceStorageWrites, writeDeviceStorage } from '@/persistence/deviceStorage';
 import { accountStorageId, accountRuntimeCurrent } from '@/auth/accountRuntime';
 import { getFirstSubmissionScope } from './firstSubmissionScope';
@@ -17,7 +17,7 @@ export type RoleConfigurationReturnContext = z.infer<typeof returnContextSchema>
 export type RoleConfigurationRequest = { machineId: string; roleId?: string; clientRoleId?: string; draft: z.infer<typeof roleDraft>; returnContext?: RoleConfigurationReturnContext };
 const requestSchema = z.object({ machineId: identifier, roleId: identifier.optional(), clientRoleId: identifier.optional(), draft: roleDraft, returnContext: returnContextSchema.optional() }).strict();
 const launchSchema = z.object({ input: z.string(), selectedMachineId: identifier.nullable(), selectedPath: z.string().nullable(),
-    agentType: z.enum(['claude', 'codex', 'gemini', 'opencode', 'antigravity', 'openclaw']), permissionMode: z.string(), modelMode: z.string(),
+    agentType: AgentIdSchema, permissionMode: z.string(), modelMode: z.string(),
     useMagpie: z.boolean().optional(), effortLevel: z.string().nullable(),
     modelSelection: z.object({ agent: z.string(), defaultValue: z.string().nullable() }).optional(),
     effortSelection: z.object({ agent: z.string(), defaultValue: z.string().nullable() }).optional(),

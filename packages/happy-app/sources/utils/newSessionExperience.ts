@@ -1,3 +1,4 @@
+import { isAgentId, type AgentId } from '@slopus/happy-wire';
 import type { NewSessionAgentType } from '@/sync/persistence';
 
 export type SessionConfigExperience = {
@@ -21,14 +22,20 @@ export type ComposeHomeExperience = {
 
 export type AgentAttachmentCapability = 'all' | 'image-only' | 'none';
 
+const AGENT_ATTACHMENT_CAPABILITIES: Record<AgentId, AgentAttachmentCapability> = {
+    claude: 'all',
+    codex: 'all',
+    opencode: 'image-only',
+    antigravity: 'image-only',
+    gemini: 'none',
+    openclaw: 'none',
+};
+
 export function getAgentAttachmentCapability(agentType: string | null | undefined): AgentAttachmentCapability {
-    if (!agentType || agentType === 'claude' || agentType === 'codex') {
+    if (!agentType) {
         return 'all';
     }
-    if (agentType === 'opencode' || agentType === 'antigravity') {
-        return 'image-only';
-    }
-    return 'none';
+    return isAgentId(agentType) ? AGENT_ATTACHMENT_CAPABILITIES[agentType] : 'none';
 }
 
 export function isImageOnlyAttachmentAgent(agentType: string | null | undefined): boolean {

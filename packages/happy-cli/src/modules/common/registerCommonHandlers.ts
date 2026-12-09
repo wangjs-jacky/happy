@@ -1,3 +1,4 @@
+import type { AgentId } from '@slopus/happy-wire';
 import { ArtifactError } from '../artifacts/files';
 import type { ReasoningEffort } from '@/codex/codexAppServerTypes';
 import { registerWorkspaceFileHandlers } from './workspaceFiles';
@@ -144,7 +145,7 @@ export interface SpawnSessionOptions {
     directory: string;
     sessionId?: string;
     approvedNewDirectoryCreation?: boolean;
-    agent?: 'claude' | 'codex' | 'gemini' | 'opencode' | 'antigravity' | 'openclaw';
+    agent?: AgentId;
     /** Codex-only model selection forwarded to the Codex worker. */
     model?: string;
     /** Validate this model against the native Magpie connection before launch. */

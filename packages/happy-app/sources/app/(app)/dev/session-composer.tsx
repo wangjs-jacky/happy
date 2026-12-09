@@ -21,6 +21,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import Constants from 'expo-constants';
 import { useHeaderHeight } from '@/utils/responsive';
+import type { AgentId } from '@slopus/happy-wire';
 import { t } from '@/text';
 import {
     getHardcodedPermissionModes,
@@ -35,7 +36,7 @@ import {
     type EffortLevel,
 } from '@/components/modelModeOptions';
 
-type AgentKey = 'claude' | 'codex' | 'opencode' | 'antigravity' | 'openclaw' | 'gemini';
+type AgentKey = AgentId;
 type AgentIconSources = Record<AgentKey, React.ComponentProps<typeof Image>['source']>;
 
 function getAgentIconSources(): AgentIconSources {

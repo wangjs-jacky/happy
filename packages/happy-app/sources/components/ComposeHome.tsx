@@ -1,3 +1,4 @@
+import type { AgentId } from '@slopus/happy-wire';
 import { useRoleConfigurationReturn } from '@/hooks/useRoleConfigurationReturn';
 import { RoleConfigurationReturnButton } from '@/components/delegation/RoleConfigurationReturnButton';
 import { enabledCodingAgents } from '@/utils/codingAgentSelection';
@@ -77,7 +78,7 @@ import { useDesktopSettingsModal } from './DesktopSettingsModal';
 import { useGeneratedImagesPlugin } from '@/hooks/useGeneratedImagesPlugin';
 
 // Agent display labels for the compose chip. Mirrors the list used in /new.
-const AGENT_LABELS: Record<string, string> = {
+const AGENT_LABELS: Record<Exclude<AgentId, 'gemini'>, string> = {
     claude: 'claude code',
     codex: 'codex',
     opencode: 'opencode',

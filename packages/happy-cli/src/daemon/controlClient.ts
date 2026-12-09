@@ -8,7 +8,7 @@ import { clearDaemonState, readCredentials, readDaemonState } from '@/persistenc
 import { Metadata } from '@/api/types';
 import { configuration } from '@/configuration';
 import type { CodexEffort } from '@/modules/common/registerCommonHandlers';
-import { DelegationRequestSchema, DelegationResponseSchema, type DelegationAction, type DelegationResponse } from '@slopus/happy-wire';
+import { DelegationRequestSchema, DelegationResponseSchema, type AgentId, type DelegationAction, type DelegationResponse } from '@slopus/happy-wire';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { motionContextControlProof, motionContextToolError, type MotionProjectLocalRequest, type MotionProjectActivity } from '@/modules/motionWorkbench/contextTools';
 import { projectCanvasControlProof } from './projectCanvasLocal';
@@ -17,7 +17,7 @@ import { canvasToolError, type ProjectCanvasLocalRequest } from '@/modules/goalB
 export type SpawnDaemonSessionOptions = {
   directory: string;
   sessionId?: string;
-  agent?: 'claude' | 'codex' | 'gemini' | 'opencode' | 'antigravity' | 'openclaw';
+  agent?: AgentId;
   model?: string;
   effort?: CodexEffort;
   environmentVariables?: Record<string, string>;

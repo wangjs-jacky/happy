@@ -130,11 +130,12 @@ import { SubagentInspectorPanel } from '@/components/subagent/SubagentInspectorP
 import { DelegationInspectorPanel } from '@/components/delegation/DelegationPanel';
 import { RoleDetailPanel } from '@/components/delegation/RoleDetailPanel';
 import { findSessionTitleTagQuery, removeSessionTitleTagQuery } from '@/utils/sessionTitleTags';
+import { isAgentId, type AgentId } from '@slopus/happy-wire';
 import { markSessionCriticalPathAppStage } from '@/sync/sessionCriticalPathProbeBridge';
 
 // Agent display labels for the header chip. Mirrors ComposeHome's map, but keyed
 // off the running session's `flavor` (an active session reports its agent there).
-const AGENT_LABELS: Record<string, string> = {
+const AGENT_LABELS: Record<AgentId | 'ask', string> = {
     ask: 'ask',
     claude: 'claude code',
     codex: 'codex',
@@ -1207,7 +1208,8 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     const sessionOnline = session?.presence === 'online';
     const agentLabel = React.useMemo(() => {
         const flavor = session?.metadata?.flavor ?? 'claude';
-        return AGENT_LABELS[flavor] ?? flavor;
+        if (flavor === 'ask') return AGENT_LABELS.ask;
+        return isAgentId(flavor) ? AGENT_LABELS[flavor] : flavor;
     }, [session?.metadata?.flavor]);
     const sessionMachine = useMachine(session?.metadata?.machineId ?? '');
     const machineName = sessionMachine?.metadata?.displayName

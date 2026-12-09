@@ -24,6 +24,7 @@ export * from './composerPrediction';
 export * from './asyncQuestions';
 export * from './bots';
 export * from './skillCommand';
+export * from './agentIds';
 export * from './codingAgents';
 export * from './claudeModelCatalog';
 
