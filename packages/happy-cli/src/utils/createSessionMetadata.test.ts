@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { AGENT_IDS } from '@slopus/happy-wire';
 import type { SandboxConfig } from '@/persistence';
 import { createSessionMetadata } from './createSessionMetadata';
 
@@ -134,7 +135,7 @@ describe('createSessionMetadata', () => {
         expect(createSessionMetadata({ flavor: 'gemini', machineId: 'machine-12' }).metadata.capabilities?.regenerateTitle).toBe(false);
     });
 
-    it.each(['claude', 'codex', 'gemini', 'opencode', 'antigravity', 'openclaw', 'acp'] as const)(
+    it.each([...AGENT_IDS, 'acp'] as const)(
         'advertises durable native conversation reset support for %s only when implemented', flavor => {
             expect(createSessionMetadata({ flavor, machineId: 'machine' }).metadata.capabilities?.conversationNativeResume)
                 .toBe(flavor === 'claude' || flavor === 'codex' ? 1 : undefined);

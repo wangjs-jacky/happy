@@ -13,7 +13,7 @@ import { getProjectPath } from '@/claude/utils/path';
 import { readClaudeModelCatalog } from '@/claude/modelCatalog';
 import { exportNativeConversation, importClaudeConversation, importCodexConversation } from '@/continuation/nativeHistory';
 import type { ConversationItem } from '@/continuation/history';
-import { ExecutionBindingSchema, PortableContextDescriptorSchema } from '@slopus/happy-wire';
+import { ExecutionBindingSchema, isAgentId, PortableContextDescriptorSchema, type AgentId } from '@slopus/happy-wire';
 import { NativeLaunchPolicyStore, NATIVE_POLICY_ENV, type NativeLaunchPolicy } from './appDelegation/nativeLaunchPolicy';
 import { createOwnerNativeSessionHooks } from './appDelegation/ownerNativeSessionHooks';
 import { nativeSessionReconnectEnvironment } from './appDelegation/nativeSessionReconnect';
@@ -77,6 +77,15 @@ import {
   type DaemonStartupTraceContext,
   type StartupTraceWriter,
 } from './sessionStartupTrace';
+
+const DAEMON_AGENT_SPAWN_ARGS: Record<AgentId, readonly string[]> = {
+  claude: ['claude'],
+  codex: ['codex'],
+  gemini: ['gemini'],
+  opencode: ['acp', 'opencode'],
+  antigravity: ['acp', 'antigravity'],
+  openclaw: ['openclaw'],
+};
 
 type TracedSpawnSessionOptions = SpawnSessionOptions & { traceId?: string; nativeApplicationPolicy?: NativeLaunchPolicy; nativeReconnectEnvironment?: Record<string, string>; crossAgentHistory?: ConversationItem[]; crossAgentRequestId?: string;
   conversationPermissionMode?: string;
@@ -572,7 +581,7 @@ export async function startDaemon(): Promise<void> {
           // Construct command for the CLI
           const agent = options.agent ?? 'opencode';
           const cliPath = resolveHappyCLIEntrypoint(startupIntegration.workerEntrypoint(agent));
-          if (!['claude', 'codex', 'gemini', 'opencode', 'antigravity', 'openclaw'].includes(agent)) {
+          if (!isAgentId(agent)) {
             return {
               type: 'error',
               errorMessage: `Unsupported agent type: '${options.agent}'. Please update your CLI to the latest version.`
@@ -584,7 +593,7 @@ export async function startDaemon(): Promise<void> {
           const resumeFragment = resumeId
             ? ` --resume ${shellescape(resumeId)}`
             : '';
-          const agentCommand = agent === 'opencode' || agent === 'antigravity' ? `acp ${agent}` : agent;
+          const agentCommand = DAEMON_AGENT_SPAWN_ARGS[agent].join(' ');
           const codexOptions = agent === 'codex'
             ? `${options.model ? ` --model ${shellescape(options.model)}` : ''}${options.effort ? ` --effort ${shellescape(options.effort)}` : ''}${options.conversationPermissionMode ? ` --permission-mode ${shellescape(options.conversationPermissionMode)}` : ''}`
             : '';
@@ -679,40 +688,15 @@ export async function startDaemon(): Promise<void> {
           logger.debug(`[DAEMON RUN] Using regular process spawning`);
 
           // Construct arguments for the CLI.
-          let agentCommand: string;
-          let args: string[];
-          switch (options.agent) {
-            case 'claude':
-              agentCommand = 'claude';
-              args = [agentCommand];
-              break;
-            case 'codex':
-              agentCommand = 'codex';
-              args = [agentCommand];
-              break;
-            case 'gemini':
-              agentCommand = 'gemini';
-              args = [agentCommand];
-              break;
-            case 'opencode':
-            case undefined:
-              agentCommand = 'opencode';
-              args = ['acp', 'opencode'];
-              break;
-            case 'antigravity':
-              agentCommand = 'antigravity';
-              args = ['acp', 'antigravity'];
-              break;
-            case 'openclaw':
-              agentCommand = 'openclaw';
-              args = [agentCommand];
-              break;
-            default:
-              return {
-                type: 'error',
-                errorMessage: `Unsupported agent type: '${options.agent}'. Please update your CLI to the latest version.`
-              };
+          const resolvedAgent = options.agent ?? 'opencode';
+          if (!isAgentId(resolvedAgent)) {
+            return {
+              type: 'error',
+              errorMessage: `Unsupported agent type: '${options.agent}'. Please update your CLI to the latest version.`
+            };
           }
+          const agentCommand: AgentId = resolvedAgent;
+          const args = [...DAEMON_AGENT_SPAWN_ARGS[resolvedAgent]];
           args.push('--happy-starting-mode', 'remote', '--started-by', 'daemon');
 
           if (agentCommand === 'codex' && options.model) {

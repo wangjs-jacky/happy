@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { AGENT_IDS } from '@slopus/happy-wire/agent-ids';
 import { Command, CommanderError, InvalidArgumentError } from 'commander';
 import { join } from 'node:path';
 import packageMetadata from '../package.json' with { type: 'json' };
@@ -17,7 +18,7 @@ import {
     formatSessionTable,
 } from './cli/output';
 
-const SUPPORTED_AGENTS: SupportedAgent[] = ['claude', 'codex', 'gemini', 'opencode', 'antigravity', 'openclaw', 'personal'];
+const SUPPORTED_AGENTS: SupportedAgent[] = [...AGENT_IDS, 'personal'];
 
 export type CliDependencies = {
     client: PawsAgentClient;

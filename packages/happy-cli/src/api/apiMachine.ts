@@ -2,7 +2,7 @@ import { registerAntigravityModelCatalogHandler } from '@/agent/acp/antigravityM
 import type { CrossAgentRequest } from '@/continuation/coordinator';
 import type { ConversationSessionLaunchRequest, ConversationSessionCancelRequest, ConversationSessionCancelResult } from '@/daemon/conversationSessionLaunch';
 import { validConversationCodexConfiguration } from '@/daemon/conversationSessionLaunch';
-import { ConversationSubmissionRequestSchema, type ConversationSubmissionRequest, type ConversationSubmissionResponse } from '@slopus/happy-wire';
+import { AGENT_IDS, ConversationSubmissionRequestSchema, type ConversationSubmissionRequest, type ConversationSubmissionResponse } from '@slopus/happy-wire';
 import type { NativeToolResultPage } from '@/continuation/recoverToolResult';
 import type { PortableContextExportPage } from '@/continuation/portableContextStore';
 import { DelegationRequestSchema, MachineDelegationRolesRequestSchema, type DelegationRequest, type DelegationResponse, type MachineDelegationRolesRequest } from '@slopus/happy-wire';
@@ -937,12 +937,7 @@ export class ApiMachineClient {
             const prevResume = this.lastKnownResumeSupport;
             const cliAvailabilityChanged = !prev
                 || prev.ask !== newAvailability.ask
-                || prev.claude !== newAvailability.claude
-                || prev.codex !== newAvailability.codex
-                || prev.gemini !== newAvailability.gemini
-                || prev.opencode !== newAvailability.opencode
-                || prev.antigravity !== newAvailability.antigravity
-                || prev.openclaw !== newAvailability.openclaw;
+                || AGENT_IDS.some(id => prev[id] !== newAvailability[id]);
             const resumeSupportChanged = !prevResume
                 || prevResume.rpcAvailable !== newResumeSupport.rpcAvailable
                 || prevResume.happyAgentAuthenticated !== newResumeSupport.happyAgentAuthenticated;

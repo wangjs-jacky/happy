@@ -1,5 +1,5 @@
 import { ArtifactChangedSchema, ARTIFACT_PROTOCOL, GoalProjectCanvasChangeNoticeSchema, MotionMachineCapabilitySchema, MotionMachineSessionChangeSchema, MotionProjectLinkSchema, ConversationSubmissionStateSchema } from '@slopus/happy-wire';
-import type { DelegationRole, DelegatedTaskSummary, DelegationSnapshotV2 } from '@slopus/happy-wire';
+import type { AgentId, DelegationRole, DelegatedTaskSummary, DelegationSnapshotV2 } from '@slopus/happy-wire';
 import type { PortableContextDescriptor, PortableContextBoundary } from '@slopus/happy-wire';
 import { z } from 'zod'
 import type { AsyncQuestionResponse, GoalBoardBinding, GoalBoardSnapshot, Update, UpdateMachineBody, SessionStreamEnvelope } from '@slopus/happy-wire';
@@ -132,6 +132,15 @@ export type Session = {
 /**
  * Machine metadata - static information (rarely changes)
  */
+const cliAvailabilityAgentShape = {
+  claude: z.boolean(),
+  codex: z.boolean(),
+  gemini: z.boolean(),
+  opencode: z.boolean(),
+  antigravity: z.boolean().optional(),
+  openclaw: z.boolean(),
+} satisfies Record<AgentId, z.ZodBoolean | z.ZodOptional<z.ZodBoolean>>;
+
 export const MachineMetadataSchema = z.object({
   conversationInputDispatch: z.literal(1).optional(),
   delegation: z.literal(1).optional(),
@@ -152,12 +161,7 @@ export const MachineMetadataSchema = z.object({
     antigravityModelCatalog: z.literal(1).optional(),
   cliAvailability: z.object({
     ask: z.boolean().optional(),
-    claude: z.boolean(),
-    codex: z.boolean(),
-    gemini: z.boolean(),
-    opencode: z.boolean(),
-    antigravity: z.boolean().optional(),
-    openclaw: z.boolean(),
+    ...cliAvailabilityAgentShape,
     detectedAt: z.number(),
   }).optional(),
   resumeSupport: z.object({

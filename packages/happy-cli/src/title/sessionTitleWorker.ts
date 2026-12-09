@@ -1,3 +1,4 @@
+import type { AgentId } from '@slopus/happy-wire';
 import { ApiSessionClient } from '@/api/apiSession';
 import { query, type SDKMessage, type SDKResultMessage } from '@/claude/sdk';
 import { CodexAppServerClient } from '@/codex/codexAppServerClient';
@@ -5,7 +6,7 @@ import type { ReasoningEffort } from '@/codex/codexAppServerTypes';
 import { logger } from '@/ui/logger';
 import { trimIdent } from '@/utils/trimIdent';
 
-export type TitleWorkerProvider = 'claude' | 'codex' | 'gemini' | 'opencode' | 'antigravity' | 'openclaw' | 'acp';
+export type TitleWorkerProvider = AgentId | 'acp';
 
 export interface RegenerateSessionTitleRequest {
     transcript: string;

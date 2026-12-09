@@ -2,17 +2,12 @@ import { execSync } from 'child_process';
 import os from 'os';
 import { existsSync } from 'fs';
 import { join } from 'path';
+import type { AgentId } from '@slopus/happy-wire';
 
-export interface CLIAvailability {
+export type CLIAvailability = Record<AgentId, boolean> & {
   ask: boolean;
-  claude: boolean;
-  codex: boolean;
-  gemini: boolean;
-  opencode: boolean;
-  antigravity?: boolean;
-  openclaw: boolean;
   detectedAt: number;
-}
+};
 
 /**
  * Detects which CLI tools are available on this machine.
