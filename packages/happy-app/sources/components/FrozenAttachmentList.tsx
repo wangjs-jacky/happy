@@ -84,7 +84,7 @@ function FrozenAttachmentRow({ reader, attachment }: { reader: FrozenAttachmentR
             accessibilityLabel={t('imageUpload.documentOpen', { name: attachment.name })}
             accessibilityState={{ disabled: loading, busy: loading }} disabled={loading}
             onPress={() => { void open(); }} style={({ pressed }) => [styles.row, {
-                borderColor: theme.colors.divider, backgroundColor: pressed ? theme.colors.surfacePressed : theme.colors.surfaceHigh,
+                borderColor: theme.colors.divider, backgroundColor: pressed ? theme.colors.surfacePressed : theme.colors.surface,
             }]}>
             <Ionicons name={attachment.kind === 'image' ? 'image-outline' : attachment.kind === 'file' ? 'document-text-outline' : 'play-circle-outline'} size={22} color={theme.colors.textSecondary} />
             <View style={styles.details}>
