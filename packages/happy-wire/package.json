@@ -31,6 +31,16 @@
         "types": "./dist/aiServices.d.mts",
         "default": "./dist/aiServices.mjs"
       }
+    },
+    "./agent-ids": {
+      "require": {
+        "types": "./dist/agentIds.d.cts",
+        "default": "./dist/agentIds.cjs"
+      },
+      "import": {
+        "types": "./dist/agentIds.d.mts",
+        "default": "./dist/agentIds.mjs"
+      }
     }
   },
   "files": [
