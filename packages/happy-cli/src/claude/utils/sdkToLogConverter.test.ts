@@ -70,6 +70,33 @@ describe('SDKToLogConverter', () => {
             expect(logMessage?.type).toBe('user')
             expect((logMessage as any).message.content).toHaveLength(2)
         })
+
+        it('preserves synthetic SDK metadata instead of reducing it to isMeta', () => {
+            const sdkMessage: SDKUserMessage = {
+                type: 'user',
+                parent_tool_use_id: null,
+                isSynthetic: true,
+                shouldQuery: false,
+                priority: 'next',
+                origin: { kind: 'task-notification' },
+                tool_use_result: { stdout: 'full output', exitCode: 17 },
+                message: {
+                    role: 'user',
+                    content: [{ type: 'tool_result', tool_use_id: 'tool-1', content: 'full output', is_error: true }],
+                },
+            }
+
+            const logMessage = converter.convert(sdkMessage)
+
+            expect(logMessage).toMatchObject({
+                isSynthetic: true,
+                isMeta: true,
+                shouldQuery: false,
+                priority: 'next',
+                origin: { kind: 'task-notification' },
+                tool_use_result: { stdout: 'full output', exitCode: 17 },
+            })
+        })
     })
 
     describe('Assistant messages', () => {
