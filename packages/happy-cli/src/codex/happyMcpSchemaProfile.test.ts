@@ -233,7 +233,7 @@ describe('AGY MCP schema profile through the real SDK', () => {
       requestId: { type: 'string' },
       title: { type: 'string' },
       prompt: { type: 'string' },
-      agent: { type: 'string', enum: ['claude', 'codex', 'gemini', 'opencode', 'antigravity', 'openclaw'] },
+      agent: { type: 'string', enum: ['claude', 'codex', 'gemini', 'opencode', 'antigravity'] },
     });
     expect(JSON.stringify(tool.inputSchema)).not.toContain('anyOf');
     const args = { requestId: 'agy-1', title: 'Audit', prompt: 'Inspect code', agent: 'antigravity' };

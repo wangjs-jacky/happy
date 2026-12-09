@@ -153,7 +153,6 @@ describe('independent sessions', () => {
         { flavor: 'claude', operatingMode: 'plan', expectedPermission: 'plan', expectedModel: 'claude-sonnet' },
         { flavor: 'opencode', operatingMode: undefined, expectedPermission: 'default', expectedModel: 'opencode-model' },
         { flavor: 'gemini', operatingMode: 'safe-yolo', expectedPermission: 'safe-yolo', expectedModel: 'gemini-2.5-pro' },
-        { flavor: 'openclaw', operatingMode: undefined, expectedPermission: 'default', expectedModel: undefined },
     ] as const)('supports same-agent independent sessions for $flavor without Codex grants', async ({ flavor, operatingMode, expectedPermission, expectedModel }) => {
         const { deps, launch } = setup({
             flavor,
@@ -184,10 +183,14 @@ describe('independent sessions', () => {
         }
     });
 
-    it('rejects unsupported parent flavors', async () => {
-        const { deps, launch } = setup({ flavor: 'acp' });
+    it.each(['acp', 'openclaw'])('rejects unsupported parent flavor %s', async (flavor) => {
+        const { deps, launch } = setup({ flavor });
         expect(await launch('parent', task)).toMatchObject({ success: false });
         expect(deps.spawn).not.toHaveBeenCalled();
+    });
+
+    it('rejects retired openclaw as a target agent in schema validation', () => {
+        expect(independentTaskSchema.safeParse({ ...task, agent: 'openclaw' }).success).toBe(false);
     });
 
     it('supports cross-agent session creation without widening restricted permissions or leaking incompatible model codes', async () => {

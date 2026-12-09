@@ -163,7 +163,6 @@ export async function runOpenClaw(opts: RunOpenClawOptions): Promise<void> {
     flavor: 'openclaw',
     machineId: settings.machineId,
     startedBy: opts.startedBy,
-    parentSessionId: process.env.HAPPY_FORKED_FROM_SESSION_ID,
   });
   const response = await api.getOrCreateSession({ tag: sessionTag, metadata, state });
   if (response) {

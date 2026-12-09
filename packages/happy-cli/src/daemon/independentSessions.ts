@@ -4,7 +4,7 @@ import type { Metadata } from '@/api/types';
 import type { TrackedSession } from './types';
 import type { SpawnSessionOptions, SpawnSessionResult } from '@/modules/common/registerCommonHandlers';
 
-export const INDEPENDENT_SESSION_AGENTS = ['claude', 'codex', 'gemini', 'opencode', 'antigravity', 'openclaw'] as const;
+export const INDEPENDENT_SESSION_AGENTS = ['claude', 'codex', 'gemini', 'opencode', 'antigravity'] as const;
 export type IndependentSessionAgent = typeof INDEPENDENT_SESSION_AGENTS[number];
 
 const VALID_PERMISSION_MODES = ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'read-only', 'safe-yolo', 'yolo'] as const;
@@ -45,7 +45,7 @@ function resolveParentPermissionMode(parentAgent: IndependentSessionAgent, metad
         if (isOneOf(GEMINI_PERMISSION_MODES, metadata.currentOperatingModeCode)) return metadata.currentOperatingModeCode;
         return 'read-only';
     }
-    if (parentAgent === 'opencode' || parentAgent === 'openclaw') {
+    if (parentAgent === 'opencode') {
         if (isOneOf(VALID_PERMISSION_MODES, context?.permissionMode)) return context.permissionMode;
         if (isOneOf(VALID_PERMISSION_MODES, metadata.currentOperatingModeCode)) return metadata.currentOperatingModeCode;
         return 'default';
@@ -67,7 +67,7 @@ function resolveIndependentPermissionMode(
     if (parentMode === 'yolo' || parentMode === 'bypassPermissions') {
         return targetAgent === 'codex' || targetAgent === 'gemini' ? 'yolo' : 'bypassPermissions';
     }
-    return targetAgent === 'antigravity' || targetAgent === 'opencode' || targetAgent === 'openclaw' ? 'default' : 'read-only';
+    return targetAgent === 'antigravity' || targetAgent === 'opencode' ? 'default' : 'read-only';
 }
 
 export function independentTaskMessage(
