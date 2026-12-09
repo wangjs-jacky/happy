@@ -774,8 +774,11 @@ export class TailscaleDirectManager {
                     if (entry && isServePortOwnedByExpectedTarget(entry, [match.targetUrl])) {
                         await disableTailscaleHttpsServe(this.cliPath, match.preview.servePort, this.runner);
                     }
-                } catch {
-                    // Best-effort cleanup; still drop from Paws tracking.
+                } catch (error) {
+                    return {
+                        success: false,
+                        error: error instanceof Error ? error.message : 'Failed to stop localhost preview.',
+                    };
                 }
             }
 
@@ -792,32 +795,41 @@ export class TailscaleDirectManager {
         const gatewayLocalPort = this.managedGatewayLocalPort;
         const previews = Array.from(this.managedPreviews.values());
 
-        this.managedGatewayServePort = null;
-        this.managedGatewayLocalPort = null;
-        this.managedPreviews.clear();
+        // Keep the ownership record when Tailscale cannot be inspected. A later
+        // explicit refresh or daemon startup can safely reconcile it.
+        if ((!disableServeMappings || !cli) && (gatewayServePort !== null || previews.length > 0)) {
+            await this.gateway.stop();
+            return;
+        }
 
+        let cleanupFailed = false;
         if (disableServeMappings && cli && (gatewayServePort !== null || previews.length > 0)) {
             let serveMap: Map<number, TailscaleServePortEntry> | null = null;
             try {
                 serveMap = await inspectTailscaleServe(cli, this.runner);
             } catch {
-                serveMap = null;
+                await this.gateway.stop();
+                return;
             }
             if (gatewayServePort !== null && gatewayLocalPort !== null) {
                 const entry = serveMap?.get(gatewayServePort);
-                if (!serveMap || (entry && isServePortOwnedByExpectedTarget(entry, [`http://127.0.0.1:${gatewayLocalPort}`]))) {
-                    await disableTailscaleHttpsServe(cli, gatewayServePort, this.runner).catch(() => {});
+                if (entry && isServePortOwnedByExpectedTarget(entry, [`http://127.0.0.1:${gatewayLocalPort}`])) {
+                    await disableTailscaleHttpsServe(cli, gatewayServePort, this.runner).catch(() => { cleanupFailed = true; });
                 }
             }
             for (const record of previews) {
                 const entry = serveMap?.get(record.preview.servePort);
-                if (!serveMap || (entry && isServePortOwnedByExpectedTarget(entry, [record.targetUrl]))) {
-                    await disableTailscaleHttpsServe(cli, record.preview.servePort, this.runner).catch(() => {});
+                if (entry && isServePortOwnedByExpectedTarget(entry, [record.targetUrl])) {
+                    await disableTailscaleHttpsServe(cli, record.preview.servePort, this.runner).catch(() => { cleanupFailed = true; });
                 }
             }
         }
 
         await this.gateway.stop();
+        if (cleanupFailed) return;
+        this.managedGatewayServePort = null;
+        this.managedGatewayLocalPort = null;
+        this.managedPreviews.clear();
         await this.saveConfig();
     }
 

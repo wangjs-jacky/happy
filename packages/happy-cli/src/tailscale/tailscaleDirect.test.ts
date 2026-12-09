@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -258,6 +258,7 @@ describe('TailscaleDirectManager lifecycle and safety', () => {
             [8444, 'http://127.0.0.1:3315'],
             [8445, 'http://127.0.0.1:17573'],
         ]);
+        let failServeOff = false;
         const runner: TailscaleCommandRunner = async (exe, args) => {
             if (exe === 'tailscale') return { exitCode: 126, stdout: '', stderr: 'broken wrapper' };
             if (exe !== MACOS_TAILSCALE_APP_CLI) return { exitCode: 127, stdout: '', stderr: '' };
@@ -278,6 +279,7 @@ describe('TailscaleDirectManager lifecycle and safety', () => {
                 return { exitCode: 0, stdout: '', stderr: '' };
             }
             if (args[0] === 'serve' && args[1]?.startsWith('--https=') && args[2] === 'off') {
+                if (failServeOff) return { exitCode: 1, stdout: '', stderr: 'Tailscale temporarily unavailable' };
                 const p = Number(args[1].slice('--https='.length));
                 serveRules.delete(p);
                 return { exitCode: 0, stdout: '', stderr: '' };
@@ -326,6 +328,13 @@ describe('TailscaleDirectManager lifecycle and safety', () => {
             expect(serveRules.get(18450)).toBe(`http://127.0.0.1:${devPort}`);
         }
 
+        // A failed stop remains visible and retryable instead of claiming success.
+        failServeOff = true;
+        expect((await manager.closeLocalPreview({ targetPort: devPort })).success).toBe(false);
+        expect(manager.getSnapshot().localPreviews).toHaveLength(1);
+        expect(serveRules.has(18450)).toBe(true);
+        failServeOff = false;
+
         // Closing preview cleans up 18450 and leaves non-Paws ports intact
         const closed = await manager.closeLocalPreview({ targetPort: devPort });
         expect(closed.success).toBe(true);
@@ -338,5 +347,45 @@ describe('TailscaleDirectManager lifecycle and safety', () => {
         expect(serveRules.get(443)).toBe('http://127.0.0.1:3188');
         expect(serveRules.get(8444)).toBe('http://127.0.0.1:3315');
         expect(serveRules.get(8445)).toBe('http://127.0.0.1:17573');
+    });
+
+    it('preserves unknown serve mappings and their ownership record when inspection fails during disposal', async () => {
+        tempDir = await mkdtemp(join(tmpdir(), 'paws-ts-cleanup-'));
+        let failInspection = false;
+        const disabledPorts: number[] = [];
+        const serveRules = new Map<number, string>();
+        const runner: TailscaleCommandRunner = async (_exe, args) => {
+            if (args[0] === 'version') return { exitCode: 0, stdout: '1.80.0', stderr: '' };
+            if (args[0] === 'status') return { exitCode: 0, stdout: MAC_MINI_STATUS_JSON, stderr: '' };
+            if (args[0] === 'serve' && args[1] === 'status') {
+                if (failInspection) return { exitCode: 1, stdout: '', stderr: 'Cannot inspect current mappings' };
+                const Web = Object.fromEntries(Array.from(serveRules, ([port, target]) => [
+                    `jackymac-mini-1.tailfa00b4.ts.net:${port}`, { Handlers: { '/': { Proxy: target } } },
+                ]));
+                return { exitCode: 0, stdout: JSON.stringify({ Web }), stderr: '' };
+            }
+            if (args[0] === 'serve' && args[1] === '--bg') {
+                serveRules.set(Number(args[2]!.split('=')[1]), args[3]!);
+                return { exitCode: 0, stdout: '', stderr: '' };
+            }
+            if (args[0] === 'serve' && args[2] === 'off') {
+                const port = Number(args[1]!.split('=')[1]);
+                disabledPorts.push(port);
+                serveRules.delete(port);
+                return { exitCode: 0, stdout: '', stderr: '' };
+            }
+            return { exitCode: 1, stdout: '', stderr: 'Unexpected command' };
+        };
+        manager = new TailscaleDirectManager({ machineId: 'cleanup-test', happyHomeDir: tempDir, platform: 'darwin', env: {}, runner });
+        await manager.initialize();
+        const enabled = await manager.configure({ enabled: true });
+        expect(enabled.success).toBe(true);
+        serveRules.set(enabled.snapshot.gatewayPort!, 'http://127.0.0.1:9999');
+        failInspection = true;
+        await manager.dispose();
+        expect(disabledPorts).toEqual([]);
+        expect(serveRules.get(enabled.snapshot.gatewayPort!)).toBe('http://127.0.0.1:9999');
+        const config = JSON.parse(await readFile(join(tempDir, 'tailscale-direct.json'), 'utf8'));
+        expect(config.lastManagedGateway).toMatchObject({ servePort: enabled.snapshot.gatewayPort });
     });
 });
