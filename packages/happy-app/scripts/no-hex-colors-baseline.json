@@ -1,0 +1,456 @@
+{
+  "version": 1,
+  "description": "Recorded legacy hardcoded hex colors in packages/happy-app/sources. Do not add new entries; use theme.colors.* (or add a semantic token in sources/theme.ts and sources/themePacks.ts).",
+  "files": {
+    "sources/-session/SessionView.tsx": {
+      "#000": 3,
+      "#30d158": 1,
+      "#856404": 2,
+      "#ff9500": 1,
+      "#fff3cd": 1
+    },
+    "sources/app/(app)/machine/[id].tsx": {
+      "#34c759": 7,
+      "#666": 1,
+      "#999": 4,
+      "#c7c7cc": 1,
+      "#ff3b30": 2,
+      "#ff9500": 3
+    },
+    "sources/app/(app)/restore/index.tsx": {
+      "#ffffff": 1
+    },
+    "sources/app/(app)/session/[id]/file.tsx": {
+      "#999": 1
+    },
+    "sources/app/(app)/session/[id]/files.tsx": {
+      "#34c759": 1,
+      "#8e8e93": 1,
+      "#b0b0b0": 1,
+      "#ff3b30": 2,
+      "#ff9500": 1
+    },
+    "sources/app/(app)/session/[id]/info.tsx": {
+      "#10a37f": 1,
+      "#30d158": 2,
+      "#34c759": 2,
+      "#5856d6": 11,
+      "#8e8e93": 3,
+      "#9c27b0": 1,
+      "#ff3b30": 2,
+      "#ff9500": 5,
+      "#ffcc00": 2
+    },
+    "sources/app/(app)/session/search.tsx": {
+      "#164a7b": 1,
+      "#195435": 3,
+      "#32b96e": 1,
+      "#4d9bea": 1,
+      "#513b8c": 1,
+      "#7554c8": 1,
+      "#76500f": 1,
+      "#8b2424": 1,
+      "#8c9a86": 1,
+      "#99a195": 1,
+      "#e65c5c": 1,
+      "#e8f7ee": 3,
+      "#eaf4ff": 1,
+      "#f0ecff": 1,
+      "#f2a33a": 1,
+      "#ffecec": 1,
+      "#fff2df": 1
+    },
+    "sources/app/(app)/settings/account.tsx": {
+      "#34c759": 3,
+      "#767577": 1,
+      "#ff3b30": 2,
+      "#ff9500": 2,
+      "#ffffff": 1
+    },
+    "sources/app/(app)/settings/agents.tsx": {
+      "#5856d6": 1,
+      "#ff9500": 1
+    },
+    "sources/app/(app)/settings/appearance.tsx": {
+      "#5856d6": 10,
+      "#7b8cff": 1
+    },
+    "sources/app/(app)/settings/connect/claude.tsx": {
+      "#00ff00": 1,
+      "#1e1e1e": 1,
+      "#ffffff": 3
+    },
+    "sources/app/(app)/settings/features.tsx": {
+      "#34c759": 1,
+      "#5856d6": 1,
+      "#5ac8fa": 1,
+      "#af52de": 1,
+      "#ff3b30": 1,
+      "#ff9500": 1
+    },
+    "sources/app/(app)/settings/skill.tsx": {
+      "#ff3b30": 1
+    },
+    "sources/app/(app)/settings/skills.tsx": {
+      "#ff3b30": 1
+    },
+    "sources/app/(app)/settings/voice.tsx": {
+      "#5856d6": 1,
+      "#8e8e93": 2,
+      "#ff2d55": 1,
+      "#ff3b30": 3,
+      "#ff9500": 2
+    },
+    "sources/app/(app)/terminal/connect.tsx": {
+      "#34c759": 2,
+      "#666": 3,
+      "#8e8e93": 1
+    },
+    "sources/app/+html.tsx": {
+      "#000": 1,
+      "#fff": 1
+    },
+    "sources/components/ActiveSessionsGroupCompact.tsx": {
+      "#007aff": 2,
+      "#34c759": 2,
+      "#6b7280": 1,
+      "#9ca3af": 1,
+      "#ff3b30": 2,
+      "#ff9500": 2,
+      "#ffffff": 1
+    },
+    "sources/components/AgentInputAttachmentStrip.tsx": {
+      "#000": 1
+    },
+    "sources/components/agents/AgentSpaceCompanionPanel.tsx": {
+      "#ffffff": 2
+    },
+    "sources/components/agents/AgentSpaceWorkbench.tsx": {
+      "#ffffff": 3
+    },
+    "sources/components/agents/imageAgentMode.ts": {
+      "#8a5a2b": 1
+    },
+    "sources/components/agents/imageAgentPrompt.ts": {
+      "#2f7d6b": 2
+    },
+    "sources/components/agents/ImageStyleGallerySheet.tsx": {
+      "#17202a": 1,
+      "#ffffff": 1
+    },
+    "sources/components/AllFilesDiffView.tsx": {
+      "#34c759": 2,
+      "#ff3b30": 2
+    },
+    "sources/components/appRoot/AuthenticatedRootLayout.tsx": {
+      "#ff231f7c": 2
+    },
+    "sources/components/AvatarBrutalist.tsx": {
+      "#0056b3": 1,
+      "#047857": 1,
+      "#16a34a": 1,
+      "#4c1d95": 1,
+      "#59c9df": 1,
+      "#84e600": 1,
+      "#999999": 1,
+      "#c026d3": 1,
+      "#c678ff": 1,
+      "#dc2626": 1,
+      "#f0f0f0": 1,
+      "#ff79d7": 1,
+      "#ffa617": 1,
+      "#ffd800": 1
+    },
+    "sources/components/AvatarSkia.tsx": {
+      "#070707": 1,
+      "#0a0310": 1,
+      "#242424": 1,
+      "#49007e": 1,
+      "#575757": 1,
+      "#979797": 1,
+      "#bbbbbb": 1,
+      "#ff005b": 1,
+      "#ff7d10": 1,
+      "#ffb238": 1
+    },
+    "sources/components/AvatarSkia.web.tsx": {
+      "#070707": 1,
+      "#0a0310": 1,
+      "#242424": 1,
+      "#49007e": 1,
+      "#575757": 1,
+      "#979797": 1,
+      "#bbbbbb": 1,
+      "#ff005b": 1,
+      "#ff7d10": 1,
+      "#ffb238": 1
+    },
+    "sources/components/CodeEditor.web.tsx": {
+      "#000": 1,
+      "#059669": 2,
+      "#0891b2": 1,
+      "#0d9488": 1,
+      "#1d4ed8": 2,
+      "#374151": 3,
+      "#4ec9b0": 1,
+      "#569cd6": 1,
+      "#6a9955": 1,
+      "#6b7280": 2,
+      "#808080": 1,
+      "#9333ea": 1,
+      "#9cdcfe": 1,
+      "#b5cea8": 1,
+      "#ce9178": 3,
+      "#d16969": 1,
+      "#d4d4d4": 3,
+      "#dc2626": 2,
+      "#dcdcaa": 1,
+      "#fff": 1
+    },
+    "sources/components/ComposeHomeParticles.tsx": {
+      "#5e97c0": 1,
+      "#7fb6d9": 1,
+      "#c77d3e": 1,
+      "#e0975a": 1
+    },
+    "sources/components/ConnectButton.tsx": {
+      "#666": 3,
+      "#999": 1,
+      "#ddd": 1,
+      "#f5f5f5": 1
+    },
+    "sources/components/entityColor.ts": {
+      "#0284c7": 1,
+      "#059669": 1,
+      "#0891b2": 1,
+      "#2d8659": 1,
+      "#309eba": 1,
+      "#368ad1": 1,
+      "#40a920": 1,
+      "#6366f1": 1,
+      "#7c2d12": 1,
+      "#7c3aed": 1,
+      "#8b5a2b": 1,
+      "#955cdb": 1,
+      "#a855f7": 1,
+      "#b85450": 1,
+      "#c7508b": 1,
+      "#cc5049": 1,
+      "#d67722": 1,
+      "#dc2626": 1,
+      "#e11d48": 1,
+      "#ea580c": 1
+    },
+    "sources/components/FileIcon.tsx": {
+      "#059669": 1,
+      "#268bd2": 2,
+      "#374151": 1,
+      "#4bae4f": 1,
+      "#586e75": 1,
+      "#6b7280": 1,
+      "#6c71c4": 1,
+      "#7c3aed": 1,
+      "#839496": 1,
+      "#9ca3af": 2,
+      "#cb4b16": 1,
+      "#d33682": 1,
+      "#d97706": 1,
+      "#db2777": 1,
+      "#dc2626": 1,
+      "#dc322f": 1,
+      "#eab308": 1,
+      "#eee": 1,
+      "#fdf6e3": 1,
+      "#ffcb29": 1
+    },
+    "sources/components/FilesSidebar.tsx": {
+      "#34c759": 1
+    },
+    "sources/components/FinanceChartCard.tsx": {
+      "#16a765": 2,
+      "#e83e54": 2
+    },
+    "sources/components/goalBoard/projectCanvasPreview.web.ts": {
+      "#fff": 1
+    },
+    "sources/components/GradientIcon.tsx": {
+      "#5856d6": 1,
+      "#7b8cff": 1,
+      "#ffffff": 1
+    },
+    "sources/components/ImageViewer.tsx": {
+      "#000": 2,
+      "#fff": 7
+    },
+    "sources/components/ImageViewerHost.tsx": {
+      "#000": 2
+    },
+    "sources/components/InlineFileDiff.tsx": {
+      "#34c759": 1,
+      "#ff3b30": 1
+    },
+    "sources/components/ItemList.tsx": {
+      "#ffffff": 2
+    },
+    "sources/components/MascotSwitcher.tsx": {
+      "#000": 1
+    },
+    "sources/components/MessageComposer.tsx": {
+      "#c9c9ce": 1
+    },
+    "sources/components/navigation/Header.tsx": {
+      "#000": 3
+    },
+    "sources/components/OAuthView.tsx": {
+      "#00ff00": 1,
+      "#1e1e1e": 1,
+      "#ffffff": 2
+    },
+    "sources/components/OtaPreviewCard.tsx": {
+      "#0a84ff18": 1
+    },
+    "sources/components/OtaVersionSheet.tsx": {
+      "#0a84ff": 1,
+      "#0a84ff18": 1,
+      "#34c759": 1,
+      "#34c75920": 1,
+      "#ff3b30": 1,
+      "#ff9500": 1,
+      "#ff950018": 1
+    },
+    "sources/components/PlusPlus.tsx": {
+      "#10b981": 1,
+      "#8b5cf6": 1,
+      "#ec4899": 1,
+      "#f59e0b": 1
+    },
+    "sources/components/PlusPlus.web.tsx": {
+      "#10b981": 1,
+      "#8b5cf6": 1,
+      "#ec4899": 1,
+      "#f59e0b": 1
+    },
+    "sources/components/ProfileAvatarControl.tsx": {
+      "#ffffff": 2
+    },
+    "sources/components/qr/QRCode.tsx": {
+      "#000000": 1,
+      "#ffffff": 1
+    },
+    "sources/components/qr/QRCode.web.tsx": {
+      "#000000": 1,
+      "#ffffff": 1
+    },
+    "sources/components/rightPanel/SleepStructureBar.tsx": {
+      "#4263eb": 1,
+      "#4dabf7": 1,
+      "#9775fa": 1
+    },
+    "sources/components/RightSwipePanelHost.tsx": {
+      "#000": 1
+    },
+    "sources/components/SearchableListSelector.tsx": {
+      "#ff6b6b": 1
+    },
+    "sources/components/SessionComposerModeSelector.tsx": {
+      "#000000": 1,
+      "#1647d6": 1,
+      "#7340f4": 1,
+      "#8b70ff": 1,
+      "#9348ff": 1,
+      "#ab62f5": 1,
+      "#fff": 1,
+      "#ffffff": 2
+    },
+    "sources/components/SessionConfigPanel.tsx": {
+      "#000": 1,
+      "#5eaba4": 1,
+      "#60a5fa": 1,
+      "#a78bfa": 1,
+      "#f87171": 1,
+      "#fbbf24": 1
+    },
+    "sources/components/settingsFeatureEntries.ts": {
+      "#34c759": 2,
+      "#5ac8fa": 1,
+      "#ff2d55": 1,
+      "#ff9500": 1
+    },
+    "sources/components/SettingsView.tsx": {
+      "#34c759": 1,
+      "#5856d6": 1,
+      "#ff3b30": 1,
+      "#ff9500": 1
+    },
+    "sources/components/ShimmerView.tsx": {
+      "#e0e0e0": 3,
+      "#f0f0f0": 2,
+      "#f8f8f8": 1
+    },
+    "sources/components/SidebarAccountMenu.tsx": {
+      "#ffffff": 1
+    },
+    "sources/components/SidebarView.tsx": {
+      "#ffffff": 1
+    },
+    "sources/components/tools/knownTools.tsx": {
+      "#000": 11
+    },
+    "sources/components/tools/ToolFullView.tsx": {
+      "#34c759": 2,
+      "#5856d6": 2,
+      "#ff3b30": 1,
+      "#ff9500": 1
+    },
+    "sources/components/tools/ToolStatusIndicator.tsx": {
+      "#34c759": 1,
+      "#ff3b30": 1
+    },
+    "sources/components/tools/views/AskUserQuestionView.tsx": {
+      "#fff": 1
+    },
+    "sources/components/tools/views/CodexDiffView.tsx": {
+      "#34c759": 1,
+      "#ff3b30": 1
+    },
+    "sources/components/tools/views/CodexPatchView.tsx": {
+      "#34c759": 1,
+      "#ff3b30": 1
+    },
+    "sources/components/tools/views/FileView.tsx": {
+      "#000": 1
+    },
+    "sources/components/tools/views/MediaAttachmentPlayer.tsx": {
+      "#000": 3
+    },
+    "sources/components/tools/views/MediaAttachmentPlayer.web.tsx": {
+      "#000": 4
+    },
+    "sources/components/tools/views/MultiEditViewFull.tsx": {
+      "#5856d6": 2,
+      "#e5e5ea": 1,
+      "#fff": 1
+    },
+    "sources/components/tools/views/TodoView.tsx": {
+      "#000": 1,
+      "#007aff": 1,
+      "#34c759": 1,
+      "#666": 1
+    },
+    "sources/components/usage/UsageChart.tsx": {
+      "#ff9500": 1
+    },
+    "sources/components/usage/UsagePanel.tsx": {
+      "#ffffff": 2
+    },
+    "sources/components/VoiceBars.tsx": {
+      "#fff": 1
+    },
+    "sources/utils/sessionUtils.ts": {
+      "#34c759": 2,
+      "#999999": 1,
+      "#ff3b30": 1,
+      "#ff9500": 1
+    }
+  }
+}
