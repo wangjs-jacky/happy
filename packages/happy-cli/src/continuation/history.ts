@@ -15,6 +15,18 @@ const outputText = (v: unknown): string => typeof v === 'string' ? v : Array.isA
 const boundedOutput = (v: unknown): string => { const text = outputText(v); return text.length > MAX_OUTPUT ? text.slice(0, MAX_OUTPUT) + '\n[historical tool output truncated]' : text; };
 const note = (item: Extract<ConversationItem, { kind: 'tool' }>) => `[Historical ${item.name}]\n${item.input}\n[${item.error ? 'error' : 'result'}]\n${item.output}`;
 
+function normalizeClaudeCommandUserText(text: string): string {
+    if (/^<(?:local-command-|system-reminder)/.test(text)) return '';
+    if (!/^<command-(?:name|message|args)>/.test(text)) return text;
+    const rawName = /<command-name>\s*([^<]*?)\s*<\/command-name>/.exec(text)?.[1]?.trim()
+        || /<command-message>\s*([^<]*?)\s*<\/command-message>/.exec(text)?.[1]?.trim()
+        || '';
+    const name = rawName ? (rawName.startsWith('/') ? rawName : `/${rawName}`) : '';
+    const args = /<command-args>([\s\S]*?)<\/command-args>/.exec(text)?.[1]?.trim() ?? '';
+    if (name && args) return `${name} ${args}`;
+    return name || args;
+}
+
 export function readClaudeConversation(rows: any[]): ConversationItem[] {
     const nodes = new Map<string, any>(); let leaf: string | undefined;
     for (const row of rows) {
@@ -36,8 +48,8 @@ export function readClaudeConversation(rows: any[]): ConversationItem[] {
         if (row.isSidechain || row.isMeta || !['user', 'assistant'].includes(row.type)) continue;
         const content = row.message?.content;
         if (typeof content === 'string') {
-            const text = row.type === 'user' ? cleanUserText(content) : content;
-            if (text && !(row.type === 'user' && /^<(command-name|command-message|command-args|local-command-|system-reminder)/.test(text))) out.push({ kind: row.type, text });
+            const text = row.type === 'user' ? normalizeClaudeCommandUserText(cleanUserText(content)) : content;
+            if (text) out.push({ kind: row.type, text });
             continue;
         }
         if (!Array.isArray(content)) throw new Error('Unsupported Claude message content');

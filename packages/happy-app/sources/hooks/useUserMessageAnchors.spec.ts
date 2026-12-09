@@ -71,4 +71,21 @@ describe('extractUserMessageAnchors', () => {
         const items = [userItem('u1', 'q', 1234)];
         expect(extractUserMessageAnchors(items)[0].createdAt).toBe(1234);
     });
+
+    it('formats Claude slash-command wrappers cleanly and skips caveats', () => {
+        const items: DisplayItem[] = [
+            userItem(
+                'u2',
+                '<command-message>web-knowledge-ops</command-message>\n<command-name>/web-knowledge-ops</command-name>\n<command-args>我知道，你用这个 skills 去生成一下页面</command-args>',
+                200,
+            ),
+            userItem('u1-caveat', '<local-command-caveat>Caveat</local-command-caveat>', 150),
+            userItem('u1', '<command-message>compact</command-message><command-name>/compact</command-name>', 100),
+        ];
+        const anchors = extractUserMessageAnchors(items);
+        expect(anchors.map((a) => ({ id: a.id, text: a.text, ordinal: a.ordinal }))).toEqual([
+            { id: 'u1', text: '/compact', ordinal: 1 },
+            { id: 'u2', text: '/web-knowledge-ops 我知道，你用这个 skills 去生成一下页面', ordinal: 2 },
+        ]);
+    });
 });

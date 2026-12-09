@@ -1154,3 +1154,107 @@ describe('native asynchronous question visibility', () => {
         }
     });
 });
+
+describe('Claude local slash-command deduplication', () => {
+    it('drops caveat and redundant SDK wrapper while preserving user text and claudeUuid', () => {
+        const messages: Message[] = [
+            { kind: 'agent-text', id: 'reply-1', localId: null, createdAt: 4, text: '正在生成页面' },
+            {
+                kind: 'user-text',
+                id: 'sdk-wrapper',
+                localId: null,
+                createdAt: 3,
+                claudeUuid: 'claude-u-46',
+                text: '<command-message>web-knowledge-ops</command-message>\n<command-name>/web-knowledge-ops</command-name>\n<command-args>我知道，你用这个 skills 去生成一下页面</command-args>',
+            },
+            {
+                kind: 'user-text',
+                id: 'sdk-caveat',
+                localId: null,
+                createdAt: 2,
+                text: '<local-command-caveat>Caveat: user ran a local command.</local-command-caveat>',
+            },
+            {
+                kind: 'user-text',
+                id: 'user-sent',
+                localId: 'local-1',
+                createdAt: 1,
+                text: '/web-knowledge-ops  我知道，你用这个 skills 去生成一下页面',
+            },
+        ];
+
+        for (const enabled of [true, false]) {
+            const items = groupMessagesForDisplay(messages, enabled);
+            expect(items.map((item) => item.id)).toEqual(['reply-1', 'user-sent']);
+            const userItem = items[1];
+            expect(userItem.type).toBe('message');
+            if (userItem.type === 'message' && userItem.message.kind === 'user-text') {
+                expect(userItem.message.text).toBe('/web-knowledge-ops  我知道，你用这个 skills 去生成一下页面');
+                expect(userItem.message.localId).toBe('local-1');
+                expect(userItem.message.claudeUuid).toBe('claude-u-46');
+            }
+        }
+    });
+
+    it('keeps unmatched user slash commands and unpaired SDK wrappers visible', () => {
+        const messages: Message[] = [
+            {
+                kind: 'user-text',
+                id: 'pending-user-cmd',
+                localId: 'local-2',
+                createdAt: 2,
+                text: '/unknown-skill please run this',
+            },
+            {
+                kind: 'user-text',
+                id: 'terminal-sdk-cmd',
+                localId: null,
+                createdAt: 1,
+                text: '<command-message>web-knowledge-ops</command-message><command-name>/web-knowledge-ops</command-name><command-args>from terminal</command-args>',
+            },
+        ];
+
+        const items = groupMessagesForDisplay(messages, true);
+        expect(items.map((item) => item.id)).toEqual(['pending-user-cmd', 'terminal-sdk-cmd']);
+    });
+
+    it('matches repeated slash commands one-to-one across turns', () => {
+        const messages: Message[] = [
+            {
+                kind: 'user-text',
+                id: 'sdk-2',
+                localId: null,
+                createdAt: 4,
+                claudeUuid: 'uuid-2',
+                text: '<command-message>compact</command-message><command-name>/compact</command-name>',
+            },
+            {
+                kind: 'user-text',
+                id: 'user-2',
+                localId: 'loc-2',
+                createdAt: 3,
+                text: '/compact',
+            },
+            {
+                kind: 'user-text',
+                id: 'sdk-1',
+                localId: null,
+                createdAt: 2,
+                claudeUuid: 'uuid-1',
+                text: '<command-message>compact</command-message><command-name>/compact</command-name>',
+            },
+            {
+                kind: 'user-text',
+                id: 'user-1',
+                localId: 'loc-1',
+                createdAt: 1,
+                text: '/compact',
+            },
+        ];
+
+        const items = groupMessagesForDisplay(messages, true);
+        expect(items.map((item) => item.id)).toEqual(['user-2', 'user-1']);
+        expect((items[0] as any).message.claudeUuid).toBe('uuid-2');
+        expect((items[1] as any).message.claudeUuid).toBe('uuid-1');
+    });
+});

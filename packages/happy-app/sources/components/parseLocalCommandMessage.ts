@@ -63,35 +63,59 @@ export function parseLocalCommandMessage(text: string): LocalCommandMessage {
     return { kind: 'text', text };
 }
 
+export function formatLocalCommandText(commandName: string, args?: string): string {
+    const normalizedName = commandName.replace(/^\/+/, '').trim();
+    const normalizedArgs = args?.trim();
+    return normalizedArgs && normalizedArgs.length > 0
+        ? `/${normalizedName} ${normalizedArgs}`
+        : `/${normalizedName}`;
+}
+
 // A pure slash-command invocation: starts with `/`, a command token
 // (letters, digits, `:`, `-`, `_`), optionally followed by whitespace +
 // args. Deliberately strict so paths like `/etc/hosts` or a lone `/`
 // do NOT match.
-const SLASH_COMMAND_RE = /^\/[a-zA-Z][\w:-]*(?:\s[\s\S]*)?$/;
+const SLASH_COMMAND_CAPTURE_RE = /^\/([a-zA-Z][\w:-]*)(?:\s+([\s\S]*))?$/;
+
+export function parseUserSlashCommandInput(text: string): { commandName: string; args?: string } | null {
+    const trimmed = text.trim();
+    const match = trimmed.match(SLASH_COMMAND_CAPTURE_RE);
+    if (!match) {
+        return null;
+    }
+    // Guard: a real wrapper message also contains <command-name>; never
+    // treat that as raw user slash-command input.
+    if (parseLocalCommandMessage(trimmed).kind !== 'text') {
+        return null;
+    }
+    const args = match[2]?.trim();
+    return {
+        commandName: match[1],
+        args: args && args.length > 0 ? args : undefined,
+    };
+}
+
+export function matchesLocalCommandEcho(
+    echo: { commandName: string; args?: string },
+    wrapper: { commandName: string; args?: string },
+): boolean {
+    return (
+        echo.commandName.toLowerCase() === wrapper.commandName.toLowerCase()
+        && (echo.args ?? '').trim() === (wrapper.args ?? '').trim()
+    );
+}
 
 /**
  * True when this user-text message is the user's OWN echoed slash-command
  * input (e.g. `/superpowers:brainstorming do the thing`) that the Claude
- * Agent SDK will re-emit as a `<command-message>/<command-name>` wrapper.
+ * Agent SDK may re-emit as a `<command-message>/<command-name>` wrapper.
  *
- * Happy shows the user's sent message optimistically (it carries a
- * `localId`); the SDK then injects the canonical wrapper (no `localId`,
- * rendered as a chip). Showing both looks like a duplicate, so we hide
- * the raw echo and let the wrapper chip stand in — matching how the
- * Claude Code terminal renders slash commands.
- *
- * Gated on `hasLocalId` so we only ever hide a message the user actually
+ * Gated on `hasLocalId` so we only ever identify a message the user actually
  * sent from Happy, never an agent/SDK-originated one.
  */
 export function isUserSlashCommandEcho(text: string, hasLocalId: boolean): boolean {
     if (!hasLocalId) {
         return false;
     }
-    const trimmed = text.trim();
-    if (!SLASH_COMMAND_RE.test(trimmed)) {
-        return false;
-    }
-    // Guard: a real wrapper message also contains <command-name>; never
-    // treat that as a raw echo.
-    return parseLocalCommandMessage(trimmed).kind === 'text';
+    return parseUserSlashCommandInput(text) !== null;
 }

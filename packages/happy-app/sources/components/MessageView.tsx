@@ -18,7 +18,7 @@ import { sync } from '@/sync/sync';
 import { Option } from './markdown/MarkdownView';
 import { layout } from "./layout";
 import { useDesktopReadingWidth } from './DesktopReadingWidth';
-import { parseLocalCommandMessage, isUserSlashCommandEcho } from './parseLocalCommandMessage';
+import { formatLocalCommandText, parseLocalCommandMessage } from './parseLocalCommandMessage';
 import { ConversationActivityStrip } from './ConversationActivityStrip';
 import { getSkillNamesFromTool } from '@/utils/conversationActivity';
 import { getSkillDocumentName } from '@/utils/toolIdentity';
@@ -68,6 +68,12 @@ export const MessageView = React.memo((props: {
   const { theme } = useUnistyles();
   const readingWidth = useDesktopReadingWidth();
   React.useEffect(() => setAvatarImageFailed(false), [props.turnAvatar?.imageUrl]);
+  if (props.message.kind === 'user-text') {
+    const visibleUserText = getUserMessageDisplayText(props.message.displayText || props.message.text);
+    if (!visibleUserText.trim() || parseLocalCommandMessage(visibleUserText).kind === 'caveat') {
+      return null;
+    }
+  }
   return (
     <View
       style={[styles.messageContainer, props.turnAvatar && styles.turnMessageContainer, props.turnAvatar && { maxWidth: readingWidth }]}
@@ -230,28 +236,34 @@ function UserTextBlock(props: {
   const canFork = !readOnly && Boolean(props.onForkFromUserMessage) && Boolean(rewindPointId);
   const modeLabel = getMessageExecutionModeLabel(props.message.meta, props.metadata?.flavor, t);
   const visibleText = getUserMessageDisplayText(props.message.displayText || props.message.text);
+  const parsed = React.useMemo(() => parseLocalCommandMessage(visibleText), [visibleText]);
+  const actionText = parsed.kind === 'command-run'
+    ? formatLocalCommandText(parsed.commandName, parsed.args)
+    : parsed.kind === 'text'
+      ? parsed.text
+      : visibleText;
   const annotationReview = React.useMemo(() => Platform.OS === 'web'
     ? props.message.meta?.annotationReview ?? parseLegacyAnnotationReview(visibleText)
     : null, [props.message.meta?.annotationReview, visibleText]);
   const handleLongPress = React.useCallback(() => {
     if (!readOnly && props.onForkFromUserMessage) {
-      props.onForkFromUserMessage(props.message.id, rewindPointId, visibleText, undefined, props.message.createdAt);
+      props.onForkFromUserMessage(props.message.id, rewindPointId, actionText, undefined, props.message.createdAt);
     }
-  }, [props.message.createdAt, props.message.id, props.onForkFromUserMessage, rewindPointId, visibleText, readOnly]);
+  }, [actionText, props.message.createdAt, props.message.id, props.onForkFromUserMessage, rewindPointId, readOnly]);
   const showActions = props.showUserMessageActions;
   const canEdit = !readOnly && showActions && props.canEditUserMessage && Boolean(props.onEditUserMessage);
   const startEditing = React.useCallback(() => {
     if (!canEdit) return;
-    setEditText(visibleText);
+    setEditText(actionText);
     setIsEditing(true);
-  }, [visibleText, canEdit]);
+  }, [actionText, canEdit]);
   const cancelEditing = React.useCallback(() => {
     setEditText('');
     setIsEditing(false);
   }, []);
   const copyMessage = React.useCallback(async () => {
     try {
-      await Clipboard.setStringAsync(visibleText);
+      await Clipboard.setStringAsync(actionText);
       setIsCopied(true);
       if (copyFeedbackTimerRef.current) {
         clearTimeout(copyFeedbackTimerRef.current);
@@ -263,7 +275,7 @@ function UserTextBlock(props: {
     } catch {
       setIsCopied(false);
     }
-  }, [visibleText]);
+  }, [actionText]);
   React.useEffect(() => () => {
     if (copyFeedbackTimerRef.current) {
       clearTimeout(copyFeedbackTimerRef.current);
@@ -289,28 +301,13 @@ function UserTextBlock(props: {
   // Claude Agent SDK emits synthetic user messages wrapped in tags like
   // <local-command-caveat>…</local-command-caveat> and
   // <command-message>…</command-message><command-name>/foo</command-name>
-  // whenever a slash command runs. The plain MarkdownView renders these as
-  // literal text, which looks broken. Collapse them into chips or hide
-  // them entirely depending on what kind of wrapper this is.
-  // The user's own slash-command input is shown optimistically (carries a
-  // localId); the SDK then injects the canonical wrapper chip. Hide the raw
-  // echo so we don't render the command twice. Gated to Claude flavor only:
-  // Codex/Gemini don't reliably emit the <command-*> wrapper, so hiding the
-  // echo there would drop the command with nothing to replace it. (Absent
-  // flavor == Claude, matching the convention used elsewhere.)
-  const isClaudeFlavor = !props.metadata?.flavor || props.metadata.flavor === 'claude';
-  if (!visibleText.trim()) {
+  // whenever a slash command runs. Hide caveats; render bare commands as a
+  // compact chip; keep command arguments visible inside the normal user bubble
+  // so prompts like `/skill <instructions>` never lose their text.
+  if (!visibleText.trim() || parsed.kind === 'caveat') {
     return null;
   }
-  if (isClaudeFlavor && isUserSlashCommandEcho(visibleText, props.message.localId != null)) {
-    return null;
-  }
-
-  const parsed = parseLocalCommandMessage(visibleText);
-  if (parsed.kind === 'caveat') {
-    return null;
-  }
-  if (parsed.kind === 'command-run') {
+  if (parsed.kind === 'command-run' && !parsed.args) {
     return (
       <View style={styles.userMessageContainer}>
         <View style={[styles.commandChip, modeLabel && styles.userContentWithModeMeta]}>
@@ -380,7 +377,14 @@ function UserTextBlock(props: {
           (modeLabel || showActions) && styles.userContentWithModeMeta,
         ]}
       >
-        {annotationReview
+        {parsed.kind === 'command-run' ? (
+          <View style={styles.commandWithArgsContainer}>
+            <View testID={`message-user-command-chip-${props.message.id}`} style={styles.commandInlineChip}>
+              <Text style={styles.commandChipText}>/{parsed.commandName}</Text>
+            </View>
+            <MarkdownView readOnly={restrictedContent} markdown={parsed.args ?? ''} onOptionPress={!readOnly && props.sessionId ? handleOptionPress : undefined} sessionId={props.sessionId} typography="chatMono" />
+          </View>
+        ) : annotationReview
           ? <AnnotationReviewMessage key={props.message.id} review={annotationReview} />
           : <MarkdownView readOnly={restrictedContent} markdown={parsed.text} onOptionPress={!readOnly && props.sessionId ? handleOptionPress : undefined} sessionId={props.sessionId} typography="chatMono" />}
       </Pressable>
@@ -920,6 +924,23 @@ const styles = StyleSheet.create((theme) => ({
     marginBottom: 12,
     maxWidth: '100%',
     opacity: 0.65,
+  },
+  commandWithArgsContainer: {
+    flexDirection: 'column',
+    alignItems: 'stretch',
+    maxWidth: '100%',
+  },
+  commandInlineChip: {
+    alignSelf: 'flex-start',
+    backgroundColor: theme.colors.surfaceHigh,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: theme.colors.divider,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 8,
+    marginTop: 4,
+    marginBottom: 2,
+    maxWidth: '100%',
   },
   commandChipText: {
     color: theme.colors.input.text,
