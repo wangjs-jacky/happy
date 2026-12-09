@@ -39,7 +39,6 @@ import { getAgentMessageForkTargets, type MessageForkTarget } from '@/utils/mess
 import { BaseModal } from '@/modal/components/BaseModal';
 import { t } from '@/text';
 import { MessageView } from './MessageView';
-import { FrozenAttachmentList } from './FrozenAttachmentList';
 import { TranscriptMessageOptionsContext } from './TranscriptReadOnlyContext';
 import { inferMessageOptionResponses } from '@/sync/messageOptionResponses';
 import { firstAgentTextIds } from './turnAvatars';
@@ -53,6 +52,9 @@ import { BrowserProgressContext } from './BrowserProgressContext';
 import { getBrowserStepRuns, hideLinkedBrowserSteps } from './rightPanel/browserStepRunsModel';
 import { setGroupExpansion, groupIsExpanded, itemMessages, TranscriptReadingContext, TranscriptReadingMarker,
     TranscriptGroupExpansionContext, useTranscriptReading, type TranscriptReadingAdapter } from './transcriptReading';
+
+// Ordinary live transcripts must not load frozen media/viewer dependencies.
+const FrozenAttachmentList = React.lazy(() => import('./FrozenAttachmentList').then(module => ({ default: module.FrozenAttachmentList })));
 
 const SCROLL_THRESHOLD = 300;
 const ANCHOR_PILL_LINGER_MS = 1600;
@@ -625,7 +627,9 @@ export const ConversationTranscript = React.memo((props: ConversationTranscriptP
                     )}
                     onEditUserMessage={readOnly ? undefined : props.onEditUserMessage}
                 />
-                {item.source?.attachments && <FrozenAttachmentList reader={item.source.attachments} messageId={item.message.id} />}
+                {item.source?.attachments && <React.Suspense fallback={null}>
+                    <FrozenAttachmentList reader={item.source.attachments} messageId={item.message.id} />
+                </React.Suspense>}
             </>
         );
     }, [

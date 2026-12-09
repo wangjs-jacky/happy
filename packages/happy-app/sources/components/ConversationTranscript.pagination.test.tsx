@@ -83,7 +83,10 @@ vi.mock('@/utils/messageForkPoint', () => ({ getAgentMessageForkTargets: () => n
 vi.mock('@/modal/components/BaseModal', () => ({ BaseModal: 'BaseModal' }));
 vi.mock('@/text', () => ({ t: (key: string, params?: { count: number }) => params ? `${key}:${params.count}` : key }));
 vi.mock('./MessageView', () => ({ MessageView: 'MessageView' }));
-vi.mock('./FrozenAttachmentList', () => ({ FrozenAttachmentList: 'FrozenAttachmentList' }));
+vi.mock('./FrozenAttachmentList', async () => {
+    const React = await import('react');
+    return { FrozenAttachmentList: (props: Record<string, unknown>) => React.createElement('FrozenAttachmentList', props) };
+});
 vi.mock('./ToolGroupView', () => ({
     AgentWorkGroupView: (props: any) => {
         grouped.renders.push({ id: props.group.id, expanded: props.expanded });

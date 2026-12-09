@@ -6,7 +6,6 @@ import { storage } from '@/sync/storage';
 import { ensureSessionHydratedWithRetry } from '@/sync/ensureSessionHydratedWithRetry';
 import { getConversationRootSessionId, getConversationSessionChain, resolveConversationRootSessionId, resolveConversationSessionId } from '@/sync/conversationSession';
 import { t } from '@/text';
-import { retainDependentHistory } from '@/sync/retainDependentHistory';
 
 const actionUnavailable = () => new Error(t('session.conversationActionUnavailable'));
 const sameLocation = (a: Session, b: Session) => a.metadata?.machineId === b.metadata?.machineId && a.metadata?.path === b.metadata?.path;
@@ -245,7 +244,10 @@ export async function bulkArchiveSessions(sessions: Session[]): Promise<void> {
 
 export async function bulkDeleteSessions(sessions: Session[]): Promise<void> {
     const batches = await prepareDeleteBatches(sessions);
-    try { await retainDependentHistory(batches.flatMap(batch => batch.sessionIds)); }
+    try {
+        const { retainDependentHistory } = await import('@/sync/retainDependentHistory');
+        await retainDependentHistory(batches.flatMap(batch => batch.sessionIds));
+    }
     catch { throw new Error(t('session.continueDeleteProtectionFailed')); }
     // Do not mark a chat as deleting until all surviving dependencies are safe.
     // Saved partial plans retain their existing durable recovery state.
