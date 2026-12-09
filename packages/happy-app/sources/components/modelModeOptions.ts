@@ -1,3 +1,4 @@
+import type { AgentId } from '@slopus/happy-wire';
 import type { Metadata, Session } from '@/sync/storageTypes';
 import { hackModes } from '@/sync/modeHacks';
 import { getCodeAgentDefaults } from '@/sync/agentDefaults';
@@ -18,7 +19,7 @@ export type EffortLevel = ModeOption;
 export type PermissionModeKey = string;
 export type ModelModeKey = string;
 
-export type AgentFlavor = 'claude' | 'codex' | 'gemini' | string | null | undefined;
+export type AgentFlavor = AgentId | (string & {}) | null | undefined;
 
 export const DEFAULT_MODEL_LABEL = 'default model';
 export const DEFAULT_EFFORT_LABEL = 'default effort';

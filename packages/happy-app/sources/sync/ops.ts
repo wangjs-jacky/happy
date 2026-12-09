@@ -1,4 +1,4 @@
-import { AntigravityModelCatalogSchema, type AntigravityModelCatalog } from '@slopus/happy-wire';
+import { AntigravityModelCatalogSchema, type AgentId, type AntigravityModelCatalog } from '@slopus/happy-wire';
 import { z } from 'zod';
 import { asyncQuestionResponseSchema, type AsyncQuestionAction, type AsyncQuestionResponse } from '@slopus/happy-wire';
 import { PortableContextHeadSchema, type PortableContextHead, ConversationPrepareRequestSchema, ConversationPrepareResponseSchema } from '@slopus/happy-wire';
@@ -251,7 +251,7 @@ export interface SpawnSessionOptions {
     traceId?: string;
     approvedNewDirectoryCreation?: boolean;
     token?: string;
-    agent?: 'codex' | 'claude' | 'gemini' | 'opencode' | 'antigravity' | 'openclaw';
+    agent?: AgentId;
     /** Connection used for the selected model catalog; null means native Codex. */
     expectedCodexAccountProfileId?: string | null;
     magpieModel?: string;

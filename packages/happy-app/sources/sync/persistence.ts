@@ -1,4 +1,4 @@
-import { ArtifactRequests, MotionProjectReferenceSchema } from '@slopus/happy-wire';
+import { ArtifactRequests, isAgentId, MotionProjectReferenceSchema, type AgentId } from '@slopus/happy-wire';
 import { MMKV } from '@/persistence/deviceStorage';
 import { accountStorageId } from '@/auth/accountRuntime';
 import { clearComposeDraft } from './composeDraft';
@@ -23,7 +23,7 @@ const PENDING_SESSION_PINNED_ORDER_BASE_KEY = 'pending-session-pinned-order-base
 const PENDING_SESSION_PINNED_STATE_KEY = 'pending-session-pinned-state-v1';
 const STAGING_DREAMSKIN_SEEDED_KEY = 'staging-dreamskin-seeded-v1';
 
-export type NewSessionAgentType = 'claude' | 'codex' | 'gemini' | 'opencode' | 'antigravity' | 'openclaw';
+export type NewSessionAgentType = AgentId;
 export type NewSessionSessionType = 'simple' | 'worktree';
 
 export type DraftModeSelection = {
@@ -312,7 +312,7 @@ export function saveSessionDrafts(drafts: Record<string, string>) {
 function readDraftModeSelection(value: unknown): DraftModeSelection | undefined {
     if (!value || typeof value !== 'object') return undefined;
     const selection = value as Partial<DraftModeSelection>;
-    if (!['claude', 'codex', 'gemini', 'opencode', 'antigravity', 'openclaw'].includes(selection.agent ?? '')) return undefined;
+    if (!isAgentId(selection.agent)) return undefined;
     if (selection.defaultValue !== null && typeof selection.defaultValue !== 'string') return undefined;
     return { agent: selection.agent!, defaultValue: selection.defaultValue };
 }
@@ -334,7 +334,7 @@ export function loadNewSessionDraft(): NewSessionDraft | null {
         const input = typeof parsed.input === 'string' ? parsed.input : '';
         const selectedMachineId = typeof parsed.selectedMachineId === 'string' ? parsed.selectedMachineId : null;
         const selectedPath = typeof parsed.selectedPath === 'string' ? parsed.selectedPath : null;
-        const agentType: NewSessionAgentType = parsed.agentType === 'claude' || parsed.agentType === 'codex' || parsed.agentType === 'gemini' || parsed.agentType === 'opencode' || parsed.agentType === 'antigravity' || parsed.agentType === 'openclaw'
+        const agentType: NewSessionAgentType = isAgentId(parsed.agentType)
             ? parsed.agentType
             : 'opencode';
         const permissionMode: PermissionModeKey = typeof parsed.permissionMode === 'string'

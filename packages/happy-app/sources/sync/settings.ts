@@ -1,4 +1,5 @@
 import * as z from 'zod';
+import { AGENT_IDS, type AgentId } from '@slopus/happy-wire';
 import { AgentDefaultOverridesSchema } from './agentDefaults';
 import {
     emptySidebarOrganization,
@@ -83,12 +84,21 @@ export const AgentLauncherListSchema = z.array(z.object({
     })).default([]),
     // 空间预设的默认引擎 / 模型 / 思考强度（进入该 Agent 新建会话时套用）。
     // Retired flavors remain stored so a legacy launcher cannot silently switch engines.
-    agentType: z.enum(['ask', 'claude', 'codex', 'gemini', 'opencode', 'antigravity', 'openclaw', 'personal']).optional(),
+    agentType: z.enum(['ask', ...AGENT_IDS, 'personal']).optional(),
     runtime: z.enum(['relationship-advisor']).optional(),
     permissionMode: z.string().optional(),
     modelMode: z.string().optional(),
     effortLevel: z.string().nullish(),
 })).default([]);
+
+const DismissedCliAgentWarningsSchema = z.object({
+    claude: z.boolean().optional(),
+    codex: z.boolean().optional(),
+    gemini: z.boolean().optional(),
+    opencode: z.boolean().optional(),
+    antigravity: z.boolean().optional(),
+    openclaw: z.boolean().optional(),
+} satisfies Record<AgentId, z.ZodOptional<z.ZodBoolean>>);
 
 export const SettingsSchema = z.object({
     // Schema version for compatibility detection
@@ -140,22 +150,8 @@ export const SettingsSchema = z.object({
     sidebarOrganizationRaw: z.unknown().nullable().describe('Locally preserved future-format sidebar records; reconstructed into sidebarOrganization before sync'),
     // Dismissed CLI warning banners (supports both per-machine and global dismissal)
     dismissedCLIWarnings: z.object({
-        perMachine: z.record(z.string(), z.object({
-            claude: z.boolean().optional(),
-            codex: z.boolean().optional(),
-            gemini: z.boolean().optional(),
-            opencode: z.boolean().optional(),
-            antigravity: z.boolean().optional(),
-            openclaw: z.boolean().optional(),
-        })).default({}),
-        global: z.object({
-            claude: z.boolean().optional(),
-            codex: z.boolean().optional(),
-            gemini: z.boolean().optional(),
-            opencode: z.boolean().optional(),
-            antigravity: z.boolean().optional(),
-            openclaw: z.boolean().optional(),
-        }).default({}),
+        perMachine: z.record(z.string(), DismissedCliAgentWarningsSchema).default({}),
+        global: DismissedCliAgentWarningsSchema.default({}),
     }).default({ perMachine: {}, global: {} }).describe('Tracks which CLI installation warnings user has dismissed (per-machine or globally)'),
     agents: AgentLauncherListSchema.describe('（已迁移到 localSettings·设备本地）保留仅为兼容；运行时真源在 localSettings.agents'),
 });

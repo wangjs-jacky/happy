@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { MotionMachineCapabilitySchema, MotionWorkbenchChangeSchema, MotionProjectLinkSchema, PortableContextDescriptorSchema, PortableContextBoundarySchema } from '@slopus/happy-wire';
+import { MotionMachineCapabilitySchema, MotionWorkbenchChangeSchema, MotionProjectLinkSchema, PortableContextDescriptorSchema, PortableContextBoundarySchema, type AgentId } from '@slopus/happy-wire';
 import { messageOptionResponseSchema } from './messageOptionResponses';
 import { ApplicationSessionMetadataSchema, GoalBoardBindingSchema, GoalBoardSnapshotSchema, ARTIFACT_PROTOCOL, asyncQuestionResponseSchema, DelegationRoleV1Schema, DelegatedTaskSummaryV1Schema, DelegationSnapshotV2Schema } from "@slopus/happy-wire";
 
@@ -249,6 +249,15 @@ export interface DecryptedMessage {
 // Machine states
 //
 
+const cliAvailabilityAgentShape = {
+    claude: z.boolean(),
+    codex: z.boolean(),
+    gemini: z.boolean(),
+    opencode: z.boolean().optional(),
+    antigravity: z.boolean().optional(),
+    openclaw: z.boolean(),
+} satisfies Record<AgentId, z.ZodBoolean | z.ZodOptional<z.ZodBoolean>>;
+
 export const MachineMetadataSchema = z.object({
     goalAssociations: z.literal(1).optional(),
     motionAssociationCatalog: z.literal(1).optional(),
@@ -277,12 +286,7 @@ export const MachineMetadataSchema = z.object({
     antigravityModelCatalog: z.literal(1).optional(),
     cliAvailability: z.object({
         ask: z.boolean().optional(),
-        claude: z.boolean(),
-        codex: z.boolean(),
-        gemini: z.boolean(),
-        opencode: z.boolean().optional(),
-        antigravity: z.boolean().optional(),
-        openclaw: z.boolean(),
+        ...cliAvailabilityAgentShape,
         detectedAt: z.number(),
     }).optional(),
     resumeSupport: z.object({

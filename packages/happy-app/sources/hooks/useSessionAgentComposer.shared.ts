@@ -1,3 +1,4 @@
+import type { AgentId } from '@slopus/happy-wire';
 import { Modal } from '@/modal';
 import { getAgentPermissionModeForTaskLevel, getTaskPermissionLevelForAgentMode, resolveTaskPermissionAgent, supportsTaskPermissionLevel, isTaskPermissionModeSelectable } from '@/utils/taskPermissionModes';
 import * as React from 'react';
@@ -25,11 +26,16 @@ import { beginConversationSwitchActivity } from '@/sync/conversationSwitchActivi
 import { appendPendingConversationSubmission, getConversationSubmissions, subscribeConversationSubmissions,
     submitConversationSubmission, supportsDurableConversationSubmission, updatePendingConversationSubmissionPreferences } from '@/sync/conversationSubmissionRuntime';
 
-const agents: { key: NewSessionAgentType; label: string }[] = [
-    { key: 'codex', label: 'Codex' }, { key: 'claude', label: 'Claude Code' },
-    { key: 'opencode', label: 'OpenCode' }, { key: 'antigravity', label: 'Antigravity' },
-    { key: 'openclaw', label: 'OpenClaw' },
-];
+const COMPOSER_AGENT_LABELS: Record<Exclude<AgentId, 'gemini'>, string> = {
+    codex: 'Codex',
+    claude: 'Claude Code',
+    opencode: 'OpenCode',
+    antigravity: 'Antigravity',
+    openclaw: 'OpenClaw',
+};
+const agents: { key: NewSessionAgentType; label: string }[] = (Object.keys(COMPOSER_AGENT_LABELS) as Exclude<AgentId, 'gemini'>[]).map(
+    (key) => ({ key, label: COMPOSER_AGENT_LABELS[key] }),
+);
 type Choice = { permissionMode?: string | null; modelMode?: string | null; effortLevel?: string | null;
     modelSelection?: DraftModeSelection; effortSelection?: DraftModeSelection; fastMode?: boolean };
 export function useSessionAgentComposer(args: SessionAgentComposerArgs): SessionAgentComposer | undefined {

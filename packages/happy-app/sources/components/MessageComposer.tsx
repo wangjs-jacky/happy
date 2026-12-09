@@ -1,3 +1,4 @@
+import type { AgentId } from '@slopus/happy-wire';
 import { ComposerAgentAction, getComposerAgentActionStyle } from './ComposerAgentAction';
 import { ThinkingModeControl } from './thinking/ThinkingMode';
 import { useWebPopoverDismiss } from '@/hooks/useWebPopoverDismiss';
@@ -110,7 +111,7 @@ interface MessageComposerProps {
         contextSize: number;
     };
     alwaysShowContextSize?: boolean;
-    agentType?: 'claude' | 'codex' | 'gemini' | 'opencode' | 'antigravity' | 'openclaw';
+    agentType?: AgentId;
     onAgentClick?: () => void;
     machineName?: string | null;
     onMachineClick?: () => void;

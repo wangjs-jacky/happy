@@ -1,3 +1,4 @@
+import { AGENT_IDS } from '@slopus/happy-wire';
 import type { NewSessionAgentType } from '@/sync/persistence';
 import * as z from 'zod';
 import equal from 'fast-deep-equal';
@@ -57,7 +58,7 @@ const SidebarWorkspaceListSchema = z.object({
     color: SidebarListColorSchema,
     machineId: z.string().max(200).nullable(),
     path: z.string().max(SIDEBAR_LIST_PATH_MAX_LENGTH).nullable(),
-    defaultAgent: z.preprocess(value => value === 'ask' ? null : value, z.enum(['claude', 'codex', 'gemini', 'opencode', 'antigravity', 'openclaw', 'personal']).nullable()),
+    defaultAgent: z.preprocess(value => value === 'ask' ? null : value, z.enum([...AGENT_IDS, 'personal']).nullable()),
     createdAt: z.number().finite(),
 }).passthrough();
 const SidebarLegacyAgentListSchema = z.object({

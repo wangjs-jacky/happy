@@ -1,3 +1,4 @@
+import type { AgentId } from '@slopus/happy-wire';
 import { useWebPopoverDismiss } from '@/hooks/useWebPopoverDismiss';
 import { SessionComposerPermissionSelector } from './SessionComposerPermissionSelector';
 import { getAgentPermissionModeForTaskLevel, getTaskPermissionLevelForAgentMode, supportsTaskPermissionLevel, isTaskPermissionModeSelectable } from '@/utils/taskPermissionModes';
@@ -66,7 +67,7 @@ import {
 import { isRunningOnMac } from '@/utils/platform';
 
 // Agent icon assets
-const agentIcons = {
+const agentIcons: Record<AgentId, React.ComponentProps<typeof RNImage>['source']> = {
     claude: require('@/assets/images/icon-claude.png'),
     codex: require('@/assets/images/icon-gpt.png'),
     opencode: require('@/assets/images/icon-gpt.png'),
@@ -76,13 +77,16 @@ const agentIcons = {
 };
 
 type AgentKey = NewSessionAgentType;
-const ALL_AGENTS: { key: AgentKey; label: string }[] = [
-    { key: 'opencode', label: 'OpenCode' },
-    { key: 'antigravity', label: 'Antigravity' },
-    { key: 'claude', label: 'Claude Code' },
-    { key: 'codex', label: 'Codex' },
-    { key: 'openclaw', label: 'OpenClaw' },
-];
+const SELECTABLE_AGENT_LABELS: Record<Exclude<AgentId, 'gemini'>, string> = {
+    opencode: 'OpenCode',
+    antigravity: 'Antigravity',
+    claude: 'Claude Code',
+    codex: 'Codex',
+    openclaw: 'OpenClaw',
+};
+const ALL_AGENTS: { key: AgentKey; label: string }[] = (Object.keys(SELECTABLE_AGENT_LABELS) as Exclude<AgentId, 'gemini'>[]).map(
+    (key) => ({ key, label: SELECTABLE_AGENT_LABELS[key] }),
+);
 
 export type PickerItem = { key: string; label: string; subtitle?: string; dimmed?: boolean };
 

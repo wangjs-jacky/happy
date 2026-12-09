@@ -7,12 +7,18 @@ import { useSession } from '@/sync/storage';
 import { recoverConversationSwitch } from '@/sync/conversationSwitch';
 import { getConversationSwitchActivity, subscribeConversationSwitchActivity } from '@/sync/conversationSwitchActivity';
 import { getConversationSubmissions, subscribeConversationSubmissions } from '@/sync/conversationSubmissionRuntime';
+import { isAgentId, type AgentId } from '@slopus/happy-wire';
 import { t } from '@/text';
 import { CodingAgentIcon } from './codingAgents/CodingAgentIcon';
 import { useDesktopReadingWidth } from './DesktopReadingWidth';
 
-const agentNames: Record<string, string> = {
-    codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity', opencode: 'OpenCode', openclaw: 'OpenClaw',
+const agentNames: Record<AgentId, string> = {
+    codex: 'Codex',
+    claude: 'Claude Code',
+    antigravity: 'Antigravity',
+    opencode: 'OpenCode',
+    gemini: 'Gemini',
+    openclaw: 'OpenClaw',
 };
 
 /** Presentation only: the existing reservation and recovery API retain sending authority. */
@@ -52,7 +58,8 @@ export function ConversationAgentStatus({ sessionId }: { sessionId: string }) {
 
     const flavor = candidate?.metadata?.flavor ?? job?.args.agent ?? activity?.agent;
     const agent = flavor === 'gpt' || flavor === 'openai' ? 'codex' : flavor;
-    const agentName = agent ? agentNames[agent] ?? 'Agent' : 'Agent';
+    const knownAgent = isAgentId(agent) ? agent : null;
+    const agentName = knownAgent ? agentNames[knownAgent] : 'Agent';
     // Missing local ownership after a reload does not prove the other client's
     // daemon work failed. Only an observed failed receipt says recovery is needed.
     const label = t(job?.status === 'failed' && !recovering ? 'session.agentStartNeedsRecovery'
@@ -60,8 +67,8 @@ export function ConversationAgentStatus({ sessionId }: { sessionId: string }) {
     return <View testID="conversation-agent-starting-status" accessibilityLiveRegion="polite"
         style={[styles.container, { maxWidth: readingWidth }]}>
         <View style={styles.row}>
-            {agent && agentNames[agent] ? <View accessible={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-                <CodingAgentIcon agent={agent} size={20} />
+            {knownAgent ? <View accessible={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+                <CodingAgentIcon agent={knownAgent} size={20} />
             </View> : null}
             <Text style={styles.label} accessibilityState={{ busy: !!activity || recovering }}>{label}</Text>
             {canRetry && <Pressable accessibilityRole="button" accessibilityLabel={t('common.retry')}

@@ -1,10 +1,12 @@
+import type { AgentId } from '@slopus/happy-wire';
+
 export type TaskPermissionLevel = 'confirm' | 'automatic' | 'full-access';
 
 export type TaskPermissionAgent = 'claude' | 'codex' | 'gemini' | 'antigravity';
 
 type TaskPermissionMapping = Partial<Record<TaskPermissionLevel, string>>;
 
-const TASK_PERMISSION_MAPPINGS: Record<TaskPermissionAgent, TaskPermissionMapping> = {
+const TASK_PERMISSION_MAPPINGS: Record<AgentId, TaskPermissionMapping | null> = {
     claude: {
         confirm: 'default',
         'full-access': 'bypassPermissions',
@@ -18,6 +20,8 @@ const TASK_PERMISSION_MAPPINGS: Record<TaskPermissionAgent, TaskPermissionMappin
         'full-access': 'yolo',
     },
     antigravity: { confirm: 'default', 'full-access': 'bypassPermissions' },
+    opencode: null,
+    openclaw: null,
 };
 
 /**
@@ -44,7 +48,7 @@ export function getAgentPermissionModeForTaskLevel(
     level: TaskPermissionLevel,
 ): string | null {
     const agent = resolveTaskPermissionAgent(flavor);
-    return agent ? TASK_PERMISSION_MAPPINGS[agent][level] ?? null : null;
+    return agent ? TASK_PERMISSION_MAPPINGS[agent]?.[level] ?? null : null;
 }
 
 export function supportsTaskPermissionLevel(flavor: string | null | undefined, level: TaskPermissionLevel): boolean {

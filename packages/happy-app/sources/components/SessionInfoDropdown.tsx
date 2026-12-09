@@ -7,7 +7,8 @@ import { Typography } from '@/constants/Typography';
 import { Session } from '@/sync/storageTypes';
 import { formatPathRelativeToHome } from '@/utils/sessionUtils';
 import { storage, useSetting } from '@/sync/storage';
-import { t } from '@/text';
+import { isAgentId, type AgentId } from '@slopus/happy-wire';
+import { t, type TranslationKey } from '@/text';
 import { Modal } from '@/modal';
 import * as Clipboard from 'expo-clipboard';
 import { getRunningSessionInfoExperience } from '@/utils/newSessionExperience';
@@ -26,32 +27,31 @@ function permissionIcon(level: TaskPermissionLevel | null): 'warning-outline' | 
     return level === 'full-access' ? 'warning-outline' : 'shield-checkmark-outline';
 }
 
+const SESSION_INFO_AGENT_LABEL_KEYS: Record<AgentId, TranslationKey> = {
+    codex: 'agentInput.agent.codex',
+    gemini: 'agentInput.agent.gemini',
+    opencode: 'agentInput.agent.opencode',
+    antigravity: 'agentInput.agent.antigravity',
+    openclaw: 'agentInput.agent.openclaw',
+    claude: 'agentInput.agent.claude',
+};
+
 export function resolveSessionInfoAgentLabel(
     flavor: string | null | undefined,
     translate: (key: any) => string,
 ): string {
-    switch (flavor) {
-        case 'ask':
-            return 'ask';
-        case 'codex':
-            return translate('agentInput.agent.codex');
-        case 'gemini':
-            return translate('agentInput.agent.gemini');
-        case 'opencode':
-            return translate('agentInput.agent.opencode');
-        case 'antigravity':
-            return translate('agentInput.agent.antigravity');
-        case 'openclaw':
-            return translate('agentInput.agent.openclaw');
-        case 'claude':
-        case null:
-        case undefined:
-            return translate('agentInput.agent.claude');
-        default:
-            // Third-party ACP flavors must keep their reported identity rather
-            // than being mislabeled as one of the built-in agents.
-            return flavor;
+    if (flavor === 'ask') {
+        return 'ask';
     }
+    if (flavor === null || flavor === undefined) {
+        return translate(SESSION_INFO_AGENT_LABEL_KEYS.claude);
+    }
+    if (isAgentId(flavor)) {
+        return translate(SESSION_INFO_AGENT_LABEL_KEYS[flavor]);
+    }
+    // Third-party ACP flavors must keep their reported identity rather
+    // than being mislabeled as one of the built-in agents.
+    return flavor;
 }
 
 /**

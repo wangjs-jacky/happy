@@ -6,6 +6,7 @@ import { Typography } from '@/constants/Typography';
 import { useElapsedTime } from '@/hooks/useElapsedTime';
 import { t } from '@/text';
 import type { ConversationActivityStatus, SubagentConversationActivity } from '@/utils/conversationActivity';
+import { isAgentId } from '@slopus/happy-wire';
 import { CodingAgentIcon } from '../codingAgents/CodingAgentIcon';
 import { SubagentActivityTooltip } from './SubagentActivityTooltip';
 
@@ -60,7 +61,7 @@ function Status({ status, compact = false }: { status: ConversationActivityStatu
 function Avatar({ activity, indicator = false }: { activity: SubagentConversationActivity; indicator?: boolean }) {
     const { theme } = useUnistyles();
     const provider = activity.provider?.trim().toLowerCase();
-    const knownProvider = provider && ['codex', 'claude', 'opencode', 'gemini', 'antigravity', 'openclaw'].includes(provider) ? provider : null;
+    const knownProvider = isAgentId(provider) ? provider : null;
     return (
         <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={styles.avatar}>
             {knownProvider ? <CodingAgentIcon agent={knownProvider} size={18} /> : <Ionicons name="git-branch-outline" size={18} color={theme.colors.text} />}
