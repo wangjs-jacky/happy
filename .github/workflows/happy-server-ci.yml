@@ -1,0 +1,65 @@
+name: Happy Server typecheck and tests
+
+on:
+    pull_request:
+        branches:
+            - main
+        paths: &paths
+            - 'packages/happy-server/**'
+            - 'packages/happy-wire/**'
+            - 'packages/paws-agent/**'
+            - 'examples/ai-service-smoke/**'
+            - 'pnpm-lock.yaml'
+            - 'pnpm-workspace.yaml'
+            - '.github/workflows/happy-server-ci.yml'
+    push:
+        branches:
+            - main
+        paths: *paths
+
+permissions:
+    contents: read
+
+concurrency:
+    group: happy-server-ci-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    server:
+        name: happy-server typecheck & tests
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v4
+
+            - name: Install pnpm
+              uses: pnpm/action-setup@v4
+
+            - name: Setup Node
+              uses: actions/setup-node@v4
+              with:
+                  node-version: 24
+                  cache: pnpm
+
+            - name: Install dependencies
+              env:
+                  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+                  SKIP_HAPPY_WIRE_BUILD: '1'
+              run: pnpm install --frozen-lockfile
+
+            # smokeAcceptance.spec.ts resolves @wangjs-jacky/paws-agent from this standalone fixture.
+            - name: Install ai-service-smoke fixture dependencies
+              run: npm ci --prefix examples/ai-service-smoke --ignore-scripts --no-audit --no-fund
+
+            - name: Build workspace prerequisites and generate Prisma client
+              run: |
+                  pnpm --filter @slopus/happy-wire build
+                  pnpm --filter @wangjs-jacky/paws-agent build
+                  pnpm --filter happy-server-self-host generate
+
+            - name: TypeScript typecheck
+              run: pnpm --filter happy-server-self-host typecheck
+
+            - name: Run happy-server test suite
+              run: pnpm --filter happy-server-self-host test

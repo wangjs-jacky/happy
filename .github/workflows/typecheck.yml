@@ -2,19 +2,25 @@ name: Expo App TypeScript typecheck
 
 on:
     pull_request:
-        paths:
+        paths: &paths
             - 'packages/happy-app/**'
+            - 'packages/happy-wire/**'
             - 'patches/fix-expo-camera-scanner-transitions.cjs'
             - 'scripts/postinstall.cjs'
+            - 'pnpm-lock.yaml'
+            - 'pnpm-workspace.yaml'
             - '.github/workflows/typecheck.yml'
     push:
         branches:
             - main
-        paths:
-            - 'packages/happy-app/**'
-            - 'patches/fix-expo-camera-scanner-transitions.cjs'
-            - 'scripts/postinstall.cjs'
-            - '.github/workflows/typecheck.yml'
+        paths: *paths
+
+permissions:
+    contents: read
+
+concurrency:
+    group: typecheck-${{ github.ref }}
+    cancel-in-progress: true
 
 jobs:
     typecheck:
@@ -30,28 +36,30 @@ jobs:
             - name: Setup Node
               uses: actions/setup-node@v4
               with:
-                  node-version: 20
+                  node-version: 24
                   cache: pnpm
 
             - name: Install dependencies
               # Web/OTA jobs do not launch the separate Codium Electron app.
+              # Build @slopus/happy-wire explicitly below instead of implicitly in postinstall.
               env:
-                ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+                  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+                  SKIP_HAPPY_WIRE_BUILD: '1'
               run: pnpm install --frozen-lockfile
+
+            - name: Build workspace prerequisites (@slopus/happy-wire)
+              run: pnpm --filter @slopus/happy-wire build
 
             - name: TypeScript typecheck
               env:
                   NODE_OPTIONS: '--max-old-space-size=4096'
               run: pnpm --filter happy-app typecheck
 
+            - name: Run full happy-app Vitest suite
+              run: pnpm --filter happy-app exec vitest run
+
             - name: Verify Expo Camera scanner transition patch
               run: pnpm test:expo-camera-patch
 
-            - name: Verify thinking methods and reply context
-              run: pnpm --filter happy-app exec vitest run sources/thinking sources/components/thinking sources/sync/messageStagingQueueRuntime.test.ts sources/sync/composerReferences.test.ts
-
-            - name: Verify Android build variant contract
-              run: pnpm --filter happy-app exec vitest run sources/utils/otaRuntimeConfig.test.ts
-
-            - name: Verify OTA upload reuse and manifest compatibility
-              run: node --test packages/happy-app/scripts/publish-ota.test.mjs
+            - name: Verify happy-app Node script tests
+              run: node --test packages/happy-app/scripts/*.test.mjs

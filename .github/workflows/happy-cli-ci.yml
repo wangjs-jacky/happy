@@ -1,0 +1,66 @@
+name: Happy CLI typecheck and tests
+
+on:
+    pull_request:
+        branches:
+            - main
+        paths: &paths
+            - 'packages/happy-cli/**'
+            - 'packages/happy-wire/**'
+            - 'packages/paws-agent/**'
+            - 'pnpm-lock.yaml'
+            - 'pnpm-workspace.yaml'
+            - '.github/workflows/happy-cli-ci.yml'
+    push:
+        branches:
+            - main
+        paths: *paths
+
+permissions:
+    contents: read
+
+concurrency:
+    group: happy-cli-ci-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    cli:
+        name: happy-cli typecheck & unit tests
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v4
+
+            - name: Install pnpm
+              uses: pnpm/action-setup@v4
+
+            - name: Setup Node
+              uses: actions/setup-node@v4
+              with:
+                  node-version: 24
+                  cache: pnpm
+
+            # Codex usage tests exercise the real ripgrep parser alongside its fallback.
+            - name: Install ripgrep
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install --yes --no-install-recommends ripgrep
+                  rg --version
+
+            - name: Install dependencies
+              env:
+                  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+                  SKIP_HAPPY_WIRE_BUILD: '1'
+              run: pnpm install --frozen-lockfile
+
+            - name: Build workspace prerequisites (@slopus/happy-wire, @wangjs-jacky/paws-agent)
+              run: |
+                  pnpm --filter @slopus/happy-wire build
+                  pnpm --filter @wangjs-jacky/paws-agent build
+
+            - name: TypeScript typecheck
+              run: pnpm --filter @wangjs-jacky/paws typecheck
+
+            - name: Run happy-cli unit test suite
+              run: pnpm --filter @wangjs-jacky/paws test

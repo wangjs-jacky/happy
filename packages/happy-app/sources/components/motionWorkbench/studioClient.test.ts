@@ -121,7 +121,12 @@ describe('isolated motion resource client', () => {
         finally { fixture.release(); }
         const opened = await opening;
         expect(fixture.peak()).toBe(4);
-        expect(opened.assets.map(asset => Buffer.from(asset.bytes))).toEqual(images);
+        // Compare large binary payloads with Buffer.equals instead of Vitest's iterable toEqual,
+        // which iterates ~1.54M bytes in JS and exceeds the 5s timeout under parallel CI load.
+        expect(opened.assets).toHaveLength(images.length);
+        for (const [index, image] of images.entries()) {
+            expect(Buffer.from(opened.assets[index].bytes).equals(image)).toBe(true);
+        }
         await client.close();
     });
     it('stops queued ranges after a corrupt parallel reply and never returns partial content', async () => {
