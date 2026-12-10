@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { parseLocalCommandMessage, isUserSlashCommandEcho } from './parseLocalCommandMessage';
+import {
+    formatLocalCommandText,
+    isUserSlashCommandEcho,
+    matchesLocalCommandEcho,
+    parseLocalCommandMessage,
+    parseUserSlashCommandInput,
+} from './parseLocalCommandMessage';
 
 describe('parseLocalCommandMessage', () => {
     it('hides the local-command caveat wrapper', () => {
@@ -92,5 +98,40 @@ describe('isUserSlashCommandEcho', () => {
 
     it('tolerates surrounding whitespace', () => {
         expect(isUserSlashCommandEcho('  /clear  ', true)).toBe(true);
+    });
+});
+
+describe('formatLocalCommandText & parseUserSlashCommandInput', () => {
+    it('formats bare commands and commands with args cleanly', () => {
+        expect(formatLocalCommandText('compact')).toBe('/compact');
+        expect(formatLocalCommandText('/web-knowledge-ops', '  我知道，你用这个 skills 去生成一下页面  ')).toBe(
+            '/web-knowledge-ops 我知道，你用这个 skills 去生成一下页面',
+        );
+    });
+
+    it('parses user slash command inputs with multiple spaces or newlines', () => {
+        expect(parseUserSlashCommandInput('/web-knowledge-ops  我知道，你用这个 skills 去生成一下页面')).toEqual({
+            commandName: 'web-knowledge-ops',
+            args: '我知道，你用这个 skills 去生成一下页面',
+        });
+        expect(parseUserSlashCommandInput('/review\ncheck auth')).toEqual({
+            commandName: 'review',
+            args: 'check auth',
+        });
+        expect(parseUserSlashCommandInput('/etc/hosts is the file')).toBeNull();
+    });
+
+    it('matches user echoes against SDK command wrappers ignoring extra whitespace', () => {
+        const echo = parseUserSlashCommandInput('/web-knowledge-ops  我知道，你用这个 skills 去生成一下页面')!;
+        const wrapper = parseLocalCommandMessage(
+            '<command-message>web-knowledge-ops</command-message>\n' +
+            '<command-name>/web-knowledge-ops</command-name>\n' +
+            '<command-args>我知道，你用这个 skills 去生成一下页面</command-args>',
+        );
+        expect(wrapper.kind).toBe('command-run');
+        if (wrapper.kind === 'command-run') {
+            expect(matchesLocalCommandEcho(echo, wrapper)).toBe(true);
+            expect(matchesLocalCommandEcho({ commandName: 'web-knowledge-ops', args: 'different' }, wrapper)).toBe(false);
+        }
     });
 });

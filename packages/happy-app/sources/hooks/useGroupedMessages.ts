@@ -8,6 +8,12 @@ import { getSkillNamesFromTool } from '@/utils/conversationActivity';
 import { isGeneratedImageFileInput } from '@/hooks/generatedImagesModel';
 import type { Session } from '@/sync/storageTypes';
 import { readAgentRoleResult } from '@/components/tools/views/agentRoleResult';
+import { getUserMessageDisplayText } from '@/components/messageDisplayText';
+import {
+    matchesLocalCommandEcho,
+    parseLocalCommandMessage,
+    parseUserSlashCommandInput,
+} from '@/components/parseLocalCommandMessage';
 
 // Display item types for the grouped message list
 export type TextItem = {
@@ -98,7 +104,7 @@ export function groupMessagesForDisplay(
     options: { currentTurnActive?: boolean; groupStandaloneSkills?: boolean } = {},
 ): DisplayItem[] {
     const currentTurnActive = options.currentTurnActive ?? false;
-    messages = filterSupersededUserMessages(messages);
+    messages = filterRedundantLocalCommandMessages(filterSupersededUserMessages(messages));
     const turnOf = getTurnAssignments(messages);
     messages = settleInactiveToolMessagesForDisplay(messages, turnOf, currentTurnActive);
 
@@ -280,6 +286,80 @@ export function filterSupersededUserMessages(messages: Message[]): Message[] {
         message.kind !== 'user-text'
         || (!supersededIds.has(message.id) && (!message.localId || !supersededIds.has(message.localId)))
     ));
+}
+
+/**
+ * Claude Agent SDK injects synthetic user wrapper messages when a `/skill` or
+ * slash command runs (`<local-command-caveat>` and `<command-message>/
+ * <command-name>/<command-args>`). Dropping caveats here prevents empty rows,
+ * orphan avatars, and split turns, while pairing a redundant SDK wrapper with
+ * the user's own sent prompt keeps the user's original text, metadata, and
+ * edit identity intact without hiding unmatched/pending slash commands.
+ */
+export function filterRedundantLocalCommandMessages(messages: Message[]): Message[] {
+    let pendingEcho: { index: number; commandName: string; args?: string } | null = null;
+    const hiddenIndexes = new Set<number>();
+    const claudeUuidOverrides = new Map<number, string>();
+
+    for (let i = messages.length - 1; i >= 0; i--) {
+        const msg = messages[i];
+        if (msg.kind !== 'user-text') {
+            if (msg.kind === 'agent-text' || (msg.kind === 'tool-call' && !isImageAttachment(msg))) {
+                pendingEcho = null;
+            }
+            continue;
+        }
+
+        const visibleText = getUserMessageDisplayText(msg.displayText || msg.text);
+        const parsed = parseLocalCommandMessage(visibleText);
+        if (parsed.kind === 'caveat') {
+            hiddenIndexes.add(i);
+            continue;
+        }
+
+        if (parsed.kind === 'command-run' && msg.localId == null) {
+            if (pendingEcho && matchesLocalCommandEcho(pendingEcho, parsed)) {
+                hiddenIndexes.add(i);
+                const echoMsg = messages[pendingEcho.index];
+                if (msg.claudeUuid && echoMsg.kind === 'user-text' && !echoMsg.claudeUuid) {
+                    claudeUuidOverrides.set(pendingEcho.index, msg.claudeUuid);
+                }
+                pendingEcho = null;
+                continue;
+            }
+            pendingEcho = null;
+            continue;
+        }
+
+        if (msg.localId != null) {
+            const parsedEcho = parseUserSlashCommandInput(visibleText)
+                ?? (msg.displayText ? parseUserSlashCommandInput(getUserMessageDisplayText(msg.text)) : null);
+            pendingEcho = parsedEcho
+                ? { index: i, commandName: parsedEcho.commandName, args: parsedEcho.args }
+                : null;
+        } else {
+            pendingEcho = null;
+        }
+    }
+
+    if (hiddenIndexes.size === 0 && claudeUuidOverrides.size === 0) {
+        return messages;
+    }
+
+    const result: Message[] = [];
+    for (let i = 0; i < messages.length; i++) {
+        if (hiddenIndexes.has(i)) {
+            continue;
+        }
+        const msg = messages[i];
+        const claudeUuid = claudeUuidOverrides.get(i);
+        if (claudeUuid && msg.kind === 'user-text') {
+            result.push({ ...msg, claudeUuid });
+        } else {
+            result.push(msg);
+        }
+    }
+    return result;
 }
 
 function getImageAgentPresentationState(

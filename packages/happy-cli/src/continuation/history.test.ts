@@ -57,6 +57,23 @@ it('still rejects running and unverified command records with missing output', (
  expect(() => readCodexConversation({id:'t',turns:[{id:'turn',status:'inProgress',items:[]}]})).toThrow(/finish/i);
 });
 
+it('preserves Claude slash-command names and args while skipping local-command caveats', () => {
+    const history = readClaudeConversation([
+        user('c1', null, '<local-command-caveat>Caveat text</local-command-caveat>'),
+        user('u1', 'c1', '<command-message>web-knowledge-ops</command-message>\n<command-name>/web-knowledge-ops</command-name>\n<command-args>我知道，你用这个 skills 去生成一下页面</command-args>'),
+        { uuid: 'a1', parentUuid: 'u1', type: 'assistant', message: { content: [{ type: 'text', text: '好的，我来生成。' }] } },
+        user('u2', 'a1', '<command-message>compact</command-message>\n<command-name>/compact</command-name>'),
+        user('s1', 'u2', '<local-command-stdout>Compacted.</local-command-stdout>'),
+        { uuid: 'a2', parentUuid: 's1', type: 'assistant', message: { content: [{ type: 'text', text: 'Done.' }] } },
+    ]);
+    expect(history).toEqual([
+        { kind: 'user', text: '/web-knowledge-ops 我知道，你用这个 skills 去生成一下页面' },
+        { kind: 'assistant', text: '好的，我来生成。' },
+        { kind: 'user', text: '/compact' },
+        { kind: 'assistant', text: 'Done.' },
+    ]);
+});
+
 it('preserves native sub-agent activity and sleep as historical notes only', () => {
  const h=readCodexConversation({id:'t',turns:[{id:'turn',status:'completed',items:[
  {type:'subAgentActivity',id:'a',kind:'spawn',agentThreadId:'child',completedAtMs:2},

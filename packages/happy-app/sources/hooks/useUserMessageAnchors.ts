@@ -1,5 +1,7 @@
 import * as React from 'react';
 import type { DisplayItem } from './useGroupedMessages';
+import { getUserMessageDisplayText } from '@/components/messageDisplayText';
+import { formatLocalCommandText, parseLocalCommandMessage } from '@/components/parseLocalCommandMessage';
 
 /**
  * A jump target in the chat: one message the user sent. The chat's natural
@@ -38,7 +40,15 @@ export function extractUserMessageAnchors(items: DisplayItem[]): UserMessageAnch
             continue;
         }
         const message = item.message;
-        const preview = (message.displayText ?? message.text ?? '').trim().replace(/\s+/g, ' ');
+        const visibleText = getUserMessageDisplayText(message.displayText ?? message.text ?? '');
+        const parsed = parseLocalCommandMessage(visibleText);
+        if (parsed.kind === 'caveat') {
+            continue;
+        }
+        const rawPreview = parsed.kind === 'command-run'
+            ? formatLocalCommandText(parsed.commandName, parsed.args)
+            : parsed.text;
+        const preview = rawPreview.trim().replace(/\s+/g, ' ');
         if (preview.length === 0) {
             continue;
         }
