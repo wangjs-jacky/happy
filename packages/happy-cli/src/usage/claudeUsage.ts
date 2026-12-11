@@ -420,9 +420,12 @@ export async function collectClaudeUsage(
     const configDir = options.configDir ?? customConfigDir ?? join(homedir(), '.claude');
     const isCustomConfigDir = Boolean(customConfigDir && !options.configDir);
 
+    const envPath = env.PATH ?? env.Path;
     const installed = options.isInstalled
         ? await options.isInstalled()
-        : Boolean(await resolveExecutable('claude', env.PATH, [join(homedir(), '.local/bin/claude')]));
+        : Boolean(await resolveExecutable('claude', envPath, [join(homedir(), '.local/bin/claude')], {
+            pathExt: env.PATHEXT ?? env.PathExt,
+        }));
 
     // Check API-key / custom non-Anthropic gateway / apiKeyHelper FIRST before inspecting OAuth or Keychain.
     const settingsInfo = options.readSettings
@@ -697,15 +700,17 @@ export async function collectClaudeUsage(
             errorMessage: null,
         };
     } catch (error) {
-        const failedAt = options.now ?? Date.now();
         // Re-verify credential identity even on timeout/network failure so a late Account A
         // timeout can NEVER write Account A's cached windows back after switching to Account B.
         const postIdentity = await verifyActiveIdentity().catch((): VerifiedIdentity => ({ kind: 'deferred' }));
+        const failedAt = options.now ?? Date.now();
         if (postIdentity.kind === 'deferred' || postIdentity.kind === 'locked') {
             return buildKeychainDeferredPlaceholder(failedAt);
         }
         if (postIdentity.fingerprint !== accountFingerprint) {
-            const detectedAt = options.now ?? Math.max(failedAt, previous?.updatedAt ?? 0);
+            // Stamp time AFTER post-failure identity verification completes so any concurrent
+            // Account A snapshot published while verification ran is reliably evicted.
+            const detectedAt = options.now ?? Math.max(Date.now(), failedAt, previous?.updatedAt ?? 0);
             return buildAccountSwitchedDiscard(postIdentity.fingerprint, detectedAt);
         }
         const isAbort = error instanceof Error && error.name === 'AbortError';

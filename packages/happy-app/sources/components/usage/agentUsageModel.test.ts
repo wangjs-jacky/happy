@@ -699,5 +699,88 @@ describe('agentUsageModel', () => {
         // Published B + discard carrying fp-b (in BOTH orders) preserves Account B!
         expect(mergeAgentUsageSnapshots(publishedB, switchDiscard)?.providers.claude?.windows[0]?.usedPercent).toBe(55);
         expect(mergeAgentUsageSnapshots(switchDiscard, publishedB)?.providers.claude?.windows[0]?.usedPercent).toBe(55);
+
+        // Later background keychain-deferred scan NEVER replaces the switchDiscard tombstone,
+        // so merging with cached Account A can never resurrect Account A!
+        const bgDeferred = parseAgentUsageSnapshot({
+            agentUsage: {
+                version: 1,
+                scannedAt: 5000,
+                providers: {
+                    claude: {
+                        provider: 'claude',
+                        status: 'unavailable',
+                        source: 'oauth',
+                        updatedAt: 5000,
+                        checkedAt: 5000,
+                        errorCode: 'keychain-deferred',
+                        windows: [],
+                    },
+                },
+            },
+        });
+        const afterDeferred1 = mergeAgentUsageSnapshots(switchDiscard, bgDeferred);
+        expect(afterDeferred1?.providers.claude?.errorCode).toBe('probe-failed');
+        expect(afterDeferred1?.providers.claude?.checkedAt).toBe(0);
+        const afterDeferred2 = mergeAgentUsageSnapshots(bgDeferred, switchDiscard);
+        expect(afterDeferred2?.providers.claude?.errorCode).toBe('probe-failed');
+        expect(afterDeferred2?.providers.claude?.checkedAt).toBe(0);
+        // Merging cached Account A against that preserved tombstone still evicts Account A!
+        expect(mergeAgentUsageSnapshots(afterDeferred1, cachedA)?.providers.claude?.windows).toEqual([]);
+        expect(mergeAgentUsageSnapshots(cachedA, afterDeferred1)?.providers.claude?.windows).toEqual([]);
+    });
+
+    it('marks cached managed Codex profiles stale/network on catalog error and nullifies refresh target while reloading', () => {
+        const machine = makeMachine({
+            id: 'mac-stale-cat',
+            active: true,
+            metadata: { host: 'Catalog Mac', displayName: 'Catalog Mac' } as any,
+            daemonState: {},
+        });
+        const profile = {
+            id: '00000000-0000-4000-8000-000000000099',
+            displayName: 'Cached Pro',
+            status: 'available' as const,
+            credentialVersion: 1,
+            createdAt: '2026-09-01T00:00:00.000Z',
+            updatedAt: '2026-09-01T00:00:00.000Z',
+            lastValidatedAt: '2026-09-01T00:00:00.000Z',
+            quota: { state: 'current' as const, remainingPercent: 72, weeklyResetsAt: new Date(NOW + 86_400_000).toISOString(), observedAt: new Date(NOW - 60_000).toISOString() },
+        };
+
+        // Cross-view reload with stale binding in state MUST NOT expose a clickable refreshTarget.machineId!
+        const reloadingRows = buildUnifiedProviders({
+            machine,
+            machines: [machine],
+            snapshot: null,
+            codexProfiles: [profile],
+            codexBindings: [{ machineId: machine.id, profileId: profile.id, version: 1 }],
+            codexAccountsLoading: true,
+            codexAccountsError: false,
+            activeCodexProfileId: profile.id,
+            now: NOW,
+        });
+        expect(reloadingRows.find((r) => r.provider === 'codex')?.refreshTarget).toEqual({
+            kind: 'managed-codex',
+            profileId: profile.id,
+            machineId: null,
+        });
+
+        // Catalog error with cached profile MUST flag stale + network error instead of healthy green state!
+        const erroredRows = buildUnifiedProviders({
+            machine,
+            machines: [machine],
+            snapshot: null,
+            codexProfiles: [profile],
+            codexBindings: [],
+            codexAccountsLoading: false,
+            codexAccountsError: true,
+            activeCodexProfileId: profile.id,
+            now: NOW,
+        });
+        const erroredCodex = erroredRows.find((r) => r.provider === 'codex')!;
+        expect(erroredCodex.stale).toBe(true);
+        expect(erroredCodex.errorCode).toBe('network');
+        expect(erroredCodex.refreshTarget.machineId).toBeNull();
     });
 });

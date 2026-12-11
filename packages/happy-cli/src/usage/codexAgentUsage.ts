@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { constants as fsConstants } from 'node:fs';
+import { open, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import {
@@ -219,34 +220,101 @@ async function probeLocalCodexRateLimits(env: NodeJS.ProcessEnv): Promise<CodexA
     }
 }
 
+const MAX_CODEX_AUTH_BYTES = 256 * 1024;
+const LOCAL_CODEX_AUTH_READ_TIMEOUT_MS = 2_000;
+
+async function isRegularFileBounded(filePath: string, timeoutMs = LOCAL_CODEX_AUTH_READ_TIMEOUT_MS): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+        return await Promise.race([
+            stat(filePath).then((info) => info.isFile()).catch(() => false),
+            new Promise<boolean>((resolve) => {
+                timer = setTimeout(() => resolve(false), timeoutMs);
+                timer.unref?.();
+            }),
+        ]);
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
+
 async function resolveLocalCodexExecutable(env: NodeJS.ProcessEnv): Promise<string | null> {
     if (env.HAPPY_CODEX_PATH?.trim()) {
         try {
             const resolved = resolveCodexExecutablePath(env);
-            return existsSync(resolved) ? resolved : null;
+            return await isRegularFileBounded(resolved) ? resolved : null;
         } catch {
             return null;
         }
     }
-    return await resolveExecutable('codex', env.PATH, [join(homedir(), '.local/bin/codex')]);
+    const envPath = env.PATH ?? env.Path;
+    return await resolveExecutable('codex', envPath, [join(homedir(), '.local/bin/codex')], {
+        pathExt: env.PATHEXT ?? env.PathExt,
+    });
 }
 
-export function readLocalCodexIdentityFingerprint(codexHome: string): string | null {
+/**
+ * Non-blocking, regular-file-verified, size- and time-bounded reader for local `~/.codex/auth.json`.
+ * Rejects FIFOs, devices, directories, and oversized files before opening so background daemon
+ * scans can never stall the Node.js event loop.
+ */
+export async function readLocalCodexIdentityFingerprint(
+    codexHome: string,
+    timeoutMs: number = LOCAL_CODEX_AUTH_READ_TIMEOUT_MS,
+): Promise<string | null> {
+    const authPath = join(codexHome, 'auth.json');
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const readTask = (async (): Promise<string | null> => {
+        let fh: Awaited<ReturnType<typeof open>> | null = null;
+        try {
+            const preInfo = await stat(authPath);
+            if (!preInfo.isFile() || preInfo.size <= 0 || preInfo.size > MAX_CODEX_AUTH_BYTES) {
+                return null;
+            }
+            const openFlags = fsConstants.O_RDONLY | (typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0);
+            fh = await open(authPath, openFlags);
+            const fdInfo = await fh.stat();
+            if (!fdInfo.isFile() || fdInfo.size <= 0 || fdInfo.size > MAX_CODEX_AUTH_BYTES) {
+                return null;
+            }
+            const buf = Buffer.allocUnsafe(MAX_CODEX_AUTH_BYTES + 1);
+            let totalRead = 0;
+            while (totalRead <= MAX_CODEX_AUTH_BYTES) {
+                const { bytesRead } = await fh.read(buf, totalRead, buf.length - totalRead, totalRead);
+                if (bytesRead === 0) break;
+                totalRead += bytesRead;
+            }
+            if (totalRead === 0 || totalRead > MAX_CODEX_AUTH_BYTES) {
+                return null;
+            }
+            const parsed = JSON.parse(buf.subarray(0, totalRead).toString('utf8')) as Record<string, unknown> | null;
+            if (!parsed || typeof parsed !== 'object') return null;
+            const tokens = parsed.tokens as Record<string, unknown> | undefined;
+            const identitySeed = (
+                (typeof tokens?.account_id === 'string' && tokens.account_id.trim())
+                || (typeof tokens?.id_token === 'string' && tokens.id_token.trim())
+                || (typeof tokens?.access_token === 'string' && tokens.access_token.trim())
+                || (typeof parsed.OPENAI_API_KEY === 'string' && parsed.OPENAI_API_KEY.trim())
+            );
+            if (!identitySeed) return null;
+            return createHash('sha256').update(`codex-local:${identitySeed}`).digest('hex').slice(0, 16);
+        } catch {
+            return null;
+        } finally {
+            await fh?.close().catch(() => undefined);
+        }
+    })();
+
     try {
-        const raw = readFileSync(join(codexHome, 'auth.json'), 'utf8');
-        const parsed = JSON.parse(raw) as Record<string, unknown> | null;
-        if (!parsed || typeof parsed !== 'object') return null;
-        const tokens = parsed.tokens as Record<string, unknown> | undefined;
-        const identitySeed = (
-            (typeof tokens?.account_id === 'string' && tokens.account_id.trim())
-            || (typeof tokens?.id_token === 'string' && tokens.id_token.trim())
-            || (typeof tokens?.access_token === 'string' && tokens.access_token.trim())
-            || (typeof parsed.OPENAI_API_KEY === 'string' && parsed.OPENAI_API_KEY.trim())
-        );
-        if (!identitySeed) return null;
-        return createHash('sha256').update(`codex-local:${identitySeed}`).digest('hex').slice(0, 16);
-    } catch {
-        return null;
+        return await Promise.race([
+            readTask,
+            new Promise<null>((resolve) => {
+                timer = setTimeout(() => resolve(null), timeoutMs);
+                timer.unref?.();
+            }),
+        ]);
+    } finally {
+        if (timer) clearTimeout(timer);
     }
 }
 
@@ -275,14 +343,14 @@ export async function collectCodexProviderUsage(
     const env = options.env ?? process.env;
     const codexHome = env.CODEX_HOME?.trim() || join(homedir(), '.codex');
 
-    const resolveFingerprint = (): string | null => {
+    const resolveFingerprint = async (): Promise<string | null> => {
         if (typeof options.localIdentityFingerprint === 'function') {
             return options.localIdentityFingerprint();
         }
         if (options.localIdentityFingerprint !== undefined) {
             return options.localIdentityFingerprint;
         }
-        return readLocalCodexIdentityFingerprint(codexHome);
+        return await readLocalCodexIdentityFingerprint(codexHome);
     };
 
     const resolvedCodexPath = options.isInstalled
@@ -294,14 +362,15 @@ export async function collectCodexProviderUsage(
     // Prepend discovered directory (e.g. ~/.local/bin) to PATH rather than setting HAPPY_CODEX_PATH,
     // because HAPPY_CODEX_PATH enforces custom-build sibling host checks that reject standard npm launchers.
     const resolvedDir = resolvedCodexPath ? dirname(resolvedCodexPath) : null;
-    const pathParts = (env.PATH ?? '').split(delimiter).filter(Boolean);
+    const rawPath = env.PATH ?? env.Path ?? '';
+    const pathParts = rawPath.split(delimiter).filter(Boolean);
     const probeEnv = resolvedDir && !env.HAPPY_CODEX_PATH?.trim() && !pathParts.includes(resolvedDir)
         ? { ...env, PATH: [resolvedDir, ...pathParts].join(delimiter) }
         : env;
-    const localFingerprint = resolveFingerprint();
+    const localFingerprint = await resolveFingerprint();
     const hasLocalAuth = options.hasLocalAuth
         ? options.hasLocalAuth()
-        : (localFingerprint !== null || existsSync(join(codexHome, 'auth.json')));
+        : (localFingerprint !== null || await isRegularFileBounded(join(codexHome, 'auth.json')));
 
     const canPreservePreviousLocal = Boolean(
         options.previous
@@ -356,8 +425,8 @@ export async function collectCodexProviderUsage(
         }
         try {
             const response = await (options.probeLocalFn ?? probeLocalCodexRateLimits)(probeEnv);
+            const postProbeFingerprint = await resolveFingerprint();
             const observedAt = options.now ?? Date.now();
-            const postProbeFingerprint = resolveFingerprint();
             if (postProbeFingerprint === null || postProbeFingerprint !== localFingerprint) {
                 return {
                     provider: 'codex',
@@ -397,8 +466,8 @@ export async function collectCodexProviderUsage(
                 errorCode: 'empty-quota',
             };
         } catch {
+            const postErrorFingerprint = await resolveFingerprint();
             const checkedAt = options.now ?? Date.now();
-            const postErrorFingerprint = resolveFingerprint();
             if (
                 canPreservePreviousLocal
                 && options.previous

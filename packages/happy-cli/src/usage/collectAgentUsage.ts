@@ -102,11 +102,19 @@ function mergeProviderSnapshots(
             if (existing.accountFingerprint != null && incoming.accountFingerprint === existing.accountFingerprint) {
                 return existing;
             }
+            if (existing.errorCode === 'keychain-deferred') {
+                return incoming;
+            }
             return incoming.updatedAt >= existing.updatedAt ? incoming : existing;
         }
         if (isAccountSwitchDiscard(existing)) {
             if (incoming.accountFingerprint != null && incoming.accountFingerprint === existing.accountFingerprint) {
                 return incoming;
+            }
+            // Background `keychain-deferred` scans have no Keychain access and MUST NEVER overwrite
+            // an active account-switch discard tombstone (otherwise App RPC caches could resurrect old Account A).
+            if (incoming.errorCode === 'keychain-deferred') {
+                return existing;
             }
             return existing.updatedAt > incoming.updatedAt ? existing : incoming;
         }

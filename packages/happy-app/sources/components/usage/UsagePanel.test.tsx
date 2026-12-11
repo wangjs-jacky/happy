@@ -1798,4 +1798,150 @@ describe('UsagePanel', () => {
 
         act(() => renderer.unmount());
     });
+
+    it('auto-clears managed Codex error when daemon 5h sessionObservedAt advances under a newer daemon weeklyObservedAt', async () => {
+        const profileId = '00000000-0000-4000-8000-000000000037';
+        mocks.codexRefresh.mockResolvedValueOnce(false);
+        mocks.codexProfiles = [{
+            id: profileId,
+            displayName: 'Daemon Skew Pro',
+            status: 'available',
+            credentialVersion: 1,
+            createdAt: '2026-09-01T00:00:00.000Z',
+            updatedAt: '2026-09-01T00:00:00.000Z',
+            lastValidatedAt: '2026-09-01T00:00:00.000Z',
+            quota: { state: 'current', remainingPercent: 70, weeklyResetsAt: '2026-12-20T00:00:00.000Z', observedAt: '2026-12-11T09:00:00.000Z' },
+        }];
+        mocks.codexBindings = [{ machineId: 'mac-dskew', profileId, version: 1 }];
+        const weeklyObs = Date.parse('2026-12-11T09:10:00.000Z');
+        const initial5h = Date.parse('2026-12-11T09:05:00.000Z');
+        mocks.machines = [{
+            id: 'mac-dskew',
+            active: true,
+            metadata: { displayName: 'Daemon Skew Mac' },
+            daemonState: {
+                agentUsage: {
+                    version: 1,
+                    scannedAt: weeklyObs,
+                    providers: {},
+                    codexAccountWindows: {
+                        [profileId]: {
+                            profileId,
+                            updatedAt: weeklyObs,
+                            weeklyObservedAt: weeklyObs,
+                            sessionObservedAt: initial5h,
+                            windows: [
+                                { id: 'weekly', windowMinutes: 10080, usedPercent: 30, resetsAt: weeklyObs + 86_400_000, observedAt: weeklyObs },
+                                { id: '5h', windowMinutes: 300, usedPercent: 12, resetsAt: initial5h + 3_600_000, observedAt: initial5h },
+                            ],
+                        },
+                    },
+                },
+            },
+        }];
+
+        let latest!: AgentUsageController;
+        function Harness({ tick }: { tick: number }) {
+            void tick;
+            latest = useAgentUsage();
+            return null;
+        }
+        let renderer: any;
+        await act(async () => {
+            renderer = TestRenderer.create(<Harness tick={0} />);
+            await Promise.resolve();
+        });
+        await act(async () => {
+            await latest.refreshProvider('codex');
+        });
+        expect(latest.getProviderRefreshError('codex')).toBe('failed');
+
+        // Daemon 5h advances 09:05 -> 09:06 while daemon weekly stays at 09:10 (so entry.updatedAt stays 09:10!).
+        const next5h = Date.parse('2026-12-11T09:06:00.000Z');
+        mocks.machines = [{
+            id: 'mac-dskew',
+            active: true,
+            metadata: { displayName: 'Daemon Skew Mac' },
+            daemonState: {
+                agentUsage: {
+                    version: 1,
+                    scannedAt: weeklyObs,
+                    providers: {},
+                    codexAccountWindows: {
+                        [profileId]: {
+                            profileId,
+                            updatedAt: weeklyObs,
+                            weeklyObservedAt: weeklyObs,
+                            sessionObservedAt: next5h,
+                            windows: [
+                                { id: 'weekly', windowMinutes: 10080, usedPercent: 30, resetsAt: weeklyObs + 86_400_000, observedAt: weeklyObs },
+                                { id: '5h', windowMinutes: 300, usedPercent: 16, resetsAt: next5h + 3_600_000, observedAt: next5h },
+                            ],
+                        },
+                    },
+                },
+            },
+        }];
+        await act(async () => {
+            renderer.update(<Harness tick={1} />);
+            await Promise.resolve();
+        });
+        expect(latest.getProviderRefreshError('codex')).toBeNull();
+
+        act(() => renderer.unmount());
+    });
+
+    it('disables Codex refresh during cross-view reload and surfaces failure when catalog retry fails on cached profiles', async () => {
+        const profileId = '00000000-0000-4000-8000-000000000038';
+        mocks.codexProfiles = [{
+            id: profileId,
+            displayName: 'Cached Retry Pro',
+            status: 'available',
+            credentialVersion: 1,
+            createdAt: '2026-09-01T00:00:00.000Z',
+            updatedAt: '2026-09-01T00:00:00.000Z',
+            lastValidatedAt: '2026-09-01T00:00:00.000Z',
+            quota: { state: 'current', remainingPercent: 80, weeklyResetsAt: '2026-12-20T00:00:00.000Z', observedAt: '2026-12-11T09:00:00.000Z' },
+        }];
+        mocks.codexBindings = [{ machineId: 'mac-cat', profileId, version: 1 }];
+        mocks.codexLoading = true;
+        mocks.machines = [{ id: 'mac-cat', active: true, metadata: { displayName: 'Cat Mac' }, daemonState: {} }];
+
+        let latest!: AgentUsageController;
+        function Harness({ tick }: { tick: number }) {
+            void tick;
+            latest = useAgentUsage();
+            return null;
+        }
+        let renderer: any;
+        await act(async () => {
+            renderer = TestRenderer.create(<Harness tick={0} />);
+            await Promise.resolve();
+        });
+        // While reloading with old bindings still present, refresh MUST be disabled and emit zero RPCs!
+        expect(latest.canRefreshProvider('codex')).toBe(false);
+        await act(async () => {
+            await latest.refreshProvider('codex');
+        });
+        expect(mocks.codexRefresh).not.toHaveBeenCalled();
+        expect(latest.getProviderRefreshError('codex')).toBeNull();
+
+        // Reload fails (503) leaving cached profile + empty bindings -> retry fails -> surfaces 'failed' error!
+        mocks.codexLoading = false;
+        mocks.codexError = 'codex-account-operation-failed';
+        mocks.codexBindings = [];
+        mocks.codexReload.mockResolvedValueOnce(false);
+        act(() => {
+            renderer.update(<Harness tick={1} />);
+        });
+        expect(latest.canRefreshProvider('codex')).toBe(true);
+        await act(async () => {
+            await latest.refreshProvider('codex');
+        });
+        expect(mocks.codexReload).toHaveBeenCalledTimes(1);
+        expect(latest.getProviderRefreshError('codex')).toBe('failed');
+        expect(latest.lastRefreshAllError).toBe('failed');
+
+        act(() => renderer.unmount());
+    });
 });

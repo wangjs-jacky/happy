@@ -308,11 +308,19 @@ function mergeProviderSnapshots(
             if (a.accountFingerprint != null && b.accountFingerprint === a.accountFingerprint) {
                 return a;
             }
+            if (a.errorCode === 'keychain-deferred') {
+                return b;
+            }
             return b.updatedAt >= a.updatedAt ? b : a;
         }
         if (isAccountSwitchDiscard(a)) {
             if (b.accountFingerprint != null && b.accountFingerprint === a.accountFingerprint) {
                 return b;
+            }
+            // Background `keychain-deferred` placeholders must never overwrite an account-switch discard
+            // tombstone, preventing cached Account A RPC snapshots from resurrecting after a switch.
+            if (b.errorCode === 'keychain-deferred') {
+                return a;
             }
             return a.updatedAt > b.updatedAt ? a : b;
         }
@@ -751,32 +759,38 @@ export function buildUnifiedProviders(params: {
     if (activeCodexEntry) {
         const windows = activeCodexEntry.windows;
         const tightest = getTightestWindow(windows, now);
+        const catalogFailed = codexAccountsError && !codexAccountsLoading;
         rows.push({
             provider: 'codex',
             displayName: PROVIDER_DISPLAY_NAMES.codex,
             status: windows.length > 0
                 ? 'ok'
-                : activeCodexEntry.profile.status !== 'available'
-                    ? 'unauthenticated'
-                    : 'unavailable',
+                : catalogFailed
+                    ? 'error'
+                    : activeCodexEntry.profile.status !== 'available'
+                        ? 'unauthenticated'
+                        : 'unavailable',
             planType: activeCodexEntry.planType,
             accountLabel: activeCodexEntry.profile.displayName,
             sourceMachineName: activeCodexEntry.sourceMachineName,
             updatedAt: activeCodexEntry.updatedAt,
             windows,
             tightestWindow: tightest,
-            errorCode: windows.length > 0
-                ? null
-                : activeCodexEntry.profile.status !== 'available'
-                    ? 'not-signed-in'
-                    : null,
-            stale: activeCodexEntry.quotaStale,
+            errorCode: catalogFailed
+                ? 'network'
+                : windows.length > 0
+                    ? null
+                    : activeCodexEntry.profile.status !== 'available'
+                        ? 'not-signed-in'
+                        : null,
+            stale: activeCodexEntry.quotaStale || (catalogFailed && windows.length > 0),
             retryAt: null,
-            awaitingInitialRead: windows.length === 0 && activeCodexEntry.profile.status === 'available',
+            awaitingInitialRead: !catalogFailed && windows.length === 0 && activeCodexEntry.profile.status === 'available',
             refreshTarget: {
                 kind: 'managed-codex',
                 profileId: activeCodexEntry.profile.id,
-                machineId: activeCodexEntry.refreshableMachineId,
+                // Never trust stale bindings while the catalog is reloading or errored with unknown bindings.
+                machineId: bindingsUnknown ? null : activeCodexEntry.refreshableMachineId,
             },
             codexAccounts: codexEntries,
             hasLocalCodexOption,

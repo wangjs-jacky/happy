@@ -308,8 +308,11 @@ export async function collectAntigravityUsage(
         AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
     };
     const execCommand = options.execCommand ?? defaultExecCommand;
+    const envPath = env.PATH ?? env.Path;
     const command = options.command ?? (
-        await resolveExecutable('agy', env.PATH, [join(homedir(), '.local/bin/agy')])
+        await resolveExecutable('agy', envPath, [join(homedir(), '.local/bin/agy')], {
+            pathExt: env.PATHEXT ?? env.PathExt,
+        })
     );
 
     if (!command) {

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -21,6 +21,7 @@ import {
     collectCodexProviderUsage,
     extractCodexWindowsFromRateLimits,
     isAccountLevelCodexRateLimit,
+    readLocalCodexIdentityFingerprint,
 } from './codexAgentUsage';
 import {
     collectAgentUsagePatch,
@@ -1432,5 +1433,92 @@ describe('codexAgentUsage & atomic patch concurrency', () => {
         );
         expect(keptBOnDeferred.providers.claude?.status).toBe('ok');
         expect(keptBOnDeferred.providers.claude?.windows[0]?.usedPercent).toBe(55);
+
+        // (e) Failed Account A request whose post-failure verifyActiveIdentity() completes AFTER a concurrent
+        // Account A publish stamps post-verify Date.now() and evicts concurrent Account A!
+        let concurrentAPublishMs = 0;
+        let verifyStep = 0;
+        const postVerifyFailureDiscard = await collectClaudeUsage({
+            allowKeychain: true,
+            previous: accountA,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => {
+                verifyStep += 1;
+                if (verifyStep === 1) return { accessToken: 'tok-account-a', planType: 'max' };
+                // Simulate concurrent Account A publish occurring while async verifyActiveIdentity() runs!
+                await new Promise((resolve) => setTimeout(resolve, 15));
+                concurrentAPublishMs = Date.now();
+                await new Promise((resolve) => setTimeout(resolve, 15));
+                return { accessToken: 'tok-account-b', planType: 'max' };
+            },
+            fetchUsage: async () => {
+                const err = new Error('network failed');
+                throw err;
+            },
+        });
+        expect(postVerifyFailureDiscard.checkedAt).toBe(0);
+        expect(postVerifyFailureDiscard.updatedAt).toBeGreaterThanOrEqual(concurrentAPublishMs);
+        const concurrentAMidVerify = await collectClaudeUsage({
+            allowKeychain: true,
+            now: concurrentAPublishMs,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-account-a', planType: 'max' }),
+            fetchUsage: async () => ({
+                status: 200,
+                body: { five_hour: { utilization: 44, resets_at: '2026-12-11T15:00:00.000Z' } },
+            }),
+        });
+        const evictedAfterAsyncVerify = mergeAgentUsageSnapshots(
+            { version: 1, scannedAt: concurrentAPublishMs, providers: { claude: concurrentAMidVerify } },
+            { scannedAt: postVerifyFailureDiscard.updatedAt, providers: { claude: postVerifyFailureDiscard } },
+        );
+        expect(evictedAfterAsyncVerify.providers.claude?.status).toBe('unavailable');
+        expect(evictedAfterAsyncVerify.providers.claude?.windows).toEqual([]);
+
+        // (f) Subsequent background keychain-deferred scan MUST NEVER overwrite an active account-switch discard
+        // tombstone in either merge order (so App RPC caches cannot resurrect old Account A).
+        const laterBgDeferred = {
+            provider: 'claude' as const,
+            status: 'unavailable' as const,
+            source: 'oauth' as const,
+            updatedAt: 9_000,
+            checkedAt: 9_000,
+            windows: [],
+            errorCode: 'keychain-deferred' as const,
+        };
+        const keptTombstone1 = mergeAgentUsageSnapshots(
+            { version: 1, scannedAt: 2_000, providers: { claude: discardedLate200 } },
+            { scannedAt: 9_000, providers: { claude: laterBgDeferred } },
+        );
+        expect(keptTombstone1.providers.claude?.errorCode).toBe('probe-failed');
+        expect(keptTombstone1.providers.claude?.checkedAt).toBe(0);
+        const keptTombstone2 = mergeAgentUsageSnapshots(
+            { version: 1, scannedAt: 9_000, providers: { claude: laterBgDeferred } },
+            { scannedAt: 2_000, providers: { claude: discardedLate200 } },
+        );
+        expect(keptTombstone2.providers.claude?.errorCode).toBe('probe-failed');
+        expect(keptTombstone2.providers.claude?.checkedAt).toBe(0);
+    });
+
+    it('rejects non-regular and oversized local Codex auth.json files safely without blocking', async () => {
+        const tempRoot = await mkdtemp(join(tmpdir(), 'paws-codex-auth-test-'));
+        try {
+            const dirHome = join(tempRoot, 'dir-home');
+            await mkdir(join(dirHome, 'auth.json'), { recursive: true });
+            await expect(readLocalCodexIdentityFingerprint(dirHome)).resolves.toBeNull();
+
+            const hugeHome = join(tempRoot, 'huge-home');
+            await mkdir(hugeHome, { recursive: true });
+            await writeFile(join(hugeHome, 'auth.json'), 'x'.repeat(300 * 1024));
+            await expect(readLocalCodexIdentityFingerprint(hugeHome)).resolves.toBeNull();
+
+            const validHome = join(tempRoot, 'valid-home');
+            await mkdir(validHome, { recursive: true });
+            await writeFile(join(validHome, 'auth.json'), JSON.stringify({ tokens: { account_id: 'acct-safe-1' } }));
+            const fp = await readLocalCodexIdentityFingerprint(validHome);
+            expect(fp).toMatch(/^[a-f0-9]{16}$/);
+        } finally {
+            await rm(tempRoot, { recursive: true, force: true });
+        }
     });
 });

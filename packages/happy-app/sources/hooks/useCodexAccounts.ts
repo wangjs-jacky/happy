@@ -9,7 +9,7 @@ type Snapshot = ListCodexAccountsResponse & { loading: boolean; busy: boolean; e
 type Change = { credentials: unknown; server: string; source: object };
 const metadataChanges = new Set<(change: Change) => void>();
 export type CodexAccountsController = Snapshot & {
-    reload?: () => Promise<void>;
+    reload?: () => Promise<boolean | void>;
     rename(profileId: string, name: string): Promise<boolean>;
     remove(profileId: string): Promise<boolean>;
     bind(machineId: string, profileId: string | null, expectedVersion: number): Promise<boolean>;
@@ -24,6 +24,7 @@ export function useCodexAccounts(): CodexAccountsController {
         let mounted = false;
         let mountGeneration = 0;
         let readSequence = 0;
+        let pendingReload = false;
         let state: Snapshot = { profiles: [], bindings: [], migration: 'none', loading: true, busy: false, error: null };
         const listeners = new Set<() => void>();
         const source = {};
@@ -47,6 +48,12 @@ export function useCodexAccounts(): CodexAccountsController {
         const notifyOthers = () => metadataChanges.forEach(listener => listener({ credentials, server, source }));
         const onMetadataChange = (change: Change) => {
             if (!current() || change.source === source || change.credentials !== credentials || change.server !== server) return;
+            if (state.busy) {
+                // Defer cross-view reload until the active mutation settles so a racing read
+                // can never overwrite a just-committed rename or binding update.
+                pendingReload = true;
+                return;
+            }
             update({ loading: true, error: null });
             void load();
         };
@@ -59,7 +66,14 @@ export function useCodexAccounts(): CodexAccountsController {
                 const code = safeCode(error);
                 if (current() && ['binding-version-conflict', 'profile-not-found', 'codex-account-unavailable'].includes(code)) await load();
                 update({ error: code }); return false;
-            } finally { update({ busy: false }); }
+            } finally {
+                update({ busy: false });
+                if (pendingReload && current()) {
+                    pendingReload = false;
+                    update({ loading: true, error: null });
+                    void load();
+                }
+            }
         }
         return {
             getSnapshot: () => state,
@@ -69,18 +83,23 @@ export function useCodexAccounts(): CodexAccountsController {
                 metadataChanges.add(onMetadataChange);
                 const generation = ++mountGeneration;
                 // AuthProvider publishes its global scope in a parent effect, after child effects.
-                if (credentials) void Promise.resolve().then(() => { if (generation === mountGeneration) return load(); });
+                if (credentials) void Promise.resolve().then(() => { if (generation === mountGeneration && !state.busy) return load(); });
                 else { state = { ...state, loading: false, error: 'authentication-required' }; listeners.forEach(fn => fn()); }
             },
-            close: () => { mounted = false; ++mountGeneration; ++readSequence; metadataChanges.delete(onMetadataChange); },
+            close: () => { mounted = false; pendingReload = false; ++mountGeneration; ++readSequence; metadataChanges.delete(onMetadataChange); },
             reload: async () => {
-                if (!current() || state.busy) return;
+                if (!current() || state.busy) return false;
                 update({ loading: true, error: null });
                 const ok = await load();
-                if (ok) notifyOthers();
+                if (ok) {
+                    notifyOthers();
+                    return true;
+                }
+                return current() && !state.error;
             },
             rename: (profileId: string, name: string) => mutate(async () => {
                 const { profile } = await renameCodexAccount(credentials!, profileId, name);
+                ++readSequence;
                 update({
                     profiles: state.profiles.map((p) => {
                         if (p.id !== profileId) return p;
@@ -120,6 +139,7 @@ export function useCodexAccounts(): CodexAccountsController {
             }),
             bind: (machineId: string, profileId: string | null, expectedVersion: number) => mutate(async () => {
                 const { binding } = await bindCodexAccount(credentials!, machineId, { profileId, expectedVersion });
+                ++readSequence;
                 update({ bindings: state.bindings.map(b => b.machineId === machineId ? binding : b) });
                 notifyOthers();
             }),
