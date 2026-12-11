@@ -126,6 +126,39 @@ describe('TodoView task checklist', () => {
         expect(renderer.root.findAllByProps({ testID: 'todo-checklist-items' })).toHaveLength(1);
     });
 
+    it('updates default expansion as coalesced snapshots change until the user toggles manually', () => {
+        const completedTool = makeTodoTool([
+            { content: 'Step 1', status: 'completed' },
+        ]);
+        const failedFollowupTool = makeTodoTool([
+            { content: 'Step 1', status: 'completed' },
+            { content: 'Step 2', status: 'failed' },
+        ]);
+
+        let renderer!: TestRenderer.ReactTestRenderer;
+        act(() => {
+            renderer = TestRenderer.create(<TodoView tool={completedTool} metadata={null} messages={[]} />);
+        });
+        expect(renderer.root.findAllByProps({ testID: 'todo-checklist-items' })).toHaveLength(0);
+
+        // Coalesced snapshot adds a failed step -> card automatically expands to reveal the failure
+        act(() => {
+            renderer.update(<TodoView tool={failedFollowupTool} metadata={null} messages={[]} />);
+        });
+        expect(renderer.root.findAllByProps({ testID: 'todo-checklist-items' })).toHaveLength(1);
+
+        // Once user explicitly collapses, subsequent updates respect their manual choice
+        act(() => {
+            renderer.root.findByProps({ testID: 'todo-checklist-toggle' }).props.onPress();
+        });
+        expect(renderer.root.findAllByProps({ testID: 'todo-checklist-items' })).toHaveLength(0);
+
+        act(() => {
+            renderer.update(<TodoView tool={makeTodoTool([{ content: 'Step 1', status: 'in_progress' }])} metadata={null} messages={[]} />);
+        });
+        expect(renderer.root.findAllByProps({ testID: 'todo-checklist-items' })).toHaveLength(0);
+    });
+
     it('renders all 5 Antigravity statuses with semantic ginghamDark tokens and accessible labels', () => {
         mocks.theme = mocks.themes.ginghamDark;
         const theme = mocks.themes.ginghamDark;

@@ -496,6 +496,40 @@ describe('AcpBackend plan and Antigravity update_steps handling', () => {
       },
     }));
 
+    // 4) rawInput: null + args.steps and rawOutput: null + error both survive SDK validation
+    enqueueRaw(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-sdk',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_null_raw_input',
+          title: 'Run update_steps',
+          kind: 'other',
+          status: 'completed',
+          rawInput: null,
+          args: { steps: [{ title: 'Null rawInput step', status: 'done' }] },
+        },
+      },
+    }));
+    enqueueRaw(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-sdk',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_null_raw_output',
+          title: 'Run update_steps',
+          kind: 'other',
+          status: 'failed',
+          rawOutput: null,
+          error: 'Checklist update rejected',
+        },
+      },
+    }));
+
     closeRaw();
     await connection.closed;
 
@@ -505,13 +539,66 @@ describe('AcpBackend plan and Antigravity update_steps handling', () => {
         name: 'plan',
         payload: { entries: [{ content: 'SDK step', status: 'in_progress' }] },
       },
+      {
+        type: 'event',
+        name: 'plan',
+        payload: { entries: [{ content: 'Null rawInput step', status: 'completed' }] },
+      },
     ]);
+    expect(emitted).toContainEqual({
+      type: 'tool-result',
+      toolName: 'TodoWrite',
+      status: 'failed',
+      result: 'Checklist update rejected',
+      callId: 'call_null_raw_output',
+    });
     expect(emitted.some((m) => m.type === 'tool-call' && m.callId === 'call_cancel_sdk')).toBe(false);
     expect(emitted).toContainEqual(expect.objectContaining({
       type: 'tool-result',
       callId: 'call_generic_cancel',
       status: 'cancelled',
     }));
+    await backend.dispose();
+  });
+
+  it('keeps a tool call on the generic path when it started generically before being named update_steps', async () => {
+    const backend = new AcpBackend({
+      agentName: 'antigravity',
+      cwd: '/tmp',
+      command: 'agy',
+      args: ['acp'],
+    });
+    const emitted: AgentMessage[] = [];
+    backend.onMessage((msg) => emitted.push(msg));
+
+    const handleUpdate = (backend as unknown as { handleSessionUpdate: (params: unknown) => void }).handleSessionUpdate.bind(backend);
+    handleUpdate({
+      sessionId: 'sess-agy',
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_late_name',
+        title: 'Running tool',
+        kind: 'other',
+        status: 'in_progress',
+      },
+    });
+    handleUpdate({
+      sessionId: 'sess-agy',
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_late_name',
+        title: 'Run update_steps',
+        kind: 'other',
+        status: 'completed',
+        rawInput: { steps: [{ title: 'Late identified step', status: 'done' }] },
+      },
+    });
+
+    // Generic tool call is properly closed and its timeout cleared (no orphaned running tool or leaked timer)
+    expect(emitted).toContainEqual(expect.objectContaining({ type: 'tool-call', callId: 'call_late_name' }));
+    expect(emitted).toContainEqual(expect.objectContaining({ type: 'tool-result', callId: 'call_late_name', status: 'completed' }));
+    expect((backend as unknown as { activeToolCalls: Set<string> }).activeToolCalls.size).toBe(0);
+    expect((backend as unknown as { toolCallTimeouts: Map<string, unknown> }).toolCallTimeouts.size).toBe(0);
     await backend.dispose();
   });
 

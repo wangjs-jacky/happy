@@ -179,11 +179,12 @@ function extractTextFromFailurePayload(value: unknown): string | undefined {
   return undefined;
 }
 
-function extractUpdateStepsFailureDetail(state: { rawOutput?: unknown; content?: unknown; error?: unknown }): string {
-  return extractTextFromFailurePayload(state.rawOutput)
-    ?? extractTextFromFailurePayload(state.content)
-    ?? extractTextFromFailurePayload(state.error)
-    ?? DEFAULT_UPDATE_STEPS_FAILURE_DETAIL;
+function extractOptionalUpdateStepsFailureDetail(
+  source: { rawOutput?: unknown; content?: unknown; error?: unknown },
+): string | undefined {
+  return extractTextFromFailurePayload(source.rawOutput)
+    ?? extractTextFromFailurePayload(source.content)
+    ?? extractTextFromFailurePayload(source.error);
 }
 
 function isAntigravityUpdateStepsUpdate(update: Record<string, unknown>): boolean {
@@ -265,7 +266,9 @@ export function createAntigravityUpdateStepsTracker() {
 
       const status = getNormalizedAcpToolUpdateStatus(update);
       if (status === 'failed') {
-        const errorDetail = extractUpdateStepsFailureDetail(state);
+        const errorDetail = extractOptionalUpdateStepsFailureDetail(update)
+          ?? extractOptionalUpdateStepsFailureDetail(state)
+          ?? DEFAULT_UPDATE_STEPS_FAILURE_DETAIL;
         setTracked(key, { terminal: true });
         return {
           action: 'error',

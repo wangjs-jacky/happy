@@ -227,6 +227,34 @@ describe('createAntigravityUpdateStepsTracker', () => {
     });
   });
 
+  it('prefers terminal frame failure details over earlier progress rawOutput', () => {
+    const tracker = createAntigravityUpdateStepsTracker();
+
+    tracker.intercept('sess-1', {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call_progress_then_fail',
+      title: 'Run update_steps',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { steps: [{ title: 'Step 1', status: 'in_progress' }] },
+      rawOutput: { message: 'Updating tasks' },
+    });
+
+    expect(
+      tracker.intercept('sess-1', {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_progress_then_fail',
+        status: 'failed',
+        content: [{ type: 'content', content: { type: 'text', text: 'Invalid step status' } }],
+      }),
+    ).toEqual({
+      action: 'error',
+      toolCallId: 'call_progress_then_fail',
+      errorDetail: 'Invalid step status',
+      lifecycle: 'terminal',
+    });
+  });
+
   it('abandons pending calls so late completions from an ended prompt are dropped', () => {
     const tracker = createAntigravityUpdateStepsTracker();
 

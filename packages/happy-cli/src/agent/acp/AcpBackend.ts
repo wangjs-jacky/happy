@@ -213,12 +213,12 @@ export function normalizeIncomingSessionUpdateParams(params: unknown): unknown {
     }
   }
 
-  if (update.rawInput === undefined && update.args !== undefined) {
+  if (update.rawInput == null && update.args !== undefined) {
     normalized.rawInput = update.args;
     changed = true;
   }
 
-  if (update.rawOutput === undefined && update.error !== undefined) {
+  if (update.rawOutput == null && update.error !== undefined) {
     normalized.rawOutput = { error: update.error };
     changed = true;
   }
@@ -1089,9 +1089,20 @@ export class AcpBackend implements AgentBackend {
 
     const ctx = this.createHandlerContext();
 
+    const rawToolCallId = typeof (update as Record<string, unknown>).toolCallId === 'string'
+      ? ((update as Record<string, unknown>).toolCallId as string)
+      : undefined;
+    const isTrackedGenericToolCall = Boolean(
+      rawToolCallId && (
+        this.toolCallStates.has(rawToolCallId)
+        || (this.activeToolCalls.has(rawToolCallId) && !this.activeUpdateStepsCalls.has(rawToolCallId))
+      ),
+    );
+
     if (
       this.options.agentName === 'antigravity' &&
-      (sessionUpdateType === 'tool_call' || sessionUpdateType === 'tool_call_update')
+      (sessionUpdateType === 'tool_call' || sessionUpdateType === 'tool_call_update') &&
+      !isTrackedGenericToolCall
     ) {
       const intercepted = this.antigravityUpdateSteps.intercept(
         notification.sessionId,

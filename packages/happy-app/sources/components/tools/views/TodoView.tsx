@@ -46,13 +46,14 @@ export const TodoView = React.memo<ToolViewProps>(({ tool }) => {
     const { theme } = useUnistyles();
     const todosList = React.useMemo(() => extractTodoChecklistItems(tool), [tool]);
     const summary = React.useMemo(() => summarizeTodoChecklist(todosList), [todosList]);
-    const [expanded, setExpanded] = React.useState(() => summary.hasIncomplete);
+    const [userExpanded, setUserExpanded] = React.useState<boolean | null>(null);
+    const expanded = userExpanded ?? summary.hasIncomplete;
     const [hovered, setHovered] = React.useState(false);
     const [focused, setFocused] = React.useState(false);
 
     const handleToggle = React.useCallback(() => {
-        setExpanded((prev) => !prev);
-    }, []);
+        setUserExpanded((prev) => !(prev ?? summary.hasIncomplete));
+    }, [summary.hasIncomplete]);
 
     if (todosList.length === 0) {
         return null;
