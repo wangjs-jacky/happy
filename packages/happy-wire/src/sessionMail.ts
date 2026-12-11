@@ -133,5 +133,6 @@ export const SessionMailActivityRequestSchema = z.object({
     source: z.enum(['human', 'mail']),
     mailId: id.optional(),
     hopCount: z.number().int().nonnegative().max(10).optional(),
+    occurredAt: z.number().int().nonnegative().max(8_640_000_000_000_000).optional(),
 }).strict();
 export type SessionMailActivityRequest = z.infer<typeof SessionMailActivityRequestSchema>;

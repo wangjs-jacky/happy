@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { startDaemonControlServer } from './controlServer';
+import { createSessionMailboxControlHandler, sessionMailControlProof } from './sessionMailbox/auth';
 
 describe('startDaemonControlServer', () => {
   let stopServer: (() => Promise<void>) | null = null;
@@ -117,34 +118,50 @@ describe('startDaemonControlServer', () => {
     expect(launchIndependentSession).toHaveBeenCalledTimes(1);
   });
 
-  it('validates and routes /session-mail/* local control endpoints', async () => {
-    const sessionMailbox = {
+  it('authenticates, limits payload size, validates and routes /session-mail/* local control endpoints', async () => {
+    const handlers = {
       listLinkedSessions: vi.fn(async () => ({ success: true, sessionId: 'parent', sessions: [] })),
       sendMessage: vi.fn(async () => ({ success: true, delivered: true, mailId: 'mail_1', toSessionId: 'child', hopCount: 1 })),
       reportTaskDone: vi.fn(async () => ({ success: true, delivered: true, mailId: 'mail_2', toSessionId: 'parent', hopCount: 1 })),
-      setKeepOpen: vi.fn(() => ({ success: true, sessionId: 'child', keepOpen: true })),
-      recordActivity: vi.fn(() => ({ success: true })),
+      setKeepOpen: vi.fn(async () => ({ success: true, sessionId: 'child', keepOpen: true })),
+      recordActivity: vi.fn(async () => ({ success: true })),
     };
+    const token = 'daemon-secret-token';
+    const authHeader = `PawsMail ${sessionMailControlProof(token)}`;
     const { port, stop } = await startDaemonControlServer({
       getChildren: () => [], stopSession: () => false, spawnSession: vi.fn(),
-      sessionMailbox, requestShutdown: () => {}, onHappySessionWebhook: () => {},
+      sessionMailbox: createSessionMailboxControlHandler(token, handlers),
+      requestShutdown: () => {}, onHappySessionWebhook: () => {},
     });
     stopServer = stop;
-    const post = (path: string, body: unknown) => fetch(`http://127.0.0.1:${port}${path}`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    const post = (path: string, body: unknown, authorization?: string) => fetch(`http://127.0.0.1:${port}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(authorization ? { Authorization: authorization } : {}) },
+      body: JSON.stringify(body),
     });
 
-    expect(await (await post('/session-mail/list', { sessionId: 'parent' })).json()).toEqual({ success: true, sessionId: 'parent', sessions: [] });
-    expect(await (await post('/session-mail/send', { fromSessionId: 'parent', requestId: 'r1', toSessionId: 'child', subject: 'Hi', body: 'Hello' })).json()).toMatchObject({ success: true, delivered: true, mailId: 'mail_1' });
-    expect(await (await post('/session-mail/report-done', { fromSessionId: 'child', requestId: 'r2', status: 'succeeded', summary: 'Done' })).json()).toMatchObject({ success: true, delivered: true, mailId: 'mail_2' });
-    expect(await (await post('/session-mail/keep-open', { sessionId: 'child', keepOpen: true })).json()).toEqual({ success: true, sessionId: 'child', keepOpen: true });
-    expect(await (await post('/session-mail/activity', { sessionId: 'child', source: 'human' })).json()).toEqual({ success: true });
+    // Missing or invalid Authorization header is rejected with HTTP 401 before touching handlers
+    expect((await post('/session-mail/list', { sessionId: 'parent' })).status).toBe(401);
+    expect((await post('/session-mail/send', { fromSessionId: 'parent', requestId: 'r1', toSessionId: 'child', subject: 'Hi', body: 'Hello' }, 'PawsMail wrong')).status).toBe(401);
+    expect((await post('/session-mail/keep-open', { sessionId: 'child', keepOpen: true })).status).toBe(401);
+    expect(handlers.listLinkedSessions).not.toHaveBeenCalled();
+    expect(handlers.sendMessage).not.toHaveBeenCalled();
+    expect(handlers.setKeepOpen).not.toHaveBeenCalled();
+
+    // Valid HMAC authorization routes through to handlers
+    expect(await (await post('/session-mail/list', { sessionId: 'parent' }, authHeader)).json()).toEqual({ success: true, sessionId: 'parent', sessions: [] });
+    expect(await (await post('/session-mail/send', { fromSessionId: 'parent', requestId: 'r1', toSessionId: 'child', subject: 'Hi', body: 'Hello' }, authHeader)).json()).toMatchObject({ success: true, delivered: true, mailId: 'mail_1' });
+    expect(await (await post('/session-mail/report-done', { fromSessionId: 'child', requestId: 'r2', status: 'succeeded', summary: 'Done' }, authHeader)).json()).toMatchObject({ success: true, delivered: true, mailId: 'mail_2' });
+    expect(await (await post('/session-mail/keep-open', { sessionId: 'child', keepOpen: true }, authHeader)).json()).toEqual({ success: true, sessionId: 'child', keepOpen: true });
+    expect(await (await post('/session-mail/activity', { sessionId: 'child', source: 'human', occurredAt: 1700000000000 }, authHeader)).json()).toEqual({ success: true });
 
     // Invalid payloads rejected with HTTP 400 without invoking handler
-    expect((await post('/session-mail/send', { fromSessionId: 'parent', requestId: 'r1', toSessionId: 'child', subject: '', body: 'Hello' })).status).toBe(400);
-    expect((await post('/session-mail/report-done', { fromSessionId: 'child', requestId: 'r2', status: 'invalid', summary: 'Done' })).status).toBe(400);
-    expect(sessionMailbox.sendMessage).toHaveBeenCalledTimes(1);
-    expect(sessionMailbox.reportTaskDone).toHaveBeenCalledTimes(1);
+    expect((await post('/session-mail/send', { fromSessionId: 'parent', requestId: 'r1', toSessionId: 'child', subject: '', body: 'Hello' }, authHeader)).status).toBe(400);
+    expect((await post('/session-mail/report-done', { fromSessionId: 'child', requestId: 'r2', status: 'invalid', summary: 'Done' }, authHeader)).status).toBe(400);
+    // Oversized payload rejected by route bodyLimit with HTTP 413
+    expect((await post('/session-mail/list', { sessionId: 'a'.repeat(20 * 1024) }, authHeader)).status).toBe(413);
+    expect(handlers.sendMessage).toHaveBeenCalledTimes(1);
+    expect(handlers.reportTaskDone).toHaveBeenCalledTimes(1);
   });
 
 });

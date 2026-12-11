@@ -657,7 +657,9 @@ export async function runAcp(opts: {
 
   const sessionManager = new AcpSessionManager();
   invalidateRoleReceipts = () => sessionManager.invalidateRoleSaveObservations();
-  const delegationPrompt = createDelegationPromptLifecycle({ delegatedChild: Boolean(delegatedLaunch) || opts.agentName !== 'antigravity' });
+  const delegationPrompt = createDelegationPromptLifecycle({
+    delegatedChild: Boolean(delegatedLaunch || process.env.HAPPY_LINKED_CHILD_SESSION === '1') || opts.agentName !== 'antigravity',
+  });
   permissionHandler = new GenericAcpPermissionHandler(session, opts.agentName, id => sessionManager.getSessionCallId(id));
   // Drop any permission requests left in agent state from a previous CLI
   // process that died while a tool prompt was open — see the matching

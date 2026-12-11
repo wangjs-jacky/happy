@@ -722,4 +722,42 @@ describe('persisted delegation session recovery', () => {
         expect(f.rpc.mock.calls.filter(call => call[2] === 'delegation-prepare')).toHaveLength(0);
         expect(axios.post).not.toHaveBeenCalled(); expect(f.sessions.get('child')!.pid).toBe(0);
     });
+
+    it('marks mailbox-linked start_session children as delegated so recursive delegate_task and role mutations are blocked', async () => {
+        vi.spyOn(process, 'kill').mockReturnValue(true);
+        const actualService = await vi.importActual<typeof import('./delegation/service')>('./delegation/service');
+        mocks.createService.mockImplementation(actualService.createDelegationService);
+        const directory = mkdtempSync(join(tmpdir(), 'paws-delegation-depth1-')); directories.push(directory);
+        const encryption = { encryptionKey: new Uint8Array(32).fill(5), encryptionVariant: 'legacy' as const,
+            seq: 0, metadataVersion: 1, agentStateVersion: 1 };
+        const childMeta = { path: '/project', flavor: 'antigravity', machineId: 'machine', hostPid: process.pid,
+            parentSessionId: 'root-parent', capabilities: { delegationRoutes: 1 } } as Metadata;
+        const tracked: TrackedSession = { happySessionId: 'indep-child', pid: process.pid, startedBy: 'daemon',
+            encryption, happySessionMetadataFromLocalWebhook: childMeta };
+        const runtime = await createDaemonDelegationRuntime({
+            directory, machineId: 'machine', serverUrl: 'https://relay.test', token: 'token',
+            api: { createCodexSessionGrant: vi.fn() },
+            machineClient: {
+                isConnected: () => true,
+                callSessionRpc: vi.fn(async () => ({ agent: 'antigravity', permissionMode: 'default', hostPid: process.pid })) as any,
+            },
+            findSession: id => id === 'indep-child' ? tracked : undefined,
+            fetchSnapshot: async () => ({ metadata: childMeta, agentState: null }),
+            spawn: vi.fn(),
+            retainRecoveredSession: vi.fn(),
+            isLinkedChild: id => id === 'indep-child',
+        });
+        const response = await runtime.handle({
+            action: 'start',
+            parentSessionId: 'indep-child',
+            protocolVersion: 3,
+            requestId: 'depth-2-attempt',
+            intent: 'explicit',
+            route: { agent: 'codex' },
+            prompt: 'Should be blocked at depth 1',
+            wait: false,
+        });
+        expect(response).toMatchObject({ success: false, error: expect.stringContaining('Recursive delegation is disabled') });
+        runtime.dispose();
+    });
 });

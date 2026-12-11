@@ -160,8 +160,8 @@ export class ApiSessionClient extends EventEmitter {
     private agentState: AgentState | null;
     private agentStateVersion: number;
     private socket: Socket<ServerToClientEvents, ClientToServerEvents>;
-    private pendingInputMessages: Array<{ type: 'user'; message: UserMessage } | { type: 'file'; message: FileEventMessage }> = [];
-    private pendingMessageCallback: ((message: UserMessage) => void) | null = null;
+    private pendingInputMessages: Array<{ type: 'user'; message: UserMessage; isReplay?: boolean } | { type: 'file'; message: FileEventMessage }> = [];
+    private pendingMessageCallback: ((message: UserMessage, isReplay?: boolean) => void) | null = null;
     private pendingFileEventCallback: ((data: FileEventMessage) => void) | null = null;
     private blobKey: Uint8Array | null = null;
     /**
@@ -465,7 +465,7 @@ export class ApiSessionClient extends EventEmitter {
     // Supplying both handlers installs them atomically before startup messages
     // replay, preserving file/text order and therefore attachment ownership.
     onUserMessage(callback: (data: UserMessage) => void, onFileEvent?: (data: FileEventMessage) => void) {
-        this.pendingMessageCallback = message => {
+        this.pendingMessageCallback = (message, isReplay) => {
             if (this.delegationRetiring) return;
             if (message.meta?.delegation) {
                 if (!message.localId || !this.delegationReporter || this.acceptedDelegationInputs.has(message.localId)
@@ -484,14 +484,22 @@ export class ApiSessionClient extends EventEmitter {
             if (message.meta?.sessionMail) {
                 this.hasSeenSessionMail = true;
             } else if (
-                !message.meta?.delegation
+                !isReplay
+                && !message.meta?.delegation
                 && !message.meta?.scheduledRun
                 && message.meta?.sentFrom !== 'paws-delegation'
                 && message.meta?.sentFrom !== 'paws-session-mail'
-                && (this.hasSeenSessionMail || this.delegatedBinding || this.metadata?.parentSessionId)
+                && (
+                    this.hasSeenSessionMail
+                    || this.delegatedBinding
+                    || this.metadata?.parentSessionId
+                    || process.env.HAPPY_LINKED_CHILD_SESSION === '1'
+                    || Boolean(this.metadata?.delegatedTasks?.length)
+                    || Boolean(this.metadata?.delegationV2?.tasks?.length)
+                )
             ) {
-                // Human input resets automatic mail hop counters and extends child idle sleep windows.
-                void notifyDaemonSessionMailActivity({ sessionId: this.sessionId, source: 'human' });
+                // Live human input resets automatic mail hop counters and extends child idle sleep windows.
+                void notifyDaemonSessionMailActivity({ sessionId: this.sessionId, source: 'human', occurredAt: Date.now() });
             }
             if (message.localId) this.pendingUserInputIds.add(message.localId);
             callback(message);
@@ -529,7 +537,7 @@ export class ApiSessionClient extends EventEmitter {
         const pending = this.pendingInputMessages;
         this.pendingInputMessages = [];
         for (const item of pending) {
-            if (item.type === 'user' && this.pendingMessageCallback) this.pendingMessageCallback(item.message);
+            if (item.type === 'user' && this.pendingMessageCallback) this.pendingMessageCallback(item.message, item.isReplay);
             else if (item.type === 'file' && this.pendingFileEventCallback) this.pendingFileEventCallback(item.message);
             else this.pendingInputMessages.push(item);
         }
@@ -733,10 +741,11 @@ export class ApiSessionClient extends EventEmitter {
             // Never trust a localId supplied inside encrypted user content.
             userResult.data.localId = localId ?? undefined;
             if (localId && seq !== undefined) this.receivedUserSequences.set(localId, seq);
+            const isReplay = typeof seq === 'number' && seq <= this.initialMessageSeq;
             if (this.pendingMessageCallback) {
-                this.pendingMessageCallback(userResult.data);
+                this.pendingMessageCallback(userResult.data, isReplay);
             } else {
-                this.pendingInputMessages.push({ type: 'user', message: userResult.data });
+                this.pendingInputMessages.push({ type: 'user', message: userResult.data, isReplay });
             }
             return;
         }

@@ -106,6 +106,7 @@ export function createIndependentSessionLauncher(deps: {
         title: string;
         agent: IndependentSessionAgent;
     }) => void | Promise<void>;
+    isLinkedChild?: (sessionId: string) => boolean;
 }) {
     const requests = new Map<string, { input: string; sessionId?: string; promise?: Promise<IndependentTaskResult>; result?: IndependentTaskResult }>();
     return (parentSessionId: string, task: IndependentTask, context?: DelegationContext): Promise<IndependentTaskResult> => {
@@ -125,6 +126,9 @@ export function createIndependentSessionLauncher(deps: {
                 const metadata = parent ? await deps.readMetadata(parent) : null;
                 if (!metadata || !parent?.encryption) throw new Error('Parent session is not tracked by this daemon');
                 if (metadata.application || metadata.sandbox?.enabled) throw new Error('Independent sessions are unavailable for application-bound or sandboxed sessions');
+                if (metadata.delegatedTask || deps.isLinkedChild?.(parentSessionId)) {
+                    throw new Error('Recursive child sessions are disabled for linked child sessions (max depth 1)');
+                }
                 if (!isOneOf(INDEPENDENT_SESSION_AGENTS, metadata.flavor)) {
                     throw new Error(`Independent sessions are not supported for agent '${metadata.flavor ?? 'unknown'}'`);
                 }
@@ -155,6 +159,7 @@ export function createIndependentSessionLauncher(deps: {
                                 : undefined,
                         } : {}),
                         parentSessionId,
+                        linkedChildSession: true,
                         ...(targetAgent === 'codex' ? {
                             codexSessionGrant,
                             expectedCodexAccountProfileId: sameAgent ? metadata.codexAccountProfileId : undefined,

@@ -98,9 +98,11 @@ describe('sessionMail wire contracts', () => {
             sessionId: 'sess_child',
             keepOpen: true,
         });
-        expect(SessionMailActivityRequestSchema.parse({ sessionId: 'sess_child', source: 'human' })).toEqual({
+        expect(SessionMailActivityRequestSchema.parse({ sessionId: 'sess_child', source: 'human', occurredAt: 1700000000000 })).toEqual({
             sessionId: 'sess_child',
             source: 'human',
+            occurredAt: 1700000000000,
         });
+        expect(SessionMailActivityRequestSchema.safeParse({ sessionId: 'sess_child', source: 'human', occurredAt: -1 }).success).toBe(false);
     });
 });

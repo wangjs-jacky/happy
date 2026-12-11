@@ -35,6 +35,7 @@ export async function createDaemonDelegationRuntime(input: {
     idleSleep?: IdleSleepManager;
     idleSleepTimeoutMs?: number;
     hooks?: DelegationLifecycleHooks;
+    isLinkedChild?(sessionId: string): boolean;
 }) {
     function sessionRecord(id: string) {
         const tracked = input.findSession(id);
@@ -108,7 +109,8 @@ export async function createDaemonDelegationRuntime(input: {
             const runtime = options?.inspection ? null : await nativeContext(id, tracked, snapshot);
             return { id, agent: metadata.flavor as 'codex' | 'antigravity', directory: metadata.path, permissionMode: runtime?.permissionMode ?? 'read-only',
                 appendSystemPrompt: runtime?.appendSystemPrompt, accountProfileId: metadata.codexAccountProfileId,
-                application: metadata.application, sandbox: Boolean(metadata.sandbox?.enabled), delegated: Boolean(metadata.delegatedTask),
+                application: metadata.application, sandbox: Boolean(metadata.sandbox?.enabled),
+                delegated: Boolean(metadata.delegatedTask) || Boolean(input.isLinkedChild?.(id)),
                 delegationRoutes: metadata.capabilities?.delegationRoutes === 1,
                 ...(options?.inspection ? { inspectionOnly: true } : {}) };
         },

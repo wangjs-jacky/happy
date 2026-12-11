@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import axios from 'axios';
 import {
     SESSION_MAIL_MAX_AUTO_HOPS,
@@ -105,6 +105,14 @@ function escapeXmlAttr(value: string): string {
         .replace(/[\r\n]+/g, ' ');
 }
 
+function sanitizeEnvelopeText(value: string): string {
+    return value.replace(/<(\/?\s*paws-session-mail\b)/gi, '&lt;$1');
+}
+
+function deterministicMailId(fromSessionId: string, requestId: string): string {
+    return `mail_${createHash('sha256').update(JSON.stringify([fromSessionId, requestId])).digest('hex').slice(0, 24)}`;
+}
+
 export function formatSessionMailDisplayText(mail: SessionMailMeta, body: string): string {
     const senderLabel = [mail.fromAgent, mail.fromTitle].filter(Boolean).join(' · ') || mail.fromSessionId;
     return `[来自 ${senderLabel}] ${mail.subject}\n\n${body}`;
@@ -125,9 +133,9 @@ export function formatSessionMailEnvelope(mail: SessionMailMeta, body: string): 
 
     return [
         `<paws-session-mail ${attrs.join(' ')}>`,
-        `Subject: ${mail.subject}`,
+        `Subject: ${sanitizeEnvelopeText(mail.subject)}`,
         '',
-        body,
+        sanitizeEnvelopeText(body),
         '</paws-session-mail>',
         '',
         `[System note: This is an automated inter-session message from a linked Paws session, NOT a direct message from the human user. If kind is "task_done" or "reply", summarize or act on it for the human user directly — do NOT send a courtesy reply back to the sender unless you have concrete follow-up work. If kind is "message" or "question" and a response is needed, use send_session_message with kind="reply" and replyToMailId="${mail.mailId}".]`,
@@ -173,7 +181,7 @@ export function createSessionMailboxService(options: {
     const { deps } = options;
     const maxAutoHops = options.maxAutoHops ?? SESSION_MAIL_MAX_AUTO_HOPS;
     const store = createSessionMailboxStore(options.directory);
-    const state: StoredMailboxState = store.load();
+    let state: StoredMailboxState = store.load();
     const ownsIdleSleep = !options.idleSleep;
     const idleSleep = options.idleSleep ?? createIdleSleepManager({
         initialKeepOpen: state.keepOpenSessionIds,
@@ -191,13 +199,29 @@ export function createSessionMailboxService(options: {
     const rebuildIndexes = () => {
         mailsById.clear();
         mailsByRequestKey.clear();
+        linksByChild.clear();
+        humanResetAt.clear();
+        sessionHopContext.clear();
+
+        for (const [sessionId, timestamp] of Object.entries(state.humanResetAtBySession ?? {})) {
+            humanResetAt.set(sessionId, timestamp);
+        }
+        for (const link of state.links) {
+            linksByChild.set(link.childSessionId, link);
+        }
         for (const record of state.mails) {
             mailsById.set(record.mailId, record);
             mailsByRequestKey.set(JSON.stringify([record.fromSessionId, record.requestId]), record);
-        }
-        linksByChild.clear();
-        for (const link of state.links) {
-            linksByChild.set(link.childSessionId, link);
+            if (!record.delivered) continue;
+            const resetAt = humanResetAt.get(record.toSessionId) ?? 0;
+            if (record.createdAt > resetAt) {
+                const previous = sessionHopContext.get(record.toSessionId);
+                sessionHopContext.set(record.toSessionId, {
+                    hopCount: Math.max(previous?.hopCount ?? 0, record.hopCount),
+                    lastMailId: record.mailId,
+                    updatedAt: Math.max(previous?.updatedAt ?? 0, record.createdAt),
+                });
+            }
         }
     };
     rebuildIndexes();
@@ -210,10 +234,20 @@ export function createSessionMailboxService(options: {
         return result;
     };
 
-    const persist = () => {
-        state.keepOpenSessionIds = idleSleep.listKeepOpen();
-        state.links = [...linksByChild.values()];
-        store.save(state);
+    const buildCandidateState = (overrides?: Partial<StoredMailboxState>): StoredMailboxState => ({
+        version: 1,
+        mails: overrides?.mails ?? [...state.mails],
+        doneMailByTaskVersion: overrides?.doneMailByTaskVersion ?? { ...state.doneMailByTaskVersion },
+        links: overrides?.links ?? [...linksByChild.values()],
+        keepOpenSessionIds: overrides?.keepOpenSessionIds ?? idleSleep.listKeepOpen(),
+        humanResetAtBySession: overrides?.humanResetAtBySession ?? Object.fromEntries(humanResetAt.entries()),
+    });
+
+    /** Atomically persist before updating in-memory state so a failed disk save can never poison live indexes. */
+    const commitState = (candidate: StoredMailboxState): void => {
+        const saved = store.save(candidate);
+        state = saved;
+        rebuildIndexes();
     };
 
     const syncDelegationLinks = () => {
@@ -266,7 +300,7 @@ export function createSessionMailboxService(options: {
         let baseHop = currentHop;
         if (replyToMailId) {
             const repliedMail = mailsById.get(replyToMailId);
-            if (repliedMail && repliedMail.toSessionId === fromSessionId && repliedMail.createdAt >= resetAt) {
+            if (repliedMail && repliedMail.toSessionId === fromSessionId && repliedMail.createdAt > resetAt) {
                 baseHop = Math.max(baseHop, repliedMail.hopCount);
             }
         }
@@ -274,21 +308,14 @@ export function createSessionMailboxService(options: {
     };
 
     const recordDeliveredMail = (record: StoredSessionMailRecord) => {
-        state.mails.push(record);
-        if (state.mails.length > 500) {
-            state.mails = state.mails.slice(-500);
-        }
-        mailsById.set(record.mailId, record);
-        mailsByRequestKey.set(JSON.stringify([record.fromSessionId, record.requestId]), record);
+        const nextDone = { ...state.doneMailByTaskVersion };
         if (record.kind === 'task_done' && record.taskId && record.taskVersion) {
-            state.doneMailByTaskVersion[doneMailKey(record.taskId, record.taskVersion)] = record.mailId;
+            nextDone[doneMailKey(record.taskId, record.taskVersion)] = record.mailId;
         }
-        sessionHopContext.set(record.toSessionId, {
-            hopCount: record.hopCount,
-            lastMailId: record.mailId,
-            updatedAt: record.createdAt,
-        });
-        persist();
+        commitState(buildCandidateState({
+            mails: [...state.mails, record],
+            doneMailByTaskVersion: nextDone,
+        }));
     };
 
     async function deliverMail(params: {
@@ -307,7 +334,7 @@ export function createSessionMailboxService(options: {
         autoFallback?: boolean;
         hopCount: number;
     }): Promise<SessionMailSendResponse> {
-        const mailId = `mail_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+        const mailId = deterministicMailId(params.fromSessionId, params.requestId);
         const sessionMail = SessionMailMetaSchema.parse({
             mailId,
             kind: params.kind,
@@ -347,26 +374,32 @@ export function createSessionMailboxService(options: {
             };
         }
 
-        const createdAt = Date.now();
-        recordDeliveredMail({
-            mailId,
-            requestId: params.requestId,
-            inputHash: params.inputHash,
-            kind: params.kind,
-            fromSessionId: params.fromSessionId,
-            fromTitle: sessionMail.fromTitle,
-            fromAgent: sessionMail.fromAgent,
-            toSessionId: params.toSessionId,
-            taskId: params.taskId,
-            taskVersion: params.taskVersion,
-            replyToMailId: params.replyToMailId,
-            subject: sessionMail.subject,
-            body: params.body,
-            autoFallback: params.autoFallback,
-            hopCount: params.hopCount,
-            delivered: true,
-            createdAt,
-        });
+        const createdAt = Math.max(Date.now(), (humanResetAt.get(params.toSessionId) ?? 0) + 1);
+        try {
+            recordDeliveredMail({
+                mailId,
+                requestId: params.requestId,
+                inputHash: params.inputHash,
+                kind: params.kind,
+                fromSessionId: params.fromSessionId,
+                fromTitle: sessionMail.fromTitle,
+                fromAgent: sessionMail.fromAgent,
+                toSessionId: params.toSessionId,
+                taskId: params.taskId,
+                taskVersion: params.taskVersion,
+                replyToMailId: params.replyToMailId,
+                subject: sessionMail.subject,
+                autoFallback: params.autoFallback,
+                hopCount: params.hopCount,
+                delivered: true,
+                createdAt,
+            });
+        } catch (error) {
+            logger.warn('[SESSION MAILBOX] Failed to persist delivered mail record', {
+                mailId,
+                error: error instanceof Error ? error.message : String(error),
+            });
+        }
         idleSleep.touch(params.fromSessionId);
         idleSleep.touch(params.toSessionId);
 
@@ -379,13 +412,25 @@ export function createSessionMailboxService(options: {
         };
     }
 
+    const STATUS_SORT_PRIORITY: Record<LinkedSessionStatus, number> = {
+        active: 0,
+        idle: 1,
+        unknown: 2,
+        archived: 3,
+    };
+
     return {
         idleSleep,
+        isLinkedChild(sessionId: string): boolean {
+            syncDelegationLinks();
+            return linksByChild.has(sessionId) || Boolean(deps.resolveChildTask?.(sessionId));
+        },
         registerLink(input: RegisterSessionLinkInput): void {
             if (disposed) return;
             if (input.childSessionId === input.parentSessionId) return;
-            const existing = linksByChild.get(input.childSessionId);
-            linksByChild.set(input.childSessionId, {
+            const nextLinks = new Map(linksByChild);
+            const existing = nextLinks.get(input.childSessionId);
+            nextLinks.set(input.childSessionId, {
                 childSessionId: input.childSessionId,
                 parentSessionId: input.parentSessionId,
                 source: input.source,
@@ -394,7 +439,7 @@ export function createSessionMailboxService(options: {
                 agent: input.agent?.slice(0, 64) ?? existing?.agent,
                 createdAt: existing?.createdAt ?? Date.now(),
             });
-            persist();
+            commitState(buildCandidateState({ links: [...nextLinks.values()] }));
         },
         async listLinkedSessions(raw: SessionMailListRequest): Promise<ListLinkedSessionsResponse> {
             try {
@@ -438,10 +483,12 @@ export function createSessionMailboxService(options: {
                     });
                 }
 
+                entries.sort((a, b) => STATUS_SORT_PRIORITY[a.status] - STATUS_SORT_PRIORITY[b.status]);
+
                 return {
                     success: true,
                     sessionId: request.sessionId,
-                    sessions: entries,
+                    sessions: entries.slice(0, 200),
                 };
             } catch (error) {
                 return {
@@ -500,12 +547,12 @@ export function createSessionMailboxService(options: {
                         deps.inspectSession(request.fromSessionId),
                         deps.inspectSession(request.toSessionId),
                     ]);
-                    if (fromInfo?.application || fromInfo?.sandbox || toInfo?.application || toInfo?.sandbox) {
+                    if (!fromInfo || fromInfo.status === 'unknown' || fromInfo.application || fromInfo.sandbox || toInfo?.application || toInfo?.sandbox) {
                         return {
                             success: false,
                             delivered: false,
                             reason: 'not_linked',
-                            error: 'Session mail is unavailable for application-bound or sandboxed sessions',
+                            error: 'Session mail is unavailable for unverified, application-bound, or sandboxed sessions',
                         };
                     }
 
@@ -602,12 +649,12 @@ export function createSessionMailboxService(options: {
                     }
 
                     const fromInfo = await deps.inspectSession(request.fromSessionId);
-                    if (fromInfo?.application || fromInfo?.sandbox) {
+                    if (!fromInfo || fromInfo.status === 'unknown' || fromInfo.application || fromInfo.sandbox) {
                         return {
                             success: false,
                             delivered: false,
                             reason: 'not_linked',
-                            error: 'Session mail is unavailable for application-bound or sandboxed sessions',
+                            error: 'Session mail is unavailable for unverified, application-bound, or sandboxed sessions',
                         };
                     }
 
@@ -629,11 +676,13 @@ export function createSessionMailboxService(options: {
                         const existingDoneMailId = state.doneMailByTaskVersion[doneMailKey(taskId, taskVersion)];
                         if (existingDoneMailId) {
                             return {
-                                success: true,
-                                delivered: true,
+                                success: false,
+                                delivered: false,
                                 mailId: existingDoneMailId,
                                 toSessionId: parentSessionId,
                                 duplicate: true,
+                                reason: 'invalid_request',
+                                error: 'Completion for this task version was already reported; use send_session_message for follow-up updates.',
                             };
                         }
                     }
@@ -753,39 +802,68 @@ export function createSessionMailboxService(options: {
                 });
             });
         },
-        recordActivity(raw: SessionMailActivityRequest): { success: boolean } {
-            try {
-                if (disposed) return { success: false };
-                const request = SessionMailActivityRequestSchema.parse(raw);
-                if (request.source === 'human') {
-                    sessionHopContext.delete(request.sessionId);
-                    humanResetAt.set(request.sessionId, Date.now());
-                } else if (request.hopCount !== undefined) {
-                    sessionHopContext.set(request.sessionId, {
-                        hopCount: request.hopCount,
-                        lastMailId: request.mailId,
-                        updatedAt: Date.now(),
-                    });
+        async recordActivity(raw: SessionMailActivityRequest): Promise<{ success: boolean }> {
+            return serialize(async () => {
+                try {
+                    if (disposed) return { success: false };
+                    const request = SessionMailActivityRequestSchema.parse(raw);
+                    const info = await deps.inspectSession(request.sessionId);
+                    if (!info || info.application || info.sandbox) {
+                        return { success: false };
+                    }
+                    const eventAt = request.occurredAt ?? Date.now();
+                    if (request.source === 'human') {
+                        const nextResetAt = Math.max(humanResetAt.get(request.sessionId) ?? 0, eventAt);
+                        const nextResets = { ...Object.fromEntries(humanResetAt.entries()), [request.sessionId]: nextResetAt };
+                        commitState(buildCandidateState({ humanResetAtBySession: nextResets }));
+                    } else if (request.hopCount !== undefined) {
+                        const resetAt = humanResetAt.get(request.sessionId) ?? 0;
+                        if (eventAt > resetAt) {
+                            const previous = sessionHopContext.get(request.sessionId);
+                            sessionHopContext.set(request.sessionId, {
+                                hopCount: Math.max(previous?.hopCount ?? 0, request.hopCount),
+                                lastMailId: request.mailId ?? previous?.lastMailId,
+                                updatedAt: Math.max(previous?.updatedAt ?? 0, eventAt),
+                            });
+                        }
+                    }
+                    idleSleep.touch(request.sessionId);
+                    return { success: true };
+                } catch {
+                    return { success: false };
                 }
-                idleSleep.touch(request.sessionId);
-                return { success: true };
-            } catch {
-                return { success: false };
-            }
+            });
         },
-        setKeepOpen(raw: SessionMailKeepOpenRequest): SessionMailKeepOpenResponse {
-            try {
-                if (disposed) return { success: false, error: 'Session mailbox is stopping' };
-                const request = SessionMailKeepOpenRequestSchema.parse(raw);
-                idleSleep.setKeepOpen(request.sessionId, request.keepOpen);
-                persist();
-                return { success: true, sessionId: request.sessionId, keepOpen: request.keepOpen };
-            } catch (error) {
-                return {
-                    success: false,
-                    error: (error instanceof Error ? error.message : 'Invalid keepOpen request').slice(0, 4_000),
-                };
-            }
+        async setKeepOpen(raw: SessionMailKeepOpenRequest): Promise<SessionMailKeepOpenResponse> {
+            return serialize(async () => {
+                try {
+                    if (disposed) return { success: false, error: 'Session mailbox is stopping' };
+                    const request = SessionMailKeepOpenRequestSchema.parse(raw);
+                    const info = await deps.inspectSession(request.sessionId);
+                    const allowed = request.keepOpen
+                        ? Boolean(info && !info.application && !info.sandbox)
+                        : Boolean((info && !info.application && !info.sandbox) || idleSleep.isKeepOpen(request.sessionId));
+                    if (!allowed) {
+                        return {
+                            success: false,
+                            sessionId: request.sessionId,
+                            error: 'Session is unavailable or restricted',
+                        };
+                    }
+                    const currentKeepOpen = idleSleep.listKeepOpen();
+                    const nextKeepOpen = request.keepOpen
+                        ? [...new Set([...currentKeepOpen, request.sessionId])]
+                        : currentKeepOpen.filter(id => id !== request.sessionId);
+                    commitState(buildCandidateState({ keepOpenSessionIds: nextKeepOpen }));
+                    idleSleep.setKeepOpen(request.sessionId, request.keepOpen);
+                    return { success: true, sessionId: request.sessionId, keepOpen: request.keepOpen };
+                } catch (error) {
+                    return {
+                        success: false,
+                        error: (error instanceof Error ? error.message : 'Invalid keepOpen request').slice(0, 4_000),
+                    };
+                }
+            });
         },
         hasDoneMail(taskId: string, version: number): boolean {
             return Boolean(state.doneMailByTaskVersion[doneMailKey(taskId, version)]);
@@ -847,14 +925,29 @@ export function createDaemonSessionMailboxRuntime(input: {
                 const pid = tracked.startedBy === 'persisted' && tracked.pid === 0 ? localMeta?.hostPid : tracked.pid;
                 const alive = isPidAlive(pid);
                 const snapshot = tracked.encryption ? await input.fetchSnapshot(sessionId, tracked) : null;
-                const metadata = snapshot?.metadata ?? localMeta;
-                const sameMachine = !metadata?.machineId || metadata.machineId === input.machineId;
-                const archived = !alive || archivedLifecycle(metadata);
-                const application = Boolean(metadata?.application);
-                const sandbox = Boolean(metadata?.sandbox?.enabled);
-                const busy = snapshot?.agentState?.turnStatus?.status === 'running'
-                    || snapshot?.agentState?.claudeThinking === true;
-                const deliverable = Boolean(alive && !archived && sameMachine && tracked.encryption && !application && !sandbox);
+                const metadata = snapshot?.metadata;
+                if (!metadata) {
+                    // Fail closed whenever an authenticated live snapshot cannot be verified.
+                    return {
+                        sessionId,
+                        title: localMeta?.summary?.text ?? localMeta?.name,
+                        agent: localMeta?.flavor,
+                        parentSessionId: localMeta?.parentSessionId,
+                        taskId: localMeta?.delegatedTask?.taskId,
+                        application: Boolean(localMeta?.application),
+                        sandbox: Boolean(localMeta?.sandbox?.enabled),
+                        status: !alive ? 'archived' : 'unknown',
+                        deliverable: false,
+                    };
+                }
+                const sameMachine = metadata.machineId === input.machineId;
+                const sameHostPid = typeof pid === 'number' && pid > 0 && metadata.hostPid === pid;
+                const archived = !alive || !sameHostPid || archivedLifecycle(metadata);
+                const application = Boolean(metadata.application);
+                const sandbox = Boolean(metadata.sandbox?.enabled);
+                const busy = snapshot.agentState?.turnStatus?.status === 'running'
+                    || snapshot.agentState?.claudeThinking === true;
+                const deliverable = Boolean(alive && sameHostPid && !archived && sameMachine && tracked.encryption && !application && !sandbox);
                 const status: LinkedSessionStatus = archived
                     ? 'archived'
                     : !deliverable
@@ -864,10 +957,10 @@ export function createDaemonSessionMailboxRuntime(input: {
                             : 'idle';
                 return {
                     sessionId,
-                    title: metadata?.summary?.text ?? metadata?.name,
-                    agent: metadata?.flavor,
-                    parentSessionId: metadata?.parentSessionId,
-                    taskId: metadata?.delegatedTask?.taskId,
+                    title: metadata.summary?.text ?? metadata.name,
+                    agent: metadata.flavor,
+                    parentSessionId: metadata.parentSessionId,
+                    taskId: metadata.delegatedTask?.taskId,
                     application,
                     sandbox,
                     status,
@@ -879,23 +972,42 @@ export function createDaemonSessionMailboxRuntime(input: {
                 if (!tracked?.encryption || tracked.happySessionId !== toSessionId) {
                     throw new Error('Target session encryption is unavailable on this daemon');
                 }
+                const encryption = {
+                    ...tracked.encryption,
+                    encryptionKey: new Uint8Array(tracked.encryption.encryptionKey),
+                };
                 const localMeta = tracked.happySessionMetadataFromLocalWebhook;
                 const pid = tracked.startedBy === 'persisted' && tracked.pid === 0 ? localMeta?.hostPid : tracked.pid;
-                if (!isPidAlive(pid)) {
+                if (!Number.isSafeInteger(pid) || !pid || pid <= 0 || !isPidAlive(pid)) {
                     throw new Error('Target session worker is no longer running');
                 }
                 const snapshot = await input.fetchSnapshot(toSessionId, tracked);
-                const metadata = snapshot?.metadata ?? localMeta;
-                if (metadata && (
-                    (metadata.machineId && metadata.machineId !== input.machineId)
+                const metadata = snapshot?.metadata;
+                if (
+                    !metadata
+                    || metadata.machineId !== input.machineId
+                    || metadata.hostPid !== pid
                     || archivedLifecycle(metadata)
                     || metadata.application
                     || metadata.sandbox?.enabled
-                )) {
+                ) {
                     throw new Error('Target session is unavailable, archived, or restricted');
                 }
+                const current = input.findSession(toSessionId);
+                const currentPid = current?.startedBy === 'persisted' && current.pid === 0
+                    ? current.happySessionMetadataFromLocalWebhook?.hostPid
+                    : current?.pid;
+                if (
+                    !current?.encryption
+                    || current.happySessionId !== toSessionId
+                    || currentPid !== pid
+                    || current.encryption.encryptionVariant !== encryption.encryptionVariant
+                    || !Buffer.from(current.encryption.encryptionKey).equals(Buffer.from(encryption.encryptionKey))
+                ) {
+                    throw new Error('Target session identity changed during mail delivery');
+                }
                 // Omit permissionMode/model/effort so target keeps its own authorized execution mode without escalation.
-                const content = encodeBase64(encrypt(tracked.encryption.encryptionKey, tracked.encryption.encryptionVariant, {
+                const content = encodeBase64(encrypt(encryption.encryptionKey, encryption.encryptionVariant, {
                     role: 'user',
                     content: { type: 'text', text },
                     meta: {

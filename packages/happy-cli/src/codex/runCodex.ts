@@ -1513,7 +1513,9 @@ export async function runCodex(opts: {
     let appendSystemPromptInjected = false;
     let browserStepPromptInjected = false;
     const skillPathResolutionInstruction = createCodexSkillPathResolutionPromptLifecycle();
-    const delegationInstruction = createDelegationPromptLifecycle({ delegatedChild: Boolean(delegatedLaunch || session.getMetadata()?.delegatedTask) });
+    const delegationInstruction = createDelegationPromptLifecycle({
+        delegatedChild: Boolean(delegatedLaunch || session.getMetadata()?.delegatedTask || process.env.HAPPY_LINKED_CHILD_SESSION === '1'),
+    });
 
     let processorStartupComplete = false;
     let processorStartupError: unknown;

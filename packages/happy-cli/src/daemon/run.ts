@@ -57,6 +57,7 @@ import { TailscaleDirectManager } from '@/tailscale/tailscaleDirectManager';
 import { createDaemonScheduledTaskRunner } from './scheduledTasks/integration';
 import { createDaemonDelegationRuntime } from './delegationRuntime';
 import { createIdleSleepManager, parseIdleSleepTimeoutMs } from './sessionMailbox/idleSleep';
+import { createSessionMailboxControlHandler } from './sessionMailbox/auth';
 import { createDaemonSessionMailboxRuntime, type SessionMailboxService } from './sessionMailbox/service';
 import { artifactAccountScope } from '@/modules/artifacts/runtime';
 import { buildResumeLaunch } from '@/resume/handleResumeCommand';
@@ -488,6 +489,8 @@ export async function startDaemon(): Promise<void> {
         if (options.crossAgentRequestId) extraEnv.HAPPY_CROSS_AGENT_REQUEST_ID = options.crossAgentRequestId;
         delete extraEnv.HAPPY_CONVERSATION_NATIVE_RESUME;
         if (options.conversationNative) extraEnv.HAPPY_CONVERSATION_NATIVE_RESUME = '1';
+        delete extraEnv.HAPPY_LINKED_CHILD_SESSION;
+        if (options.linkedChildSession) extraEnv.HAPPY_LINKED_CHILD_SESSION = '1';
         const inheritedSourceAgent = options.conversationNative?.source.metadata.crossAgentSourceAgent
           ?? (!options.beforeConversationSpawn && options.parentSessionId ? findTrackedSessionById(options.parentSessionId)?.happySessionMetadataFromLocalWebhook?.crossAgentSourceAgent : undefined);
         if (options.crossAgentHistory || inheritedSourceAgent) extraEnv.HAPPY_CROSS_AGENT_SOURCE_AGENT = options.crossAgentHistory
@@ -1255,7 +1258,7 @@ export async function startDaemon(): Promise<void> {
         if (!delegationRuntime) throw new Error('The delegation coordinator is still starting');
         return delegationRuntime.handle(request, context);
       },
-      sessionMailbox: {
+      sessionMailbox: createSessionMailboxControlHandler(credentials.token, {
         listLinkedSessions: async request => sessionMailboxRuntime
           ? sessionMailboxRuntime.listLinkedSessions(request)
           : { success: false, sessionId: request.sessionId, error: 'The session mailbox is still starting' },
@@ -1265,13 +1268,13 @@ export async function startDaemon(): Promise<void> {
         reportTaskDone: async request => sessionMailboxRuntime
           ? sessionMailboxRuntime.reportTaskDone(request)
           : { success: false, delivered: false, reason: 'delivery_failed', error: 'The session mailbox is still starting' },
-        setKeepOpen: request => sessionMailboxRuntime
+        setKeepOpen: async request => sessionMailboxRuntime
           ? sessionMailboxRuntime.setKeepOpen(request)
           : { success: false, sessionId: request.sessionId, error: 'The session mailbox is still starting' },
-        recordActivity: request => sessionMailboxRuntime
+        recordActivity: async request => sessionMailboxRuntime
           ? sessionMailboxRuntime.recordActivity(request)
           : { success: false },
-      },
+      }),
       launchIndependentSession: createIndependentSessionLauncher({
         findSession: findTrackedSessionById,
         readMetadata: async parent => {
@@ -1284,6 +1287,7 @@ export async function startDaemon(): Promise<void> {
         // withCodexAccountLaunch checks the parent's account audit before spawn.
         grant: async () => (await api.createCodexSessionGrant({ machineId })).grant,
         spawn: spawnSession,
+        isLinkedChild: id => Boolean(sessionMailboxRuntime?.isLinkedChild(id)),
         onChildLinked: link => {
           sessionMailboxRuntime?.registerLink({ ...link, source: 'independent' });
         },
@@ -1373,6 +1377,7 @@ export async function startDaemon(): Promise<void> {
       directory: join(configuration.happyHomeDir, 'delegation', daemonAccountScope),
       machineId, serverUrl: configuration.serverUrl, token: credentials.token, api, machineClient: apiMachine,
       idleSleep: childIdleSleep,
+      isLinkedChild: id => Boolean(sessionMailboxRuntime?.isLinkedChild(id)),
       hooks: {
         onChildBound: info => {
           sessionMailboxRuntime?.registerLink({

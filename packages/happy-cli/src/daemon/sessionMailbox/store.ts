@@ -14,10 +14,12 @@ export const MAX_STORED_SESSION_MAILS = 500;
 export const MAX_STORED_SESSION_LINKS = 500;
 export const MAX_STORED_DONE_KEYS = 1_000;
 export const MAX_STORED_KEEP_OPEN = 500;
+export const MAX_STORED_HUMAN_RESETS = 500;
 
 const safeId = z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/);
 const timestamp = z.number().int().nonnegative().max(8_640_000_000_000_000);
 
+/** Compact mail metadata only (bodies are omitted; idempotency uses inputHash) so mailbox.json stays bounded well under MAILBOX_MAX_BYTES. */
 const storedMailRecordSchema = z.object({
     mailId: safeId,
     requestId: safeId,
@@ -31,7 +33,6 @@ const storedMailRecordSchema = z.object({
     taskVersion: z.number().int().positive().optional(),
     replyToMailId: safeId.optional(),
     subject: z.string().min(1).max(200),
-    body: z.string().max(80_000),
     autoFallback: z.boolean().optional(),
     hopCount: z.number().int().nonnegative().max(10),
     delivered: z.boolean(),
@@ -55,6 +56,7 @@ const storedMailboxStateSchema = z.object({
     doneMailByTaskVersion: z.record(z.string(), safeId),
     links: z.array(storedSessionLinkSchema).max(MAX_STORED_SESSION_LINKS),
     keepOpenSessionIds: z.array(safeId).max(MAX_STORED_KEEP_OPEN),
+    humanResetAtBySession: z.record(safeId, timestamp).optional(),
 }).strict();
 
 export type StoredSessionMailRecord = {
@@ -70,7 +72,6 @@ export type StoredSessionMailRecord = {
     taskVersion?: number;
     replyToMailId?: string;
     subject: string;
-    body: string;
     autoFallback?: boolean;
     hopCount: number;
     delivered: boolean;
@@ -93,10 +94,14 @@ function ensureDirectory(directory: string): void {
 
 function writeJsonAtomic(directory: string, filename: string, value: unknown): void {
     ensureDirectory(directory);
+    const serialized = JSON.stringify(value);
+    if (Buffer.byteLength(serialized, 'utf8') > MAILBOX_MAX_BYTES) {
+        throw new Error('Session mailbox state exceeds storage limit');
+    }
     const target = join(directory, filename);
     const temporary = `${target}.${randomUUID()}.tmp`;
     try {
-        writeFileSync(temporary, JSON.stringify(value), { flag: 'wx', mode: 0o600 });
+        writeFileSync(temporary, serialized, { flag: 'wx', mode: 0o600 });
         const fd = openSync(temporary, 'r');
         try { fsyncSync(fd); } finally { closeSync(fd); }
         renameSync(temporary, target);
@@ -135,6 +140,7 @@ export function emptyMailboxState(): StoredMailboxState {
         doneMailByTaskVersion: {},
         links: [],
         keepOpenSessionIds: [],
+        humanResetAtBySession: {},
     };
 }
 
@@ -145,13 +151,18 @@ function boundedState(state: StoredMailboxState): StoredMailboxState {
     const doneEntries = Object.entries(state.doneMailByTaskVersion);
     const doneMailByTaskVersion = doneEntries.length > MAX_STORED_DONE_KEYS
         ? Object.fromEntries(doneEntries.slice(-MAX_STORED_DONE_KEYS))
-        : state.doneMailByTaskVersion;
+        : { ...state.doneMailByTaskVersion };
+    const resetEntries = Object.entries(state.humanResetAtBySession ?? {});
+    const humanResetAtBySession = resetEntries.length > MAX_STORED_HUMAN_RESETS
+        ? Object.fromEntries(resetEntries.sort((a, b) => a[1] - b[1]).slice(-MAX_STORED_HUMAN_RESETS))
+        : { ...(state.humanResetAtBySession ?? {}) };
     return {
         version: 1,
         mails,
         doneMailByTaskVersion,
         links,
         keepOpenSessionIds,
+        humanResetAtBySession,
     };
 }
 
@@ -172,9 +183,10 @@ export function createSessionMailboxStore(directory: string) {
                 return emptyMailboxState();
             }
         },
-        save(state: StoredMailboxState): void {
+        save(state: StoredMailboxState): StoredMailboxState {
             const normalized = storedMailboxStateSchema.parse(boundedState(state));
             writeJsonAtomic(directory, MAILBOX_FILENAME, normalized);
+            return normalized;
         },
     };
 }
