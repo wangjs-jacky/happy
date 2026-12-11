@@ -199,13 +199,13 @@ export function startDaemonControlServer({
       return reply.code(status).send(result);
     });
 
-    app.post('/session-mail/send', { bodyLimit: 256 * 1024 }, async (request, reply) => {
+    app.post('/session-mail/send', { bodyLimit: 512 * 1024 }, async (request, reply) => {
       if (!sessionMailbox) return reply.code(503).send({ success: false, delivered: false, reason: 'delivery_failed', error: 'Session mailbox is unavailable in this daemon' });
       const { status, result } = await sessionMailbox.sendMessage(request.headers.authorization, request.body);
       return reply.code(status).send(result);
     });
 
-    app.post('/session-mail/report-done', { bodyLimit: 256 * 1024 }, async (request, reply) => {
+    app.post('/session-mail/report-done', { bodyLimit: 512 * 1024 }, async (request, reply) => {
       if (!sessionMailbox) return reply.code(503).send({ success: false, delivered: false, reason: 'delivery_failed', error: 'Session mailbox is unavailable in this daemon' });
       const { status, result } = await sessionMailbox.reportTaskDone(request.headers.authorization, request.body);
       return reply.code(status).send(result);

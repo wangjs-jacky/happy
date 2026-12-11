@@ -1275,29 +1275,37 @@ export async function startDaemon(): Promise<void> {
           ? sessionMailboxRuntime.recordActivity(request)
           : { success: false },
       }),
-      launchIndependentSession: createIndependentSessionLauncher({
-        findSession: findTrackedSessionById,
-        readMetadata: async parent => {
-          const encryption = parent.encryption;
-          if (!encryption || !parent.happySessionId) return null;
-          return (await fetchServerSessionSnapshot(parent.happySessionId, encryption.encryptionKey, encryption.encryptionVariant))?.metadata ?? null;
-        },
-        // Source-session grants are resume-only: the relay pins their launch to
-        // that same session ID. A fresh child needs a new machine grant;
-        // withCodexAccountLaunch checks the parent's account audit before spawn.
-        grant: async () => (await api.createCodexSessionGrant({ machineId })).grant,
-        spawn: spawnSession,
-        isLinkedChild: id => Boolean(sessionMailboxRuntime?.isLinkedChild(id)),
-        onChildLinked: link => {
-          sessionMailboxRuntime?.registerLink({ ...link, source: 'independent' });
-        },
-        send: async (child, prompt, localId, permissionMode, appendSystemPrompt, options) => {
-          const encryption = child.encryption!;
-          const content = encodeBase64(encrypt(encryption.encryptionKey, encryption.encryptionVariant, independentTaskMessage(prompt, permissionMode, appendSystemPrompt, options)));
-          await axios.post(`${configuration.serverUrl}/v3/sessions/${encodeURIComponent(child.happySessionId!)}/messages`,
-            { messages: [{ localId, content }] }, { headers: { Authorization: `Bearer ${credentials.token}` }, timeout: 15000 });
-        },
-      }),
+      launchIndependentSession: (() => {
+        const launcher = createIndependentSessionLauncher({
+          findSession: findTrackedSessionById,
+          readMetadata: async parent => {
+            const encryption = parent.encryption;
+            if (!encryption || !parent.happySessionId) return null;
+            return (await fetchServerSessionSnapshot(parent.happySessionId, encryption.encryptionKey, encryption.encryptionVariant))?.metadata ?? null;
+          },
+          // Source-session grants are resume-only: the relay pins their launch to
+          // that same session ID. A fresh child needs a new machine grant;
+          // withCodexAccountLaunch checks the parent's account audit before spawn.
+          grant: async () => (await api.createCodexSessionGrant({ machineId })).grant,
+          spawn: spawnSession,
+          isLinkedChild: id => Boolean(sessionMailboxRuntime?.isLinkedChild(id)),
+          onChildLinked: link => {
+            sessionMailboxRuntime?.registerLink({ ...link, source: 'independent' });
+          },
+          send: async (child, prompt, localId, permissionMode, appendSystemPrompt, options) => {
+            const encryption = child.encryption!;
+            const content = encodeBase64(encrypt(encryption.encryptionKey, encryption.encryptionVariant, independentTaskMessage(prompt, permissionMode, appendSystemPrompt, options)));
+            await axios.post(`${configuration.serverUrl}/v3/sessions/${encodeURIComponent(child.happySessionId!)}/messages`,
+              { messages: [{ localId, content }] }, { headers: { Authorization: `Bearer ${credentials.token}` }, timeout: 15000 });
+          },
+        });
+        return async (parentSessionId, task, context) => {
+          if (!sessionMailboxRuntime) {
+            return { success: false, title: task.title, error: 'The daemon session mailbox is still starting' };
+          }
+          return launcher(parentSessionId, task, context);
+        };
+      })(),
       getChildren: getCurrentChildren,
       stopSession,
       spawnSession,

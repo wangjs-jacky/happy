@@ -258,7 +258,6 @@ export async function createDelegationService(options: {
             const started = await serialize(() => {
                 if (
                     disposed
-                    || latest(task) !== version
                     || !final(version.status)
                     || version.retirementComplete
                     || !isLatestOwnerOfChild(task, version)
@@ -275,7 +274,6 @@ export async function createDelegationService(options: {
             await serialize(() => {
                 if (
                     disposed
-                    || latest(task) !== version
                     || version.retirementComplete
                     || exitedWorkers.has(childId)
                     || !isLatestOwnerOfChild(task, version)
@@ -521,19 +519,21 @@ export async function createDelegationService(options: {
                     await sendToChild(true);
                     return;
                 } catch (reuseError) {
+                    // Only proven pre-dispatch failures (notDispatched === true) may fall back to a fresh worker;
+                    // never retry uncertain post-delivery failures or versions already interrupted by workerExited.
                     const canFallbackToFresh = !(reuseError instanceof DelegationCancelledBeforeDeliveryError)
                         && !disposed
                         && !version.cancelRequested
                         && version.status === 'starting'
-                        && (
-                            (reuseError as { notDispatched?: boolean })?.notDispatched === true
-                            || exitedWorkers.has(reusedChildId)
-                        );
+                        && (reuseError as { notDispatched?: boolean })?.notDispatched === true;
                     if (!canFallbackToFresh) throw reuseError;
                     // Re-verify parent ownership/permissions before falling back to a fresh worker.
                     await assertParentCurrent(false);
                     await serialize(() => {
                         assertVersionActive(false);
+                        if (version.status !== 'starting') {
+                            throw new DelegationDeliveryError('Delegation revision was interrupted before fallback launch', false);
+                        }
                         delete version.childSessionId;
                         version.phase = 'prepared';
                         if (task.childSessionId === reusedChildId) delete task.childSessionId;

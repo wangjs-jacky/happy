@@ -1015,6 +1015,11 @@ describe('Security, durability, and edge-case hardening', () => {
         expect(sentPrompts[2].prompt).toContain('Done v2');
         expect(idleSleep.isScheduled('child-1')).toBe(true);
 
+        // Advancing 5 minutes actually retires the superseded child-1 (even though latest(task) is now v3 on child-2)
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        await vi.waitFor(() => expect(deps2.retire).toHaveBeenCalledWith('child-1', expect.objectContaining({ version: 2 }), 't2'));
+        expect(alive.has('child-1')).toBe(false);
+
         // Journal-reported interrupted on child-2 triggers autoFallback task_done mail
         const mailsBeforeInterrupt = deliveredMails.length;
         reporters.get('child-2')!.processorStartupFailed();
