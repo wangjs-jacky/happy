@@ -527,4 +527,86 @@ describe('agentUsageModel', () => {
         expect(mergeAgentUsageSnapshots(daemonStale500, rpcFresh65)?.providers.claude?.windows[0]?.usedPercent).toBe(65);
         expect(mergeAgentUsageSnapshots(rpcFresh65, daemonStale500)?.providers.claude?.windows[0]?.usedPercent).toBe(65);
     });
+
+    it('drops old Codex account windows when a newer probe loses its verifiable fingerprint and retains Claude retryAt even if in-flight 200 arrives after 429', () => {
+        const oldCodexA = parseAgentUsageSnapshot({
+            agentUsage: {
+                version: 1,
+                scannedAt: 1000,
+                providers: {
+                    codex: {
+                        provider: 'codex',
+                        status: 'ok',
+                        source: 'local',
+                        accountFingerprint: 'fp-account-a',
+                        updatedAt: 1000,
+                        checkedAt: 1000,
+                        windows: [{ id: 'weekly', windowMinutes: 10080, usedPercent: 44, resetsAt: NOW + 3600_000 }],
+                    },
+                },
+            },
+        });
+        const lostFingerprintErr = parseAgentUsageSnapshot({
+            agentUsage: {
+                version: 1,
+                scannedAt: 2000,
+                providers: {
+                    codex: {
+                        provider: 'codex',
+                        status: 'error',
+                        source: 'local',
+                        accountFingerprint: null,
+                        updatedAt: 2000,
+                        checkedAt: 2000,
+                        windows: [],
+                        errorCode: 'probe-failed',
+                    },
+                },
+            },
+        });
+        const mergedCodex = mergeAgentUsageSnapshots(oldCodexA, lostFingerprintErr);
+        expect(mergedCodex?.providers.codex?.status).toBe('error');
+        expect(mergedCodex?.providers.codex?.windows).toEqual([]);
+
+        const claude429 = parseAgentUsageSnapshot({
+            agentUsage: {
+                version: 1,
+                scannedAt: 1999,
+                providers: {
+                    claude: {
+                        provider: 'claude',
+                        status: 'error',
+                        source: 'oauth',
+                        accountFingerprint: 'fp-claude',
+                        updatedAt: 1999,
+                        checkedAt: 1999,
+                        windows: [],
+                        errorCode: 'rate-limited',
+                        retryAt: 1999 + 7_200_000,
+                    },
+                },
+            },
+        });
+        const claudeLate200 = parseAgentUsageSnapshot({
+            agentUsage: {
+                version: 1,
+                scannedAt: 2000,
+                providers: {
+                    claude: {
+                        provider: 'claude',
+                        status: 'ok',
+                        source: 'oauth',
+                        accountFingerprint: 'fp-claude',
+                        updatedAt: 2000,
+                        checkedAt: 2000,
+                        windows: [{ id: '5h', windowMinutes: 300, usedPercent: 31, resetsAt: NOW + 3600_000 }],
+                    },
+                },
+            },
+        });
+        expect(mergeAgentUsageSnapshots(claude429, claudeLate200)?.providers.claude?.windows[0]?.usedPercent).toBe(31);
+        expect(mergeAgentUsageSnapshots(claude429, claudeLate200)?.providers.claude?.retryAt).toBe(1999 + 7_200_000);
+        expect(mergeAgentUsageSnapshots(claudeLate200, claude429)?.providers.claude?.windows[0]?.usedPercent).toBe(31);
+        expect(mergeAgentUsageSnapshots(claudeLate200, claude429)?.providers.claude?.retryAt).toBe(1999 + 7_200_000);
+    });
 });

@@ -4007,6 +4007,38 @@ describe('CodexAppServerClient sandbox integration', () => {
 
         await client.disconnect();
     });
+
+    it('waits in disconnect({ waitForExit: true }) for a child signaled during a failed connect()', async () => {
+        const proc = createMockProcess({
+            pid: 9991,
+            onRequest: (msg, stdout) => {
+                if (msg.method === 'initialize' && msg.id != null) {
+                    setTimeout(() => pushJsonLine(stdout, { id: msg.id, error: { code: -32000, message: 'boom' } }), 0);
+                }
+            },
+        });
+        // Keep child alive after SIGTERM until we explicitly emit 'exit'.
+        (proc as any).exitCode = null;
+        (proc as any).signalCode = null;
+        proc.kill = vi.fn(() => true) as any;
+        mockSpawn.mockImplementation(() => proc);
+
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+        const client = new CodexAppServerClient();
+        await expect(client.connect()).rejects.toThrow(/boom/);
+
+        let disconnectSettled = false;
+        const waitPromise = client.disconnect({ waitForExit: true }).then(() => {
+            disconnectSettled = true;
+        });
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(disconnectSettled).toBe(false);
+
+        (proc as any).exitCode = 0;
+        proc.emit('exit', 0, null);
+        await waitPromise;
+        expect(disconnectSettled).toBe(true);
+    });
 });
 
 describe('native turn steering', () => {
@@ -4066,37 +4098,5 @@ describe('native turn steering', () => {
         (client as any).handleRawNotification('item/completed', notification);
         expect(events.filter((event) => event.type === 'user_message')).toHaveLength(0);
         expect(events.filter((event) => event.type === 'task_started')).toHaveLength(0);
-    });
-
-    it('waits in disconnect({ waitForExit: true }) for a child signaled during a failed connect()', async () => {
-        const proc = createMockProcess({
-            pid: 9991,
-            onRequest: (msg, stdout) => {
-                if (msg.method === 'initialize' && msg.id != null) {
-                    setTimeout(() => pushJsonLine(stdout, { id: msg.id, error: { code: -32000, message: 'boom' } }), 0);
-                }
-            },
-        });
-        // Keep child alive after SIGTERM until we explicitly emit 'exit'.
-        (proc as any).exitCode = null;
-        (proc as any).signalCode = null;
-        proc.kill = vi.fn(() => true) as any;
-        mockSpawn.mockImplementation(() => proc);
-
-        const { CodexAppServerClient } = await import('./codexAppServerClient');
-        const client = new CodexAppServerClient();
-        await expect(client.connect()).rejects.toThrow(/boom/);
-
-        let disconnectSettled = false;
-        const waitPromise = client.disconnect({ waitForExit: true }).then(() => {
-            disconnectSettled = true;
-        });
-        await new Promise((resolve) => setTimeout(resolve, 25));
-        expect(disconnectSettled).toBe(false);
-
-        (proc as any).exitCode = 0;
-        proc.emit('exit', 0, null);
-        await waitPromise;
-        expect(disconnectSettled).toBe(true);
     });
 });

@@ -308,6 +308,8 @@ export interface CollectClaudeUsageOptions {
         status: number;
         body: unknown;
         retryAfter?: string | null;
+        /** Timestamp when HTTP response headers arrived (used for relative Retry-After). */
+        observedAt?: number;
     }>;
     isInstalled?: () => Promise<boolean>;
 }
@@ -315,7 +317,7 @@ export interface CollectClaudeUsageOptions {
 async function defaultFetchUsage(
     token: string,
     proxyUrl: string | null,
-): Promise<{ status: number; body: unknown; retryAfter?: string | null }> {
+): Promise<{ status: number; body: unknown; retryAfter?: string | null; observedAt: number }> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), CLAUDE_USAGE_TIMEOUT_MS);
     const dispatcher = proxyUrl && /^https?:\/\//i.test(proxyUrl)
@@ -332,11 +334,14 @@ async function defaultFetchUsage(
             signal: controller.signal,
             ...(dispatcher ? { dispatcher } : {}),
         });
+        // Capture header arrival time BEFORE reading body so slow body streaming doesn't delay relative Retry-After.
+        const observedAt = Date.now();
         const body: unknown = await response.json().catch(() => null);
         return {
             status: response.status,
             body,
             retryAfter: response.headers.get('retry-after'),
+            observedAt,
         };
     } finally {
         clearTimeout(timeout);
@@ -547,8 +552,8 @@ export async function collectClaudeUsage(
 
     try {
         const fetchUsage = options.fetchUsage ?? defaultFetchUsage;
-        const { status, body, retryAfter } = await fetchUsage(credentials.accessToken, proxyUrl);
-        const observedAt = options.now ?? Date.now();
+        const { status, body, retryAfter, observedAt: headerObservedAt } = await fetchUsage(credentials.accessToken, proxyUrl);
+        const observedAt = options.now ?? headerObservedAt ?? Date.now();
         if (status === 401) {
             return {
                 provider: 'claude',

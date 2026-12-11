@@ -1211,5 +1211,29 @@ describe('codexAgentUsage & atomic patch concurrency', () => {
             { scannedAt: 2_000, providers: { claude: cold429 } },
         );
         expect(order500Then429.providers.claude?.retryAt).toBe(2_000 + 7_200_000);
+
+        // In-flight 200 arriving same-ms or slightly AFTER 429 (while retryAt is still active) retains BOTH windows AND retryAt.
+        const late200 = await collectClaudeUsage({
+            allowKeychain: true,
+            now: 2_001,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-cold-race', planType: 'max' }),
+            fetchUsage: async () => ({
+                status: 200,
+                body: { five_hour: { utilization: 41, resets_at: '2026-12-11T15:00:00.000Z' } },
+            }),
+        });
+        const after429ThenLate200 = mergeAgentUsageSnapshots(
+            mergeAgentUsageSnapshots(null, { scannedAt: 2_000, providers: { claude: cold429 } }),
+            { scannedAt: 2_001, providers: { claude: late200 } },
+        );
+        expect(after429ThenLate200.providers.claude?.windows[0]?.usedPercent).toBe(41);
+        expect(after429ThenLate200.providers.claude?.retryAt).toBe(2_000 + 7_200_000);
+        const afterLate200Then429 = mergeAgentUsageSnapshots(
+            mergeAgentUsageSnapshots(null, { scannedAt: 2_001, providers: { claude: late200 } }),
+            { scannedAt: 2_000, providers: { claude: cold429 } },
+        );
+        expect(afterLate200Then429.providers.claude?.windows[0]?.usedPercent).toBe(41);
+        expect(afterLate200Then429.providers.claude?.retryAt).toBe(2_000 + 7_200_000);
     });
 });

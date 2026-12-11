@@ -1560,8 +1560,6 @@ export async function startDaemon(): Promise<void> {
         return;
       }
 
-      lastImmediateCodexUsageScanAt = now;
-      lastCodexUsageScanAt = now;
       const recentCodexAccountUsage = await collectCodexAccountUsage(1);
       const recentCodexUsage = await collectCodexUsageSnapshot({
         maxDays: 1,
@@ -1608,6 +1606,8 @@ export async function startDaemon(): Promise<void> {
       if (!acked) {
         throw new Error('Failed to persist Codex usage snapshot');
       }
+      lastImmediateCodexUsageScanAt = now;
+      lastCodexUsageScanAt = now;
       if (pendingSignature) {
         lastCodexUsageSignature = pendingSignature;
       }
@@ -1744,9 +1744,13 @@ export async function startDaemon(): Promise<void> {
               };
             });
             void persistLatest();
-            void Promise.allSettled(providerPromises.map((entry) => entry.promise)).then(() => {
-              void persistLatest();
-            });
+            // Persist each slow provider independently as soon as it finishes so a wedged peer
+            // never blocks persisting another provider's late completion.
+            for (const { providerId, promise } of providerPromises) {
+              if (!settledByProvider.has(providerId)) {
+                void promise.then(() => persistLatest(), () => undefined);
+              }
+            }
             let partialResult: AgentUsageSnapshot | null = mergeAgentUsageBaselines(
               machine.daemonState?.agentUsage,
               lastAgentUsageSnapshot,
@@ -2425,6 +2429,13 @@ export async function startDaemon(): Promise<void> {
       }
       clearTimeout(initialCodexUsageTimer);
       await Promise.allSettled(Array.from(codexLaunches.values(), launch => launch.sync()));
+      await Promise.race([
+        codexQuotaProbeQueue.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 5_000);
+          timer.unref?.();
+        }),
+      ]);
       await drainCodexFinalizers();
 
       // Update daemon state before shutting down (bounded so lost/rejected ACK never blocks exit).

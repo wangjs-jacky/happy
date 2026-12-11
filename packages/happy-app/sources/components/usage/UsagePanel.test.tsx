@@ -1100,6 +1100,73 @@ describe('UsagePanel', () => {
         });
         expect(latest.getProviderRefreshError('codex')).toBe('failed');
 
+        // A subsequent background push with `unavailable + errorCode: null` MUST STILL keep local Codex pinned!
+        mocks.machines = [
+            {
+                id: 'mac-unbound',
+                active: true,
+                metadata: { displayName: 'Unbound Local Mac' },
+                daemonState: {
+                    agentUsage: {
+                        version: 1,
+                        scannedAt: Date.now() + 5_000,
+                        providers: {
+                            codex: {
+                                provider: 'codex',
+                                status: 'unavailable',
+                                source: 'local',
+                                errorCode: null,
+                                updatedAt: Date.now() + 5_000,
+                                checkedAt: Date.now() + 5_000,
+                                windows: [],
+                            },
+                        },
+                    },
+                },
+            },
+            { id: 'mac-other', active: true, metadata: { displayName: 'Other Mac' }, daemonState: {} },
+        ];
+        act(() => {
+            renderer.update(<Harness />);
+        });
+        expect(latest.providers.find((p) => p.provider === 'codex')?.refreshTarget).toEqual({
+            kind: 'machine-provider',
+            provider: 'codex',
+            machineId: 'mac-unbound',
+        });
+        expect(latest.getProviderRefreshError('codex')).toBe('failed');
+
+        // A later healthy push with strictly newer `updatedAt` automatically clears the stale failure banner!
+        mocks.machines = [
+            {
+                id: 'mac-unbound',
+                active: true,
+                metadata: { displayName: 'Unbound Local Mac' },
+                daemonState: {
+                    agentUsage: {
+                        version: 1,
+                        scannedAt: Date.now() + 10_000,
+                        providers: {
+                            codex: {
+                                provider: 'codex',
+                                status: 'ok',
+                                source: 'local',
+                                updatedAt: Date.now() + 10_000,
+                                checkedAt: Date.now() + 10_000,
+                                windows: [{ id: 'weekly', windowMinutes: 10080, usedPercent: 30, resetsAt: Date.now() + 3600_000 }],
+                            },
+                        },
+                    },
+                },
+            },
+            { id: 'mac-other', active: true, metadata: { displayName: 'Other Mac' }, daemonState: {} },
+        ];
+        await act(async () => {
+            renderer.update(<Harness />);
+            await Promise.resolve();
+        });
+        expect(latest.getProviderRefreshError('codex')).toBeNull();
+
         act(() => renderer.unmount());
     });
 

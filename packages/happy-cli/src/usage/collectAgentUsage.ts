@@ -135,7 +135,8 @@ function mergeProviderSnapshots(
 
             // Cold-start race: one concurrent request returned live 200 windows while the other
             // returned a cold 429 (`status: 'error', windows: [], retryAt`) — NEVER drop the valid
-            // windows, and preserve the active 429 cooldown if it arrived after the 200.
+            // windows, and ALWAYS retain an active 429 cooldown whenever `withOrder < retryAt`
+            // (even if the in-flight 200 landed same-ms or slightly after the 429!).
             if (existingHasWindows !== incomingHasWindows) {
                 const withWindows = existingHasWindows ? existing : incoming;
                 const withoutWindows = existingHasWindows ? incoming : existing;
@@ -144,15 +145,14 @@ function mergeProviderSnapshots(
                 if (withoutWindows.status === 'error' && withoutWindows.errorCode !== 'forbidden') {
                     if (
                         withoutWindows.retryAt != null
-                        && withoutOrder > withOrder
                         && withOrder < withoutWindows.retryAt
                         && (withWindows.retryAt == null || withoutWindows.retryAt > withWindows.retryAt)
                     ) {
                         return {
                             ...withWindows,
-                            checkedAt: withoutOrder,
-                            stale: true,
-                            errorCode: 'rate-limited',
+                            checkedAt: Math.max(withOrder, withoutOrder),
+                            stale: withoutOrder >= withOrder ? true : withWindows.stale,
+                            errorCode: withoutOrder >= withOrder ? 'rate-limited' : withWindows.errorCode,
                             retryAt: withoutWindows.retryAt,
                         };
                     }

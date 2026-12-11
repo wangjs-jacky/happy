@@ -216,16 +216,16 @@ async function probeLocalCodexRateLimits(env: NodeJS.ProcessEnv): Promise<CodexA
     }
 }
 
-async function isCodexCommandInstalled(env: NodeJS.ProcessEnv): Promise<boolean> {
+async function resolveLocalCodexExecutable(env: NodeJS.ProcessEnv): Promise<string | null> {
     if (env.HAPPY_CODEX_PATH?.trim()) {
         try {
             const resolved = resolveCodexExecutablePath(env);
-            return existsSync(resolved);
+            return existsSync(resolved) ? resolved : null;
         } catch {
-            return false;
+            return null;
         }
     }
-    return Boolean(await resolveExecutable('codex', env.PATH, [join(homedir(), '.local/bin/codex')]));
+    return await resolveExecutable('codex', env.PATH, [join(homedir(), '.local/bin/codex')]);
 }
 
 export function readLocalCodexIdentityFingerprint(codexHome: string): string | null {
@@ -282,9 +282,15 @@ export async function collectCodexProviderUsage(
         return readLocalCodexIdentityFingerprint(codexHome);
     };
 
+    const resolvedCodexPath = options.isInstalled
+        ? null
+        : await resolveLocalCodexExecutable(env);
     const installed = options.isInstalled
         ? await options.isInstalled()
-        : await isCodexCommandInstalled(env);
+        : resolvedCodexPath !== null;
+    const probeEnv = resolvedCodexPath && !env.HAPPY_CODEX_PATH?.trim()
+        ? { ...env, HAPPY_CODEX_PATH: resolvedCodexPath }
+        : env;
     const localFingerprint = resolveFingerprint();
     const hasLocalAuth = options.hasLocalAuth
         ? options.hasLocalAuth()
@@ -342,7 +348,7 @@ export async function collectCodexProviderUsage(
             };
         }
         try {
-            const response = await (options.probeLocalFn ?? probeLocalCodexRateLimits)(env);
+            const response = await (options.probeLocalFn ?? probeLocalCodexRateLimits)(probeEnv);
             const observedAt = options.now ?? Date.now();
             const postProbeFingerprint = resolveFingerprint();
             if (postProbeFingerprint === null || postProbeFingerprint !== localFingerprint) {

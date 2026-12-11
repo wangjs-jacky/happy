@@ -81,6 +81,7 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
     const [liveSnapshotsByMachine, setLiveSnapshotsByMachine] = React.useState<Record<string, AgentUsageSnapshot>>({});
     const [refreshingKeys, setRefreshingKeys] = React.useState<Record<string, boolean>>({});
     const [refreshErrors, setRefreshErrors] = React.useState<Record<string, UsageRefreshErrorKind | null>>({});
+    const [refreshErrorUpdatedAt, setRefreshErrorUpdatedAt] = React.useState<Record<string, number>>({});
     const [refreshErrorNoncesByMachine, setRefreshErrorNoncesByMachine] = React.useState<Record<string, number>>({});
     const [refreshingAllByMachine, setRefreshingAllByMachine] = React.useState<Record<string, boolean>>({});
     const inFlightRef = React.useRef<Map<string, Promise<unknown>>>(new Map());
@@ -146,15 +147,13 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         (binding) => binding.machineId === selectedMachineId,
     )?.profileId ?? null;
     const localCodexSnap = effectiveSnapshot?.providers.codex;
+    // Keep unbound machine pinned to local Codex whenever the daemon reports a signed-in local Codex
+    // snapshot (even if awaiting a probe or recovering from a transient probe failure) so subsequent
+    // background pushes (`unavailable` + `errorCode: null`) never hijack the view to another device.
     const hasActiveLocalCodex = localCodexSnap?.source === 'local'
-        && (
-            localCodexSnap.status === 'ok'
-            || localCodexSnap.status === 'error'
-            || (
-                localCodexSnap.status === 'unavailable'
-                && Boolean(localCodexSnap.errorCode && REFRESH_FAILURE_ERROR_CODES.has(localCodexSnap.errorCode))
-            )
-        );
+        && localCodexSnap.status !== 'unauthenticated'
+        && localCodexSnap.errorCode !== 'not-installed'
+        && localCodexSnap.errorCode !== 'not-signed-in';
     const preferredCodexProfileId = sessionMatchesSelectedMachine
         ? (currentSessionCodexProfileId || boundProfileOnSelectedMachine || (hasActiveLocalCodex ? LOCAL_CODEX_PROFILE_ID : null))
         : (boundProfileOnSelectedMachine || (hasActiveLocalCodex ? LOCAL_CODEX_PROFILE_ID : codexAccounts.profiles[0]?.id || null));
@@ -277,10 +276,53 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         }
     }, [codexAccounts, machines, runDeduplicated, selectedMachineId]);
 
+    // Automatically clear a provider's refresh error once a later healthy daemon push arrives
+    // with a strictly newer `updatedAt` (e.g. a slow background probe completing after a timeout).
+    React.useEffect(() => {
+        if (!selectedMachineId || !effectiveSnapshot) return;
+        const keysToClear: string[] = [];
+        for (const providerId of ['codex', 'antigravity', 'claude'] as const) {
+            const key = `${selectedMachineId}:${providerId}`;
+            if (!refreshErrors[key]) continue;
+            const snap = effectiveSnapshot.providers[providerId];
+            const errorBaseline = refreshErrorUpdatedAt[key] ?? 0;
+            if (snap && snap.status === 'ok' && !snap.stale && !snap.errorCode && snap.updatedAt > errorBaseline) {
+                keysToClear.push(key);
+            }
+        }
+        if (keysToClear.length > 0) {
+            setRefreshErrors((prev) => {
+                const next = { ...prev };
+                for (const key of keysToClear) {
+                    next[key] = null;
+                }
+                return next;
+            });
+        }
+    }, [effectiveSnapshot, refreshErrorUpdatedAt, refreshErrors, selectedMachineId]);
+
     const refreshMachineProviders = React.useCallback(async (
         machineId: string,
         targetProviders: AgentUsageProviderId[],
     ) => {
+        const machine = machines.find((item) => item.id === machineId);
+        const baselineSnap = mergeAgentUsageSnapshots(
+            parseAgentUsageSnapshot(machine?.daemonState),
+            liveSnapshotsByMachine[machineId] ?? null,
+        );
+        const stampErrorBaseline = (keys: AgentUsageProviderId[], snapshot?: AgentUsageSnapshot | null) => {
+            setRefreshErrorUpdatedAt((prev) => {
+                const next = { ...prev };
+                for (const provider of keys) {
+                    const currentObs = Math.max(
+                        baselineSnap?.providers[provider]?.updatedAt ?? 0,
+                        snapshot?.providers[provider]?.updatedAt ?? 0,
+                    );
+                    next[`${machineId}:${provider}`] = currentObs;
+                }
+                return next;
+            });
+        };
         const recordError = (kind: UsageRefreshErrorKind) => {
             setRefreshErrors((prev) => {
                 const next = { ...prev };
@@ -289,13 +331,13 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
                 }
                 return next;
             });
+            stampErrorBaseline(targetProviders);
             setRefreshErrorNoncesByMachine((prev) => ({
                 ...prev,
                 [machineId]: (prev[machineId] ?? 0) + 1,
             }));
         };
 
-        const machine = machines.find((item) => item.id === machineId);
         if (!machine || machine.active === false) {
             recordError('offline');
             return;
@@ -350,6 +392,7 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
                 return next;
             });
             if (failedProviders.size > 0) {
+                stampErrorBaseline([...failedProviders], parsed);
                 setRefreshErrorNoncesByMachine((prev) => ({
                     ...prev,
                     [machineId]: (prev[machineId] ?? 0) + 1,
@@ -358,7 +401,7 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         } catch (error) {
             recordError(classifyRpcFailure(error));
         }
-    }, [applyRpcSnapshot, machines]);
+    }, [applyRpcSnapshot, liveSnapshotsByMachine, machines]);
 
     const refreshProvider = React.useCallback(async (provider: AgentUsageProviderId) => {
         const row = providers.find((item) => item.provider === provider);
@@ -397,6 +440,15 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
                 if (codexRow.refreshTarget.machineId) {
                     tasks.push(refreshCodexProfile(codexRow.refreshTarget.profileId, codexRow.refreshTarget.machineId));
                 }
+            } else if (codexRow?.refreshTarget.kind === 'machine-provider' && !codexRow.refreshTarget.machineId) {
+                // Managed accounts are still loading so Codex's target is undetermined — refresh only
+                // antigravity + claude without triggering a speculative local Codex probe.
+                tasks.push(
+                    runDeduplicated(
+                        `${selectedMachineId}:antigravity,claude`,
+                        () => refreshMachineProviders(selectedMachineId, ['antigravity', 'claude']),
+                    ),
+                );
             } else {
                 tasks.push(
                     runDeduplicated(

@@ -276,6 +276,9 @@ function isSameProviderIdentity(
     b: AgentUsageProviderSnapshot,
 ): boolean {
     if (a.source && b.source && a.source !== b.source) return false;
+    // If one side carries a verified accountFingerprint and the other lost/omits it
+    // (e.g. local Codex probe failure after fingerprint loss), NEVER treat them as the same account.
+    if (Boolean(a.accountFingerprint) !== Boolean(b.accountFingerprint)) return false;
     if (a.accountFingerprint && b.accountFingerprint) {
         return a.accountFingerprint === b.accountFingerprint;
     }
@@ -315,7 +318,8 @@ function mergeProviderSnapshots(
             }
             return fresher;
         }
-        // Cold-start race: never drop valid live windows for a transient error/429.
+        // Cold-start race: never drop valid live windows for a transient error/429,
+        // and retain any active 429 cooldown whenever `withOrder < retryAt` in all orderings.
         if (aHasWindows !== bHasWindows) {
             const withWindows = aHasWindows ? a : b;
             const withoutWindows = aHasWindows ? b : a;
@@ -324,15 +328,14 @@ function mergeProviderSnapshots(
             if (withoutWindows.status === 'error' && withoutWindows.errorCode !== 'forbidden') {
                 if (
                     withoutWindows.retryAt != null
-                    && withoutOrder > withOrder
                     && withOrder < withoutWindows.retryAt
                     && (withWindows.retryAt == null || withoutWindows.retryAt > withWindows.retryAt)
                 ) {
                     return {
                         ...withWindows,
-                        checkedAt: withoutOrder,
-                        stale: true,
-                        errorCode: 'rate-limited',
+                        checkedAt: Math.max(withOrder, withoutOrder),
+                        stale: withoutOrder >= withOrder ? true : withWindows.stale,
+                        errorCode: withoutOrder >= withOrder ? 'rate-limited' : withWindows.errorCode,
                         retryAt: withoutWindows.retryAt,
                     };
                 }

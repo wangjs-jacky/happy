@@ -274,8 +274,11 @@ async function defaultExecCommand(
     args: readonly string[],
     options: { timeoutMs: number; env: NodeJS.ProcessEnv },
 ): Promise<{ stdout: string; stderr: string }> {
+    // Use SIGKILL on timeout so a stuck `agy` child that ignores SIGTERM cannot keep
+    // `inFlightByBinary` wedged indefinitely.
     const result = await execFileAsync(command, [...args], {
         timeout: options.timeoutMs,
+        killSignal: 'SIGKILL',
         maxBuffer: MAX_OUTPUT_BYTES,
         env: options.env,
         windowsHide: true,

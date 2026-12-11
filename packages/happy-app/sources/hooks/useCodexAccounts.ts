@@ -75,7 +75,18 @@ export function useCodexAccounts(): CodexAccountsController {
                         const incomingObs = profile.quota.observedAt ? Date.parse(profile.quota.observedAt) : 0;
                         const keepExistingQuota = Number.isFinite(existingObs)
                             && (!Number.isFinite(incomingObs) || existingObs > incomingObs);
-                        return keepExistingQuota ? { ...profile, quota: p.quota } : profile;
+                        const keepExistingCredential = p.credentialVersion > profile.credentialVersion;
+                        return {
+                            ...p,
+                            displayName: profile.displayName,
+                            updatedAt: profile.updatedAt,
+                            ...(keepExistingCredential ? {} : {
+                                status: profile.status,
+                                credentialVersion: profile.credentialVersion,
+                                lastValidatedAt: profile.lastValidatedAt,
+                            }),
+                            quota: keepExistingQuota ? p.quota : profile.quota,
+                        };
                     }),
                 });
                 notifyOthers();
