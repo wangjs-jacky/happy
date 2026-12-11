@@ -554,7 +554,12 @@ export async function collectClaudeUsage(
         ?? readString(env.all_proxy);
     const proxyUrl = shouldBypassProxyForHost(CLAUDE_USAGE_HOST, noProxy, CLAUDE_USAGE_PORT) ? null : rawProxyUrl;
 
-    const verifyActiveIdentity = async (): Promise<string | null> => {
+    type VerifiedIdentity =
+        | { kind: 'known'; fingerprint: string | null }
+        | { kind: 'deferred' }
+        | { kind: 'locked' };
+
+    const verifyActiveIdentity = async (): Promise<VerifiedIdentity> => {
         const postCredentials = options.readCredentials
             ? await options.readCredentials()
             : await readLocalClaudeCredentials({
@@ -562,9 +567,18 @@ export async function collectClaudeUsage(
                 isCustomConfigDir,
                 allowKeychain: options.allowKeychain === true,
             });
-        return postCredentials?.accessToken
-            ? computeClaudeAccountFingerprint(configDir, postCredentials.accessToken)
-            : null;
+        if (postCredentials?.keychainDeferred) {
+            return { kind: 'deferred' };
+        }
+        if (postCredentials?.keychainLocked) {
+            return { kind: 'locked' };
+        }
+        return {
+            kind: 'known',
+            fingerprint: postCredentials?.accessToken
+                ? computeClaudeAccountFingerprint(configDir, postCredentials.accessToken)
+                : null,
+        };
     };
 
     const buildAccountSwitchedDiscard = (postFingerprint: string | null, at: number): AgentUsageProviderSnapshot => ({
@@ -580,15 +594,31 @@ export async function collectClaudeUsage(
         errorCode: 'probe-failed',
     });
 
+    const buildKeychainDeferredPlaceholder = (at: number): AgentUsageProviderSnapshot => ({
+        provider: 'claude',
+        status: 'unavailable',
+        source: 'oauth',
+        updatedAt: at,
+        checkedAt: at,
+        windows: [],
+        errorCode: 'keychain-deferred',
+    });
+
     try {
         const fetchUsage = options.fetchUsage ?? defaultFetchUsage;
         const { status, body, retryAfter, observedAt: headerObservedAt } = await fetchUsage(credentials.accessToken, proxyUrl);
         const observedAt = options.now ?? headerObservedAt ?? Date.now();
         // Re-verify active credential identity AFTER HTTP completes so an in-flight response for
         // Account A can NEVER overwrite a newer Account B snapshot after a mid-request account switch.
-        const postFingerprint = await verifyActiveIdentity();
-        if (postFingerprint !== accountFingerprint) {
-            return buildAccountSwitchedDiscard(postFingerprint, observedAt);
+        const postIdentity = await verifyActiveIdentity();
+        if (postIdentity.kind === 'deferred' || postIdentity.kind === 'locked') {
+            return buildKeychainDeferredPlaceholder(options.now ?? Date.now());
+        }
+        if (postIdentity.fingerprint !== accountFingerprint) {
+            // Stamp the switch detection time (NOT an earlier HTTP Date header) so the discard
+            // reliably evicts any concurrently published Account A snapshot.
+            const detectedAt = options.now ?? Math.max(Date.now(), headerObservedAt ?? 0, previous?.updatedAt ?? 0);
+            return buildAccountSwitchedDiscard(postIdentity.fingerprint, detectedAt);
         }
         if (status === 401) {
             return {
@@ -670,9 +700,13 @@ export async function collectClaudeUsage(
         const failedAt = options.now ?? Date.now();
         // Re-verify credential identity even on timeout/network failure so a late Account A
         // timeout can NEVER write Account A's cached windows back after switching to Account B.
-        const postFingerprint = await verifyActiveIdentity().catch(() => null);
-        if (postFingerprint !== accountFingerprint) {
-            return buildAccountSwitchedDiscard(postFingerprint, failedAt);
+        const postIdentity = await verifyActiveIdentity().catch((): VerifiedIdentity => ({ kind: 'deferred' }));
+        if (postIdentity.kind === 'deferred' || postIdentity.kind === 'locked') {
+            return buildKeychainDeferredPlaceholder(failedAt);
+        }
+        if (postIdentity.fingerprint !== accountFingerprint) {
+            const detectedAt = options.now ?? Math.max(failedAt, previous?.updatedAt ?? 0);
+            return buildAccountSwitchedDiscard(postIdentity.fingerprint, detectedAt);
         }
         const isAbort = error instanceof Error && error.name === 'AbortError';
         return preserveStaleOnTransientError({

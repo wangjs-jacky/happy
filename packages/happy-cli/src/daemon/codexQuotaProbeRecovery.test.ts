@@ -341,4 +341,26 @@ describe('quota probe credential preservation', () => {
     expect(lastQuota).toBeUndefined();
     expect(await pendingHomes()).toEqual([]);
   });
+
+  it('enforces shared end-to-end deadlineMs across slow redeem/sync/report/finish steps while preserving rotated logins', async () => {
+    const slowApi: AccountApi = {
+      ...api,
+      updateCodexAccountCredential: () => new Promise(() => {}),
+    };
+    const started = Date.now();
+    const result = await withCodexQuotaProbe(
+      slowApi,
+      'machine',
+      'g'.repeat(43),
+      writeProbeOutput,
+      undefined,
+      { deadlineMs: Date.now() + 80 },
+    );
+    const elapsed = Date.now() - started;
+    expect(result.type).toBe('error');
+    expect(JSON.stringify(result)).toContain('preserved');
+    expect(elapsed).toBeLessThan(2_000);
+    // Rotated credential was safely preserved on disk for background recovery rather than dropped!
+    expect(await pendingHomes()).toHaveLength(1);
+  });
 });

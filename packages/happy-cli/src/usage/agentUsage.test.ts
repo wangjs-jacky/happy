@@ -1370,5 +1370,67 @@ describe('codexAgentUsage & atomic patch concurrency', () => {
         );
         expect(aThenDiscard.providers.claude?.status).toBe('unavailable');
         expect(aThenDiscard.providers.claude?.windows).toEqual([]);
+
+        // (c) Slow Account A response carrying an EARLIER HTTP Date header (1_000) still stamps switch detection
+        // time (`>= Date.now()`) so it reliably evicts a concurrently published newer Account A (1_500).
+        const concurrentA = await collectClaudeUsage({
+            allowKeychain: true,
+            now: 1_500,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-account-a', planType: 'max' }),
+            fetchUsage: async () => ({
+                status: 200,
+                body: { five_hour: { utilization: 33, resets_at: '2026-12-11T15:00:00.000Z' } },
+            }),
+        });
+        activeToken = 'tok-account-a';
+        const slowHeaderDiscard = await collectClaudeUsage({
+            allowKeychain: true,
+            previous: accountA,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: activeToken, planType: 'max' }),
+            fetchUsage: async () => {
+                activeToken = 'tok-account-b';
+                return {
+                    status: 200,
+                    observedAt: 1_000, // Earlier HTTP Date header!
+                    body: { five_hour: { utilization: 91, resets_at: '2026-12-11T15:00:00.000Z' } },
+                };
+            },
+        });
+        expect(slowHeaderDiscard.updatedAt).toBeGreaterThan(concurrentA.updatedAt);
+        const evictedConcurrentA = mergeAgentUsageSnapshots(
+            { version: 1, scannedAt: 1_500, providers: { claude: concurrentA } },
+            { scannedAt: slowHeaderDiscard.updatedAt, providers: { claude: slowHeaderDiscard } },
+        );
+        expect(evictedConcurrentA.providers.claude?.status).toBe('unavailable');
+        expect(evictedConcurrentA.providers.claude?.windows).toEqual([]);
+
+        // (d) Background verification hitting keychainDeferred returns keychain-deferred (NOT empty-fingerprint discard)
+        // and NEVER wipes an already-published Account B reading!
+        let callCount = 0;
+        const deferredPostVerify = await collectClaudeUsage({
+            allowKeychain: false,
+            previous: accountA,
+            now: 3_000,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => {
+                callCount += 1;
+                return callCount === 1
+                    ? { accessToken: 'tok-account-a', planType: 'max' }
+                    : { accessToken: null, planType: null, keychainDeferred: true };
+            },
+            fetchUsage: async () => ({
+                status: 200,
+                body: { five_hour: { utilization: 91, resets_at: '2026-12-11T15:00:00.000Z' } },
+            }),
+        });
+        expect(deferredPostVerify.errorCode).toBe('keychain-deferred');
+        const keptBOnDeferred = mergeAgentUsageSnapshots(
+            { version: 1, scannedAt: 1_500, providers: { claude: accountB } },
+            { scannedAt: 3_000, providers: { claude: deferredPostVerify } },
+        );
+        expect(keptBOnDeferred.providers.claude?.status).toBe('ok');
+        expect(keptBOnDeferred.providers.claude?.windows[0]?.usedPercent).toBe(55);
     });
 });

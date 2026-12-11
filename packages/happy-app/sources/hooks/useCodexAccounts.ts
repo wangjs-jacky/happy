@@ -9,6 +9,7 @@ type Snapshot = ListCodexAccountsResponse & { loading: boolean; busy: boolean; e
 type Change = { credentials: unknown; server: string; source: object };
 const metadataChanges = new Set<(change: Change) => void>();
 export type CodexAccountsController = Snapshot & {
+    reload?: () => Promise<void>;
     rename(profileId: string, name: string): Promise<boolean>;
     remove(profileId: string): Promise<boolean>;
     bind(machineId: string, profileId: string | null, expectedVersion: number): Promise<boolean>;
@@ -29,13 +30,19 @@ export function useCodexAccounts(): CodexAccountsController {
         const current = () => mounted && !!credentials && getCurrentAuth()?.credentials === credentials && getServerUrl() === server;
         const update = (patch: Partial<Snapshot>) => { if (current()) { state = { ...state, ...patch }; listeners.forEach(fn => fn()); } };
         const safeCode = (error: unknown): CodexAccountErrorCode => error instanceof CodexAccountError ? error.code : 'codex-account-operation-failed';
-        async function load() {
-            if (!current()) return;
+        async function load(): Promise<boolean> {
+            if (!current()) return false;
             const sequence = ++readSequence;
             const generation = mountGeneration;
             const latest = () => generation === mountGeneration && sequence === readSequence;
-            try { const result = await listCodexAccounts(credentials!); if (latest()) update({ ...result, loading: false, error: null }); }
-            catch (error) { if (latest()) update({ loading: false, bindings: [], error: safeCode(error) }); }
+            try {
+                const result = await listCodexAccounts(credentials!);
+                if (latest()) update({ ...result, loading: false, error: null });
+                return latest();
+            } catch (error) {
+                if (latest()) update({ loading: false, bindings: [], error: safeCode(error) });
+                return false;
+            }
         }
         const notifyOthers = () => metadataChanges.forEach(listener => listener({ credentials, server, source }));
         const onMetadataChange = (change: Change) => {
@@ -66,6 +73,12 @@ export function useCodexAccounts(): CodexAccountsController {
                 else { state = { ...state, loading: false, error: 'authentication-required' }; listeners.forEach(fn => fn()); }
             },
             close: () => { mounted = false; ++mountGeneration; ++readSequence; metadataChanges.delete(onMetadataChange); },
+            reload: async () => {
+                if (!current() || state.busy) return;
+                update({ loading: true, error: null });
+                const ok = await load();
+                if (ok) notifyOthers();
+            },
             rename: (profileId: string, name: string) => mutate(async () => {
                 const { profile } = await renameCodexAccount(credentials!, profileId, name);
                 update({
@@ -126,5 +139,5 @@ export function useCodexAccounts(): CodexAccountsController {
     }, [credentials, server]);
     const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
     useEffect(() => { store.open(); return store.close; }, [store]);
-    return { ...state, rename: store.rename, remove: store.remove, bind: store.bind, refresh: store.refresh };
+    return { ...state, reload: store.reload, rename: store.rename, remove: store.remove, bind: store.bind, refresh: store.refresh };
 }

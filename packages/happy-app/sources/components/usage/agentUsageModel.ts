@@ -292,6 +292,45 @@ function mergeProviderSnapshots(
     const aOrder = a.checkedAt ?? a.updatedAt;
     const bOrder = b.checkedAt ?? b.updatedAt;
 
+    // Claude account-switch discard (`checkedAt === 0`) and background `keychain-deferred` rules
+    // must match daemon `collectAgentUsage.ts` symmetrically across both merge orders:
+    // - Account-switch discard evicts older Account A (different fingerprint) even though checkedAt === 0,
+    //   while NEVER overwriting an already-published Account B (same fingerprint).
+    // - Background `keychain-deferred` placeholder NEVER overwrites verified OAuth live windows or active 429 hold.
+    if (a.provider === 'claude' && b.provider === 'claude') {
+        const isAccountSwitchDiscard = (snap: AgentUsageProviderSnapshot): boolean => (
+            snap.source === 'oauth'
+            && snap.status === 'unavailable'
+            && snap.errorCode === 'probe-failed'
+            && snap.checkedAt === 0
+        );
+        if (isAccountSwitchDiscard(b)) {
+            if (a.accountFingerprint != null && b.accountFingerprint === a.accountFingerprint) {
+                return a;
+            }
+            return b.updatedAt >= a.updatedAt ? b : a;
+        }
+        if (isAccountSwitchDiscard(a)) {
+            if (b.accountFingerprint != null && b.accountFingerprint === a.accountFingerprint) {
+                return b;
+            }
+            return a.updatedAt > b.updatedAt ? a : b;
+        }
+        const isAuthoritativeClaudeOAuth = (snap: AgentUsageProviderSnapshot, referenceNow: number): boolean => (
+            snap.source === 'oauth'
+            && (
+                (snap.status === 'ok' && snap.windows.length > 0)
+                || (snap.retryAt != null && referenceNow < snap.retryAt)
+            )
+        );
+        if (isAuthoritativeClaudeOAuth(a, bOrder) && b.errorCode === 'keychain-deferred') {
+            return a;
+        }
+        if (a.errorCode === 'keychain-deferred' && isAuthoritativeClaudeOAuth(b, aOrder)) {
+            return b;
+        }
+    }
+
     if (isSameProviderIdentity(a, b)) {
         const aHasWindows = a.status === 'ok' && a.windows.length > 0;
         const bHasWindows = b.status === 'ok' && b.windows.length > 0;

@@ -4066,6 +4066,29 @@ describe('CodexAppServerClient sandbox integration', () => {
             await client.disconnect();
         }
     });
+
+    it('never spawns codex app-server when connect() is aborted or disconnected while --version is still pending', async () => {
+        mockSpawn.mockClear();
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+
+        // Case 1: external AbortSignal fires (as on readRateLimits timeout) before --version settles.
+        const client1 = new CodexAppServerClient();
+        const controller = new AbortController();
+        const connect1 = client1.connect({ signal: controller.signal });
+        controller.abort();
+        await expect(client1.disconnect({ waitForExit: true })).resolves.toBeUndefined();
+        await expect(connect1).rejects.toThrow(/aborted/i);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(mockSpawn).not.toHaveBeenCalled();
+
+        // Case 2: disconnect({ waitForExit: true }) called directly while --version is pending.
+        const client2 = new CodexAppServerClient();
+        const connect2 = client2.connect();
+        await expect(client2.disconnect({ waitForExit: true })).resolves.toBeUndefined();
+        await expect(connect2).rejects.toThrow(/aborted/i);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(mockSpawn).not.toHaveBeenCalled();
+    });
 });
 
 describe('native turn steering', () => {

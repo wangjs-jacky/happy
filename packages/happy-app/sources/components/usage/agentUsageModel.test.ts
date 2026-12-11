@@ -635,4 +635,69 @@ describe('agentUsageModel', () => {
         expect(mergeAgentUsageSnapshots(claudeLate200, warm429WithWindows)?.providers.claude?.windows[0]?.usedPercent).toBe(31);
         expect(mergeAgentUsageSnapshots(claudeLate200, warm429WithWindows)?.providers.claude?.retryAt).toBe(1999 + 7_200_000);
     });
+
+    it('evicts cached Claude Account A on a newer checkedAt=0 account-switch discard while preserving published Account B in both orders', () => {
+        const cachedA = parseAgentUsageSnapshot({
+            agentUsage: {
+                version: 1,
+                scannedAt: 1500,
+                providers: {
+                    claude: {
+                        provider: 'claude',
+                        status: 'ok',
+                        source: 'oauth',
+                        accountFingerprint: 'fp-a',
+                        updatedAt: 1500,
+                        checkedAt: 1500,
+                        windows: [{ id: '5h', windowMinutes: 300, usedPercent: 22, resetsAt: NOW + 3600_000 }],
+                    },
+                },
+            },
+        });
+        const publishedB = parseAgentUsageSnapshot({
+            agentUsage: {
+                version: 1,
+                scannedAt: 1800,
+                providers: {
+                    claude: {
+                        provider: 'claude',
+                        status: 'ok',
+                        source: 'oauth',
+                        accountFingerprint: 'fp-b',
+                        updatedAt: 1800,
+                        checkedAt: 1800,
+                        windows: [{ id: '5h', windowMinutes: 300, usedPercent: 55, resetsAt: NOW + 3600_000 }],
+                    },
+                },
+            },
+        });
+        const switchDiscard = parseAgentUsageSnapshot({
+            agentUsage: {
+                version: 1,
+                scannedAt: 2000,
+                providers: {
+                    claude: {
+                        provider: 'claude',
+                        status: 'unavailable',
+                        source: 'oauth',
+                        accountFingerprint: 'fp-b',
+                        updatedAt: 2000,
+                        checkedAt: 0,
+                        errorCode: 'probe-failed',
+                        windows: [],
+                    },
+                },
+            },
+        });
+
+        // Cached A + newer discard (in BOTH orders) evicts Account A!
+        expect(mergeAgentUsageSnapshots(cachedA, switchDiscard)?.providers.claude?.status).toBe('unavailable');
+        expect(mergeAgentUsageSnapshots(cachedA, switchDiscard)?.providers.claude?.windows).toEqual([]);
+        expect(mergeAgentUsageSnapshots(switchDiscard, cachedA)?.providers.claude?.status).toBe('unavailable');
+        expect(mergeAgentUsageSnapshots(switchDiscard, cachedA)?.providers.claude?.windows).toEqual([]);
+
+        // Published B + discard carrying fp-b (in BOTH orders) preserves Account B!
+        expect(mergeAgentUsageSnapshots(publishedB, switchDiscard)?.providers.claude?.windows[0]?.usedPercent).toBe(55);
+        expect(mergeAgentUsageSnapshots(switchDiscard, publishedB)?.providers.claude?.windows[0]?.usedPercent).toBe(55);
+    });
 });

@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
     percentageDisplay: 'used' as 'used' | 'remaining',
     rosterMode: 'compact' as 'detailed' | 'compact',
     codexRefresh: vi.fn(),
+    codexReload: vi.fn(),
     codexLoading: false,
     codexError: null as string | null,
     codexBindings: [] as Array<{ machineId: string; profileId: string | null; version: number }>,
@@ -153,6 +154,7 @@ vi.mock('@/hooks/useCodexAccounts', () => ({
         loading: mocks.codexLoading,
         busy: false,
         error: mocks.codexError,
+        reload: mocks.codexReload,
         refresh: mocks.codexRefresh,
         rename: vi.fn(),
         remove: vi.fn(),
@@ -228,9 +230,11 @@ describe('UsagePanel', () => {
         mocks.getUsageForPeriod.mockReset();
         mocks.machineRPC.mockReset();
         mocks.codexRefresh.mockReset();
+        mocks.codexReload.mockReset();
         mocks.requestCodexQuotaGrant.mockReset();
         mocks.machineRPC.mockResolvedValue({ type: 'success' });
         mocks.codexRefresh.mockResolvedValue(true);
+        mocks.codexReload.mockResolvedValue(undefined);
         mocks.requestCodexQuotaGrant.mockResolvedValue({ grant: 'g'.repeat(43) });
         (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
         consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation((...values: unknown[]) => {
@@ -1567,6 +1571,230 @@ describe('UsagePanel', () => {
             await Promise.resolve();
         });
         expect(latest.getProviderRefreshError('codex')).toBeNull();
+
+        act(() => renderer.unmount());
+    });
+
+    it('auto-clears managed Codex error on fresher 5h push even when server weekly observedAt is strictly newer', async () => {
+        const profileId = '00000000-0000-4000-8000-000000000034';
+        mocks.codexRefresh.mockResolvedValueOnce(false);
+        mocks.codexProfiles = [{
+            id: profileId,
+            displayName: 'Skew Pro',
+            status: 'available',
+            credentialVersion: 1,
+            createdAt: '2026-09-01T00:00:00.000Z',
+            updatedAt: '2026-09-01T00:00:00.000Z',
+            lastValidatedAt: '2026-09-01T00:00:00.000Z',
+            // Server weekly is fixed at 09:10 (strictly newer than both 09:05 and 09:06!).
+            quota: { state: 'current', remainingPercent: 75, weeklyResetsAt: '2026-12-20T00:00:00.000Z', observedAt: '2026-12-11T09:10:00.000Z' },
+        }];
+        mocks.codexBindings = [{ machineId: 'mac-skew', profileId, version: 1 }];
+        const initial5h = Date.parse('2026-12-11T09:05:00.000Z');
+        mocks.machines = [{
+            id: 'mac-skew',
+            active: true,
+            metadata: { displayName: 'Skew Mac' },
+            daemonState: {
+                agentUsage: {
+                    version: 1,
+                    scannedAt: initial5h,
+                    providers: {},
+                    codexAccountWindows: {
+                        [profileId]: {
+                            updatedAt: initial5h,
+                            windows: [{ id: '5h', windowMinutes: 300, usedPercent: 12, resetsAt: initial5h + 3600_000 }],
+                        },
+                    },
+                },
+            },
+        }];
+
+        let latest!: AgentUsageController;
+        function Harness({ tick }: { tick: number }) {
+            void tick;
+            latest = useAgentUsage();
+            return null;
+        }
+        let renderer: any;
+        await act(async () => {
+            renderer = TestRenderer.create(<Harness tick={0} />);
+            await Promise.resolve();
+        });
+        await act(async () => {
+            await latest.refreshProvider('codex');
+        });
+        expect(latest.getProviderRefreshError('codex')).toBe('failed');
+
+        // Fresh 5h push arrives at 09:06 (> 09:05 baseline, though still < 09:10 weekly!) -> MUST clear error!
+        const next5h = Date.parse('2026-12-11T09:06:00.000Z');
+        mocks.machines = [{
+            id: 'mac-skew',
+            active: true,
+            metadata: { displayName: 'Skew Mac' },
+            daemonState: {
+                agentUsage: {
+                    version: 1,
+                    scannedAt: next5h,
+                    providers: {},
+                    codexAccountWindows: {
+                        [profileId]: {
+                            updatedAt: next5h,
+                            windows: [{ id: '5h', windowMinutes: 300, usedPercent: 18, resetsAt: next5h + 3600_000 }],
+                        },
+                    },
+                },
+            },
+        }];
+        await act(async () => {
+            renderer.update(<Harness tick={1} />);
+            await Promise.resolve();
+        });
+        expect(latest.getProviderRefreshError('codex')).toBeNull();
+
+        act(() => renderer.unmount());
+    });
+
+    it('reloads Codex accounts catalog on Refresh All after initial 503 and does not spin skipped Codex when bindings arrive mid-batch', async () => {
+        // Part A: Initial 503 -> Refresh All invokes codexAccounts.reload alongside antigravity/claude.
+        mocks.codexLoading = false;
+        mocks.codexError = 'codex-account-operation-failed';
+        mocks.codexProfiles = [];
+        mocks.codexBindings = [];
+        mocks.machines = [{ id: 'mac-recover', active: true, metadata: { displayName: 'Recover Mac' }, daemonState: {} }];
+        mocks.machineRPC.mockResolvedValueOnce({
+            type: 'success',
+            agentUsage: {
+                version: 1,
+                scannedAt: Date.now(),
+                providers: {
+                    antigravity: { provider: 'antigravity', status: 'ok', updatedAt: Date.now(), windows: [] },
+                    claude: { provider: 'claude', status: 'ok', updatedAt: Date.now(), windows: [] },
+                },
+            },
+        });
+
+        let latest!: AgentUsageController;
+        function Harness({ tick }: { tick: number }) {
+            void tick;
+            latest = useAgentUsage();
+            return null;
+        }
+        let renderer: any;
+        await act(async () => {
+            renderer = TestRenderer.create(<Harness tick={0} />);
+            await Promise.resolve();
+        });
+        expect(latest.canRefreshProvider('codex')).toBe(true);
+        await act(async () => {
+            await latest.refreshAll();
+        });
+        expect(mocks.codexReload).toHaveBeenCalledTimes(1);
+
+        // Part B: Refresh All starts while bindings are loading (skips Codex); bindings arrive mid-batch ->
+        // Codex must NOT falsely spin and must stay immediately refreshable!
+        let resolveBatchRpc!: (value: unknown) => void;
+        mocks.machineRPC.mockReturnValueOnce(new Promise((resolve) => {
+            resolveBatchRpc = resolve;
+        }));
+        mocks.codexLoading = true;
+        mocks.codexError = null;
+        act(() => {
+            renderer.update(<Harness tick={1} />);
+        });
+        let pendingAll!: Promise<void>;
+        act(() => {
+            pendingAll = latest.refreshAll();
+        });
+        expect(latest.isProviderRefreshing('antigravity')).toBe(true);
+        expect(latest.isProviderRefreshing('codex')).toBe(false);
+
+        const profileId = '00000000-0000-4000-8000-000000000035';
+        mocks.codexLoading = false;
+        mocks.codexProfiles = [{
+            id: profileId,
+            displayName: 'Mid-Batch Pro',
+            status: 'available',
+            credentialVersion: 1,
+            createdAt: '2026-09-01T00:00:00.000Z',
+            updatedAt: '2026-09-01T00:00:00.000Z',
+            lastValidatedAt: '2026-09-01T00:00:00.000Z',
+            quota: { state: 'current', remainingPercent: 80, weeklyResetsAt: '2026-12-20T00:00:00.000Z', observedAt: '2026-12-11T09:00:00.000Z' },
+        }];
+        mocks.codexBindings = [{ machineId: 'mac-recover', profileId, version: 1 }];
+        act(() => {
+            renderer.update(<Harness tick={2} />);
+        });
+        expect(latest.isProviderRefreshing('codex')).toBe(false);
+        expect(latest.canRefreshProvider('codex')).toBe(true);
+
+        await act(async () => {
+            resolveBatchRpc({
+                type: 'success',
+                agentUsage: {
+                    version: 1,
+                    scannedAt: Date.now(),
+                    providers: {
+                        antigravity: { provider: 'antigravity', status: 'ok', updatedAt: Date.now(), windows: [] },
+                        claude: { provider: 'claude', status: 'ok', updatedAt: Date.now(), windows: [] },
+                    },
+                },
+            });
+            await pendingAll;
+        });
+        act(() => renderer.unmount());
+    });
+
+    it('updates Codex detail card immediately from Local account to managed profile after rebinding the same machine', async () => {
+        const profileId = '00000000-0000-4000-8000-000000000036';
+        mocks.codexProfiles = [{
+            id: profileId,
+            displayName: 'Rebound Pro',
+            status: 'available',
+            credentialVersion: 1,
+            createdAt: '2026-09-01T00:00:00.000Z',
+            updatedAt: '2026-09-01T00:00:00.000Z',
+            lastValidatedAt: '2026-09-01T00:00:00.000Z',
+            quota: { state: 'current', remainingPercent: 68, weeklyResetsAt: '2026-12-20T00:00:00.000Z', observedAt: '2026-12-11T09:00:00.000Z' },
+        }];
+        mocks.codexBindings = [];
+        mocks.machines = [{
+            id: 'mac-rebind',
+            active: true,
+            metadata: { displayName: 'Rebind Mac' },
+            daemonState: {
+                agentUsage: {
+                    version: 1,
+                    scannedAt: Date.now(),
+                    providers: {
+                        codex: {
+                            provider: 'codex',
+                            status: 'ok',
+                            source: 'local',
+                            updatedAt: Date.now(),
+                            windows: [{ id: 'weekly', windowMinutes: 10080, usedPercent: 14, resetsAt: Date.now() + 3600_000 }],
+                        },
+                    },
+                },
+            },
+        }];
+
+        const renderer = await renderUsagePanel({ initialProvider: 'codex' });
+        // Explicitly pin local Codex on the unbound machine.
+        act(() => {
+            findPressableByTestID(renderer, 'codex-usage-scope-__local__').props.onPress();
+        });
+        expect(renderer.root.findAllByType('Text').map(textValue)).toContain('usage.localAccount');
+
+        // Rebind the SAME machine to Rebound Pro -> detail card MUST immediately drop Local account label!
+        mocks.codexBindings = [{ machineId: 'mac-rebind', profileId, version: 2 }];
+        await act(async () => {
+            renderer.update(<UsagePanel initialProvider="codex" />);
+            await Promise.resolve();
+        });
+        const textsAfterRebind = renderer.root.findAllByType('Text').map(textValue);
+        expect(textsAfterRebind).toContain('Rebound Pro');
+        expect(textsAfterRebind).not.toContain('usage.localAccount');
 
         act(() => renderer.unmount());
     });

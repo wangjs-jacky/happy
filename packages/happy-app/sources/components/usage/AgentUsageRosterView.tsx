@@ -383,10 +383,21 @@ function CodexDetailBody({
 }) {
     const accounts = provider.codexAccounts ?? [];
     const showLocalOption = Boolean(provider.hasLocalCodexOption);
-    const isLocalSelected = controller.activeCodexProfileId === LOCAL_CODEX_PROFILE_ID;
+    // Align detail header & card strictly with the resolved provider target so rebinding
+    // the same machine from local -> managed never renders managed windows as "Local account".
+    const isLocalSelected = showLocalOption && provider.refreshTarget.kind === 'machine-provider';
+    const targetProfileId = provider.refreshTarget.kind === 'managed-codex'
+        ? provider.refreshTarget.profileId
+        : null;
     const activeEntry: CodexAccountUsageEntry | undefined = isLocalSelected
         ? undefined
-        : (accounts.find((entry) => entry.profile.id === controller.activeCodexProfileId) ?? accounts[0]);
+        : (
+            (targetProfileId
+                ? accounts.find((entry) => entry.profile.id === targetProfileId)
+                : undefined)
+            ?? accounts.find((entry) => entry.profile.id === controller.activeCodexProfileId)
+            ?? accounts[0]
+        );
 
     if (accounts.length === 0) {
         return (
