@@ -1586,17 +1586,10 @@ export async function startDaemon(): Promise<void> {
     let codexQuotaProbeQueue: Promise<unknown> = Promise.resolve();
 
     const updateDaemonStateBounded = async (updater: (state: DaemonState | null) => DaemonState): Promise<void> => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await Promise.race([
-          apiMachine.updateDaemonState(updater),
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, AGENT_USAGE_STATE_ACK_TIMEOUT_MS);
-            timer.unref?.();
-          }),
-        ]);
-      } finally {
-        if (timer) clearTimeout(timer);
+        await apiMachine.updateDaemonState(updater, { timeoutMs: AGENT_USAGE_STATE_ACK_TIMEOUT_MS });
+      } catch (error) {
+        logger.debug('[DAEMON RUN] Bounded daemonState update ended before ACK', error);
       }
     };
 

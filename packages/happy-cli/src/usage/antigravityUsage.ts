@@ -90,7 +90,8 @@ async function recordUnsafeTurnBinary(storePath: string, keys: readonly string[]
     }
 }
 
-const STRICT_SEMVER_LINE_RE = /^(?:agy(?:\s+cli)?\s+)?v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\s+\([^)]*\))?$/i;
+// Strict SemVer 2.0.0: rejects leading zeros in numeric version/prerelease identifiers (e.g. 1.01.11, 1.2.0-001).
+const STRICT_SEMVER_LINE_RE = /^(?:agy(?:\s+cli)?\s+)?v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\s+\([^)]*\))?$/i;
 
 function parseSemverDetail(raw: string): { tuple: [number, number, number]; prerelease: string | null } | null {
     for (const line of raw.split('\n')) {

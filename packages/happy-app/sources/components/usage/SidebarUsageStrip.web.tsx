@@ -674,6 +674,23 @@ const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
         />
     ) : null;
 
+    const refreshErrorText = stripRefreshError ? formatStripRefreshError(stripRefreshError) : null;
+    // Toggle a trailing zero-width space on repeated identical failures so aria-live announces retries too.
+    const liveAnnouncementText = refreshErrorText
+        ? `${refreshErrorText}${((controller.refreshErrorNonce ?? 0) % 2 === 1) ? '\u200B' : ''}`
+        : '';
+
+    const liveStatusNode = (
+        <View
+            accessibilityLiveRegion="polite"
+            style={styles.srOnly}
+            testID="sidebar-usage-strip-error-status"
+            {...({ role: 'status', 'aria-live': 'polite' } as any)}
+        >
+            <Text>{liveAnnouncementText}</Text>
+        </View>
+    );
+
     if (railMode) {
         return (
             <View style={styles.railFooter} testID="sidebar-usage-rail-footer">
@@ -720,12 +737,11 @@ const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
                         />
                     ) : null}
                 </Pressable>
+                {liveStatusNode}
                 {standalonePortal}
             </View>
         );
     }
-
-    const refreshErrorText = stripRefreshError ? formatStripRefreshError(stripRefreshError) : null;
 
     return (
         <View style={styles.stripContainer} testID="sidebar-usage-strip">
@@ -823,15 +839,8 @@ const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
                 )}
             </Pressable>
 
-            {/* Keep aria-live region mounted continuously so assistive tech announces error transitions. */}
-            <View
-                accessibilityLiveRegion="polite"
-                style={styles.srOnly}
-                testID="sidebar-usage-strip-error-status"
-                {...({ role: 'status', 'aria-live': 'polite' } as any)}
-            >
-                <Text>{refreshErrorText ?? ''}</Text>
-            </View>
+            {/* Keep aria-live region mounted continuously in both rail and expanded modes. */}
+            {liveStatusNode}
 
             {standalonePortal}
         </View>

@@ -28,7 +28,16 @@ const mocks = vi.hoisted(() => ({
     percentageDisplay: 'used' as 'used' | 'remaining',
     rosterMode: 'compact' as 'detailed' | 'compact',
     lastRefreshAllError: null as 'unsupported-daemon' | 'offline' | 'failed' | null,
+    refreshErrorNonce: 0,
     codexStale: false,
+    controllerVersion: 0,
+    controllerListeners: new Set<() => void>(),
+    notifyController: () => {
+        mocks.controllerVersion += 1;
+        for (const listener of mocks.controllerListeners) {
+            listener();
+        }
+    },
 }));
 
 vi.mock('react-dom', () => ({
@@ -85,6 +94,14 @@ vi.mock('@/text', () => ({
 }));
 vi.mock('@/hooks/useAgentUsage', () => ({
     useAgentUsage: () => {
+        React.useSyncExternalStore(
+            (listener) => {
+                mocks.controllerListeners.add(listener);
+                return () => { mocks.controllerListeners.delete(listener); };
+            },
+            () => mocks.controllerVersion,
+            () => mocks.controllerVersion,
+        );
         const mountedRef = React.useRef(false);
         if (!mountedRef.current) {
             mountedRef.current = true;
@@ -158,6 +175,7 @@ vi.mock('@/hooks/useAgentUsage', () => ({
             canRefreshProvider: () => true,
             getProviderRefreshError: (provider: string) => (provider === 'codex' ? mocks.lastRefreshAllError : null),
             lastRefreshAllError: mocks.lastRefreshAllError,
+            refreshErrorNonce: mocks.refreshErrorNonce,
             refreshAll: mocks.refreshAll,
             refreshProvider: mocks.refreshProvider,
             refreshCodexProfile: mocks.refreshCodexProfile,
@@ -198,7 +216,10 @@ describe('SidebarUsageStrip.web', () => {
         mocks.percentageDisplay = 'used';
         mocks.rosterMode = 'compact';
         mocks.lastRefreshAllError = null;
+        mocks.refreshErrorNonce = 0;
         mocks.codexStale = false;
+        mocks.controllerVersion = 0;
+        mocks.controllerListeners.clear();
         (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
         (globalThis as any).window = {
             innerWidth: 1280,
@@ -581,6 +602,31 @@ describe('SidebarUsageStrip.web', () => {
         expect(trigger.props.accessibilityLabel).toContain('usage.rateLimited');
         expect(trigger.props.accessibilityLabel).toContain('usage.daemonUnsupported');
         expect(renderer.root.findByProps({ testID: 'sidebar-usage-strip-refresh-error' })).toBeTruthy();
+        const statusEl = renderer.root.findByProps({ testID: 'sidebar-usage-strip-error-status' });
+        expect(statusEl.props['aria-live']).toBe('polite');
+        const firstText = textValue(statusEl.findByType('Text'));
+
+        // Consecutive identical error increments refreshErrorNonce and toggles live-region text for re-announcement
+        // even when SidebarUsageStrip is memoized and receives identical props.
+        act(() => {
+            mocks.refreshErrorNonce = 1;
+            mocks.notifyController();
+        });
+        const secondText = textValue(renderer.root.findByProps({ testID: 'sidebar-usage-strip-error-status' }).findByType('Text'));
+        expect(secondText).not.toBe(firstText);
+
+        // Collapsed railMode also mounts the persistent aria-live status node.
+        act(() => {
+            renderer.update(
+                <SidebarUsageStrip
+                    railMode
+                    open={false}
+                    onOpenChange={mocks.onOpenChange}
+                    onOpenUsageDialog={mocks.onOpenUsageDialog}
+                    onManageAccounts={mocks.onManageAccounts}
+                />,
+            );
+        });
         expect(renderer.root.findByProps({ testID: 'sidebar-usage-strip-error-status' }).props['aria-live']).toBe('polite');
 
         act(() => renderer.unmount());

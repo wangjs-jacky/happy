@@ -37,6 +37,8 @@ describe('antigravityUsage', () => {
 
     it('checks minimum supported agy CLI version >= 1.1.11 strictly per line', () => {
         expect(isAntigravityUsageSupportedVersion('1.1.10')).toBe(false);
+        expect(isAntigravityUsageSupportedVersion('1.01.11')).toBe(false);
+        expect(isAntigravityUsageSupportedVersion('1.2.0-001')).toBe(false);
         expect(isAntigravityUsageSupportedVersion('1.1.11-rc.1')).toBe(false);
         expect(isAntigravityUsageSupportedVersion('1.1.11-..')).toBe(false);
         expect(isAntigravityUsageSupportedVersion('1.1.11')).toBe(true);
@@ -853,5 +855,65 @@ describe('codexAgentUsage & atomic patch concurrency', () => {
         expect(state.providers.antigravity?.status).toBe('ok');
         expect(state.codexAccountWindows?.p1?.planType).toBe('Plus');
         expect(state.codexAccountWindows?.p1?.windows.map((w) => w.id)).toEqual(['weekly', '5h']);
+    });
+
+    it('never lets background placeholders overwrite manual Codex live windows or Claude 429 cooldown in either commit order', () => {
+        const manualCodex = {
+            provider: 'codex' as const,
+            status: 'ok' as const,
+            source: 'local' as const,
+            accountFingerprint: 'fp-a',
+            updatedAt: 1_000,
+            checkedAt: 1_000,
+            windows: [{ id: 'weekly', windowMinutes: 10080, usedPercent: 45, resetsAt: 9_999_999, observedAt: 1_000 }],
+        };
+        const bgCodex = {
+            provider: 'codex' as const,
+            status: 'unavailable' as const,
+            source: 'local' as const,
+            accountFingerprint: 'fp-a',
+            updatedAt: 1_200,
+            checkedAt: 1_200,
+            windows: [],
+            errorCode: null,
+        };
+        const manualClaude429 = {
+            provider: 'claude' as const,
+            status: 'error' as const,
+            source: 'oauth' as const,
+            accountFingerprint: 'fp-claude',
+            updatedAt: 1_000,
+            checkedAt: 1_000,
+            windows: [],
+            errorCode: 'rate-limited' as const,
+            retryAt: 1_000 + 7_200_000,
+        };
+        const bgClaudeDeferred = {
+            provider: 'claude' as const,
+            status: 'unavailable' as const,
+            source: 'oauth' as const,
+            updatedAt: 1_200,
+            checkedAt: 1_200,
+            windows: [],
+            errorCode: 'keychain-deferred' as const,
+        };
+
+        // Order A: manual commits first (t=1000), background commits later (t=1200).
+        const afterManualThenBg = mergeAgentUsageSnapshots(
+            mergeAgentUsageSnapshots(null, { scannedAt: 1_000, providers: { codex: manualCodex, claude: manualClaude429 } }),
+            { scannedAt: 1_200, providers: { codex: bgCodex, claude: bgClaudeDeferred } },
+        );
+        expect(afterManualThenBg.providers.codex?.status).toBe('ok');
+        expect(afterManualThenBg.providers.codex?.windows[0]?.usedPercent).toBe(45);
+        expect(afterManualThenBg.providers.claude?.retryAt).toBe(1_000 + 7_200_000);
+
+        // Order B: background commits first (t=1200), manual (started earlier, t=1000) commits later.
+        const afterBgThenManual = mergeAgentUsageSnapshots(
+            mergeAgentUsageSnapshots(null, { scannedAt: 1_200, providers: { codex: bgCodex, claude: bgClaudeDeferred } }),
+            { scannedAt: 1_000, providers: { codex: manualCodex, claude: manualClaude429 } },
+        );
+        expect(afterBgThenManual.providers.codex?.status).toBe('ok');
+        expect(afterBgThenManual.providers.codex?.windows[0]?.usedPercent).toBe(45);
+        expect(afterBgThenManual.providers.claude?.retryAt).toBe(1_000 + 7_200_000);
     });
 });

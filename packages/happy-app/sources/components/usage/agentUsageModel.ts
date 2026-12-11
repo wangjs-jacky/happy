@@ -194,7 +194,7 @@ export function parseAgentUsageSnapshot(daemonState: unknown): AgentUsageSnapsho
     const providers: AgentUsageSnapshot['providers'] = {};
     for (const id of PROVIDER_ORDER) {
         const parsed = parseProviderSnapshot(providersRaw[id]);
-        if (parsed) providers[id] = parsed;
+        if (parsed && parsed.provider === id) providers[id] = parsed;
     }
 
     let codexAccountWindows: Record<string, CodexAccountWindowSnapshot> | undefined;

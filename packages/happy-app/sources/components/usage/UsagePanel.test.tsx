@@ -427,8 +427,18 @@ describe('UsagePanel', () => {
         texts = renderer.root.findAllByType('Text').map(textValue);
         expect(texts).toContain('usage.refreshFailed');
 
-        // A `{ type: 'success' }` RPC response with missing `agentUsage` OR provider `status: 'error'` must ALSO report failure!
-        mocks.machineRPC.mockResolvedValueOnce({ type: 'success' });
+        // A `{ type: 'success' }` RPC response with missing target provider (`providers: {}`)
+        // or mismatched provider ID inside the key must ALSO report failure instead of clearing errors!
+        mocks.machineRPC.mockResolvedValueOnce({
+            type: 'success',
+            agentUsage: {
+                version: 1,
+                scannedAt: Date.now(),
+                providers: {
+                    antigravity: { provider: 'codex', status: 'ok', updatedAt: Date.now(), windows: [] },
+                },
+            },
+        });
         await act(async () => {
             findPressableByTestID(renderer, 'agent-usage-refresh-antigravity').props.onPress();
             await Promise.resolve();
@@ -715,6 +725,52 @@ describe('UsagePanel', () => {
         });
         expect(renderer.root.findByType('UsageChart').props.data).toEqual(latestUsage);
 
+        act(() => renderer.unmount());
+    });
+
+    it('disables history retry while loading and clears stale error immediately when switching period', async () => {
+        let resolveRetry!: (value: { usage: unknown[] }) => void;
+        let resolveNextPeriod!: (value: { usage: unknown[] }) => void;
+        const retryRequest = new Promise<{ usage: unknown[] }>((resolve) => {
+            resolveRetry = resolve;
+        });
+        const nextPeriodRequest = new Promise<{ usage: unknown[] }>((resolve) => {
+            resolveNextPeriod = resolve;
+        });
+        mocks.getUsageForPeriod
+            .mockRejectedValueOnce(new Error('network boom'))
+            .mockReturnValueOnce(retryRequest)
+            .mockReturnValueOnce(nextPeriodRequest);
+
+        const renderer = await renderUsagePanel({ initialTab: 'history' });
+        const retryBtn = findPressableByTestID(renderer, 'usage-history-retry');
+        expect(retryBtn.props.disabled).toBe(false);
+        expect(mocks.getUsageForPeriod).toHaveBeenCalledTimes(1);
+
+        // Rapid double-press on retry only triggers one request because the button disables while loading.
+        act(() => {
+            retryBtn.props.onPress();
+        });
+        const disabledRetryBtn = findPressableByTestID(renderer, 'usage-history-retry');
+        expect(disabledRetryBtn.props.disabled).toBe(true);
+        expect(disabledRetryBtn.props.accessibilityState).toEqual({ disabled: true });
+        act(() => {
+            disabledRetryBtn.props.onPress();
+        });
+        expect(mocks.getUsageForPeriod).toHaveBeenCalledTimes(2);
+
+        // Switching period while error is present immediately clears the error banner for the new query.
+        act(() => {
+            findPressableByTestID(renderer, 'usage-period-30days').props.onPress();
+        });
+        expect(renderer.root.findAllByProps({ testID: 'usage-history-retry' })).toHaveLength(0);
+        expect(mocks.getUsageForPeriod).toHaveBeenCalledTimes(3);
+
+        await act(async () => {
+            resolveRetry({ usage: [] });
+            resolveNextPeriod({ usage: [] });
+            await Promise.resolve();
+        });
         act(() => renderer.unmount());
     });
 });

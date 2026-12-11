@@ -497,8 +497,12 @@ export const UsagePanel: React.FC<{
                             <Text style={styles.errorText}>{error}</Text>
                             <Pressable
                                 accessibilityRole="button"
-                                onPress={() => setReloadToken((value) => value + 1)}
-                                style={({ pressed }) => [styles.retryButton, pressed && styles.retryButtonPressed]}
+                                accessibilityState={{ disabled: isHistoryLoading }}
+                                disabled={isHistoryLoading}
+                                onPress={() => {
+                                    if (!isHistoryLoading) setReloadToken((value) => value + 1);
+                                }}
+                                style={({ pressed }) => [styles.retryButton, pressed && !isHistoryLoading && styles.retryButtonPressed]}
                                 testID="usage-history-retry"
                             >
                                 <Text style={styles.retryButtonText}>{t('usage.retry')}</Text>

@@ -56,6 +56,7 @@ export interface AgentUsageController {
     canRefreshProvider: (provider: AgentUsageProviderId) => boolean;
     getProviderRefreshError: (provider: AgentUsageProviderId) => UsageRefreshErrorKind | null;
     lastRefreshAllError: UsageRefreshErrorKind | null;
+    refreshErrorNonce: number;
     refreshAll: () => Promise<void>;
     refreshProvider: (provider: AgentUsageProviderId) => Promise<void>;
     refreshCodexProfile: (profileId: string, preferredMachineId?: string | null) => Promise<void>;
@@ -72,6 +73,7 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
     const [liveSnapshotsByMachine, setLiveSnapshotsByMachine] = React.useState<Record<string, AgentUsageSnapshot>>({});
     const [refreshingKeys, setRefreshingKeys] = React.useState<Record<string, boolean>>({});
     const [refreshErrors, setRefreshErrors] = React.useState<Record<string, UsageRefreshErrorKind | null>>({});
+    const [refreshErrorNonce, setRefreshErrorNonce] = React.useState(0);
     const [refreshingAllByMachine, setRefreshingAllByMachine] = React.useState<Record<string, boolean>>({});
     const inFlightRef = React.useRef<Map<string, Promise<void>>>(new Map());
     const [now, setNow] = React.useState(() => Date.now());
@@ -233,12 +235,14 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         const key = `profile:${profileId}:${targetMachine?.id ?? (preferredMachineId ?? 'unbound')}`;
         if (!targetMachine) {
             setRefreshErrors((prev) => ({ ...prev, [key]: 'offline' }));
+            setRefreshErrorNonce((value) => value + 1);
             return;
         }
         await runDeduplicated(key, async () => {
             const ok = await codexAccounts.refresh(profileId, targetMachine.id);
             if (!ok) {
                 setRefreshErrors((prev) => ({ ...prev, [key]: 'failed' }));
+                setRefreshErrorNonce((value) => value + 1);
             } else {
                 setNow(Date.now());
             }
@@ -257,6 +261,7 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
                 }
                 return next;
             });
+            setRefreshErrorNonce((value) => value + 1);
         };
 
         const machine = machines.find((item) => item.id === machineId);
@@ -293,16 +298,23 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
                 return;
             }
             applyRpcSnapshot(machineId, response);
-            // Propagate per-provider collection errors (e.g. probe-failed/timeout/network/forbidden)
-            // so even a successful RPC envelope reports failing providers on the sidebar strip.
+            // Require every requested provider to be present with matching provider ID and non-error status.
+            const failedProviders = new Set(
+                targetProviders.filter((provider) => {
+                    const snap = parsed.providers[provider];
+                    return !snap || snap.provider !== provider || snap.status === 'error';
+                }),
+            );
             setRefreshErrors((prev) => {
                 const next = { ...prev };
                 for (const provider of targetProviders) {
-                    const snap = parsed.providers[provider];
-                    next[`${machineId}:${provider}`] = snap?.status === 'error' ? 'failed' : null;
+                    next[`${machineId}:${provider}`] = failedProviders.has(provider) ? 'failed' : null;
                 }
                 return next;
             });
+            if (failedProviders.size > 0) {
+                setRefreshErrorNonce((value) => value + 1);
+            }
         } catch (error) {
             recordError(classifyRpcFailure(error));
         }
@@ -417,6 +429,7 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         canRefreshProvider,
         getProviderRefreshError: (provider) => refreshErrors[getProviderKey(provider)] ?? null,
         lastRefreshAllError,
+        refreshErrorNonce,
         refreshAll,
         refreshProvider,
         refreshCodexProfile,

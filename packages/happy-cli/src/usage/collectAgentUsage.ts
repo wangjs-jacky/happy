@@ -22,6 +22,75 @@ export interface AgentUsagePatch {
     codexAccountWindows?: Record<string, CodexAccountWindowSnapshot>;
 }
 
+function isNonProbedCodexPlaceholder(snap: AgentUsageProviderSnapshot): boolean {
+    return snap.source === 'local'
+        && snap.status === 'unavailable'
+        && (snap.errorCode === null || snap.errorCode === undefined);
+}
+
+function isAuthoritativeLocalCodex(snap: AgentUsageProviderSnapshot): boolean {
+    return snap.source === 'local'
+        && snap.status === 'ok'
+        && snap.windows.length > 0
+        && snap.accountFingerprint != null;
+}
+
+function isAuthoritativeClaudeOAuth(snap: AgentUsageProviderSnapshot, referenceTime: number): boolean {
+    return snap.source === 'oauth'
+        && snap.accountFingerprint != null
+        && (
+            (snap.status === 'ok' && snap.windows.length > 0)
+            || (snap.retryAt != null && referenceTime < snap.retryAt)
+        );
+}
+
+function shouldKeepExistingOverIncoming(
+    providerId: AgentUsageProviderId,
+    existing: AgentUsageProviderSnapshot,
+    incoming: AgentUsageProviderSnapshot,
+): boolean {
+    const incomingOrder = incoming.checkedAt ?? incoming.updatedAt;
+    const existingOrder = existing.checkedAt ?? existing.updatedAt;
+
+    // 1. Codex: non-probed background placeholder NEVER overrides verified same-identity local `ok`,
+    // in EITHER commit order (manual-then-bg OR bg-then-manual).
+    if (providerId === 'codex') {
+        if (
+            isAuthoritativeLocalCodex(existing)
+            && isNonProbedCodexPlaceholder(incoming)
+            && incoming.accountFingerprint === existing.accountFingerprint
+        ) {
+            return true;
+        }
+        if (
+            isNonProbedCodexPlaceholder(existing)
+            && isAuthoritativeLocalCodex(incoming)
+            && existing.accountFingerprint === incoming.accountFingerprint
+        ) {
+            return false;
+        }
+    }
+
+    // 2. Claude: background `keychain-deferred` placeholder NEVER overrides verified OAuth live windows
+    // or an active 429 Retry-After cooldown, in EITHER commit order.
+    if (providerId === 'claude') {
+        if (
+            isAuthoritativeClaudeOAuth(existing, incomingOrder)
+            && incoming.errorCode === 'keychain-deferred'
+        ) {
+            return true;
+        }
+        if (
+            existing.errorCode === 'keychain-deferred'
+            && isAuthoritativeClaudeOAuth(incoming, existingOrder)
+        ) {
+            return false;
+        }
+    }
+
+    return incomingOrder < existingOrder;
+}
+
 /**
  * Merges a partial usage patch into the latest daemon snapshot without losing
  * concurrent writes from other providers or Codex managed-account probes.
@@ -35,9 +104,7 @@ export function mergeAgentUsageSnapshots(
         const incoming = patch.providers?.[providerId];
         if (!incoming) continue;
         const existing = providers[providerId];
-        const incomingOrder = incoming.checkedAt ?? incoming.updatedAt;
-        const existingOrder = existing ? (existing.checkedAt ?? existing.updatedAt) : -1;
-        if (!existing || incomingOrder >= existingOrder) {
+        if (!existing || !shouldKeepExistingOverIncoming(providerId, existing, incoming)) {
             providers[providerId] = incoming;
         }
     }

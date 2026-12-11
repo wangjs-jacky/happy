@@ -838,13 +838,21 @@ export class ApiMachineClient {
 
     /**
      * Update daemon state (runtime info) - similar to session updateAgentState
-     * Simplified without lock - relies on backoff for retry
+     * Simplified without lock - relies on backoff for retry.
+     * When `options.timeoutMs` is provided, enforces a hard terminable deadline across retries
+     * so lost ACKs stop retrying instead of looping indefinitely in the background.
      */
-    async updateDaemonState(handler: (state: DaemonState | null) => DaemonState): Promise<void> {
-        await backoff(async () => {
+    async updateDaemonState(
+        handler: (state: DaemonState | null) => DaemonState,
+        options?: { timeoutMs?: number },
+    ): Promise<void> {
+        const attempt = async (ackTimeoutMs: number): Promise<void> => {
             const updated = handler(this.machine.daemonState);
+            const emitter = typeof this.socket?.timeout === 'function'
+                ? this.socket.timeout(ackTimeoutMs)
+                : this.socket;
 
-            const answer = await this.socket.timeout(10_000).emitWithAck('machine-update-state', {
+            const answer = await emitter.emitWithAck('machine-update-state', {
                 machineId: this.machine.id,
                 daemonState: encodeBase64(encrypt(this.machine.encryptionKey, this.machine.encryptionVariant, updated)),
                 expectedVersion: this.machine.daemonStateVersion
@@ -861,7 +869,36 @@ export class ApiMachineClient {
                 }
                 throw new Error('Daemon state version mismatch'); // Triggers retry
             }
-        });
+        };
+
+        const totalTimeoutMs = options?.timeoutMs;
+        if (typeof totalTimeoutMs === 'number' && Number.isFinite(totalTimeoutMs) && totalTimeoutMs > 0) {
+            const deadline = Date.now() + totalTimeoutMs;
+            let failures = 0;
+            while (true) {
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) {
+                    throw new Error(`Daemon state update timed out after ${totalTimeoutMs}ms`);
+                }
+                try {
+                    await attempt(Math.min(10_000, remaining));
+                    return;
+                } catch (error) {
+                    failures++;
+                    const leftAfterError = deadline - Date.now();
+                    if (leftAfterError <= 0) {
+                        throw error;
+                    }
+                    const waitMs = Math.min(leftAfterError, Math.min(1000, 250 * failures));
+                    await new Promise<void>((resolve) => {
+                        const timer = setTimeout(resolve, waitMs);
+                        timer.unref?.();
+                    });
+                }
+            }
+        }
+
+        await backoff(() => attempt(10_000));
     }
 
     private advertiseDelegation(): void {
