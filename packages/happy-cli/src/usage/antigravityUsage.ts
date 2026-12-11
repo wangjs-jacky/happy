@@ -14,8 +14,8 @@ import {
 const execFileAsync = promisify(execFile);
 
 const MIN_USAGE_VERSION: readonly [number, number, number] = [1, 1, 11];
-const VERSION_TIMEOUT_MS = 5_000;
-const USAGE_TIMEOUT_MS = 25_000;
+const VERSION_TIMEOUT_MS = 3_000;
+const USAGE_TIMEOUT_MS = 21_000;
 const MAX_OUTPUT_BYTES = 512 * 1024;
 const WEEKLY_MINUTES = 10_080;
 const SESSION_MINUTES = 300;
@@ -27,7 +27,7 @@ export const ANTIGRAVITY_USAGE_ARGS: readonly string[] = [
     '--output-format',
     'json',
     '--print-timeout',
-    '20s',
+    '18s',
 ];
 
 let cachedVersionCheck: { binaryKey: string; version: string | null; supported: boolean; checkedAt: number } | null = null;

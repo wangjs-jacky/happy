@@ -44,11 +44,11 @@ function isAuthoritativeClaudeOAuth(snap: AgentUsageProviderSnapshot, referenceT
         );
 }
 
-function shouldKeepExistingOverIncoming(
+function mergeProviderSnapshots(
     providerId: AgentUsageProviderId,
     existing: AgentUsageProviderSnapshot,
     incoming: AgentUsageProviderSnapshot,
-): boolean {
+): AgentUsageProviderSnapshot {
     const incomingOrder = incoming.checkedAt ?? incoming.updatedAt;
     const existingOrder = existing.checkedAt ?? existing.updatedAt;
 
@@ -61,14 +61,14 @@ function shouldKeepExistingOverIncoming(
             && isNonProbedCodexPlaceholder(incoming)
             && incoming.accountFingerprint === existing.accountFingerprint
         ) {
-            return true;
+            return existing;
         }
         if (
             isNonProbedCodexPlaceholder(existing)
             && isAuthoritativeLocalCodex(incoming)
             && existing.accountFingerprint === incoming.accountFingerprint
         ) {
-            return false;
+            return incoming;
         }
         if (
             isAuthoritativeLocalCodex(existing)
@@ -76,30 +76,32 @@ function shouldKeepExistingOverIncoming(
             && incoming.accountFingerprint === existing.accountFingerprint
         ) {
             if (incoming.updatedAt < existing.updatedAt) {
-                return true;
+                return existing;
             }
             if (incoming.updatedAt > existing.updatedAt) {
-                return false;
+                return incoming;
             }
         }
     }
 
-    // 2. Claude: background `keychain-deferred` placeholder NEVER overrides verified OAuth live windows
-    // or an active 429 Retry-After cooldown, in EITHER commit order; and for the same identity,
-    // an unrefreshed snapshot (`updatedAt <= other.updatedAt`) never clears an active 429 cooldown
-    // in EITHER commit order.
+    // 2. Claude:
+    //    (a) background `keychain-deferred` placeholder NEVER overrides verified OAuth live windows
+    //        or an active 429 Retry-After cooldown, in EITHER commit order;
+    //    (b) for the same credential identity, a fresher live OAuth reading (`updatedAt`) NEVER
+    //        rolls back to an older cached/stale reading (e.g. a concurrent background 500
+    //        preserving old windows with a newer checkedAt), while retaining any newer active 429 hold.
     if (providerId === 'claude') {
         if (
             isAuthoritativeClaudeOAuth(existing, incomingOrder)
             && incoming.errorCode === 'keychain-deferred'
         ) {
-            return true;
+            return existing;
         }
         if (
             existing.errorCode === 'keychain-deferred'
             && isAuthoritativeClaudeOAuth(incoming, existingOrder)
         ) {
-            return false;
+            return incoming;
         }
         if (
             existing.source === 'oauth'
@@ -107,13 +109,37 @@ function shouldKeepExistingOverIncoming(
             && existing.accountFingerprint != null
             && incoming.accountFingerprint === existing.accountFingerprint
         ) {
+            const existingHasWindows = existing.status === 'ok' && existing.windows.length > 0;
+            const incomingHasWindows = incoming.status === 'ok' && incoming.windows.length > 0;
+            if (existingHasWindows && incomingHasWindows && existing.updatedAt !== incoming.updatedAt) {
+                const fresher = existing.updatedAt > incoming.updatedAt ? existing : incoming;
+                const older = fresher === existing ? incoming : existing;
+                const olderOrder = older.checkedAt ?? older.updatedAt;
+                const fresherOrder = fresher.checkedAt ?? fresher.updatedAt;
+                if (
+                    older.retryAt != null
+                    && olderOrder > fresherOrder
+                    && fresherOrder < older.retryAt
+                    && (fresher.retryAt == null || older.retryAt > fresher.retryAt)
+                ) {
+                    return {
+                        ...fresher,
+                        checkedAt: olderOrder,
+                        stale: true,
+                        errorCode: 'rate-limited',
+                        retryAt: older.retryAt,
+                    };
+                }
+                return fresher;
+            }
+
             if (
                 existing.retryAt != null
                 && incomingOrder < existing.retryAt
                 && (incoming.retryAt == null || incoming.retryAt < existing.retryAt)
                 && incoming.updatedAt <= existing.updatedAt
             ) {
-                return true;
+                return existing;
             }
             if (
                 incoming.retryAt != null
@@ -121,12 +147,12 @@ function shouldKeepExistingOverIncoming(
                 && (existing.retryAt == null || existing.retryAt < incoming.retryAt)
                 && existing.updatedAt <= incoming.updatedAt
             ) {
-                return false;
+                return incoming;
             }
         }
     }
 
-    return incomingOrder < existingOrder;
+    return incomingOrder < existingOrder ? existing : incoming;
 }
 
 /**
@@ -160,9 +186,9 @@ export function mergeAgentUsageSnapshots(
         const incoming = patch.providers?.[providerId];
         if (!incoming) continue;
         const existing = providers[providerId];
-        if (!existing || !shouldKeepExistingOverIncoming(providerId, existing, incoming)) {
-            providers[providerId] = incoming;
-        }
+        providers[providerId] = existing
+            ? mergeProviderSnapshots(providerId, existing, incoming)
+            : incoming;
     }
 
     const codexAccountWindows: Record<string, CodexAccountWindowSnapshot> = {

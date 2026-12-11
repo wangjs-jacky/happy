@@ -490,8 +490,10 @@ const SidebarUsageLiveStatus = React.memo(function SidebarUsageLiveStatus({
 }) {
     const stripRefreshError = controller.lastRefreshAllError;
     const refreshErrorText = stripRefreshError ? formatStripRefreshError(stripRefreshError) : null;
+    const machineId = controller.selectedMachineId ?? '__none__';
     const nonce = controller.refreshErrorNonce ?? 0;
-    const prevErrorRef = React.useRef<{ text: string | null; nonce: number }>({
+    const prevErrorRef = React.useRef<{ machineId: string; text: string | null; nonce: number }>({
+        machineId,
         text: refreshErrorText,
         nonce,
     });
@@ -499,20 +501,18 @@ const SidebarUsageLiveStatus = React.memo(function SidebarUsageLiveStatus({
 
     React.useEffect(() => {
         const prev = prevErrorRef.current;
-        prevErrorRef.current = { text: refreshErrorText, nonce };
-        if (!refreshErrorText) {
+        prevErrorRef.current = { machineId, text: refreshErrorText, nonce };
+        if (!refreshErrorText || prev.machineId !== machineId || prev.text !== refreshErrorText) {
             setRepeatToggle(false);
             return;
         }
-        if (prev.text === refreshErrorText && prev.nonce !== nonce) {
+        if (prev.nonce !== nonce) {
             setRepeatToggle((value) => !value);
-        } else if (prev.text !== refreshErrorText) {
-            setRepeatToggle(false);
         }
-    }, [nonce, refreshErrorText]);
+    }, [machineId, nonce, refreshErrorText]);
 
-    // Toggle a trailing zero-width space on repeated identical failures (regardless of whether
-    // 1, 2, or 3 providers failed in that refresh) so aria-live announces retries reliably.
+    // Toggle a trailing zero-width space on repeated identical failures on the same machine
+    // so aria-live re-announces retries without re-announcing historical errors on device switch.
     const liveAnnouncementText = refreshErrorText
         ? `${refreshErrorText}${repeatToggle ? '\u200B' : ''}`
         : '';

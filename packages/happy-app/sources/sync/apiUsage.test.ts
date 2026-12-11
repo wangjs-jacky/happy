@@ -113,4 +113,44 @@ describe('queryUsage / getUsageForPeriod', () => {
         await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
         expect(fetchMock).toHaveBeenCalledTimes(1);
     });
+
+    it('times out and aborts stalled response.json() even when outer fetch detaches abort after headers', async () => {
+        const cancelTimeoutBody = vi.fn().mockResolvedValue(undefined);
+        const cancelAbortBody = vi.fn().mockResolvedValue(undefined);
+        // Simulate accountNetwork.ts resolving headers immediately and removing signal forwarding before body completes.
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                body: { cancel: cancelTimeoutBody },
+                json: () => new Promise(() => {}),
+            })
+            .mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                body: { cancel: cancelAbortBody },
+                json: () => new Promise(() => {}),
+            });
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+        const timeoutErr = await queryUsage(
+            { token: 'tok', secret: 'sec' },
+            {},
+            { timeoutMs: 25 },
+        ).catch((err) => err);
+        expect(timeoutErr).toBeInstanceOf(HappyError);
+        expect(timeoutErr).toMatchObject({ message: 'Usage query timed out', canTryAgain: true });
+        expect(cancelTimeoutBody).toHaveBeenCalledTimes(1);
+
+        const callerController = new AbortController();
+        const abortedPromise = queryUsage(
+            { token: 'tok', secret: 'sec' },
+            {},
+            { signal: callerController.signal, timeoutMs: 5_000 },
+        );
+        await Promise.resolve();
+        callerController.abort();
+        await expect(abortedPromise).rejects.toMatchObject({ name: 'AbortError' });
+        expect(cancelAbortBody).toHaveBeenCalledTimes(1);
+    });
 });

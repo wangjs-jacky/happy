@@ -915,4 +915,107 @@ describe('UsagePanel', () => {
 
         act(() => renderer.unmount());
     });
+
+    it('reports refreshFailed when local Codex switches account mid-probe (unavailable + probe-failed)', async () => {
+        mocks.machines = [{
+            id: 'mac-switch',
+            active: true,
+            metadata: { displayName: 'Switch Mac' },
+            daemonState: {
+                agentUsage: {
+                    version: 1,
+                    scannedAt: Date.now(),
+                    providers: {
+                        codex: {
+                            provider: 'codex',
+                            status: 'ok',
+                            updatedAt: Date.now(),
+                            windows: [{ id: 'weekly', windowMinutes: 10080, usedPercent: 30, resetsAt: Date.now() + 3600_000 }],
+                        },
+                    },
+                },
+            },
+        }];
+        mocks.machineRPC.mockResolvedValueOnce({
+            type: 'success',
+            agentUsage: {
+                version: 1,
+                scannedAt: Date.now(),
+                providers: {
+                    codex: {
+                        provider: 'codex',
+                        status: 'unavailable',
+                        errorCode: 'probe-failed',
+                        updatedAt: Date.now(),
+                        windows: [],
+                    },
+                },
+            },
+        });
+
+        const renderer = await renderUsagePanel();
+        expect(renderer.root.findAllByType('Text').map(textValue)).not.toContain('usage.refreshFailed');
+        await act(async () => {
+            findPressableByTestID(renderer, 'agent-usage-refresh-codex').props.onPress();
+            await Promise.resolve();
+        });
+        expect(renderer.root.findAllByType('Text').map(textValue)).toContain('usage.refreshFailed');
+
+        act(() => renderer.unmount());
+    });
+
+    it('isolates shared managed Codex refresh failures per selected machine context', async () => {
+        let resolveCodexRefresh!: (ok: boolean) => void;
+        mocks.codexRefresh.mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+            resolveCodexRefresh = resolve;
+        }));
+        mocks.codexProfiles = [{
+            id: '00000000-0000-4000-8000-000000000010',
+            displayName: 'Shared Pro',
+            status: 'available',
+            credentialVersion: 1,
+            createdAt: '2026-09-01T00:00:00.000Z',
+            updatedAt: '2026-09-01T00:00:00.000Z',
+            lastValidatedAt: '2026-09-01T00:00:00.000Z',
+            quota: { state: 'current', remainingPercent: 80, weeklyResetsAt: '2026-12-20T00:00:00.000Z', observedAt: '2026-12-11T09:00:00.000Z' },
+        }];
+        mocks.codexBindings = [{ machineId: 'mac-shared', profileId: mocks.codexProfiles[0].id, version: 1 }];
+        mocks.machines = [
+            { id: 'mac-a', active: true, metadata: { displayName: 'Mac A' }, daemonState: {} },
+            { id: 'mac-b', active: true, metadata: { displayName: 'Mac B' }, daemonState: {} },
+            { id: 'mac-shared', active: true, metadata: { displayName: 'Shared Mac' }, daemonState: {} },
+        ];
+
+        let latest!: AgentUsageController;
+        function Harness() {
+            latest = useAgentUsage();
+            return null;
+        }
+        let renderer: any;
+        await act(async () => {
+            renderer = TestRenderer.create(<Harness />);
+            await Promise.resolve();
+        });
+        expect(latest.selectedMachineId).toBe('mac-a');
+
+        let pendingRefresh!: Promise<void>;
+        act(() => {
+            pendingRefresh = latest.refreshProvider('codex');
+        });
+
+        // Switch to Mac B before Mac A's shared managed Codex refresh fails.
+        act(() => {
+            latest.setSelectedMachineId('mac-b');
+        });
+        await act(async () => {
+            resolveCodexRefresh(false);
+            await pendingRefresh;
+        });
+
+        expect(latest.selectedMachineId).toBe('mac-b');
+        expect(latest.lastRefreshAllError).toBeNull();
+        expect(latest.refreshErrorNonce).toBe(0);
+
+        act(() => renderer.unmount());
+    });
 });

@@ -823,4 +823,21 @@ describe('ApiMachineClient socket reconnection', () => {
         expect(updater.mock.calls.length).toBe(callsAtTimeout);
         client.shutdown();
     });
+
+    it('rejects updateDaemonState immediately on explicit server { result: "error" } instead of treating it as ACK', async () => {
+        const client = new ApiMachineClient('fake-token', makeMachine());
+        client.connect();
+        mockSocket.connected = true;
+        mockSocket.emitWithAck.mockResolvedValueOnce({ result: 'error', error: 'quota write rejected' });
+
+        const updater = vi.fn((state) => ({
+            status: 'running' as const,
+            ...(state ?? {}),
+            startedAt: 1,
+        }));
+
+        await expect(client.updateDaemonState(updater, { timeoutMs: 2_000 })).rejects.toThrow(/rejected/i);
+        expect(updater).toHaveBeenCalledTimes(1);
+        client.shutdown();
+    });
 });

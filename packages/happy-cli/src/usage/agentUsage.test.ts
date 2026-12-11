@@ -1081,4 +1081,77 @@ describe('codexAgentUsage & atomic patch concurrency', () => {
         expect(fetchCalls).toBe(0);
         expect(nextClaude.retryAt).toBe(1_500 + 7_200_000);
     });
+
+    it('never lets a Claude file-credentials background 500 roll back a fresher manual 200 reading in either commit order', async () => {
+        const warmClaude = await collectClaudeUsage({
+            allowKeychain: false,
+            now: 1_000,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-file-cred', planType: 'max' }),
+            fetchUsage: async () => ({
+                status: 200,
+                body: { five_hour: { utilization: 22, resets_at: '2026-12-11T15:00:00.000Z' } },
+            }),
+        });
+        expect(warmClaude.windows[0]?.usedPercent).toBe(22);
+
+        // Background scan using credentials file hits HTTP 500 at t=2000 -> stale 22% with checkedAt=2000.
+        const bg500 = await collectClaudeUsage({
+            allowKeychain: false,
+            previous: warmClaude,
+            now: 2_000,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-file-cred', planType: 'max' }),
+            fetchUsage: async () => ({ status: 500, body: {} }),
+        });
+        expect(bg500.windows[0]?.usedPercent).toBe(22);
+        expect(bg500.checkedAt).toBe(2_000);
+        expect(bg500.stale).toBe(true);
+
+        // Overlapping interactive manual refresh got HTTP 200 (65%) at t=1500.
+        const manual65 = await collectClaudeUsage({
+            allowKeychain: true,
+            previous: warmClaude,
+            now: 1_500,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-file-cred', planType: 'max' }),
+            fetchUsage: async () => ({
+                status: 200,
+                body: { five_hour: { utilization: 65, resets_at: '2026-12-11T15:00:00.000Z' } },
+            }),
+        });
+        expect(manual65.windows[0]?.usedPercent).toBe(65);
+
+        const base = mergeAgentUsageSnapshots(null, { scannedAt: 1_000, providers: { claude: warmClaude } });
+
+        // Order A: manual 65% commits first, then bg 500 (stale 22%, checkedAt 2000) commits second.
+        const manualThenBg = mergeAgentUsageSnapshots(
+            mergeAgentUsageSnapshots(base, { scannedAt: 1_500, providers: { claude: manual65 } }),
+            { scannedAt: 2_000, providers: { claude: bg500 } },
+        );
+        expect(manualThenBg.providers.claude?.windows[0]?.usedPercent).toBe(65);
+
+        // Order B: bg 500 commits first, then manual 65% commits second.
+        const bgThenManual = mergeAgentUsageSnapshots(
+            mergeAgentUsageSnapshots(base, { scannedAt: 2_000, providers: { claude: bg500 } }),
+            { scannedAt: 1_500, providers: { claude: manual65 } },
+        );
+        expect(bgThenManual.providers.claude?.windows[0]?.usedPercent).toBe(65);
+    });
+
+    it('measures Claude relative Retry-After cooldown from HTTP response arrival rather than scan start', async () => {
+        let responseArrivedAt = 0;
+        const snap = await collectClaudeUsage({
+            allowKeychain: true,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-retry-after', planType: 'max' }),
+            fetchUsage: async () => {
+                await new Promise((resolve) => setTimeout(resolve, 40));
+                responseArrivedAt = Date.now();
+                return { status: 429, body: {}, retryAfter: '120' };
+            },
+        });
+        expect(snap.errorCode).toBe('rate-limited');
+        expect(snap.retryAt).toBeGreaterThanOrEqual(responseArrivedAt + 120_000 - 5);
+    });
 });

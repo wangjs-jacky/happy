@@ -846,6 +846,13 @@ export class ApiMachineClient {
         handler: (state: DaemonState | null) => DaemonState,
         options?: { timeoutMs?: number },
     ): Promise<void> {
+        class DaemonStateRejectedError extends Error {
+            constructor(reason: string) {
+                super(`Daemon state update rejected: ${reason}`);
+                this.name = 'DaemonStateRejectedError';
+            }
+        }
+
         const attempt = async (ackTimeoutMs: number): Promise<void> => {
             const updated = handler(this.machine.daemonState);
             const emitter = typeof this.socket?.timeout === 'function'
@@ -858,16 +865,22 @@ export class ApiMachineClient {
                 expectedVersion: this.machine.daemonStateVersion
             });
 
-            if (answer.result === 'success') {
+            if (answer?.result === 'success') {
                 this.machine.daemonState = decrypt(this.machine.encryptionKey, this.machine.encryptionVariant, decodeBase64(answer.daemonState));
                 this.machine.daemonStateVersion = answer.version;
                 logger.debug('[API MACHINE] Daemon state updated successfully');
-            } else if (answer.result === 'version-mismatch') {
+            } else if (answer?.result === 'version-mismatch') {
                 if (answer.version > this.machine.daemonStateVersion) {
                     this.machine.daemonStateVersion = answer.version;
                     this.machine.daemonState = decrypt(this.machine.encryptionKey, this.machine.encryptionVariant, decodeBase64(answer.daemonState));
                 }
                 throw new Error('Daemon state version mismatch'); // Triggers retry
+            } else {
+                const rawAnswer = answer as unknown as { result?: unknown; error?: unknown } | null | undefined;
+                const reason = typeof rawAnswer?.error === 'string'
+                    ? rawAnswer.error
+                    : String(rawAnswer?.result ?? 'unknown');
+                throw new DaemonStateRejectedError(reason);
             }
         };
 
@@ -884,6 +897,9 @@ export class ApiMachineClient {
                     await attempt(Math.min(10_000, remaining));
                     return;
                 } catch (error) {
+                    if (error instanceof DaemonStateRejectedError) {
+                        throw error;
+                    }
                     failures++;
                     const leftAfterError = deadline - Date.now();
                     if (leftAfterError <= 0) {

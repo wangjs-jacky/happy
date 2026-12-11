@@ -103,6 +103,25 @@ describe('Codex account UI with real metadata API and controller', () => {
         await act(async () => { vi.advanceTimersByTime(60_000); });
         expect(requests).toHaveLength(count);
     });
+    it('broadcasts refreshed Codex weekly quota to other mounted controllers (e.g. sidebar)', async () => {
+        function QuotaObserver() {
+            const accounts = useCodexAccounts();
+            const remaining = accounts.profiles.find((p) => p.id === id)?.quota.remainingPercent ?? null;
+            return <div data-testid="quota-observer" data-remaining={remaining} />;
+        }
+        mocks.confirm.mockResolvedValue(true);
+        mocks.rpc.mockImplementation(async () => {
+            data.profiles[0] = {
+                ...data.profiles[0],
+                quota: { ...data.profiles[0].quota, remainingPercent: 42 },
+            };
+            return { type: 'success', accepted: true };
+        });
+        await act(async () => { renderer = TestRenderer.create(<><Harness /><QuotaObserver /></>); });
+        expect(renderer.root.findByProps({ 'data-testid': 'quota-observer' }).props['data-remaining']).toBe(68.4);
+        await press(`codex-account-refresh-${id}`);
+        expect(renderer.root.findByProps({ 'data-testid': 'quota-observer' }).props['data-remaining']).toBe(42);
+    });
     it('shows metadata and local reset time; copies the exact no-argument command with transient feedback', async () => {
         await render();
         expect(textOf(card())).toContain('Codex · A7F2'); expect(textOf(card())).toContain('68%');

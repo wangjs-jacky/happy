@@ -29,6 +29,40 @@ export interface UsageResponse {
 
 const DEFAULT_USAGE_QUERY_TIMEOUT_MS = 15_000;
 
+async function readJsonWithSignal<T>(response: Response, signal?: AbortSignal): Promise<T> {
+    if (!signal) {
+        return await response.json() as T;
+    }
+    if (signal.aborted) {
+        void response.body?.cancel?.().catch(() => {});
+        const abortError = new Error('Usage query aborted');
+        abortError.name = 'AbortError';
+        throw abortError;
+    }
+
+    let onAbort: (() => void) | null = null;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+        onAbort = () => {
+            void response.body?.cancel?.().catch(() => {});
+            const abortError = new Error('Usage query aborted');
+            abortError.name = 'AbortError';
+            reject(abortError);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+    });
+
+    try {
+        return await Promise.race([
+            response.json() as Promise<T>,
+            abortPromise,
+        ]);
+    } finally {
+        if (onAbort) {
+            signal.removeEventListener('abort', onAbort);
+        }
+    }
+}
+
 /**
  * Query usage data from the server with a bounded timeout and cancellation support.
  * Fails cleanly on HTTP/network errors so the caller's retry UI is always reachable
@@ -83,7 +117,7 @@ export async function queryUsage(
             throw new HappyError(`Failed to query usage: ${response.status}`, retryable);
         }
 
-        const data = await response.json() as UsageResponse;
+        const data = await readJsonWithSignal<UsageResponse>(response, controller?.signal);
         return data;
     } catch (error) {
         if (callerSignal?.aborted) {

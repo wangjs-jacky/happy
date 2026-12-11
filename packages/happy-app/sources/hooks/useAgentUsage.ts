@@ -17,6 +17,14 @@ import {
 } from '@/components/usage/agentUsageModel';
 
 const AGENT_USAGE_REFRESH_RPC_TIMEOUT_MS = 40_000;
+const REFRESH_FAILURE_ERROR_CODES = new Set([
+    'probe-failed',
+    'rate-limited',
+    'timeout',
+    'network',
+    'forbidden',
+    'unsafe-turn',
+]);
 
 export function classifyRpcFailure(error: unknown): UsageRefreshErrorKind {
     const message = error instanceof Error ? error.message.toLowerCase() : String(error ?? '').toLowerCase();
@@ -73,9 +81,9 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
     const [liveSnapshotsByMachine, setLiveSnapshotsByMachine] = React.useState<Record<string, AgentUsageSnapshot>>({});
     const [refreshingKeys, setRefreshingKeys] = React.useState<Record<string, boolean>>({});
     const [refreshErrors, setRefreshErrors] = React.useState<Record<string, UsageRefreshErrorKind | null>>({});
-    const [refreshErrorNoncesByKey, setRefreshErrorNoncesByKey] = React.useState<Record<string, number>>({});
+    const [refreshErrorNoncesByMachine, setRefreshErrorNoncesByMachine] = React.useState<Record<string, number>>({});
     const [refreshingAllByMachine, setRefreshingAllByMachine] = React.useState<Record<string, boolean>>({});
-    const inFlightRef = React.useRef<Map<string, Promise<void>>>(new Map());
+    const inFlightRef = React.useRef<Map<string, Promise<unknown>>>(new Map());
     const [now, setNow] = React.useState(() => Date.now());
 
     // Keep relative countdowns & "Updated Xm ago" captions fresh every 60s.
@@ -196,8 +204,8 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         return true;
     }, []);
 
-    const runDeduplicated = React.useCallback((key: string, fn: () => Promise<void>): Promise<void> => {
-        const existing = inFlightRef.current.get(key);
+    const runDeduplicated = React.useCallback(<T,>(key: string, fn: () => Promise<T>): Promise<T> => {
+        const existing = inFlightRef.current.get(key) as Promise<T> | undefined;
         if (existing) return existing;
         setRefreshingKeys((prev) => ({ ...prev, [key]: true }));
         setRefreshErrors((prev) => ({ ...prev, [key]: null }));
@@ -217,7 +225,17 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         return `${row?.refreshTarget.machineId ?? selectedMachineId ?? 'none'}:${provider}`;
     }, [providers, selectedMachineId]);
 
+    const getProviderErrorKey = React.useCallback((provider: AgentUsageProviderId): string => {
+        const originMachineKey = selectedMachineId ?? '__none__';
+        const row = providers.find((item) => item.provider === provider);
+        if (row?.refreshTarget.kind === 'managed-codex') {
+            return `${originMachineKey}:profile:${row.refreshTarget.profileId}:${row.refreshTarget.machineId ?? 'unbound'}`;
+        }
+        return `${row?.refreshTarget.machineId ?? originMachineKey}:${provider}`;
+    }, [providers, selectedMachineId]);
+
     const refreshCodexProfile = React.useCallback(async (profileId: string, preferredMachineId?: string | null) => {
+        const originMachineKey = selectedMachineId ?? '__none__';
         // When an explicit machine target is supplied by the model (`refreshTarget.machineId`),
         // use that exact machine without falling back to a different device.
         const targetMachine = preferredMachineId !== undefined
@@ -232,21 +250,21 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
                 machine.active !== false
                 && codexAccounts.bindings.some((binding) => binding.machineId === machine.id && binding.profileId === profileId)
             )));
-        const key = `profile:${profileId}:${targetMachine?.id ?? (preferredMachineId ?? 'unbound')}`;
+        const dedupKey = `profile:${profileId}:${targetMachine?.id ?? (preferredMachineId ?? 'unbound')}`;
+        const errorKey = `${originMachineKey}:${dedupKey}`;
         if (!targetMachine) {
-            setRefreshErrors((prev) => ({ ...prev, [key]: 'offline' }));
-            setRefreshErrorNoncesByKey((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + 1 }));
+            setRefreshErrors((prev) => ({ ...prev, [errorKey]: 'offline' }));
+            setRefreshErrorNoncesByMachine((prev) => ({ ...prev, [originMachineKey]: (prev[originMachineKey] ?? 0) + 1 }));
             return;
         }
-        await runDeduplicated(key, async () => {
-            const ok = await codexAccounts.refresh(profileId, targetMachine.id);
-            if (!ok) {
-                setRefreshErrors((prev) => ({ ...prev, [key]: 'failed' }));
-                setRefreshErrorNoncesByKey((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + 1 }));
-            } else {
-                setNow(Date.now());
-            }
-        });
+        setRefreshErrors((prev) => ({ ...prev, [errorKey]: null }));
+        const ok = await runDeduplicated(dedupKey, () => codexAccounts.refresh(profileId, targetMachine.id));
+        if (!ok) {
+            setRefreshErrors((prev) => ({ ...prev, [errorKey]: 'failed' }));
+            setRefreshErrorNoncesByMachine((prev) => ({ ...prev, [originMachineKey]: (prev[originMachineKey] ?? 0) + 1 }));
+        } else {
+            setNow(Date.now());
+        }
     }, [codexAccounts, machines, runDeduplicated, selectedMachineId]);
 
     const refreshMachineProviders = React.useCallback(async (
@@ -261,14 +279,10 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
                 }
                 return next;
             });
-            setRefreshErrorNoncesByKey((prev) => {
-                const next = { ...prev };
-                for (const provider of targetProviders) {
-                    const key = `${machineId}:${provider}`;
-                    next[key] = (next[key] ?? 0) + 1;
-                }
-                return next;
-            });
+            setRefreshErrorNoncesByMachine((prev) => ({
+                ...prev,
+                [machineId]: (prev[machineId] ?? 0) + 1,
+            }));
         };
 
         const machine = machines.find((item) => item.id === machineId);
@@ -306,15 +320,16 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
             }
             applyRpcSnapshot(machineId, response);
             // Require every requested provider to be present with matching provider ID and non-failed status.
-            // Probes that preserved stale windows (`status: 'ok', stale: true, errorCode: ...`) also report
-            // refresh failure so the user is notified that fresh quota could not be retrieved.
+            // Both stale probe failures (`ok + stale + errorCode`) and `unavailable + probe-failed`
+            // (e.g. local Codex account switch mid-probe) must report refresh failure.
             const failedProviders = new Set(
                 targetProviders.filter((provider) => {
                     const snap = parsed.providers[provider];
                     return !snap
                         || snap.provider !== provider
                         || snap.status === 'error'
-                        || Boolean(snap.stale && snap.errorCode);
+                        || Boolean(snap.stale && snap.errorCode)
+                        || Boolean(snap.errorCode && REFRESH_FAILURE_ERROR_CODES.has(snap.errorCode));
                 }),
             );
             setRefreshErrors((prev) => {
@@ -325,14 +340,10 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
                 return next;
             });
             if (failedProviders.size > 0) {
-                setRefreshErrorNoncesByKey((prev) => {
-                    const next = { ...prev };
-                    for (const provider of failedProviders) {
-                        const key = `${machineId}:${provider}`;
-                        next[key] = (next[key] ?? 0) + 1;
-                    }
-                    return next;
-                });
+                setRefreshErrorNoncesByMachine((prev) => ({
+                    ...prev,
+                    [machineId]: (prev[machineId] ?? 0) + 1,
+                }));
             }
         } catch (error) {
             recordError(classifyRpcFailure(error));
@@ -410,21 +421,15 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
     const isRefreshingAll = Boolean(selectedMachineId && refreshingAllByMachine[selectedMachineId]);
     const lastRefreshAllError = React.useMemo<UsageRefreshErrorKind | null>(() => {
         for (const provider of providers) {
-            const err = refreshErrors[getProviderKey(provider.provider)];
+            const err = refreshErrors[getProviderErrorKey(provider.provider)];
             if (err) return err;
         }
         return null;
-    }, [getProviderKey, providers, refreshErrors]);
+    }, [getProviderErrorKey, providers, refreshErrors]);
 
-    // Scope refreshErrorNonce strictly to the active view's provider keys so a late failure on
-    // another machine never perturbs the current machine's aria-live announcement.
-    const refreshErrorNonce = React.useMemo(() => {
-        let total = 0;
-        for (const provider of providers) {
-            total += refreshErrorNoncesByKey[getProviderKey(provider.provider)] ?? 0;
-        }
-        return total;
-    }, [getProviderKey, providers, refreshErrorNoncesByKey]);
+    // Scope refreshErrorNonce strictly to the active selected machine context so a late failure on
+    // another machine (even for a shared managed Codex target) never perturbs the current view.
+    const refreshErrorNonce = refreshErrorNoncesByMachine[selectedMachineId ?? '__none__'] ?? 0;
 
     return {
         machines,
@@ -456,7 +461,7 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
             ([key, busy]) => busy && key.startsWith(`profile:${profileId}:`),
         ),
         canRefreshProvider,
-        getProviderRefreshError: (provider) => refreshErrors[getProviderKey(provider)] ?? null,
+        getProviderRefreshError: (provider) => refreshErrors[getProviderErrorKey(provider)] ?? null,
         lastRefreshAllError,
         refreshErrorNonce,
         refreshAll,

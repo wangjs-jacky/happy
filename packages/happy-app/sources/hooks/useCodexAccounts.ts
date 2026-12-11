@@ -69,6 +69,7 @@ export function useCodexAccounts(): CodexAccountsController {
             rename: (profileId: string, name: string) => mutate(async () => {
                 const { profile } = await renameCodexAccount(credentials!, profileId, name);
                 update({ profiles: state.profiles.map(p => p.id === profileId ? profile : p) });
+                notifyOthers();
             }),
             remove: (profileId: string) => mutate(async () => {
                 await deleteCodexAccount(credentials!, profileId);
@@ -92,6 +93,7 @@ export function useCodexAccounts(): CodexAccountsController {
                 );
                 if (result.type !== 'success') throw new CodexAccountError('codex-account-operation-failed');
                 await load();
+                notifyOthers();
             }),
         };
     }, [credentials, server]);

@@ -29,6 +29,7 @@ const mocks = vi.hoisted(() => ({
     rosterMode: 'compact' as 'detailed' | 'compact',
     lastRefreshAllError: null as 'unsupported-daemon' | 'offline' | 'failed' | null,
     refreshErrorNonce: 0,
+    selectedMachineId: 'mac-1',
     codexStale: false,
     controllerVersion: 0,
     controllerListeners: new Set<() => void>(),
@@ -108,9 +109,9 @@ vi.mock('@/hooks/useAgentUsage', () => ({
             mocks.useAgentUsageCalls++;
         }
         return {
-            machines: [{ id: 'mac-1', active: true, metadata: { displayName: 'Mac mini' } }],
-            selectedMachine: { id: 'mac-1', active: true, metadata: { displayName: 'Mac mini' } },
-            selectedMachineId: 'mac-1',
+            machines: [{ id: mocks.selectedMachineId, active: true, metadata: { displayName: 'Mac mini' } }],
+            selectedMachine: { id: mocks.selectedMachineId, active: true, metadata: { displayName: 'Mac mini' } },
+            selectedMachineId: mocks.selectedMachineId,
             setSelectedMachineId: vi.fn(),
             providers: [
                 {
@@ -217,6 +218,7 @@ describe('SidebarUsageStrip.web', () => {
         mocks.rosterMode = 'compact';
         mocks.lastRefreshAllError = null;
         mocks.refreshErrorNonce = 0;
+        mocks.selectedMachineId = 'mac-1';
         mocks.codexStale = false;
         mocks.controllerVersion = 0;
         mocks.controllerListeners.clear();
@@ -627,6 +629,16 @@ describe('SidebarUsageStrip.web', () => {
         });
         const thirdText = textValue(renderer.root.findByProps({ testID: 'sidebar-usage-strip-error-status' }).findByType('Text'));
         expect(thirdText).not.toBe(secondText);
+
+        // Switching to another machine that already has the same historical error with a different nonce
+        // MUST NOT flip repeatToggle or re-announce the historical error.
+        act(() => {
+            mocks.selectedMachineId = 'mac-2';
+            mocks.refreshErrorNonce = 9;
+            mocks.notifyController();
+        });
+        const afterMachineSwitchText = textValue(renderer.root.findByProps({ testID: 'sidebar-usage-strip-error-status' }).findByType('Text'));
+        expect(afterMachineSwitchText).toBe('usage.daemonUnsupported');
 
         // Collapsed railMode also mounts the persistent aria-live status node.
         act(() => {

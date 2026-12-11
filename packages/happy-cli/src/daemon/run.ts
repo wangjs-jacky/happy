@@ -1616,6 +1616,7 @@ export async function startDaemon(): Promise<void> {
         providers?: AgentUsageProviderId[];
         probeLocalCodex?: boolean;
         allowClaudeKeychain?: boolean;
+        awaitPersist?: boolean;
       } = {},
     ): Promise<AgentUsageSnapshot | null> => {
       const now = Date.now();
@@ -1638,6 +1639,9 @@ export async function startDaemon(): Promise<void> {
         // Coalesce concurrent requests per (provider, execution mode) so overlapping manual refreshes
         // share one probe, while an interactive manual refresh NEVER coalesces onto a background scan
         // that skips local Codex probing or Claude Keychain reads.
+        // Commit each provider's patch into `lastAgentUsageSnapshot` BEFORE deleting its dedup entry
+        // so a fast Claude 429 cooldown is immediately visible to concurrent callers even while
+        // another slow provider (e.g. cold-start Antigravity) is still running.
         const providerPatches = await Promise.all(
           requestedProviders.map((providerId) => {
             const probeLocal = providerId === 'codex' && options.probeLocalCodex === true;
@@ -1655,7 +1659,12 @@ export async function startDaemon(): Promise<void> {
               probeLocalCodex: probeLocal,
               allowClaudeKeychain: allowKeychain,
               machineId,
-              now,
+            }).then((patch) => {
+              lastAgentUsageSnapshot = mergeAgentUsageSnapshots(
+                mergeAgentUsageBaselines(machine.daemonState?.agentUsage, lastAgentUsageSnapshot),
+                patch,
+              );
+              return patch;
             }).finally(() => {
               inFlightByProviderMode.delete(dedupKey);
             });
@@ -1664,9 +1673,6 @@ export async function startDaemon(): Promise<void> {
           }),
         );
 
-        // Immediately record observed patches in memory BEFORE socket persistence so even if the
-        // server write and ACK are both lost, subsequent scans still honor observed 429 retryAt
-        // cooldowns and live readings instead of reverting to an older server daemonState.
         let localMerged: AgentUsageSnapshot | null = mergeAgentUsageBaselines(
           machine.daemonState?.agentUsage,
           lastAgentUsageSnapshot,
@@ -1679,7 +1685,7 @@ export async function startDaemon(): Promise<void> {
         }
 
         let mergedResult: AgentUsageSnapshot | null = localMerged;
-        await updateDaemonStateBounded((state: DaemonState | null) => {
+        const persistPromise = updateDaemonStateBounded((state: DaemonState | null) => {
           let next: AgentUsageSnapshot | null = mergeAgentUsageBaselines(state?.agentUsage, lastAgentUsageSnapshot);
           for (const patch of providerPatches) {
             next = mergeAgentUsageSnapshots(next, patch);
@@ -1697,6 +1703,14 @@ export async function startDaemon(): Promise<void> {
             ...(next ? { agentUsage: next } : {}),
           };
         });
+        // Interactive RPC callers already receive `mergedResult` directly in the RPC payload;
+        // persist to `daemonState` asynchronously so a slow/lost ACK never pushes a valid probe
+        // past the server's 30s RPC relay timeout.
+        if (options.awaitPersist !== false) {
+          await persistPromise;
+        } else {
+          void persistPromise;
+        }
         return mergedResult;
       } catch (error) {
         logger.debug('[DAEMON RUN] Failed to sync multi-agent usage snapshot', error);
@@ -1724,6 +1738,7 @@ export async function startDaemon(): Promise<void> {
           providers: params?.providers,
           probeLocalCodex: !targeted || params?.providers?.includes('codex'),
           allowClaudeKeychain: true,
+          awaitPersist: false,
         });
         if (!snapshot) {
           return { type: 'error', error: 'Agent usage refresh returned no snapshot' };
