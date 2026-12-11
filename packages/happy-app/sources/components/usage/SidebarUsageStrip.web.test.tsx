@@ -555,6 +555,9 @@ describe('SidebarUsageStrip.web', () => {
         });
         expect(mocks.useAgentUsageCalls).toBe(1);
         const initialPopoverNode = renderer.root.findByProps({ 'data-testid': 'sidebar-usage-popover' });
+        const initialLiveStatusNodes = renderer.root.findAllByProps({ testID: 'sidebar-usage-strip-error-status' });
+        expect(initialLiveStatusNodes).toHaveLength(1);
+        const initialLiveStatusNode = initialLiveStatusNodes[0];
 
         // Drill into Antigravity while collapsed in railMode.
         act(() => {
@@ -562,12 +565,15 @@ describe('SidebarUsageStrip.web', () => {
         });
         expect(renderer.root.findByProps({ testID: 'agent-usage-detail-antigravity' })).toBeTruthy();
 
-        // Expand sidebar (distinct unmounted/mounted strip instance): controller AND Portal stay mounted!
+        // Expand sidebar (distinct unmounted/mounted strip instance): controller, Portal AND aria-live stay mounted!
         act(() => {
             renderer.update(renderTree(false, true));
         });
         expect(mocks.useAgentUsageCalls).toBe(1);
         expect(renderer.root.findByProps({ 'data-testid': 'sidebar-usage-popover' })).toBe(initialPopoverNode);
+        const expandedLiveStatusNodes = renderer.root.findAllByProps({ testID: 'sidebar-usage-strip-error-status' });
+        expect(expandedLiveStatusNodes).toHaveLength(1);
+        expect(expandedLiveStatusNodes[0]).toBe(initialLiveStatusNode);
         expect(renderer.root.findByProps({ testID: 'agent-usage-detail-antigravity' })).toBeTruthy();
 
         // Toggle rail trigger when closed.
@@ -607,13 +613,20 @@ describe('SidebarUsageStrip.web', () => {
         const firstText = textValue(statusEl.findByType('Text'));
 
         // Consecutive identical error increments refreshErrorNonce and toggles live-region text for re-announcement
-        // even when SidebarUsageStrip is memoized and receives identical props.
+        // even when SidebarUsageStrip is memoized and receives identical props (and even on +2 multi-provider jumps).
         act(() => {
-            mocks.refreshErrorNonce = 1;
+            mocks.refreshErrorNonce = 2;
             mocks.notifyController();
         });
         const secondText = textValue(renderer.root.findByProps({ testID: 'sidebar-usage-strip-error-status' }).findByType('Text'));
         expect(secondText).not.toBe(firstText);
+
+        act(() => {
+            mocks.refreshErrorNonce = 4;
+            mocks.notifyController();
+        });
+        const thirdText = textValue(renderer.root.findByProps({ testID: 'sidebar-usage-strip-error-status' }).findByType('Text'));
+        expect(thirdText).not.toBe(secondText);
 
         // Collapsed railMode also mounts the persistent aria-live status node.
         act(() => {

@@ -48,6 +48,7 @@ type SharedSidebarUsageContextValue = {
     selectedProvider: AgentUsageProviderId | null;
     setSelectedProvider: React.Dispatch<React.SetStateAction<AgentUsageProviderId | null>>;
     portalOwnedByProvider: boolean;
+    liveStatusOwnedByProvider: boolean;
     markLocalCloseReason: (reason: UsagePopoverCloseReason) => void;
 };
 
@@ -482,6 +483,52 @@ const UsagePopoverHost = React.memo(function UsagePopoverHost({
     );
 });
 
+const SidebarUsageLiveStatus = React.memo(function SidebarUsageLiveStatus({
+    controller,
+}: {
+    controller: AgentUsageController;
+}) {
+    const stripRefreshError = controller.lastRefreshAllError;
+    const refreshErrorText = stripRefreshError ? formatStripRefreshError(stripRefreshError) : null;
+    const nonce = controller.refreshErrorNonce ?? 0;
+    const prevErrorRef = React.useRef<{ text: string | null; nonce: number }>({
+        text: refreshErrorText,
+        nonce,
+    });
+    const [repeatToggle, setRepeatToggle] = React.useState(false);
+
+    React.useEffect(() => {
+        const prev = prevErrorRef.current;
+        prevErrorRef.current = { text: refreshErrorText, nonce };
+        if (!refreshErrorText) {
+            setRepeatToggle(false);
+            return;
+        }
+        if (prev.text === refreshErrorText && prev.nonce !== nonce) {
+            setRepeatToggle((value) => !value);
+        } else if (prev.text !== refreshErrorText) {
+            setRepeatToggle(false);
+        }
+    }, [nonce, refreshErrorText]);
+
+    // Toggle a trailing zero-width space on repeated identical failures (regardless of whether
+    // 1, 2, or 3 providers failed in that refresh) so aria-live announces retries reliably.
+    const liveAnnouncementText = refreshErrorText
+        ? `${refreshErrorText}${repeatToggle ? '\u200B' : ''}`
+        : '';
+
+    return (
+        <View
+            accessibilityLiveRegion="polite"
+            style={styles.srOnly}
+            testID="sidebar-usage-strip-error-status"
+            {...({ role: 'status', 'aria-live': 'polite' } as any)}
+        >
+            <Text>{liveAnnouncementText}</Text>
+        </View>
+    );
+});
+
 function SidebarUsageProviderActive({
     popoverOpen = false,
     railMode = false,
@@ -521,6 +568,7 @@ function SidebarUsageProviderActive({
             selectedProvider,
             setSelectedProvider,
             portalOwnedByProvider,
+            liveStatusOwnedByProvider: true,
             markLocalCloseReason,
         }),
         [controller, markLocalCloseReason, portalOwnedByProvider, selectedProvider],
@@ -529,6 +577,8 @@ function SidebarUsageProviderActive({
     return (
         <SidebarUsageContext.Provider value={value}>
             {children}
+            {/* Mounted once at provider level so rail <-> expanded layout switches never recreate aria-live. */}
+            <SidebarUsageLiveStatus controller={controller} />
             {portalOwnedByProvider ? (
                 <UsagePopoverHost
                     open={Boolean(popoverOpen)}
@@ -568,6 +618,7 @@ type SidebarUsageStripInnerProps = SidebarUsageStripProps & {
     selectedProvider: AgentUsageProviderId | null;
     setSelectedProvider: React.Dispatch<React.SetStateAction<AgentUsageProviderId | null>>;
     portalOwnedByProvider: boolean;
+    liveStatusOwnedByProvider: boolean;
     markLocalCloseReason?: (reason: UsagePopoverCloseReason) => void;
 };
 
@@ -584,6 +635,7 @@ const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
     selectedProvider,
     setSelectedProvider,
     portalOwnedByProvider,
+    liveStatusOwnedByProvider,
     markLocalCloseReason,
 }: SidebarUsageStripInnerProps) {
     const { theme } = useUnistyles();
@@ -675,21 +727,9 @@ const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
     ) : null;
 
     const refreshErrorText = stripRefreshError ? formatStripRefreshError(stripRefreshError) : null;
-    // Toggle a trailing zero-width space on repeated identical failures so aria-live announces retries too.
-    const liveAnnouncementText = refreshErrorText
-        ? `${refreshErrorText}${((controller.refreshErrorNonce ?? 0) % 2 === 1) ? '\u200B' : ''}`
-        : '';
-
-    const liveStatusNode = (
-        <View
-            accessibilityLiveRegion="polite"
-            style={styles.srOnly}
-            testID="sidebar-usage-strip-error-status"
-            {...({ role: 'status', 'aria-live': 'polite' } as any)}
-        >
-            <Text>{liveAnnouncementText}</Text>
-        </View>
-    );
+    const liveStatusNode = !liveStatusOwnedByProvider
+        ? <SidebarUsageLiveStatus controller={controller} />
+        : null;
 
     if (railMode) {
         return (
@@ -857,6 +897,7 @@ function StandaloneSidebarUsageStrip(props: SidebarUsageStripProps) {
             selectedProvider={selectedProvider}
             setSelectedProvider={setSelectedProvider}
             portalOwnedByProvider={false}
+            liveStatusOwnedByProvider={false}
         />
     );
 }
@@ -871,6 +912,7 @@ export const SidebarUsageStrip = React.memo(function SidebarUsageStrip(props: Si
                 selectedProvider={shared.selectedProvider}
                 setSelectedProvider={shared.setSelectedProvider}
                 portalOwnedByProvider={shared.portalOwnedByProvider}
+                liveStatusOwnedByProvider={shared.liveStatusOwnedByProvider}
                 markLocalCloseReason={shared.markLocalCloseReason}
             />
         );

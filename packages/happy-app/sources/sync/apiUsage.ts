@@ -1,5 +1,5 @@
 import { AuthCredentials } from '@/auth/tokenStorage';
-import { backoff } from '@/utils/time';
+import { HappyError } from '@/utils/errors';
 import { getServerUrl } from './serverConfig';
 import { getHappyClientId } from './apiSocket';
 import type { UsageDataPoint } from './usageAggregation';
@@ -18,20 +18,52 @@ export interface UsageQueryParams {
     groupBy?: 'hour' | 'day';
 }
 
+export interface UsageQueryOptions {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+}
+
 export interface UsageResponse {
     usage: UsageDataPoint[];
 }
 
+const DEFAULT_USAGE_QUERY_TIMEOUT_MS = 15_000;
+
 /**
- * Query usage data from the server
+ * Query usage data from the server with a bounded timeout and cancellation support.
+ * Fails cleanly on HTTP/network errors so the caller's retry UI is always reachable
+ * instead of retrying indefinitely in the background.
  */
 export async function queryUsage(
     credentials: AuthCredentials,
     params: UsageQueryParams = {},
+    options: UsageQueryOptions = {},
 ): Promise<UsageResponse> {
     const API_ENDPOINT = getServerUrl();
+    const timeoutMs = options.timeoutMs ?? DEFAULT_USAGE_QUERY_TIMEOUT_MS;
+    const callerSignal = options.signal;
 
-    return await backoff(async () => {
+    if (callerSignal?.aborted) {
+        const abortError = new Error('Usage query aborted');
+        abortError.name = 'AbortError';
+        throw abortError;
+    }
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timedOut = false;
+    const onCallerAbort = () => {
+        controller?.abort();
+    };
+    callerSignal?.addEventListener?.('abort', onCallerAbort, { once: true });
+
+    const timer = controller && timeoutMs > 0 && Number.isFinite(timeoutMs)
+        ? setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+        }, timeoutMs)
+        : null;
+
+    try {
         const response = await fetch(`${API_ENDPOINT}/v1/usage/query`, {
             method: 'POST',
             headers: {
@@ -40,18 +72,41 @@ export async function queryUsage(
                 'X-Happy-Client': getHappyClientId(),
             },
             body: JSON.stringify(params),
+            ...(controller ? { signal: controller.signal } : {}),
         });
 
         if (!response.ok) {
             if (response.status === 404 && params.sessionId) {
-                throw new Error('Session not found');
+                throw new HappyError('Session not found', false);
             }
-            throw new Error(`Failed to query usage: ${response.status}`);
+            const retryable = response.status >= 500 || response.status === 429;
+            throw new HappyError(`Failed to query usage: ${response.status}`, retryable);
         }
 
         const data = await response.json() as UsageResponse;
         return data;
-    });
+    } catch (error) {
+        if (callerSignal?.aborted) {
+            const abortError = new Error('Usage query aborted');
+            abortError.name = 'AbortError';
+            throw abortError;
+        }
+        if (timedOut) {
+            throw new HappyError('Usage query timed out', true);
+        }
+        if (error instanceof HappyError) {
+            throw error;
+        }
+        throw new HappyError(
+            error instanceof Error && error.message ? error.message : 'Failed to query usage',
+            true,
+        );
+    } finally {
+        if (timer !== null) {
+            clearTimeout(timer);
+        }
+        callerSignal?.removeEventListener?.('abort', onCallerAbort);
+    }
 }
 
 /**
@@ -61,6 +116,7 @@ export async function getUsageForPeriod(
     credentials: AuthCredentials,
     period: 'today' | '7days' | '30days',
     sessionId?: string,
+    options?: UsageQueryOptions,
 ): Promise<UsageResponse> {
     const now = Math.floor(Date.now() / 1000);
     const oneDaySeconds = 24 * 60 * 60;
@@ -86,10 +142,14 @@ export async function getUsageForPeriod(
             break;
     }
 
-    return queryUsage(credentials, {
-        sessionId,
-        startTime,
-        endTime: now,
-        groupBy,
-    });
+    return queryUsage(
+        credentials,
+        {
+            sessionId,
+            startTime,
+            endTime: now,
+            groupBy,
+        },
+        options,
+    );
 }

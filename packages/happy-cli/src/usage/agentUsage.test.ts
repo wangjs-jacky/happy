@@ -25,6 +25,7 @@ import {
 import {
     collectAgentUsagePatch,
     collectAgentUsageSnapshot,
+    mergeAgentUsageBaselines,
     mergeAgentUsageSnapshots,
     mergeCodexProbeIntoAgentUsage,
 } from './collectAgentUsage';
@@ -915,5 +916,169 @@ describe('codexAgentUsage & atomic patch concurrency', () => {
         expect(afterBgThenManual.providers.codex?.status).toBe('ok');
         expect(afterBgThenManual.providers.codex?.windows[0]?.usedPercent).toBe(45);
         expect(afterBgThenManual.providers.claude?.retryAt).toBe(1_000 + 7_200_000);
+    });
+
+    it('never lets warm-cache background scans roll back manual Codex readings or wipe Claude 429 cooldown in either commit order', async () => {
+        // Real warm cache established at t=1000: Codex 13%, Claude ok (no 429).
+        const warmCodex = await collectCodexProviderUsage({
+            probeLocal: true,
+            now: 1_000,
+            isInstalled: async () => true,
+            hasLocalAuth: () => true,
+            localIdentityFingerprint: 'fp-codex-warm',
+            probeLocalFn: async () => ({
+                rateLimits: {
+                    limitId: 'codex',
+                    planType: 'plus',
+                    primary: { usedPercent: 13, windowDurationMins: 10080, resetsAt: 9_999_999 },
+                },
+            }),
+        });
+        const warmClaude = await collectClaudeUsage({
+            allowKeychain: true,
+            now: 1_000,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-warm-claude', planType: 'max' }),
+            fetchUsage: async () => ({
+                status: 200,
+                body: { five_hour: { utilization: 22, resets_at: '2026-12-11T15:00:00.000Z' } },
+            }),
+        });
+        expect(warmCodex.windows[0]?.usedPercent).toBe(13);
+        expect(warmClaude.status).toBe('ok');
+        expect(warmClaude.retryAt ?? null).toBeNull();
+
+        // Background scan runs at t=2000 from warm cache WITHOUT probing Codex or touching Keychain.
+        const bgCodex = await collectCodexProviderUsage({
+            probeLocal: false,
+            previous: warmCodex,
+            now: 2_000,
+            isInstalled: async () => true,
+            hasLocalAuth: () => true,
+            localIdentityFingerprint: 'fp-codex-warm',
+        });
+        const bgClaude = await collectClaudeUsage({
+            allowKeychain: false,
+            previous: warmClaude,
+            now: 2_000,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: null, planType: null, keychainDeferred: true }),
+        });
+
+        // Overlapping interactive manual refresh runs at t=1500: Codex moves to 65%, Claude hits 429 (2h Retry-After).
+        const manualCodex = await collectCodexProviderUsage({
+            probeLocal: true,
+            previous: warmCodex,
+            now: 1_500,
+            isInstalled: async () => true,
+            hasLocalAuth: () => true,
+            localIdentityFingerprint: 'fp-codex-warm',
+            probeLocalFn: async () => ({
+                rateLimits: {
+                    limitId: 'codex',
+                    planType: 'plus',
+                    primary: { usedPercent: 65, windowDurationMins: 10080, resetsAt: 9_999_999 },
+                },
+            }),
+        });
+        const manualClaude429 = await collectClaudeUsage({
+            allowKeychain: true,
+            previous: warmClaude,
+            now: 1_500,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-warm-claude', planType: 'max' }),
+            fetchUsage: async () => ({ status: 429, body: {}, retryAfter: '7200' }),
+        });
+        expect(manualCodex.windows[0]?.usedPercent).toBe(65);
+        expect(manualClaude429.retryAt).toBe(1_500 + 7_200_000);
+
+        const warmSnapshot = mergeAgentUsageSnapshots(null, {
+            scannedAt: 1_000,
+            providers: { codex: warmCodex, claude: warmClaude },
+        });
+
+        // Order A: manual commits first, then background scan commits second.
+        const manualThenBg = mergeAgentUsageSnapshots(
+            mergeAgentUsageSnapshots(warmSnapshot, { scannedAt: 1_500, providers: { codex: manualCodex, claude: manualClaude429 } }),
+            { scannedAt: 2_000, providers: { codex: bgCodex, claude: bgClaude } },
+        );
+        expect(manualThenBg.providers.codex?.windows[0]?.usedPercent).toBe(65);
+        expect(manualThenBg.providers.claude?.retryAt).toBe(1_500 + 7_200_000);
+        expect(manualThenBg.providers.claude?.errorCode).toBe('rate-limited');
+
+        // Order B: background scan commits first, then manual commits second.
+        const bgThenManual = mergeAgentUsageSnapshots(
+            mergeAgentUsageSnapshots(warmSnapshot, { scannedAt: 2_000, providers: { codex: bgCodex, claude: bgClaude } }),
+            { scannedAt: 1_500, providers: { codex: manualCodex, claude: manualClaude429 } },
+        );
+        expect(bgThenManual.providers.codex?.windows[0]?.usedPercent).toBe(65);
+        expect(bgThenManual.providers.claude?.retryAt).toBe(1_500 + 7_200_000);
+        expect(bgThenManual.providers.claude?.errorCode).toBe('rate-limited');
+
+        // Subsequent refresh at t=3000 MUST honor the preserved 2h 429 cooldown with ZERO Claude HTTP calls.
+        let followUpCalls = 0;
+        const followUpClaude = await collectClaudeUsage({
+            allowKeychain: true,
+            previous: manualThenBg.providers.claude,
+            now: 3_000,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-warm-claude', planType: 'max' }),
+            fetchUsage: async () => {
+                followUpCalls++;
+                return { status: 200, body: {} };
+            },
+        });
+        expect(followUpCalls).toBe(0);
+        expect(followUpClaude.retryAt).toBe(1_500 + 7_200_000);
+    });
+
+    it('reconciles stale server baseline with locally observed snapshot so lost writes never bypass Claude 429 cooldown', async () => {
+        const warmClaude = await collectClaudeUsage({
+            allowKeychain: true,
+            now: 1_000,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-lost-ack', planType: 'max' }),
+            fetchUsage: async () => ({
+                status: 200,
+                body: { five_hour: { utilization: 15, resets_at: '2026-12-11T15:00:00.000Z' } },
+            }),
+        });
+        const serverStaleSnapshot = mergeAgentUsageSnapshots(null, {
+            scannedAt: 1_000,
+            providers: { claude: warmClaude },
+        });
+
+        // RPC observes 429, updates local in-memory snapshot, while server write+ACK are both lost.
+        const observed429 = await collectClaudeUsage({
+            allowKeychain: true,
+            previous: warmClaude,
+            now: 1_500,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-lost-ack', planType: 'max' }),
+            fetchUsage: async () => ({ status: 429, body: {}, retryAfter: '7200' }),
+        });
+        const localObservedSnapshot = mergeAgentUsageSnapshots(serverStaleSnapshot, {
+            scannedAt: 1_500,
+            providers: { claude: observed429 },
+        });
+
+        // Next refresh starts from mergeAgentUsageBaselines(serverStaleSnapshot, localObservedSnapshot).
+        const reconciledBaseline = mergeAgentUsageBaselines(serverStaleSnapshot, localObservedSnapshot);
+        expect(reconciledBaseline?.providers.claude?.retryAt).toBe(1_500 + 7_200_000);
+
+        let fetchCalls = 0;
+        const nextClaude = await collectClaudeUsage({
+            allowKeychain: true,
+            previous: reconciledBaseline?.providers.claude,
+            now: 2_000,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-lost-ack', planType: 'max' }),
+            fetchUsage: async () => {
+                fetchCalls++;
+                return { status: 200, body: {} };
+            },
+        });
+        expect(fetchCalls).toBe(0);
+        expect(nextClaude.retryAt).toBe(1_500 + 7_200_000);
     });
 });

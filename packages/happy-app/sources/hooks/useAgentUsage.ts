@@ -73,7 +73,7 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
     const [liveSnapshotsByMachine, setLiveSnapshotsByMachine] = React.useState<Record<string, AgentUsageSnapshot>>({});
     const [refreshingKeys, setRefreshingKeys] = React.useState<Record<string, boolean>>({});
     const [refreshErrors, setRefreshErrors] = React.useState<Record<string, UsageRefreshErrorKind | null>>({});
-    const [refreshErrorNonce, setRefreshErrorNonce] = React.useState(0);
+    const [refreshErrorNoncesByKey, setRefreshErrorNoncesByKey] = React.useState<Record<string, number>>({});
     const [refreshingAllByMachine, setRefreshingAllByMachine] = React.useState<Record<string, boolean>>({});
     const inFlightRef = React.useRef<Map<string, Promise<void>>>(new Map());
     const [now, setNow] = React.useState(() => Date.now());
@@ -235,14 +235,14 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         const key = `profile:${profileId}:${targetMachine?.id ?? (preferredMachineId ?? 'unbound')}`;
         if (!targetMachine) {
             setRefreshErrors((prev) => ({ ...prev, [key]: 'offline' }));
-            setRefreshErrorNonce((value) => value + 1);
+            setRefreshErrorNoncesByKey((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + 1 }));
             return;
         }
         await runDeduplicated(key, async () => {
             const ok = await codexAccounts.refresh(profileId, targetMachine.id);
             if (!ok) {
                 setRefreshErrors((prev) => ({ ...prev, [key]: 'failed' }));
-                setRefreshErrorNonce((value) => value + 1);
+                setRefreshErrorNoncesByKey((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + 1 }));
             } else {
                 setNow(Date.now());
             }
@@ -261,7 +261,14 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
                 }
                 return next;
             });
-            setRefreshErrorNonce((value) => value + 1);
+            setRefreshErrorNoncesByKey((prev) => {
+                const next = { ...prev };
+                for (const provider of targetProviders) {
+                    const key = `${machineId}:${provider}`;
+                    next[key] = (next[key] ?? 0) + 1;
+                }
+                return next;
+            });
         };
 
         const machine = machines.find((item) => item.id === machineId);
@@ -298,11 +305,16 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
                 return;
             }
             applyRpcSnapshot(machineId, response);
-            // Require every requested provider to be present with matching provider ID and non-error status.
+            // Require every requested provider to be present with matching provider ID and non-failed status.
+            // Probes that preserved stale windows (`status: 'ok', stale: true, errorCode: ...`) also report
+            // refresh failure so the user is notified that fresh quota could not be retrieved.
             const failedProviders = new Set(
                 targetProviders.filter((provider) => {
                     const snap = parsed.providers[provider];
-                    return !snap || snap.provider !== provider || snap.status === 'error';
+                    return !snap
+                        || snap.provider !== provider
+                        || snap.status === 'error'
+                        || Boolean(snap.stale && snap.errorCode);
                 }),
             );
             setRefreshErrors((prev) => {
@@ -313,7 +325,14 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
                 return next;
             });
             if (failedProviders.size > 0) {
-                setRefreshErrorNonce((value) => value + 1);
+                setRefreshErrorNoncesByKey((prev) => {
+                    const next = { ...prev };
+                    for (const provider of failedProviders) {
+                        const key = `${machineId}:${provider}`;
+                        next[key] = (next[key] ?? 0) + 1;
+                    }
+                    return next;
+                });
             }
         } catch (error) {
             recordError(classifyRpcFailure(error));
@@ -396,6 +415,16 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         }
         return null;
     }, [getProviderKey, providers, refreshErrors]);
+
+    // Scope refreshErrorNonce strictly to the active view's provider keys so a late failure on
+    // another machine never perturbs the current machine's aria-live announcement.
+    const refreshErrorNonce = React.useMemo(() => {
+        let total = 0;
+        for (const provider of providers) {
+            total += refreshErrorNoncesByKey[getProviderKey(provider.provider)] ?? 0;
+        }
+        return total;
+    }, [getProviderKey, providers, refreshErrorNoncesByKey]);
 
     return {
         machines,

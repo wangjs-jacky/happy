@@ -343,6 +343,7 @@ export const UsagePanel: React.FC<{
     useEffect(() => {
         if (activeTab !== 'history') return;
         let cancelled = false;
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
         const queryKey = `${period}::${sessionId ?? 'all'}`;
 
         const loadUsageData = async () => {
@@ -356,12 +357,17 @@ export const UsagePanel: React.FC<{
             setLoading(true);
 
             try {
-                const response = await getUsageForPeriod(credentials, period, sessionId);
-                if (cancelled) return;
+                const response = await getUsageForPeriod(
+                    credentials,
+                    period,
+                    sessionId,
+                    controller ? { signal: controller.signal } : undefined,
+                );
+                if (cancelled || controller?.signal.aborted) return;
                 const nextUsage = response.usage || [];
                 setUsageResult({ queryKey, data: nextUsage, totals: calculateTotals(nextUsage), error: null });
             } catch (err) {
-                if (cancelled) return;
+                if (cancelled || controller?.signal.aborted) return;
                 console.error('Failed to load usage data:', err);
                 const message = err instanceof HappyError ? err.message : 'Failed to load usage data';
                 setUsageResult({ queryKey, data: [], totals: emptyTotals, error: message });
@@ -375,6 +381,7 @@ export const UsagePanel: React.FC<{
         void loadUsageData();
         return () => {
             cancelled = true;
+            controller?.abort();
         };
     }, [activeTab, auth.credentials, period, sessionId, reloadToken]);
 

@@ -397,10 +397,12 @@ export async function collectCodexProviderUsage(
     }
 
     // Background scan without probing local Codex: preserve ONLY verified same-identity local snapshot.
+    // Do NOT advance `checkedAt` to `now` since no live probe occurred; advancing `checkedAt` would
+    // make a stale cached copy appear newer than an overlapping interactive manual probe.
     if (canPreservePreviousLocal && options.previous) {
         return {
             ...options.previous,
-            checkedAt: now,
+            checkedAt: options.previous.checkedAt ?? options.previous.updatedAt,
         };
     }
 

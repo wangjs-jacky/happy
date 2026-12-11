@@ -2,6 +2,7 @@ import * as React from 'react';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { UsagePanel, type UsagePanelTab } from './UsagePanel';
+import { useAgentUsage, type AgentUsageController } from '@/hooks/useAgentUsage';
 import { appThemes } from '@/themePacks';
 import { calculateTotals as realCalculateTotals } from '@/sync/usageAggregation';
 
@@ -771,6 +772,147 @@ describe('UsagePanel', () => {
             resolveNextPeriod({ usage: [] });
             await Promise.resolve();
         });
+        act(() => renderer.unmount());
+    });
+
+    it.each([
+        ['empty providers map', {}],
+        ['mismatched provider ID', { antigravity: { provider: 'codex', status: 'ok', updatedAt: Date.now(), windows: [] } }],
+        ['stale probe-failed reading', {
+            antigravity: {
+                provider: 'antigravity',
+                status: 'ok',
+                stale: true,
+                errorCode: 'probe-failed',
+                updatedAt: Date.now() - 60_000,
+                windows: [{ id: 'gemini-weekly', group: 'Gemini', windowMinutes: 10080, usedPercent: 18, resetsAt: Date.now() + 3600_000 }],
+            },
+        }],
+    ] as const)('reports refreshFailed from a clean state when RPC success returns %s', async (_label, providersPayload) => {
+        mocks.machines = [{
+            id: 'mac-clean',
+            active: true,
+            metadata: { displayName: 'Clean Mac' },
+            daemonState: {
+                agentUsage: {
+                    version: 1,
+                    scannedAt: Date.now(),
+                    providers: {
+                        antigravity: {
+                            provider: 'antigravity',
+                            status: 'ok',
+                            updatedAt: Date.now(),
+                            windows: [{ id: 'gemini-weekly', group: 'Gemini', windowMinutes: 10080, usedPercent: 18, resetsAt: Date.now() + 3600_000 }],
+                        },
+                    },
+                },
+            },
+        }];
+        mocks.machineRPC.mockResolvedValueOnce({
+            type: 'success',
+            agentUsage: {
+                version: 1,
+                scannedAt: Date.now(),
+                providers: providersPayload,
+            },
+        });
+
+        const renderer = await renderUsagePanel();
+        expect(renderer.root.findAllByType('Text').map(textValue)).not.toContain('usage.refreshFailed');
+
+        await act(async () => {
+            findPressableByTestID(renderer, 'agent-usage-refresh-antigravity').props.onPress();
+            await Promise.resolve();
+        });
+        expect(renderer.root.findAllByType('Text').map(textValue)).toContain('usage.refreshFailed');
+
+        act(() => renderer.unmount());
+    });
+
+    it('aborts in-flight history requests when switching period or unmounting', async () => {
+        const signals: AbortSignal[] = [];
+        mocks.getUsageForPeriod.mockImplementation((_creds: unknown, _period: unknown, _sessionId: unknown, options?: { signal?: AbortSignal }) => {
+            if (options?.signal) signals.push(options.signal);
+            return new Promise(() => {});
+        });
+
+        const renderer = await renderUsagePanel({ initialTab: 'history' });
+        expect(signals).toHaveLength(1);
+        expect(signals[0].aborted).toBe(false);
+
+        act(() => {
+            findPressableByTestID(renderer, 'usage-period-30days').props.onPress();
+        });
+        expect(signals[0].aborted).toBe(true);
+        expect(signals).toHaveLength(2);
+        expect(signals[1].aborted).toBe(false);
+
+        act(() => renderer.unmount());
+        expect(signals[1].aborted).toBe(true);
+    });
+
+    it('isolates refreshErrorNonce per machine so a delayed failure on machine A never perturbs machine B', async () => {
+        let rejectMachineA!: (err: Error) => void;
+        const pendingMachineA = new Promise((_resolve, reject) => {
+            rejectMachineA = reject;
+        });
+        mocks.machines = [
+            {
+                id: 'mac-a',
+                active: true,
+                metadata: { displayName: 'Mac A' },
+                daemonState: { agentUsage: { version: 1, scannedAt: Date.now(), providers: {} } },
+            },
+            {
+                id: 'mac-b',
+                active: true,
+                metadata: { displayName: 'Mac B' },
+                daemonState: { agentUsage: { version: 1, scannedAt: Date.now(), providers: {} } },
+            },
+        ];
+        mocks.machineRPC
+            .mockReturnValueOnce(pendingMachineA)
+            .mockRejectedValueOnce(new Error('machine B boom'));
+
+        let latest!: AgentUsageController;
+        function Harness() {
+            latest = useAgentUsage();
+            return null;
+        }
+
+        let renderer: any;
+        await act(async () => {
+            renderer = TestRenderer.create(<Harness />);
+            await Promise.resolve();
+        });
+        expect(latest.selectedMachineId).toBe('mac-a');
+
+        // Start refresh on Machine A (stays pending).
+        let machineARefresh!: Promise<void>;
+        act(() => {
+            machineARefresh = latest.refreshProvider('antigravity');
+        });
+
+        // Switch to Machine B and record one failure on Machine B.
+        act(() => {
+            latest.setSelectedMachineId('mac-b');
+        });
+        await act(async () => {
+            await latest.refreshProvider('antigravity');
+        });
+        expect(latest.selectedMachineId).toBe('mac-b');
+        expect(latest.lastRefreshAllError).toBe('failed');
+        const nonceBeforeLateFailure = latest.refreshErrorNonce;
+        expect(nonceBeforeLateFailure).toBe(1);
+
+        // Now Machine A's delayed RPC rejects — Machine B's refreshErrorNonce MUST NOT change!
+        await act(async () => {
+            rejectMachineA(new Error('late machine A boom'));
+            await machineARefresh;
+        });
+        expect(latest.selectedMachineId).toBe('mac-b');
+        expect(latest.refreshErrorNonce).toBe(nonceBeforeLateFailure);
+
         act(() => renderer.unmount());
     });
 });

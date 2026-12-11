@@ -1,5 +1,16 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { calculateTotals, extractModelBreakdown, getUsageBucketTotal, type UsageDataPoint } from './usageAggregation';
+
+vi.mock('./serverConfig', () => ({
+    getServerUrl: () => 'https://api.example.test',
+}));
+
+vi.mock('./apiSocket', () => ({
+    getHappyClientId: () => 'paws-test-client',
+}));
+
+import { getUsageForPeriod, queryUsage } from './apiUsage';
+import { HappyError } from '@/utils/errors';
 
 describe('apiUsage normalization', () => {
     it('does not double-count real CLI usage-report buckets containing total + breakdowns', () => {
@@ -43,5 +54,63 @@ describe('apiUsage normalization', () => {
         expect(totals.totalTokens).toBe(2000);
         expect(totals.totalCost).toBeCloseTo(0.20, 6);
         expect(totals.tokensByModel).toEqual({ 'claude-sonnet-4': 1200, 'gpt-5': 800 });
+    });
+});
+
+describe('queryUsage / getUsageForPeriod', () => {
+    const originalFetch = globalThis.fetch;
+
+    afterEach(() => {
+        globalThis.fetch = originalFetch;
+        vi.restoreAllMocks();
+    });
+
+    it('fails immediately without infinite retries on HTTP 404 and HTTP 500 so retry UI is reachable', async () => {
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce({ ok: false, status: 404 })
+            .mockResolvedValueOnce({ ok: false, status: 500 });
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+        const err404 = await queryUsage(
+            { token: 'tok', secret: 'sec' },
+            { sessionId: 'sess-missing' },
+        ).catch((error) => error);
+        expect(err404).toBeInstanceOf(HappyError);
+        expect(err404).toMatchObject({
+            message: 'Session not found',
+            canTryAgain: false,
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
+        const err500 = await getUsageForPeriod(
+            { token: 'tok', secret: 'sec' },
+            '7days',
+        ).catch((error) => error);
+        expect(err500).toBeInstanceOf(HappyError);
+        expect(err500).toMatchObject({
+            message: 'Failed to query usage: 500',
+            canTryAgain: true,
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('aborts in-flight fetch immediately when caller AbortSignal fires and does not retry', async () => {
+        const controller = new AbortController();
+        const fetchMock = vi.fn((_url: unknown, init?: RequestInit) => new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+                const err = new Error('aborted');
+                err.name = 'AbortError';
+                reject(err);
+            }, { once: true });
+        }));
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+        const promise = getUsageForPeriod({ token: 'tok', secret: 'sec' }, '7days', undefined, {
+            signal: controller.signal,
+        });
+        controller.abort();
+
+        await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 });

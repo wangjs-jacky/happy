@@ -53,7 +53,8 @@ function shouldKeepExistingOverIncoming(
     const existingOrder = existing.checkedAt ?? existing.updatedAt;
 
     // 1. Codex: non-probed background placeholder NEVER overrides verified same-identity local `ok`,
-    // in EITHER commit order (manual-then-bg OR bg-then-manual).
+    // in EITHER commit order (manual-then-bg OR bg-then-manual), and an older cached `updatedAt`
+    // for the same identity never rolls back a newer `ok` reading.
     if (providerId === 'codex') {
         if (
             isAuthoritativeLocalCodex(existing)
@@ -69,10 +70,24 @@ function shouldKeepExistingOverIncoming(
         ) {
             return false;
         }
+        if (
+            isAuthoritativeLocalCodex(existing)
+            && isAuthoritativeLocalCodex(incoming)
+            && incoming.accountFingerprint === existing.accountFingerprint
+        ) {
+            if (incoming.updatedAt < existing.updatedAt) {
+                return true;
+            }
+            if (incoming.updatedAt > existing.updatedAt) {
+                return false;
+            }
+        }
     }
 
     // 2. Claude: background `keychain-deferred` placeholder NEVER overrides verified OAuth live windows
-    // or an active 429 Retry-After cooldown, in EITHER commit order.
+    // or an active 429 Retry-After cooldown, in EITHER commit order; and for the same identity,
+    // an unrefreshed snapshot (`updatedAt <= other.updatedAt`) never clears an active 429 cooldown
+    // in EITHER commit order.
     if (providerId === 'claude') {
         if (
             isAuthoritativeClaudeOAuth(existing, incomingOrder)
@@ -86,9 +101,50 @@ function shouldKeepExistingOverIncoming(
         ) {
             return false;
         }
+        if (
+            existing.source === 'oauth'
+            && incoming.source === 'oauth'
+            && existing.accountFingerprint != null
+            && incoming.accountFingerprint === existing.accountFingerprint
+        ) {
+            if (
+                existing.retryAt != null
+                && incomingOrder < existing.retryAt
+                && (incoming.retryAt == null || incoming.retryAt < existing.retryAt)
+                && incoming.updatedAt <= existing.updatedAt
+            ) {
+                return true;
+            }
+            if (
+                incoming.retryAt != null
+                && existingOrder < incoming.retryAt
+                && (existing.retryAt == null || existing.retryAt < incoming.retryAt)
+                && existing.updatedAt <= incoming.updatedAt
+            ) {
+                return false;
+            }
+        }
     }
 
     return incomingOrder < existingOrder;
+}
+
+/**
+ * Reconciles the server-confirmed daemonState snapshot with the daemon's locally observed
+ * in-memory snapshot so lost writes/ACKs never cause the next scan to fall back to a stale
+ * server baseline (e.g. losing an observed Claude 429 Retry-After cooldown).
+ */
+export function mergeAgentUsageBaselines(
+    serverSnapshot: AgentUsageSnapshot | null | undefined,
+    localSnapshot: AgentUsageSnapshot | null | undefined,
+): AgentUsageSnapshot | null {
+    if (!serverSnapshot) return localSnapshot ?? null;
+    if (!localSnapshot) return serverSnapshot;
+    return mergeAgentUsageSnapshots(serverSnapshot, {
+        scannedAt: localSnapshot.scannedAt,
+        providers: localSnapshot.providers,
+        codexAccountWindows: localSnapshot.codexAccountWindows,
+    });
 }
 
 /**
