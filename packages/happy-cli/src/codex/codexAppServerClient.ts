@@ -23,7 +23,6 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
-import { promisify } from 'node:util';
 import { spawn as crossSpawn } from 'cross-spawn';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
 import WebSocket from 'ws';
@@ -240,7 +239,6 @@ export function resolveCodexExecutablePath(env: NodeJS.ProcessEnv = process.env)
     return configuredPath;
 }
 
-const execFileAsync = promisify(execFile);
 const CODEX_VERSION_CHECK_TIMEOUT_MS = 5_000;
 
 function isSupportedAppServerVersionOutput(version: string): boolean {

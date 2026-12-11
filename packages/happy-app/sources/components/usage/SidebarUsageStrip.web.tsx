@@ -219,6 +219,8 @@ const UsagePopoverHost = React.memo(function UsagePopoverHost({
     const swallowEscapeRepeatRef = React.useRef(false);
     const swallowEscapeKeyUpRef = React.useRef(false);
     const pendingCloseKeyUpRef = React.useRef<((event: KeyboardEvent) => void) | null>(null);
+    const pendingCloseRepeatKeyDownRef = React.useRef<((event: KeyboardEvent) => void) | null>(null);
+    const pendingCloseBlurRef = React.useRef<(() => void) | null>(null);
     const [position, setPosition] = React.useState<PopoverPosition>(() => {
         const vp = getViewportMetrics();
         return {
@@ -230,9 +232,18 @@ const UsagePopoverHost = React.memo(function UsagePopoverHost({
     });
 
     const clearPendingCloseKeyUp = React.useCallback(() => {
-        if (pendingCloseKeyUpRef.current && typeof window !== 'undefined') {
+        if (typeof window === 'undefined') return;
+        if (pendingCloseKeyUpRef.current) {
             window.removeEventListener('keyup', pendingCloseKeyUpRef.current, true);
             pendingCloseKeyUpRef.current = null;
+        }
+        if (pendingCloseRepeatKeyDownRef.current) {
+            window.removeEventListener('keydown', pendingCloseRepeatKeyDownRef.current, true);
+            pendingCloseRepeatKeyDownRef.current = null;
+        }
+        if (pendingCloseBlurRef.current) {
+            window.removeEventListener('blur', pendingCloseBlurRef.current);
+            pendingCloseBlurRef.current = null;
         }
     }, []);
 
@@ -370,8 +381,20 @@ const UsagePopoverHost = React.memo(function UsagePopoverHost({
                 setSelectedProvider(null);
                 return;
             }
-            // Swallow the matching keyup even after this effect unmounts on close.
+            // Swallow BOTH held Escape repeats AND matching keyup until the physical Escape key
+            // is released so closing the overview can never trigger background shortcuts (e.g. history.back).
             clearPendingCloseKeyUp();
+            const onCloseRepeatKeyDown = (repeatEvent: KeyboardEvent) => {
+                if (repeatEvent.key !== 'Escape') return;
+                if (repeatEvent.repeat) {
+                    repeatEvent.preventDefault();
+                    repeatEvent.stopPropagation();
+                    repeatEvent.stopImmediatePropagation();
+                    return;
+                }
+                // A brand-new non-repeat Escape press ends the previous gesture cleanly.
+                clearPendingCloseKeyUp();
+            };
             const onCloseKeyUp = (keyUpEvent: KeyboardEvent) => {
                 if (keyUpEvent.key !== 'Escape') return;
                 keyUpEvent.preventDefault();
@@ -379,8 +402,15 @@ const UsagePopoverHost = React.memo(function UsagePopoverHost({
                 keyUpEvent.stopImmediatePropagation();
                 clearPendingCloseKeyUp();
             };
+            const onCloseBlur = () => {
+                clearPendingCloseKeyUp();
+            };
+            pendingCloseRepeatKeyDownRef.current = onCloseRepeatKeyDown;
             pendingCloseKeyUpRef.current = onCloseKeyUp;
+            pendingCloseBlurRef.current = onCloseBlur;
+            window.addEventListener('keydown', onCloseRepeatKeyDown, true);
             window.addEventListener('keyup', onCloseKeyUp, true);
+            window.addEventListener('blur', onCloseBlur);
             localCloseReasonRef.current = 'escape';
             onOpenChange(false, 'escape');
         };
@@ -589,11 +619,14 @@ const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
         const deviceLabel = getMachineDisplayName(controller.selectedMachine);
         const providerSummaries = controller.providers.map((provider) => {
             const refreshError = controller.getProviderRefreshError(provider.provider);
-            const extraStatus = refreshError
-                ? formatStripRefreshError(refreshError)
-                : (provider.stale
-                    ? (provider.errorCode === 'rate-limited' ? t('usage.rateLimited') : t('usage.staleHint'))
-                    : null);
+            const statusNotes: string[] = [];
+            if (provider.stale) {
+                statusNotes.push(provider.errorCode === 'rate-limited' ? t('usage.rateLimited') : t('usage.staleHint'));
+            }
+            if (refreshError) {
+                statusNotes.push(formatStripRefreshError(refreshError));
+            }
+            const extraStatus = statusNotes.length > 0 ? statusNotes.join(' · ') : null;
             if (provider.tightestWindow) {
                 const pct = getDisplayPercent(provider.tightestWindow.usedPercent, controller.percentageDisplay);
                 return extraStatus
@@ -790,16 +823,15 @@ const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
                 )}
             </Pressable>
 
-            {refreshErrorText ? (
-                <View
-                    accessibilityLiveRegion="polite"
-                    style={styles.srOnly}
-                    testID="sidebar-usage-strip-error-status"
-                    {...({ role: 'status', 'aria-live': 'polite' } as any)}
-                >
-                    <Text>{refreshErrorText}</Text>
-                </View>
-            ) : null}
+            {/* Keep aria-live region mounted continuously so assistive tech announces error transitions. */}
+            <View
+                accessibilityLiveRegion="polite"
+                style={styles.srOnly}
+                testID="sidebar-usage-strip-error-status"
+                {...({ role: 'status', 'aria-live': 'polite' } as any)}
+            >
+                <Text>{refreshErrorText ?? ''}</Text>
+            </View>
 
             {standalonePortal}
         </View>

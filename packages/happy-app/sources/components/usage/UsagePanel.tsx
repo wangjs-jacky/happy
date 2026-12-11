@@ -286,18 +286,19 @@ export const UsagePanel: React.FC<{
     const [chartMetric, setChartMetric] = useState<'tokens' | 'cost'>('tokens');
     const [reloadToken, setReloadToken] = useState(0);
     const [loading, setLoading] = useState(false);
-    const [error, setError] = useState<string | null>(null);
     const [usageResult, setUsageResult] = useState<{
         queryKey: string;
         data: UsageDataPoint[];
         totals: typeof emptyTotals;
+        error: string | null;
     } | null>(null);
 
     const currentQueryKey = `${period}::${sessionId ?? 'all'}`;
     const isQueryCurrent = usageResult?.queryKey === currentQueryKey;
     const usageData = isQueryCurrent ? usageResult.data : [];
     const totals = isQueryCurrent ? usageResult.totals : emptyTotals;
-    const isHistoryLoading = loading || (activeTab === 'history' && !isQueryCurrent && !error);
+    const error = isQueryCurrent ? usageResult.error : null;
+    const isHistoryLoading = loading || (activeTab === 'history' && !isQueryCurrent);
 
     useEffect(() => {
         setActiveTab(initialTab);
@@ -347,29 +348,23 @@ export const UsagePanel: React.FC<{
         const loadUsageData = async () => {
             const credentials = auth.credentials;
             if (!credentials) {
-                setUsageResult({ queryKey, data: [], totals: emptyTotals });
-                setError('Not authenticated');
+                setUsageResult({ queryKey, data: [], totals: emptyTotals, error: 'Not authenticated' });
                 setLoading(false);
                 return;
             }
 
             setLoading(true);
-            setError(null);
 
             try {
                 const response = await getUsageForPeriod(credentials, period, sessionId);
                 if (cancelled) return;
                 const nextUsage = response.usage || [];
-                setUsageResult({ queryKey, data: nextUsage, totals: calculateTotals(nextUsage) });
+                setUsageResult({ queryKey, data: nextUsage, totals: calculateTotals(nextUsage), error: null });
             } catch (err) {
                 if (cancelled) return;
                 console.error('Failed to load usage data:', err);
-                setUsageResult({ queryKey, data: [], totals: emptyTotals });
-                if (err instanceof HappyError) {
-                    setError(err.message);
-                } else {
-                    setError('Failed to load usage data');
-                }
+                const message = err instanceof HappyError ? err.message : 'Failed to load usage data';
+                setUsageResult({ queryKey, data: [], totals: emptyTotals, error: message });
             } finally {
                 if (!cancelled) {
                     setLoading(false);

@@ -262,10 +262,14 @@ describe('quota probe credential preservation', () => {
       },
     };
 
-    // Machine A reads 17% FIRST, then pauses during rotated credential upload.
-    const probeA = withCodexQuotaProbe(raceApi, 'machine-a', 'g'.repeat(43), async (env) => {
+    // Machine A reads 17% FIRST, stamps observedAt on response arrival, then pauses for slow child exit
+    // AND credential upload before reporting.
+    const probeA = withCodexQuotaProbe(raceApi, 'machine-a', 'g'.repeat(43), async (env, markObserved) => {
       await writeFile(join(env.CODEX_HOME!, 'auth.json'), JSON.stringify(rotated));
+      markObserved(Date.now());
       machineAReadDone();
+      // Simulate slow child shutdown AFTER receiving rate limits.
+      await new Promise((resolve) => setTimeout(resolve, 40));
       return {
         rateLimits: {
           limitId: 'codex',
@@ -279,12 +283,15 @@ describe('quota probe credential preservation', () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
 
     // Machine B reads 74% SECOND and completes reporting first.
-    const resultB = await withCodexQuotaProbe(raceApi, 'machine-b', 'h'.repeat(43), async () => ({
-      rateLimits: {
-        limitId: 'codex',
-        primary: { usedPercent: 74, windowDurationMins: 10080, resetsAt: reset },
-      },
-    }));
+    const resultB = await withCodexQuotaProbe(raceApi, 'machine-b', 'h'.repeat(43), async (_env, markObserved) => {
+      markObserved(Date.now());
+      return {
+        rateLimits: {
+          limitId: 'codex',
+          primary: { usedPercent: 74, windowDurationMins: 10080, resetsAt: reset },
+        },
+      };
+    });
     expect(resultB).toEqual({ type: 'success', accepted: true });
     expect(latestServerUsedPercent).toBe(74);
 

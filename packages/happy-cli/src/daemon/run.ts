@@ -1582,7 +1582,7 @@ export async function startDaemon(): Promise<void> {
     let lastAgentUsageSnapshot: AgentUsageSnapshot | null = null;
     const agentUsageRefreshIntervalMs = parseInt(process.env.HAPPY_AGENT_USAGE_REFRESH_INTERVAL || '900000');
     const AGENT_USAGE_STATE_ACK_TIMEOUT_MS = 10_000;
-    const inFlightByProvider = new Map<AgentUsageProviderId, Promise<AgentUsagePatch>>();
+    const inFlightByProviderMode = new Map<string, Promise<AgentUsagePatch>>();
     let codexQuotaProbeQueue: Promise<unknown> = Promise.resolve();
 
     const updateDaemonStateBounded = async (updater: (state: DaemonState | null) => DaemonState): Promise<void> => {
@@ -1625,11 +1625,15 @@ export async function startDaemon(): Promise<void> {
         : ['codex', 'antigravity', 'claude'];
 
       try {
-        // Coalesce concurrent requests PER PROVIDER so overlapping `[codex]` and full-refresh
-        // calls share a single probe instead of launching duplicate Codex/agy/Claude processes.
+        // Coalesce concurrent requests per (provider, execution mode) so overlapping manual refreshes
+        // share one probe, while an interactive manual refresh NEVER coalesces onto a background scan
+        // that skips local Codex probing or Claude Keychain reads.
         const providerPatches = await Promise.all(
           requestedProviders.map((providerId) => {
-            const existing = inFlightByProvider.get(providerId);
+            const probeLocal = providerId === 'codex' && options.probeLocalCodex === true;
+            const allowKeychain = providerId === 'claude' && options.allowClaudeKeychain === true;
+            const dedupKey = `${providerId}:${probeLocal ? 'probe' : 'bg'}:${allowKeychain ? 'kc' : 'nokc'}`;
+            const existing = inFlightByProviderMode.get(dedupKey);
             if (existing) {
               return existing;
             }
@@ -1638,14 +1642,14 @@ export async function startDaemon(): Promise<void> {
               previous: currentState?.agentUsage ?? lastAgentUsageSnapshot,
               providers: [providerId],
               codexAccountUsage: providerId === 'codex' ? currentState?.codexAccountUsage : undefined,
-              probeLocalCodex: providerId === 'codex' && options.probeLocalCodex === true,
-              allowClaudeKeychain: providerId === 'claude' && options.allowClaudeKeychain === true,
+              probeLocalCodex: probeLocal,
+              allowClaudeKeychain: allowKeychain,
               machineId,
               now,
             }).finally(() => {
-              inFlightByProvider.delete(providerId);
+              inFlightByProviderMode.delete(dedupKey);
             });
-            inFlightByProvider.set(providerId, p);
+            inFlightByProviderMode.set(dedupKey, p);
             return p;
           }),
         );

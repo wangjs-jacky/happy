@@ -37,8 +37,11 @@ describe('antigravityUsage', () => {
 
     it('checks minimum supported agy CLI version >= 1.1.11 strictly per line', () => {
         expect(isAntigravityUsageSupportedVersion('1.1.10')).toBe(false);
+        expect(isAntigravityUsageSupportedVersion('1.1.11-rc.1')).toBe(false);
+        expect(isAntigravityUsageSupportedVersion('1.1.11-..')).toBe(false);
         expect(isAntigravityUsageSupportedVersion('1.1.11')).toBe(true);
         expect(isAntigravityUsageSupportedVersion('agy 1.5.21')).toBe(true);
+        expect(isAntigravityUsageSupportedVersion('1.5.21-rc.1')).toBe(true);
         expect(isAntigravityUsageSupportedVersion('v1.5.21 (build abc)')).toBe(true);
         expect(isAntigravityUsageSupportedVersion('agy 1.1.11.9')).toBe(false);
         expect(isAntigravityUsageSupportedVersion('node runtime 22.1.0 warning')).toBe(false);
@@ -511,6 +514,49 @@ describe('claudeUsage', () => {
         });
         expect(bgDeferredCold.status).toBe('unavailable');
         expect(bgDeferredCold.errorCode).toBe('keychain-deferred');
+
+        // Cold 429 (2h Retry-After, no prior windows) -> intervening background keychain-deferred scan
+        // MUST preserve retryAt so a subsequent manual refresh 2s later does NOT hit the API again!
+        let coldFetchCount = 0;
+        const firstCold429 = await collectClaudeUsage({
+            now: t0,
+            env: {},
+            previous: null,
+            isInstalled: async () => true,
+            readSettings: async () => cleanSettings,
+            readCredentials: async () => ({ accessToken: 'tok-cold', planType: 'Pro' }),
+            fetchUsage: async () => {
+                coldFetchCount++;
+                return { status: 429, body: {}, retryAfter: '7200' };
+            },
+        });
+        expect(coldFetchCount).toBe(1);
+        expect(firstCold429.retryAt).toBe(t0 + 7_200_000);
+
+        const bgDuring429 = await collectClaudeUsage({
+            now: t0 + 1_000,
+            env: {},
+            previous: firstCold429,
+            isInstalled: async () => true,
+            readSettings: async () => cleanSettings,
+            readCredentials: async () => ({ accessToken: null, planType: null, keychainDeferred: true }),
+        });
+        expect(bgDuring429.retryAt).toBe(t0 + 7_200_000);
+
+        const manualAfterBg = await collectClaudeUsage({
+            now: t0 + 2_000,
+            env: {},
+            previous: bgDuring429,
+            isInstalled: async () => true,
+            readSettings: async () => cleanSettings,
+            readCredentials: async () => ({ accessToken: 'tok-cold', planType: 'Pro' }),
+            fetchUsage: async () => {
+                coldFetchCount++;
+                return { status: 200, body: {} };
+            },
+        });
+        expect(coldFetchCount).toBe(1);
+        expect(manualAfterBg.errorCode).toBe('rate-limited');
     });
 });
 
@@ -690,6 +736,46 @@ describe('codexAgentUsage & atomic patch concurrency', () => {
         });
         expect(switchedLogin.status).toBe('unavailable');
         expect(switchedLogin.windows).toEqual([]);
+
+        // Mid-probe local account switch (`fp-a` before probe -> `fp-b` after probe) discards the reading!
+        let activeFp: string | null = 'fp-a';
+        const midProbeSwitch = await collectCodexProviderUsage({
+            probeLocal: true,
+            isInstalled: async () => true,
+            hasLocalAuth: () => true,
+            localIdentityFingerprint: () => activeFp,
+            probeLocalFn: async () => {
+                activeFp = 'fp-b';
+                return {
+                    rateLimits: {
+                        limitId: 'codex',
+                        planType: 'pro',
+                        primary: { usedPercent: 74, windowDurationMins: 10080, resetsAt: 1797500000 },
+                    },
+                };
+            },
+            now: 8000,
+        });
+        expect(midProbeSwitch.status).toBe('unavailable');
+        expect(midProbeSwitch.windows).toEqual([]);
+
+        // Unverifiable (null) fingerprint cannot publish `status: 'ok'`.
+        const nullFpProbe = await collectCodexProviderUsage({
+            probeLocal: true,
+            isInstalled: async () => true,
+            hasLocalAuth: () => true,
+            localIdentityFingerprint: null,
+            probeLocalFn: async () => ({
+                rateLimits: {
+                    limitId: 'codex',
+                    planType: 'pro',
+                    primary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: 1797500000 },
+                },
+            }),
+            now: 8500,
+        });
+        expect(nullFpProbe.status).toBe('unavailable');
+        expect(nullFpProbe.windows).toEqual([]);
     });
 
     it('merges concurrent deferred Claude refresh and Codex account window updates without clobbering either', async () => {

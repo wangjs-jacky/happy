@@ -216,19 +216,21 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
     }, [providers, selectedMachineId]);
 
     const refreshCodexProfile = React.useCallback(async (profileId: string, preferredMachineId?: string | null) => {
-        const targetMachine = (preferredMachineId
-            ? machines.find((machine) => machine.id === preferredMachineId && machine.active !== false)
-            : undefined)
-            ?? machines.find((machine) => (
+        // When an explicit machine target is supplied by the model (`refreshTarget.machineId`),
+        // use that exact machine without falling back to a different device.
+        const targetMachine = preferredMachineId !== undefined
+            ? (preferredMachineId
+                ? machines.find((machine) => machine.id === preferredMachineId && machine.active !== false)
+                : undefined)
+            : (machines.find((machine) => (
                 machine.id === selectedMachineId
                 && machine.active !== false
                 && codexAccounts.bindings.some((binding) => binding.machineId === machine.id && binding.profileId === profileId)
-            ))
-            ?? machines.find((machine) => (
+            )) ?? machines.find((machine) => (
                 machine.active !== false
                 && codexAccounts.bindings.some((binding) => binding.machineId === machine.id && binding.profileId === profileId)
-            ));
-        const key = `profile:${profileId}:${targetMachine?.id ?? 'unbound'}`;
+            )));
+        const key = `profile:${profileId}:${targetMachine?.id ?? (preferredMachineId ?? 'unbound')}`;
         if (!targetMachine) {
             setRefreshErrors((prev) => ({ ...prev, [key]: 'offline' }));
             return;
@@ -256,15 +258,6 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
                 return next;
             });
         };
-        const clearError = () => {
-            setRefreshErrors((prev) => {
-                const next = { ...prev };
-                for (const provider of targetProviders) {
-                    next[`${machineId}:${provider}`] = null;
-                }
-                return next;
-            });
-        };
 
         const machine = machines.find((item) => item.id === machineId);
         if (!machine || machine.active === false) {
@@ -281,7 +274,7 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
                 { providers: targetProviders, force: true },
                 { timeoutMs: AGENT_USAGE_REFRESH_RPC_TIMEOUT_MS },
             );
-            // Validate decrypted RPC payload: surface handler `{ error }` or malformed/empty responses.
+            // Validate decrypted RPC payload: require explicit success + valid agentUsage snapshot.
             if (!response || typeof response !== 'object') {
                 recordError('failed');
                 return;
@@ -290,18 +283,26 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
                 recordError(classifyRpcFailure(new Error(String(response.error ?? 'RPC error'))));
                 return;
             }
-            if (response.type !== 'success') {
+            if (response.type !== 'success' || response.agentUsage === undefined) {
                 recordError('failed');
                 return;
             }
-            if (response.agentUsage !== undefined) {
-                const applied = applyRpcSnapshot(machineId, response);
-                if (!applied) {
-                    recordError('failed');
-                    return;
-                }
+            const parsed = parseAgentUsageSnapshot({ agentUsage: response.agentUsage });
+            if (!parsed) {
+                recordError('failed');
+                return;
             }
-            clearError();
+            applyRpcSnapshot(machineId, response);
+            // Propagate per-provider collection errors (e.g. probe-failed/timeout/network/forbidden)
+            // so even a successful RPC envelope reports failing providers on the sidebar strip.
+            setRefreshErrors((prev) => {
+                const next = { ...prev };
+                for (const provider of targetProviders) {
+                    const snap = parsed.providers[provider];
+                    next[`${machineId}:${provider}`] = snap?.status === 'error' ? 'failed' : null;
+                }
+                return next;
+            });
         } catch (error) {
             recordError(classifyRpcFailure(error));
         }

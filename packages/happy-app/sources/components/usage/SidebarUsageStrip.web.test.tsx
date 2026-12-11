@@ -156,7 +156,7 @@ vi.mock('@/hooks/useAgentUsage', () => ({
             isProviderRefreshing: () => false,
             isCodexProfileRefreshing: () => false,
             canRefreshProvider: () => true,
-            getProviderRefreshError: () => null,
+            getProviderRefreshError: (provider: string) => (provider === 'codex' ? mocks.lastRefreshAllError : null),
             lastRefreshAllError: mocks.lastRefreshAllError,
             refreshAll: mocks.refreshAll,
             refreshProvider: mocks.refreshProvider,
@@ -390,7 +390,8 @@ describe('SidebarUsageStrip.web', () => {
         });
         expect(mocks.onOpenChange).toHaveBeenCalledWith(false, 'escape');
 
-        // Rerender closed and verify focus restores to trigger.
+        // Rerender closed while user is STILL holding Escape -> repeated Escape keydowns MUST be swallowed
+        // and MUST NOT reach underlying global navigation shortcuts (e.g. window.history.back)!
         act(() => {
             renderer.update(
                 <SidebarUsageStrip
@@ -400,6 +401,16 @@ describe('SidebarUsageStrip.web', () => {
                     onManageAccounts={mocks.onManageAccounts}
                 />,
             );
+        });
+        const postCloseRepeat = { key: 'Escape', repeat: true, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+        act(() => {
+            dispatchEscapeChain(postCloseRepeat);
+        });
+        expect(underlyingDrawerEscape).not.toHaveBeenCalled();
+
+        // Release Escape keyup -> cleans up the one-shot repeat & keyup swallowers cleanly.
+        act(() => {
+            mocks.keyupListeners.forEach((listener) => listener({ key: 'Escape', preventDefault: vi.fn(), stopPropagation: vi.fn(), stopImmediatePropagation: vi.fn() }));
         });
         act(() => vi.runOnlyPendingTimers());
         expect(mocks.triggerFocus).toHaveBeenCalledOnce();

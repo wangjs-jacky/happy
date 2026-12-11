@@ -32,6 +32,19 @@ const {
 }));
 
 vi.mock('node:child_process', () => ({
+    execFile: (command: string, args: string[], optionsOrCb: any, maybeCb?: any) => {
+        const cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
+        const opts = typeof optionsOrCb === 'function' ? undefined : optionsOrCb;
+        queueMicrotask(() => {
+            try {
+                const stdout = mockExecFileSync(command, args, opts);
+                cb?.(null, stdout ?? '', '');
+            } catch (error) {
+                cb?.(error, '', '');
+            }
+        });
+        return { kill: vi.fn() };
+    },
     execFileSync: mockExecFileSync,
     spawn: mockSpawn,
 }));

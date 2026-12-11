@@ -10,11 +10,17 @@ function applyCodexNetworkEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return proxyUrl ? { ...env, HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, http_proxy: proxyUrl, https_proxy: proxyUrl } : env;
 }
 
-async function readRateLimits(environment: NodeJS.ProcessEnv): Promise<CodexAccountRateLimitsResponse> {
+async function readRateLimits(
+  environment: NodeJS.ProcessEnv,
+  markObserved: (observedAt: number) => void,
+): Promise<CodexAccountRateLimitsResponse> {
   const client = new CodexAppServerClient(undefined, { type: 'spawn' }, environment);
   try {
     await client.connect();
-    return await client.readAccountRateLimits();
+    const response = await client.readAccountRateLimits();
+    // Stamp exact response arrival BEFORE waiting for child process shutdown.
+    markObserved(Date.now());
+    return response;
   } finally {
     try { await client.disconnect({ waitForExit: true }); }
     catch { throw new ProbeShutdownError('Codex probe shutdown could not be confirmed'); }
@@ -43,7 +49,10 @@ export async function refreshCodexAccountQuota(
 /** Keep credential finalization independent from rate-limit reads, reporting, and state publishing. */
 export async function withCodexQuotaProbe(
   api: AccountApi, machineId: string, grant: string,
-  readLimits: (environment: NodeJS.ProcessEnv) => Promise<CodexAccountRateLimitsResponse>,
+  readLimits: (
+    environment: NodeJS.ProcessEnv,
+    markObserved: (observedAt: number) => void,
+  ) => Promise<CodexAccountRateLimitsResponse>,
   onLimitsObserved?: CodexQuotaProbeObserver,
 ): Promise<CodexQuotaProbeResult> {
   let launch: CodexAccountLaunch | undefined;
@@ -51,8 +60,14 @@ export async function withCodexQuotaProbe(
   let observed: { profileId: string; limits: CodexAccountRateLimitsResponse; observedAt: number; accepted: boolean } | undefined;
   try {
     launch = await prepareCodexQuotaProbe(api, machineId, grant);
-    const limits = await readLimits(applyCodexNetworkEnv(launch.environment(process.env)));
-    const observedAt = Date.now();
+    let capturedObservedAt: number | null = null;
+    const markObserved = (timestamp: number) => {
+      if (capturedObservedAt === null && Number.isFinite(timestamp)) {
+        capturedObservedAt = timestamp;
+      }
+    };
+    const limits = await readLimits(applyCodexNetworkEnv(launch.environment(process.env)), markObserved);
+    const observedAt = capturedObservedAt ?? Date.now();
     await launch.syncProbeCredential();
     const isAccountLevel = Boolean(limits?.rateLimits && (limits.rateLimits.limitId == null || limits.rateLimits.limitId === 'codex'));
     try {

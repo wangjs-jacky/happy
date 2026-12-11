@@ -427,6 +427,15 @@ describe('UsagePanel', () => {
         texts = renderer.root.findAllByType('Text').map(textValue);
         expect(texts).toContain('usage.refreshFailed');
 
+        // A `{ type: 'success' }` RPC response with missing `agentUsage` OR provider `status: 'error'` must ALSO report failure!
+        mocks.machineRPC.mockResolvedValueOnce({ type: 'success' });
+        await act(async () => {
+            findPressableByTestID(renderer, 'agent-usage-refresh-antigravity').props.onPress();
+            await Promise.resolve();
+        });
+        texts = renderer.root.findAllByType('Text').map(textValue);
+        expect(texts).toContain('usage.refreshFailed');
+
         act(() => renderer.unmount());
     });
 

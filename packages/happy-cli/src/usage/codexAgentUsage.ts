@@ -240,8 +240,8 @@ export interface CollectCodexProviderOptions {
     probeLocalFn?: (env: NodeJS.ProcessEnv) => Promise<CodexAccountRateLimitsResponse>;
     isInstalled?: () => Promise<boolean>;
     hasLocalAuth?: () => boolean;
-    /** Optional non-sensitive local auth fingerprint override for deterministic tests. */
-    localIdentityFingerprint?: string | null;
+    /** Optional non-sensitive local auth fingerprint override (string or reader called before & after probe). */
+    localIdentityFingerprint?: string | null | (() => string | null);
 }
 
 /**
@@ -256,12 +256,20 @@ export async function collectCodexProviderUsage(
     const env = options.env ?? process.env;
     const codexHome = env.CODEX_HOME?.trim() || join(homedir(), '.codex');
 
+    const resolveFingerprint = (): string | null => {
+        if (typeof options.localIdentityFingerprint === 'function') {
+            return options.localIdentityFingerprint();
+        }
+        if (options.localIdentityFingerprint !== undefined) {
+            return options.localIdentityFingerprint;
+        }
+        return readLocalCodexIdentityFingerprint(codexHome);
+    };
+
     const installed = options.isInstalled
         ? await options.isInstalled()
         : await isCodexCommandInstalled(env);
-    const localFingerprint = options.localIdentityFingerprint !== undefined
-        ? options.localIdentityFingerprint
-        : readLocalCodexIdentityFingerprint(codexHome);
+    const localFingerprint = resolveFingerprint();
     const hasLocalAuth = options.hasLocalAuth
         ? options.hasLocalAuth()
         : (localFingerprint !== null || existsSync(join(codexHome, 'auth.json')));
@@ -303,16 +311,43 @@ export async function collectCodexProviderUsage(
     }
 
     if (options.probeLocal) {
+        // Require a verifiable non-null local identity fingerprint BEFORE and AFTER probing so a
+        // mid-probe account switch or unreadable auth file can never misattribute quota.
+        if (localFingerprint === null) {
+            return {
+                provider: 'codex',
+                status: 'unavailable',
+                source: 'local',
+                accountFingerprint: null,
+                updatedAt: now,
+                checkedAt: now,
+                windows: [],
+                errorCode: 'probe-failed',
+            };
+        }
         try {
             const response = await (options.probeLocalFn ?? probeLocalCodexRateLimits)(env);
             const observedAt = options.now ?? Date.now();
+            const postProbeFingerprint = resolveFingerprint();
+            if (postProbeFingerprint === null || postProbeFingerprint !== localFingerprint) {
+                return {
+                    provider: 'codex',
+                    status: 'unavailable',
+                    source: 'local',
+                    accountFingerprint: postProbeFingerprint,
+                    updatedAt: observedAt,
+                    checkedAt: observedAt,
+                    windows: [],
+                    errorCode: 'probe-failed',
+                };
+            }
             const extracted = extractCodexWindowsFromRateLimits(response?.rateLimits, observedAt);
             if (extracted.windows.length > 0) {
                 return {
                     provider: 'codex',
                     status: 'ok',
                     source: 'local',
-                    accountFingerprint: localFingerprint,
+                    accountFingerprint: postProbeFingerprint,
                     planType: extracted.planType,
                     updatedAt: observedAt,
                     checkedAt: observedAt,
@@ -326,7 +361,7 @@ export async function collectCodexProviderUsage(
                 provider: 'codex',
                 status: 'unavailable',
                 source: 'local',
-                accountFingerprint: localFingerprint,
+                accountFingerprint: postProbeFingerprint,
                 updatedAt: observedAt,
                 checkedAt: observedAt,
                 windows: [],
@@ -334,7 +369,13 @@ export async function collectCodexProviderUsage(
             };
         } catch {
             const checkedAt = options.now ?? Date.now();
-            if (canPreservePreviousLocal && options.previous) {
+            const postErrorFingerprint = resolveFingerprint();
+            if (
+                canPreservePreviousLocal
+                && options.previous
+                && postErrorFingerprint != null
+                && postErrorFingerprint === localFingerprint
+            ) {
                 return {
                     ...options.previous,
                     checkedAt,
@@ -346,7 +387,7 @@ export async function collectCodexProviderUsage(
                 provider: 'codex',
                 status: 'error',
                 source: 'local',
-                accountFingerprint: localFingerprint,
+                accountFingerprint: postErrorFingerprint,
                 updatedAt: checkedAt,
                 checkedAt,
                 windows: [],

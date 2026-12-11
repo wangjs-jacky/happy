@@ -231,15 +231,17 @@ const ProviderRosterRow = React.forwardRef<any, {
     const countdown = hasLive ? formatCountdownDuration(tightest.resetsAt, now) : null;
     const statusLabel = formatProviderStatusLabel(provider);
     const showGroupHint = hasLive && Boolean(tightest.group) && provider.windows.some((w) => w.group && w.group !== tightest.group);
-    const liveStatusNote = refreshError
-        ? formatRefreshErrorText(refreshError)
-        : (provider.stale && hasLive
-            ? (provider.errorCode === 'rate-limited' ? t('usage.rateLimited') : t('usage.staleHint'))
-            : null);
+    const statusNotes: string[] = [];
+    if (provider.stale && hasLive) {
+        statusNotes.push(provider.errorCode === 'rate-limited' ? t('usage.rateLimited') : t('usage.staleHint'));
+    }
+    if (refreshError) {
+        statusNotes.push(formatRefreshErrorText(refreshError));
+    }
     const rowAccessibilityLabel = [
         `${provider.displayName}${provider.planType ? ` ${provider.planType}` : ''}`,
         hasLive ? `${displayPercent}%` : statusLabel,
-        liveStatusNote,
+        ...statusNotes,
     ].filter(Boolean).join(' · ');
 
     return (

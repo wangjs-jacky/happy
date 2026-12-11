@@ -33,13 +33,13 @@ export const ANTIGRAVITY_USAGE_ARGS: readonly string[] = [
 let cachedVersionCheck: { binaryKey: string; version: string | null; supported: boolean; checkedAt: number } | null = null;
 // Persisted per store path so daemon restarts remember binaries that executed a model turn on `/usage`.
 const unsafeTurnBinariesByStore = new Map<string, Set<string>>();
-const loadedStores = new Set<string>();
+const storeLoadPromises = new Map<string, Promise<Set<string>>>();
 const inFlightByBinary = new Map<string, Promise<AgentUsageProviderSnapshot>>();
 
 export function resetAntigravityUsageCachesForTest(): void {
     cachedVersionCheck = null;
     unsafeTurnBinariesByStore.clear();
-    loadedStores.clear();
+    storeLoadPromises.clear();
     inFlightByBinary.clear();
 }
 
@@ -48,29 +48,33 @@ function getDefaultUnsafeStorePath(): string {
 }
 
 async function loadUnsafeTurnBinaries(storePath: string): Promise<Set<string>> {
-    let set = unsafeTurnBinariesByStore.get(storePath);
-    if (!set) {
-        set = new Set<string>();
-        unsafeTurnBinariesByStore.set(storePath, set);
+    const existingPromise = storeLoadPromises.get(storePath);
+    if (existingPromise) {
+        return existingPromise;
     }
-    if (loadedStores.has(storePath)) {
-        return set;
-    }
-    loadedStores.add(storePath);
-    try {
-        const raw = await readFile(storePath, 'utf8');
-        const parsed = JSON.parse(raw) as unknown;
-        if (Array.isArray(parsed)) {
-            for (const item of parsed) {
-                if (typeof item === 'string' && item.trim()) {
-                    set.add(item.trim());
+    const promise = (async () => {
+        let set = unsafeTurnBinariesByStore.get(storePath);
+        if (!set) {
+            set = new Set<string>();
+            unsafeTurnBinariesByStore.set(storePath, set);
+        }
+        try {
+            const raw = await readFile(storePath, 'utf8');
+            const parsed = JSON.parse(raw) as unknown;
+            if (Array.isArray(parsed)) {
+                for (const item of parsed) {
+                    if (typeof item === 'string' && item.trim()) {
+                        set.add(item.trim());
+                    }
                 }
             }
+        } catch {
+            // Missing or unreadable store is harmless; start with empty hold set.
         }
-    } catch {
-        // Missing or unreadable store is harmless; start with empty hold set.
-    }
-    return set;
+        return set;
+    })();
+    storeLoadPromises.set(storePath, promise);
+    return promise;
 }
 
 async function recordUnsafeTurnBinary(storePath: string, keys: readonly string[]): Promise<void> {
@@ -86,27 +90,37 @@ async function recordUnsafeTurnBinary(storePath: string, keys: readonly string[]
     }
 }
 
-export function parseSemverTuple(raw: string): [number, number, number] | null {
+const STRICT_SEMVER_LINE_RE = /^(?:agy(?:\s+cli)?\s+)?v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\s+\([^)]*\))?$/i;
+
+function parseSemverDetail(raw: string): { tuple: [number, number, number]; prerelease: string | null } | null {
     for (const line of raw.split('\n')) {
         const trimmed = line.trim();
         if (!trimmed) continue;
-        // Require a complete semver line (reject extra dotted numeric segments like 1.1.11.9).
-        const match = /^(?:agy(?:\s+cli)?\s+)?v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?:\s+\([^)]*\))?$/i.exec(trimmed);
+        const match = STRICT_SEMVER_LINE_RE.exec(trimmed);
         if (match) {
-            return [Number(match[1]), Number(match[2]), Number(match[3])];
+            return {
+                tuple: [Number(match[1]), Number(match[2]), Number(match[3])],
+                prerelease: match[4] ?? null,
+            };
         }
     }
     return null;
 }
 
+export function parseSemverTuple(raw: string): [number, number, number] | null {
+    return parseSemverDetail(raw)?.tuple ?? null;
+}
+
 export function isAntigravityUsageSupportedVersion(raw: string): boolean {
-    const version = parseSemverTuple(raw);
-    if (!version) return false;
+    const parsed = parseSemverDetail(raw);
+    if (!parsed) return false;
+    const { tuple, prerelease } = parsed;
     for (let i = 0; i < 3; i++) {
-        if (version[i] > MIN_USAGE_VERSION[i]) return true;
-        if (version[i] < MIN_USAGE_VERSION[i]) return false;
+        if (tuple[i] > MIN_USAGE_VERSION[i]) return true;
+        if (tuple[i] < MIN_USAGE_VERSION[i]) return false;
     }
-    return true;
+    // SemVer precedence: 1.1.11-rc.1 < 1.1.11, so prereleases of the minimum version do not pass.
+    return prerelease === null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

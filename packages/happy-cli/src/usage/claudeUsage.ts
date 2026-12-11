@@ -447,7 +447,12 @@ export async function collectClaudeUsage(
         });
 
     if (credentials?.keychainDeferred) {
-        if (previous && previous.status === 'ok' && previous.source === 'oauth' && previous.windows.length > 0) {
+        // Preserve verified previous OAuth snapshot (either live windows OR an active 429 cooldown)
+        // so background heartbeats never wipe a Keychain user's manual reading or Retry-After hold.
+        const hasVerifiedIdentity = previous?.source === 'oauth' && previous.accountFingerprint != null;
+        const hasLiveWindows = previous?.status === 'ok' && previous.windows.length > 0;
+        const hasActiveCooldown = previous?.retryAt != null && now < previous.retryAt;
+        if (previous && hasVerifiedIdentity && (hasLiveWindows || hasActiveCooldown)) {
             return {
                 ...previous,
                 checkedAt: now,
