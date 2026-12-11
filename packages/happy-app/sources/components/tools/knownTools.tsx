@@ -405,6 +405,11 @@ export const knownTools = {
         icon: ICON_TODO,
         noStatus: true,
         minimal: (opts: { metadata: Metadata | null, tool: ToolCall, messages?: Message[] }) => {
+            // Preserve failure details on failed TodoWrite / update_steps calls
+            if (opts.tool.state === 'error' && opts.tool.result) {
+                return false;
+            }
+
             // Check if there are todos in the input
             if (opts.tool.input?.todos && Array.isArray(opts.tool.input.todos) && opts.tool.input.todos.length > 0) {
                 return false; // Has todos, show expanded

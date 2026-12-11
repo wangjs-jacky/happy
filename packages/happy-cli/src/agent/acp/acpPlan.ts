@@ -113,13 +113,55 @@ export type AntigravityUpdateStepsLifecycle = 'started' | 'none' | 'terminal';
 export type AntigravityUpdateStepsInterceptResult =
   | { action: 'pass' }
   | { action: 'drop'; toolCallId: string; lifecycle: AntigravityUpdateStepsLifecycle }
-  | { action: 'plan'; toolCallId: string; entries: AcpPlanTodo[]; lifecycle: 'terminal' };
+  | { action: 'plan'; toolCallId: string; entries: AcpPlanTodo[]; lifecycle: 'terminal' }
+  | { action: 'error'; toolCallId: string; errorDetail: string; lifecycle: 'terminal' };
 
 const MAX_TRACKED_UPDATE_STEPS_CALLS = 512;
+const DEFAULT_UPDATE_STEPS_FAILURE_DETAIL = 'Failed to update task checklist';
 
 type TrackedCallState =
   | { terminal: false; entries: AcpPlanTodo[] | null }
   | { terminal: true };
+
+function extractTextFromFailurePayload(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed.slice(0, 500) : undefined;
+  }
+
+  if (Array.isArray(value)) {
+    const parts: string[] = [];
+    for (const item of value) {
+      const part = extractTextFromFailurePayload(item);
+      if (part) {
+        parts.push(part);
+      }
+    }
+    const joined = parts.join('\n').trim();
+    return joined.length > 0 ? joined.slice(0, 500) : undefined;
+  }
+
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const direct = extractTextFromFailurePayload(obj.error)
+      ?? extractTextFromFailurePayload(obj.message)
+      ?? extractTextFromFailurePayload(obj.text)
+      ?? extractTextFromFailurePayload(obj.content)
+      ?? extractTextFromFailurePayload(obj.reason);
+    if (direct) {
+      return direct;
+    }
+  }
+
+  return undefined;
+}
+
+function extractUpdateStepsFailureDetail(update: Record<string, unknown>): string {
+  return extractTextFromFailurePayload(update.rawOutput)
+    ?? extractTextFromFailurePayload(update.content)
+    ?? extractTextFromFailurePayload(update.error)
+    ?? DEFAULT_UPDATE_STEPS_FAILURE_DETAIL;
+}
 
 function isAntigravityUpdateStepsUpdate(update: Record<string, unknown>): boolean {
   const nameMatches = update.name === 'update_steps' || update.title === 'Run update_steps';
@@ -191,7 +233,16 @@ export function createAntigravityUpdateStepsTracker() {
       }
 
       const status = typeof update.status === 'string' ? update.status : undefined;
-      if (status === 'failed' || status === 'cancelled') {
+      if (status === 'failed') {
+        setTracked(key, { terminal: true });
+        return {
+          action: 'error',
+          toolCallId,
+          errorDetail: extractUpdateStepsFailureDetail(update),
+          lifecycle: 'terminal',
+        };
+      }
+      if (status === 'cancelled') {
         setTracked(key, { terminal: true });
         return { action: 'drop', toolCallId, lifecycle: 'terminal' };
       }
@@ -211,6 +262,14 @@ export function createAntigravityUpdateStepsTracker() {
       }
 
       return { action: 'drop', toolCallId, lifecycle: isFirstSeen ? 'started' : 'none' };
+    },
+
+    abandonPending(): void {
+      for (const [key, state] of trackedCalls) {
+        if (!state.terminal) {
+          trackedCalls.set(key, { terminal: true });
+        }
+      }
     },
 
     clear(): void {

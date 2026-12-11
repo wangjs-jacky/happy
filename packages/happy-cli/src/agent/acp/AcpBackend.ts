@@ -1020,6 +1020,7 @@ export class AcpBackend implements AgentBackend {
         if (intercepted.lifecycle === 'started') {
           this.activeToolCalls.add(intercepted.toolCallId);
           this.activeUpdateStepsCalls.add(intercepted.toolCallId);
+          this.waitingForResponse = true;
           ctx.clearIdleTimeout();
           ctx.emit({ type: 'status', status: 'running' });
         } else if (intercepted.lifecycle === 'terminal') {
@@ -1028,6 +1029,21 @@ export class AcpBackend implements AgentBackend {
           if (intercepted.action === 'plan') {
             handlePlanUpdate({ sessionUpdate: 'plan', entries: intercepted.entries }, ctx);
             this.emittedPlanThisPrompt = true;
+          } else if (intercepted.action === 'error') {
+            ctx.emit({
+              type: 'tool-call',
+              toolName: 'TodoWrite',
+              title: 'TodoWrite',
+              args: {},
+              callId: intercepted.toolCallId,
+            });
+            ctx.emit({
+              type: 'tool-result',
+              toolName: 'TodoWrite',
+              status: 'failed',
+              result: intercepted.errorDetail,
+              callId: intercepted.toolCallId,
+            });
           }
           if (ctx.activeToolCalls.size === 0) {
             ctx.clearIdleTimeout();
@@ -1206,10 +1222,15 @@ export class AcpBackend implements AgentBackend {
         this.activeToolCalls.delete(callId);
       }
       this.activeUpdateStepsCalls.clear();
+      this.antigravityUpdateSteps.abandonPending();
       if (response && typeof response === 'object' && 'stopReason' in response && response.stopReason === 'cancelled') {
         this.emit({ type: 'event', name: 'prompt_cancelled', payload: {} });
         this.emitIdleStatus();
-      } else if (this.waitingForResponse && (this.emittedPlanThisPrompt || hadUnfinishedUpdateSteps) && this.activeToolCalls.size === 0 && !this.idleTimeout) {
+      } else if (
+        ((this.waitingForResponse && this.emittedPlanThisPrompt) || hadUnfinishedUpdateSteps)
+        && this.activeToolCalls.size === 0
+        && !this.idleTimeout
+      ) {
         this.emitIdleStatus();
       }
       logger.debug('[AcpBackend] Prompt request sent to ACP connection');
@@ -1256,6 +1277,7 @@ export class AcpBackend implements AgentBackend {
         this.activeToolCalls.delete(callId);
       }
       this.activeUpdateStepsCalls.clear();
+      this.antigravityUpdateSteps.abandonPending();
       if (this.activePrompt === nativePrompt) this.activePrompt = null;
     }
   }

@@ -1260,4 +1260,26 @@ describe('TodoWrite task checklist coalescing and grouping', () => {
             },
         });
     });
+
+    it.each([true, false])('does not let an unfinished running TodoWrite overwrite an earlier completed snapshot (groupToolCalls=%s)', (enabled) => {
+        const committed = todoMessage('todo-committed', 10, [{ content: 'Committed step', status: 'completed' }]);
+        const interrupted = todoMessage('todo-running', 20, [{ content: 'Unfinished draft', status: 'in_progress' }], { state: 'running' });
+        interrupted.tool.result = undefined;
+        const user: Message = { kind: 'user-text', id: 'user-1', localId: null, createdAt: 5, text: 'Run' };
+
+        // Even after the turn becomes inactive (where display settlement runs), the committed snapshot stays intact
+        const items = groupMessagesForDisplay([interrupted, committed, user], enabled, { currentTurnActive: false });
+        const todoItems = items.filter(
+            (item) => item.type === 'message' && item.message.kind === 'tool-call' && item.message.tool.name === 'TodoWrite',
+        );
+        expect(todoItems.map((item) => item.id)).toEqual(['todo-running', 'todo-committed']);
+        expect(todoItems[1]).toMatchObject({
+            id: 'todo-committed',
+            message: {
+                tool: {
+                    result: { newTodos: [{ content: 'Committed step', status: 'completed' }] },
+                },
+            },
+        });
+    });
 });

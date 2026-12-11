@@ -721,24 +721,29 @@ function isTodoChecklistMessage(msg: Message): boolean {
     return msg.kind === 'tool-call' && isTodoChecklistTool(msg.tool);
 }
 
+function isCompletedTodoChecklistMessage(msg: Message): boolean {
+    return msg.kind === 'tool-call' && msg.tool.state === 'completed' && isTodoChecklistTool(msg.tool);
+}
+
 function isExplicitTodoClearMessage(msg: Message): boolean {
     return msg.kind === 'tool-call' && isExplicitTodoClearTool(msg.tool);
 }
 
 /**
  * Antigravity `update_steps` and Claude `TodoWrite` emit a full step snapshot on
- * each progress update. Coalesce snapshots within the same assistant turn onto the
- * earliest checklist entry in that turn so the checklist updates smoothly in place
- * with a stable key instead of repeating cards across the timeline. If the latest
- * snapshot in the turn is an explicit empty clear (`[]`), drop the cleared plan
- * entries from that turn cleanly.
+ * each progress update. Coalesce completed snapshots within the same assistant turn
+ * onto the earliest completed checklist entry in that turn so the checklist updates
+ * smoothly in place with a stable key instead of repeating cards across the timeline.
+ * Unfinished running previews stay separate so an interrupted call never replaces a
+ * committed snapshot. If the latest completed snapshot in the turn is an explicit
+ * empty clear (`[]`), drop the cleared plan entries from that turn cleanly.
  */
 function coalesceTurnTodoChecklists(messages: Message[]): Message[] {
     const turnOf = getTurnAssignments(messages);
     const indexesByTurn = new Map<number, number[]>();
 
     for (let i = 0; i < messages.length; i++) {
-        if (!isTodoChecklistMessage(messages[i]) && !isExplicitTodoClearMessage(messages[i])) continue;
+        if (!isCompletedTodoChecklistMessage(messages[i]) && !isExplicitTodoClearMessage(messages[i])) continue;
         const turn = turnOf[i];
         const list = indexesByTurn.get(turn);
         if (list) list.push(i);

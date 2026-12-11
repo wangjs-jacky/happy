@@ -142,7 +142,7 @@ describe('createAntigravityUpdateStepsTracker', () => {
     ).toEqual({ action: 'drop', toolCallId: 'call_1', lifecycle: 'none' });
   });
 
-  it('never commits steps when an in_progress update_steps call later fails or cancels', () => {
+  it('surfaces failure feedback for failed update_steps and silently drops cancelled calls without committing steps', () => {
     const tracker = createAntigravityUpdateStepsTracker();
 
     expect(
@@ -161,8 +161,14 @@ describe('createAntigravityUpdateStepsTracker', () => {
         sessionUpdate: 'tool_call_update',
         toolCallId: 'call_rejected',
         status: 'failed',
+        rawOutput: { error: 'Steps array exceeds maximum length' },
       }),
-    ).toEqual({ action: 'drop', toolCallId: 'call_rejected', lifecycle: 'terminal' });
+    ).toEqual({
+      action: 'error',
+      toolCallId: 'call_rejected',
+      errorDetail: 'Steps array exceeds maximum length',
+      lifecycle: 'terminal',
+    });
 
     expect(
       tracker.intercept('sess-1', {
@@ -182,6 +188,31 @@ describe('createAntigravityUpdateStepsTracker', () => {
         status: 'cancelled',
       }),
     ).toEqual({ action: 'drop', toolCallId: 'call_cancelled', lifecycle: 'terminal' });
+  });
+
+  it('abandons pending calls so late completions from an ended prompt are dropped', () => {
+    const tracker = createAntigravityUpdateStepsTracker();
+
+    expect(
+      tracker.intercept('sess-1', {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_abandoned',
+        title: 'Run update_steps',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { steps: [{ title: 'Old turn step', status: 'in_progress' }] },
+      }),
+    ).toEqual({ action: 'drop', toolCallId: 'call_abandoned', lifecycle: 'started' });
+
+    tracker.abandonPending();
+
+    expect(
+      tracker.intercept('sess-1', {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_abandoned',
+        status: 'completed',
+      }),
+    ).toEqual({ action: 'drop', toolCallId: 'call_abandoned', lifecycle: 'none' });
   });
 
   it('commits late rawInput on completion and supports explicit empty clear', () => {

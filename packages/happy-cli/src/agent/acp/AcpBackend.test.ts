@@ -158,13 +158,89 @@ describe('AcpBackend plan and Antigravity update_steps handling', () => {
         sessionUpdate: 'tool_call_update',
         toolCallId: 'call_fail',
         status: 'failed',
+        rawOutput: { error: 'Invalid step schema' },
       },
     });
 
     expect(emitted).toEqual([
       { type: 'status', status: 'running' },
+      {
+        type: 'tool-call',
+        toolName: 'TodoWrite',
+        title: 'TodoWrite',
+        args: {},
+        callId: 'call_fail',
+      },
+      {
+        type: 'tool-result',
+        toolName: 'TodoWrite',
+        status: 'failed',
+        result: 'Invalid step schema',
+        callId: 'call_fail',
+      },
       { type: 'status', status: 'idle' },
     ]);
+  });
+
+  it('rejects late update_steps completions after prompt cancellation and emits idle when unfinished update_steps drains after an earlier idle', async () => {
+    const backend = new AcpBackend({
+      agentName: 'antigravity',
+      cwd: '/tmp',
+      command: 'agy',
+      args: ['acp'],
+    });
+    const emitted: AgentMessage[] = [];
+    backend.onMessage((msg) => emitted.push(msg));
+
+    const handleUpdate = (backend as unknown as { handleSessionUpdate: (params: unknown) => void }).handleSessionUpdate.bind(backend);
+    let resolvePrompt!: (value: { stopReason: string }) => void;
+    (backend as unknown as { acpSessionId: string }).acpSessionId = 'sess-agy';
+    (backend as unknown as { connection: { prompt: () => Promise<{ stopReason: string }> } }).connection = {
+      prompt: () => new Promise((resolve) => {
+        resolvePrompt = resolve;
+      }),
+    };
+
+    // Prompt 1: tool finishes (emits idle), then update_steps starts without a terminal update before prompt ends
+    const prompt1 = backend.sendPrompt('sess-agy', 'First turn');
+    handleUpdate({
+      sessionId: 'sess-agy',
+      update: { sessionUpdate: 'tool_call', toolCallId: 'read-1', kind: 'read', status: 'in_progress' },
+    });
+    handleUpdate({
+      sessionId: 'sess-agy',
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'read-1', status: 'completed' },
+    });
+    handleUpdate({
+      sessionId: 'sess-agy',
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'late-steps-1',
+        title: 'Run update_steps',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { steps: [{ title: 'Stale cancelled step', status: 'in_progress' }] },
+      },
+    });
+    const idleCountBeforeResolve = emitted.filter((m) => m.type === 'status' && m.status === 'idle').length;
+    resolvePrompt({ stopReason: 'end_turn' });
+    await prompt1;
+
+    // Prompt cleanup drained the unfinished update_steps call and emitted a fresh idle
+    expect(emitted.filter((m) => m.type === 'status' && m.status === 'idle').length).toBe(idleCountBeforeResolve + 1);
+    expect(emitted.filter((m) => m.type === 'status').at(-1)).toEqual({ type: 'status', status: 'idle' });
+
+    // A late completed frame for late-steps-1 arriving later cannot emit a plan update
+    handleUpdate({
+      sessionId: 'sess-agy',
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'late-steps-1',
+        status: 'completed',
+      },
+    });
+    expect(emitted.some((m) => m.type === 'event' && m.name === 'plan')).toBe(false);
+    await backend.dispose();
   });
 
   it('keeps activeToolCalls busy while an intercepted update_steps overlaps another tool', () => {

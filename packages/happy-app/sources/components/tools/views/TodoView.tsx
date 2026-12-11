@@ -135,15 +135,20 @@ export const TodoView = React.memo<ToolViewProps>(({ tool }) => {
                         const iconName = getStepIconName(todo.status);
                         const iconColor = getStepIconColor(todo.status);
 
-                        let textStyle: object | object[] = styles.pendingText;
-                        if (todo.status === 'completed' || todo.status === 'skipped') {
-                            textStyle = [styles.stepText, styles.mutedStrikethroughText];
+                        let textStyle: object | object[] = [styles.stepText, styles.pendingText];
+                        let statusTextStyle: object | object[] = [styles.stepStatusLabel, styles.statusMutedLabel];
+                        if (todo.status === 'completed') {
+                            textStyle = [styles.stepText, styles.completedText];
+                            statusTextStyle = [styles.stepStatusLabel, styles.statusCompletedLabel];
+                        } else if (todo.status === 'skipped') {
+                            textStyle = [styles.stepText, styles.skippedText];
+                            statusTextStyle = [styles.stepStatusLabel, styles.statusMutedLabel];
                         } else if (todo.status === 'in_progress') {
                             textStyle = [styles.stepText, styles.inProgressText];
+                            statusTextStyle = [styles.stepStatusLabel, styles.statusInProgressLabel];
                         } else if (todo.status === 'failed') {
                             textStyle = [styles.stepText, styles.failedText];
-                        } else {
-                            textStyle = [styles.stepText, styles.pendingText];
+                            statusTextStyle = [styles.stepStatusLabel, styles.statusFailedLabel];
                         }
 
                         return (
@@ -168,21 +173,21 @@ export const TodoView = React.memo<ToolViewProps>(({ tool }) => {
                                         aria-hidden={isWeb ? true : undefined}
                                     />
                                 </View>
-                                {isWeb ? (
-                                    <Text
-                                        selectable={false}
-                                        style={styles.srOnly}
-                                        testID={`todo-checklist-step-status-${index}`}
-                                    >
-                                        {`${statusLabel}: `}
-                                    </Text>
-                                ) : null}
                                 <Text
                                     style={textStyle}
                                     importantForAccessibility={!isWeb ? 'no' : undefined}
                                     accessibilityElementsHidden={!isWeb ? true : undefined}
                                 >
                                     {todo.content}
+                                </Text>
+                                <Text
+                                    style={statusTextStyle}
+                                    testID={`todo-checklist-step-status-${index}`}
+                                    numberOfLines={1}
+                                    importantForAccessibility={!isWeb ? 'no' : undefined}
+                                    accessibilityElementsHidden={!isWeb ? true : undefined}
+                                >
+                                    {statusLabel}
                                 </Text>
                             </View>
                         );
@@ -266,20 +271,35 @@ const styles = StyleSheet.create((theme) => ({
     pendingText: {
         color: theme.colors.textSecondary,
     },
-    mutedStrikethroughText: {
+    completedText: {
         color: theme.colors.textSecondary,
         textDecorationLine: 'line-through',
+    },
+    skippedText: {
+        color: theme.colors.textSecondary,
+        fontStyle: 'italic',
     },
     failedText: {
         color: theme.colors.textDestructive,
     },
-    srOnly: {
-        position: 'absolute',
-        width: 1,
-        height: 1,
-        margin: -1,
-        padding: 0,
-        overflow: 'hidden',
-        opacity: 0,
+    stepStatusLabel: {
+        flexShrink: 0,
+        fontSize: 12,
+        lineHeight: 19,
+        ...Typography.default(),
+    },
+    statusCompletedLabel: {
+        color: theme.colors.success,
+    },
+    statusInProgressLabel: {
+        color: theme.colors.textLink,
+        ...Typography.default('semiBold'),
+    },
+    statusFailedLabel: {
+        color: theme.colors.textDestructive,
+        ...Typography.default('semiBold'),
+    },
+    statusMutedLabel: {
+        color: theme.colors.textSecondary,
     },
 }));

@@ -152,26 +152,33 @@ describe('TodoView task checklist', () => {
         expect(pressedStyles).toContainEqual({ backgroundColor: theme.colors.surfacePressed });
 
         const stepExpectations = [
-            { index: 0, icon: 'checkmark-circle', color: theme.colors.success, label: 'tools.todoChecklist.statusCompleted: Done task' },
-            { index: 1, icon: 'radio-button-on', color: theme.colors.textLink, label: 'tools.todoChecklist.statusInProgress: Active task' },
-            { index: 2, icon: 'ellipse-outline', color: theme.colors.textSecondary, label: 'tools.todoChecklist.statusPending: Queued task' },
-            { index: 3, icon: 'remove-circle-outline', color: theme.colors.textSecondary, label: 'tools.todoChecklist.statusSkipped: Skipped task' },
-            { index: 4, icon: 'alert-circle-outline', color: theme.colors.textDestructive, label: 'tools.todoChecklist.statusFailed: Broken task' },
+            { index: 0, icon: 'checkmark-circle', color: theme.colors.success, statusText: 'tools.todoChecklist.statusCompleted' },
+            { index: 1, icon: 'radio-button-on', color: theme.colors.textLink, statusText: 'tools.todoChecklist.statusInProgress' },
+            { index: 2, icon: 'ellipse-outline', color: theme.colors.textSecondary, statusText: 'tools.todoChecklist.statusPending' },
+            { index: 3, icon: 'remove-circle-outline', color: theme.colors.textSecondary, statusText: 'tools.todoChecklist.statusSkipped' },
+            { index: 4, icon: 'alert-circle-outline', color: theme.colors.textDestructive, statusText: 'tools.todoChecklist.statusFailed' },
         ];
 
         for (const expected of stepExpectations) {
             const row = renderer.root.findByProps({ testID: `todo-checklist-step-${expected.index}` });
             expect(row.props.role).toBe('listitem');
             const statusText = renderer.root.findByProps({ testID: `todo-checklist-step-status-${expected.index}` });
-            expect(statusText.props.children).toBe(`${expected.label.split(':')[0]}: `);
+            expect(statusText.props.children).toBe(expected.statusText);
             const icon = row.findByType('Ionicons');
             expect(icon.props.name).toBe(expected.icon);
             expect(icon.props.color).toBe(expected.color);
             expect(icon.props['aria-hidden']).toBe(true);
         }
+
+        // Completed and skipped steps have distinct text treatments as well as distinct visible labels
+        const completedContentText = renderer.root.findByProps({ testID: 'todo-checklist-step-0' }).findAllByType('Text')[0];
+        const skippedContentText = renderer.root.findByProps({ testID: 'todo-checklist-step-3' }).findAllByType('Text')[0];
+        expect(completedContentText.props.style).toContainEqual(expect.objectContaining({ textDecorationLine: 'line-through' }));
+        expect(skippedContentText.props.style).toContainEqual(expect.objectContaining({ fontStyle: 'italic' }));
+        expect(skippedContentText.props.style).not.toContainEqual(expect.objectContaining({ textDecorationLine: 'line-through' }));
     });
 
-    it('exposes combined VoiceOver accessibilityLabel on native iOS rows', () => {
+    it('exposes combined VoiceOver accessibilityLabel while keeping visible status text on native iOS rows', () => {
         mocks.platformOS = 'ios';
         const tool = makeTodoTool([
             { content: 'Verify PROD', status: 'failed' },
@@ -185,7 +192,9 @@ describe('TodoView task checklist', () => {
         const row = renderer.root.findByProps({ testID: 'todo-checklist-step-0' });
         expect(row.props.accessible).toBe(true);
         expect(row.props.accessibilityLabel).toBe('tools.todoChecklist.statusFailed: Verify PROD');
-        expect(renderer.root.findAllByProps({ testID: 'todo-checklist-step-status-0' })).toHaveLength(0);
+        const statusText = renderer.root.findByProps({ testID: 'todo-checklist-step-status-0' });
+        expect(statusText.props.children).toBe('tools.todoChecklist.statusFailed');
+        expect(statusText.props.accessibilityElementsHidden).toBe(true);
     });
 
     it('returns null when there are no valid todos or the call was cancelled', () => {
