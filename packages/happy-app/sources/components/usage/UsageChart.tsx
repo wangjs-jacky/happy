@@ -116,10 +116,8 @@ export const UsageChart: React.FC<UsageChartProps> = ({
         return value.toFixed(0);
     };
 
-    const maxBarsToShow = 30;
-    const displayData = data.length > maxBarsToShow
-        ? data.slice(-maxBarsToShow)
-        : data;
+    // Keep the exact same bucket set as `calculateTotals` (e.g. 31 buckets for a 30-day span).
+    const displayData = data;
 
     return (
         <View style={styles.container}>

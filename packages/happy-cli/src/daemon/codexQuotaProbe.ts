@@ -54,9 +54,19 @@ export async function withCodexQuotaProbe(
     const limits = await readLimits(applyCodexNetworkEnv(launch.environment(process.env)));
     const observedAt = Date.now();
     await launch.syncProbeCredential();
-    const { accepted } = await launch.reportQuotaProbe(limits);
-    observed = { profileId: launch.profileId, limits, observedAt, accepted };
-    result = { type: 'success', accepted };
+    const isAccountLevel = Boolean(limits?.rateLimits && (limits.rateLimits.limitId == null || limits.rateLimits.limitId === 'codex'));
+    try {
+      const { accepted } = await launch.reportQuotaProbe(limits, observedAt);
+      observed = { profileId: launch.profileId, limits, observedAt, accepted };
+      result = { type: 'success', accepted };
+    } catch (reportError) {
+      // Even when weekly reporting fails (or no weekly window was returned), preserve any valid
+      // account-level 5h reading with accepted=false so weekly stays untouched after cleanup.
+      if (isAccountLevel) {
+        observed = { profileId: launch.profileId, limits, observedAt, accepted: false };
+      }
+      throw reportError;
+    }
   } catch (error) {
     if (error instanceof ProbeShutdownError) {
       // Keep the home active: neither cleanup nor the background drainer may race a producer.

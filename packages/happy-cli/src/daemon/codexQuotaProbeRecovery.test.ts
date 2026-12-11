@@ -229,4 +229,96 @@ describe('quota probe credential preservation', () => {
       accepted: false,
     });
   });
+
+  it('preserves capture-time observedAt across credential upload delays so an older probe cannot beat a newer one', async () => {
+    const reset = Math.floor(Date.now() / 1000) + 86400;
+    let latestServerObservedMs = 0;
+    let latestServerUsedPercent: number | null = null;
+    let releaseMachineACredentialSync!: () => void;
+    const machineACredentialGate = new Promise<void>((resolve) => {
+      releaseMachineACredentialSync = resolve;
+    });
+    let machineAReadDone!: () => void;
+    const machineAReadDonePromise = new Promise<void>((resolve) => {
+      machineAReadDone = resolve;
+    });
+
+    const raceApi: AccountApi = {
+      ...api,
+      updateCodexAccountCredential: async (_id, body) => {
+        if ((body as { machineId?: string }).machineId === 'machine-a') {
+          await machineACredentialGate;
+        }
+        return api.updateCodexAccountCredential!(_id, body);
+      },
+      reportCodexAccountQuotaProbe: async (_id, body) => {
+        const obsMs = Date.parse(body.observedAt);
+        if (obsMs >= latestServerObservedMs) {
+          latestServerObservedMs = obsMs;
+          latestServerUsedPercent = body.weeklyUsedPercent;
+          return { accepted: true };
+        }
+        return { accepted: false };
+      },
+    };
+
+    // Machine A reads 17% FIRST, then pauses during rotated credential upload.
+    const probeA = withCodexQuotaProbe(raceApi, 'machine-a', 'g'.repeat(43), async (env) => {
+      await writeFile(join(env.CODEX_HOME!, 'auth.json'), JSON.stringify(rotated));
+      machineAReadDone();
+      return {
+        rateLimits: {
+          limitId: 'codex',
+          primary: { usedPercent: 17, windowDurationMins: 10080, resetsAt: reset },
+        },
+      };
+    });
+
+    await machineAReadDonePromise;
+    // Wait briefly so Machine B captures a strictly newer observedAt.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Machine B reads 74% SECOND and completes reporting first.
+    const resultB = await withCodexQuotaProbe(raceApi, 'machine-b', 'h'.repeat(43), async () => ({
+      rateLimits: {
+        limitId: 'codex',
+        primary: { usedPercent: 74, windowDurationMins: 10080, resetsAt: reset },
+      },
+    }));
+    expect(resultB).toEqual({ type: 'success', accepted: true });
+    expect(latestServerUsedPercent).toBe(74);
+
+    // Resume Machine A: its capture-time observedAt is older than B's, so server rejects it and keeps 74%!
+    releaseMachineACredentialSync();
+    const resultA = await probeA;
+    expect(resultA).toEqual({ type: 'success', accepted: false });
+    expect(latestServerUsedPercent).toBe(74);
+  });
+
+  it('still publishes valid 5h readings with accepted=false when weekly reporting fails', async () => {
+    failQuota = true;
+    const reset = Math.floor(Date.now() / 1000) + 3600;
+    let observed5h: { accepted: boolean; has5h: boolean } | null = null;
+    const result = await withCodexQuotaProbe(
+      api,
+      'machine',
+      'g'.repeat(43),
+      async () => ({
+        rateLimits: {
+          limitId: 'codex',
+          primary: { usedPercent: 22, windowDurationMins: 300, resetsAt: reset },
+          secondary: { usedPercent: 55, windowDurationMins: 10080, resetsAt: reset + 86400 },
+        },
+      }),
+      (event) => {
+        observed5h = {
+          accepted: event.accepted,
+          has5h: event.limits.rateLimits?.primary?.windowDurationMins === 300,
+        };
+      },
+    );
+    expect(result.type).toBe('error');
+    expect(observed5h).toEqual({ accepted: false, has5h: true });
+    expect(await pendingHomes()).toEqual([]);
+  });
 });

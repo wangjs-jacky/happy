@@ -162,7 +162,7 @@ type MachineRpcHandlers = {
     requestShutdown: () => void;
     refreshCodexUsage?: () => Promise<void>;
     refreshCodexAccountQuota?: (grant: string) => Promise<{ type: 'success'; accepted: boolean } | { type: 'error'; errorMessage: string }>;
-    refreshAgentUsage?: (params?: { providers?: Array<'codex' | 'antigravity' | 'claude'>; force?: boolean }) => Promise<{ type: 'success'; agentUsage?: unknown }>;
+    refreshAgentUsage?: (params?: { providers?: Array<'codex' | 'antigravity' | 'claude'>; force?: boolean }) => Promise<{ type: 'success'; agentUsage?: unknown } | { type: 'error'; error: string }>;
     projectGoals?: Pick<ProjectGoalDependencies, 'history' | 'send' | 'conversationCatalog' | 'conversationIndex' | 'releaseConversationCatalog' | 'disposeConversationCatalog'>;
     tailscaleDirect?: TailscaleDirectManager;
 }

@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
-import { stat } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
+import { configuration } from '@/configuration';
 import { resolveExecutable } from '@/environment/processRunner';
 import {
     clampPercent,
@@ -30,19 +31,67 @@ export const ANTIGRAVITY_USAGE_ARGS: readonly string[] = [
 ];
 
 let cachedVersionCheck: { binaryKey: string; version: string | null; supported: boolean; checkedAt: number } | null = null;
-// Once a specific binary identity+version executes a model turn on `/usage`, stop polling it until replaced.
-const unsafeTurnBinaries = new Set<string>();
+// Persisted per store path so daemon restarts remember binaries that executed a model turn on `/usage`.
+const unsafeTurnBinariesByStore = new Map<string, Set<string>>();
+const loadedStores = new Set<string>();
+const inFlightByBinary = new Map<string, Promise<AgentUsageProviderSnapshot>>();
 
 export function resetAntigravityUsageCachesForTest(): void {
     cachedVersionCheck = null;
-    unsafeTurnBinaries.clear();
+    unsafeTurnBinariesByStore.clear();
+    loadedStores.clear();
+    inFlightByBinary.clear();
+}
+
+function getDefaultUnsafeStorePath(): string {
+    return join(configuration.happyHomeDir, 'antigravity-unsafe-binaries.json');
+}
+
+async function loadUnsafeTurnBinaries(storePath: string): Promise<Set<string>> {
+    let set = unsafeTurnBinariesByStore.get(storePath);
+    if (!set) {
+        set = new Set<string>();
+        unsafeTurnBinariesByStore.set(storePath, set);
+    }
+    if (loadedStores.has(storePath)) {
+        return set;
+    }
+    loadedStores.add(storePath);
+    try {
+        const raw = await readFile(storePath, 'utf8');
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+            for (const item of parsed) {
+                if (typeof item === 'string' && item.trim()) {
+                    set.add(item.trim());
+                }
+            }
+        }
+    } catch {
+        // Missing or unreadable store is harmless; start with empty hold set.
+    }
+    return set;
+}
+
+async function recordUnsafeTurnBinary(storePath: string, keys: readonly string[]): Promise<void> {
+    const set = await loadUnsafeTurnBinaries(storePath);
+    for (const key of keys) {
+        if (key) set.add(key);
+    }
+    try {
+        await mkdir(dirname(storePath), { recursive: true });
+        await writeFile(storePath, JSON.stringify([...set]), 'utf8');
+    } catch {
+        // Best-effort persistence (read-only sandboxes still hold in memory).
+    }
 }
 
 export function parseSemverTuple(raw: string): [number, number, number] | null {
     for (const line of raw.split('\n')) {
         const trimmed = line.trim();
         if (!trimmed) continue;
-        const match = /^(?:agy(?:\s+cli)?\s+)?v?(\d+)\.(\d+)\.(\d+)(?:[-+.\s]|$)/i.exec(trimmed);
+        // Require a complete semver line (reject extra dotted numeric segments like 1.1.11.9).
+        const match = /^(?:agy(?:\s+cli)?\s+)?v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?:\s+\([^)]*\))?$/i.exec(trimmed);
         if (match) {
             return [Number(match[1]), Number(match[2]), Number(match[3])];
         }
@@ -199,6 +248,7 @@ function isAuthErrorText(text: string): boolean {
 export interface CollectAntigravityUsageOptions {
     command?: string;
     binaryKey?: string;
+    unsafeStorePath?: string;
     env?: NodeJS.ProcessEnv;
     now?: number;
     execCommand?: (command: string, args: readonly string[], options: { timeoutMs: number; env: NodeJS.ProcessEnv }) => Promise<{ stdout: string; stderr: string }>;
@@ -256,221 +306,252 @@ export async function collectAntigravityUsage(
     }
 
     const binaryKey = await computeBinaryKey(command, options.binaryKey);
-    if (unsafeTurnBinaries.has(binaryKey)) {
-        return {
-            provider: 'antigravity',
-            status: 'unavailable',
-            source: 'cli',
-            updatedAt: now,
-            windows: [],
-            errorCode: 'unsupported-version',
-        };
+    const storePath = options.unsafeStorePath ?? getDefaultUnsafeStorePath();
+    const dedupKey = `${storePath}::${binaryKey}`;
+    const existingInFlight = inFlightByBinary.get(dedupKey);
+    if (existingInFlight) {
+        return existingInFlight;
     }
 
-    // Verify agy >= 1.1.11 so `/usage` never executes as a billed prompt.
-    let versionSupported = false;
-    let versionTag: string | null = null;
-    if (
-        cachedVersionCheck
-        && cachedVersionCheck.binaryKey === binaryKey
-        && now - cachedVersionCheck.checkedAt < VERSION_CACHE_TTL_MS
-    ) {
-        versionSupported = cachedVersionCheck.supported;
-        versionTag = cachedVersionCheck.version;
-    } else {
-        try {
-            const versionResult = await execCommand(command, ['--version'], {
-                timeoutMs: VERSION_TIMEOUT_MS,
-                env,
-            });
-            const combined = `${versionResult.stdout}\n${versionResult.stderr}`;
-            const tuple = parseSemverTuple(combined);
-            versionTag = tuple ? tuple.join('.') : null;
-            versionSupported = isAntigravityUsageSupportedVersion(combined);
-            cachedVersionCheck = { binaryKey, version: versionTag, supported: versionSupported, checkedAt: now };
-        } catch {
-            return {
-                provider: 'antigravity',
-                status: 'error',
-                source: 'cli',
-                updatedAt: now,
-                windows: [],
-                errorCode: 'probe-failed',
-            };
-        }
-    }
-
-    const holdKey = versionTag ? `${binaryKey}@${versionTag}` : binaryKey;
-    if (!versionSupported || unsafeTurnBinaries.has(holdKey)) {
-        return {
-            provider: 'antigravity',
-            status: 'unavailable',
-            source: 'cli',
-            updatedAt: now,
-            windows: [],
-            errorCode: 'unsupported-version',
-        };
-    }
-
-    try {
-        const result = await execCommand(command, ANTIGRAVITY_USAGE_ARGS, {
-            timeoutMs: USAGE_TIMEOUT_MS,
-            env,
-        });
-        const observedAt = options.now ?? Date.now();
-        const parsed = parseAntigravityUsageStdout(result.stdout, observedAt);
-        if (parsed.ranModelTurn) {
-            // Persist block on this binary+version so background heartbeats never re-run a billed turn.
-            unsafeTurnBinaries.add(binaryKey);
-            unsafeTurnBinaries.add(holdKey);
+    const runProbe = async (): Promise<AgentUsageProviderSnapshot> => {
+        const unsafeSet = await loadUnsafeTurnBinaries(storePath);
+        if (unsafeSet.has(binaryKey)) {
             return {
                 provider: 'antigravity',
                 status: 'unavailable',
                 source: 'cli',
-                updatedAt: observedAt,
+                updatedAt: now,
+                checkedAt: now,
                 windows: [],
                 errorCode: 'unsupported-version',
             };
         }
-        if (parsed.windows) {
-            if (parsed.windows.length === 0) {
+
+        // Verify agy >= 1.1.11 so `/usage` never executes as a billed prompt.
+        let versionSupported = false;
+        let versionTag: string | null = null;
+        if (
+            cachedVersionCheck
+            && cachedVersionCheck.binaryKey === binaryKey
+            && now - cachedVersionCheck.checkedAt < VERSION_CACHE_TTL_MS
+        ) {
+            versionSupported = cachedVersionCheck.supported;
+            versionTag = cachedVersionCheck.version;
+        } else {
+            try {
+                const versionResult = await execCommand(command, ['--version'], {
+                    timeoutMs: VERSION_TIMEOUT_MS,
+                    env,
+                });
+                const combined = `${versionResult.stdout}\n${versionResult.stderr}`;
+                const tuple = parseSemverTuple(combined);
+                versionTag = tuple ? tuple.join('.') : null;
+                versionSupported = isAntigravityUsageSupportedVersion(combined);
+                cachedVersionCheck = { binaryKey, version: versionTag, supported: versionSupported, checkedAt: now };
+            } catch {
                 return {
                     provider: 'antigravity',
-                    status: 'unavailable',
+                    status: 'error',
                     source: 'cli',
-                    updatedAt: observedAt,
+                    updatedAt: now,
+                    checkedAt: now,
                     windows: [],
-                    errorCode: 'empty-quota',
+                    errorCode: 'probe-failed',
                 };
             }
-            return {
-                provider: 'antigravity',
-                status: 'ok',
-                source: 'cli',
-                updatedAt: observedAt,
-                windows: parsed.windows,
-                errorCode: null,
-                errorMessage: null,
-            };
         }
-        const combinedError = parsed.errorText || result.stderr.trim();
-        if (combinedError && isProxyOrNetworkErrorText(combinedError)) {
+
+        const holdKey = versionTag ? `${binaryKey}@${versionTag}` : binaryKey;
+        if (!versionSupported || unsafeSet.has(holdKey)) {
             return {
                 provider: 'antigravity',
-                status: 'error',
+                status: 'unavailable',
                 source: 'cli',
-                updatedAt: observedAt,
+                updatedAt: now,
+                checkedAt: now,
                 windows: [],
-                errorCode: combinedError.toLowerCase().includes('proxy') ? 'proxy-error' : 'network',
+                errorCode: 'unsupported-version',
             };
         }
-        if (combinedError && isAuthErrorText(combinedError)) {
-            return {
-                provider: 'antigravity',
-                status: 'unauthenticated',
-                source: 'cli',
-                updatedAt: observedAt,
-                windows: [],
-                errorCode: 'not-signed-in',
-            };
-        }
-        return {
-            provider: 'antigravity',
-            status: 'error',
-            source: 'cli',
-            updatedAt: observedAt,
-            windows: [],
-            errorCode: 'probe-failed',
-        };
-    } catch (error) {
-        const err = error as { killed?: boolean; code?: string | number; stdout?: string; stderr?: string; message?: string };
-        const stdout = typeof err?.stdout === 'string' ? err.stdout : '';
-        const stderr = typeof err?.stderr === 'string' ? err.stderr : '';
-        const observedAt = options.now ?? Date.now();
-        if (stdout) {
-            const parsed = parseAntigravityUsageStdout(stdout, observedAt);
+
+        try {
+            const result = await execCommand(command, ANTIGRAVITY_USAGE_ARGS, {
+                timeoutMs: USAGE_TIMEOUT_MS,
+                env,
+            });
+            const observedAt = options.now ?? Date.now();
+            const parsed = parseAntigravityUsageStdout(result.stdout, observedAt);
             if (parsed.ranModelTurn) {
-                unsafeTurnBinaries.add(binaryKey);
-                unsafeTurnBinaries.add(holdKey);
+                // Persist block on disk + memory so daemon restarts never re-run a billed turn.
+                await recordUnsafeTurnBinary(storePath, [binaryKey, holdKey]);
                 return {
                     provider: 'antigravity',
                     status: 'unavailable',
                     source: 'cli',
                     updatedAt: observedAt,
+                    checkedAt: observedAt,
                     windows: [],
                     errorCode: 'unsupported-version',
                 };
             }
-            if (parsed.windows && parsed.windows.length > 0) {
+            if (parsed.windows) {
+                if (parsed.windows.length === 0) {
+                    return {
+                        provider: 'antigravity',
+                        status: 'unavailable',
+                        source: 'cli',
+                        updatedAt: observedAt,
+                        checkedAt: observedAt,
+                        windows: [],
+                        errorCode: 'empty-quota',
+                    };
+                }
                 return {
                     provider: 'antigravity',
                     status: 'ok',
                     source: 'cli',
                     updatedAt: observedAt,
+                    checkedAt: observedAt,
                     windows: parsed.windows,
                     errorCode: null,
                     errorMessage: null,
                 };
             }
-            if (parsed.errorText && isProxyOrNetworkErrorText(parsed.errorText)) {
+            const combinedError = parsed.errorText || result.stderr.trim();
+            if (combinedError && isProxyOrNetworkErrorText(combinedError)) {
                 return {
                     provider: 'antigravity',
                     status: 'error',
                     source: 'cli',
                     updatedAt: observedAt,
+                    checkedAt: observedAt,
                     windows: [],
-                    errorCode: parsed.errorText.toLowerCase().includes('proxy') ? 'proxy-error' : 'network',
+                    errorCode: combinedError.toLowerCase().includes('proxy') ? 'proxy-error' : 'network',
                 };
             }
-            if (parsed.errorText && isAuthErrorText(parsed.errorText)) {
+            if (combinedError && isAuthErrorText(combinedError)) {
                 return {
                     provider: 'antigravity',
                     status: 'unauthenticated',
                     source: 'cli',
                     updatedAt: observedAt,
+                    checkedAt: observedAt,
                     windows: [],
                     errorCode: 'not-signed-in',
                 };
             }
-        }
-        const errText = `${stderr} ${err?.message ?? ''}`.trim();
-        if (errText && isProxyOrNetworkErrorText(errText)) {
             return {
                 provider: 'antigravity',
                 status: 'error',
                 source: 'cli',
                 updatedAt: observedAt,
+                checkedAt: observedAt,
                 windows: [],
-                errorCode: errText.toLowerCase().includes('proxy') ? 'proxy-error' : 'network',
+                errorCode: 'probe-failed',
             };
-        }
-        if (errText && isAuthErrorText(errText)) {
-            return {
-                provider: 'antigravity',
-                status: 'unauthenticated',
-                source: 'cli',
-                updatedAt: observedAt,
-                windows: [],
-                errorCode: 'not-signed-in',
-            };
-        }
-        if (err?.killed || err?.code === 'ETIMEDOUT') {
+        } catch (error) {
+            const err = error as { killed?: boolean; code?: string | number; stdout?: string; stderr?: string; message?: string };
+            const stdout = typeof err?.stdout === 'string' ? err.stdout : '';
+            const stderr = typeof err?.stderr === 'string' ? err.stderr : '';
+            const observedAt = options.now ?? Date.now();
+            if (stdout) {
+                const parsed = parseAntigravityUsageStdout(stdout, observedAt);
+                if (parsed.ranModelTurn) {
+                    await recordUnsafeTurnBinary(storePath, [binaryKey, holdKey]);
+                    return {
+                        provider: 'antigravity',
+                        status: 'unavailable',
+                        source: 'cli',
+                        updatedAt: observedAt,
+                        checkedAt: observedAt,
+                        windows: [],
+                        errorCode: 'unsupported-version',
+                    };
+                }
+                if (parsed.windows && parsed.windows.length > 0) {
+                    return {
+                        provider: 'antigravity',
+                        status: 'ok',
+                        source: 'cli',
+                        updatedAt: observedAt,
+                        checkedAt: observedAt,
+                        windows: parsed.windows,
+                        errorCode: null,
+                        errorMessage: null,
+                    };
+                }
+                if (parsed.errorText && isProxyOrNetworkErrorText(parsed.errorText)) {
+                    return {
+                        provider: 'antigravity',
+                        status: 'error',
+                        source: 'cli',
+                        updatedAt: observedAt,
+                        checkedAt: observedAt,
+                        windows: [],
+                        errorCode: parsed.errorText.toLowerCase().includes('proxy') ? 'proxy-error' : 'network',
+                    };
+                }
+                if (parsed.errorText && isAuthErrorText(parsed.errorText)) {
+                    return {
+                        provider: 'antigravity',
+                        status: 'unauthenticated',
+                        source: 'cli',
+                        updatedAt: observedAt,
+                        checkedAt: observedAt,
+                        windows: [],
+                        errorCode: 'not-signed-in',
+                    };
+                }
+            }
+            const errText = `${stderr} ${err?.message ?? ''}`.trim();
+            if (errText && isProxyOrNetworkErrorText(errText)) {
+                return {
+                    provider: 'antigravity',
+                    status: 'error',
+                    source: 'cli',
+                    updatedAt: observedAt,
+                    checkedAt: observedAt,
+                    windows: [],
+                    errorCode: errText.toLowerCase().includes('proxy') ? 'proxy-error' : 'network',
+                };
+            }
+            if (errText && isAuthErrorText(errText)) {
+                return {
+                    provider: 'antigravity',
+                    status: 'unauthenticated',
+                    source: 'cli',
+                    updatedAt: observedAt,
+                    checkedAt: observedAt,
+                    windows: [],
+                    errorCode: 'not-signed-in',
+                };
+            }
+            if (err?.killed || err?.code === 'ETIMEDOUT') {
+                return {
+                    provider: 'antigravity',
+                    status: 'error',
+                    source: 'cli',
+                    updatedAt: observedAt,
+                    checkedAt: observedAt,
+                    windows: [],
+                    errorCode: 'timeout',
+                };
+            }
             return {
                 provider: 'antigravity',
                 status: 'error',
                 source: 'cli',
                 updatedAt: observedAt,
+                checkedAt: observedAt,
                 windows: [],
-                errorCode: 'timeout',
+                errorCode: 'probe-failed',
             };
         }
-        return {
-            provider: 'antigravity',
-            status: 'error',
-            source: 'cli',
-            updatedAt: observedAt,
-            windows: [],
-            errorCode: 'probe-failed',
-        };
-    }
+    };
+
+    const task = runProbe().finally(() => {
+        inFlightByBinary.delete(dedupKey);
+    });
+    inFlightByBinary.set(dedupKey, task);
+    return task;
 }

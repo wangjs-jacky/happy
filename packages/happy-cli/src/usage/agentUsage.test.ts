@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
     collectAntigravityUsage,
@@ -37,6 +40,7 @@ describe('antigravityUsage', () => {
         expect(isAntigravityUsageSupportedVersion('1.1.11')).toBe(true);
         expect(isAntigravityUsageSupportedVersion('agy 1.5.21')).toBe(true);
         expect(isAntigravityUsageSupportedVersion('v1.5.21 (build abc)')).toBe(true);
+        expect(isAntigravityUsageSupportedVersion('agy 1.1.11.9')).toBe(false);
         expect(isAntigravityUsageSupportedVersion('node runtime 22.1.0 warning')).toBe(false);
         expect(isAntigravityUsageSupportedVersion('unknown')).toBe(false);
     });
@@ -135,78 +139,103 @@ describe('antigravityUsage', () => {
         expect(parsed.windows).toBeNull();
     });
 
-    it('permanently holds a binary after num_turns > 0 until the binary fingerprint changes', async () => {
-        let usageCalls = 0;
-        const execUnsafe = async (_cmd: string, args: readonly string[]) => {
-            if (args[0] === '--version') return { stdout: '1.5.21\n', stderr: '' };
-            usageCalls++;
-            return {
-                stdout: JSON.stringify({
-                    conversation_id: 'conv-123',
-                    status: 'SUCCESS',
-                    num_turns: 1,
-                }),
-                stderr: '',
-            };
-        };
-
-        // First call observes num_turns: 1 -> marks binaryKey v1 unsafe.
-        const first = await collectAntigravityUsage({
-            command: '/fake/agy',
-            binaryKey: '/fake/agy:100:500',
-            now: 1_700_000_000_000,
-            execCommand: execUnsafe,
-        });
-        expect(first.status).toBe('unavailable');
-        expect(first.errorCode).toBe('unsupported-version');
-        expect(usageCalls).toBe(1);
-
-        // Second scan on the exact same binary MUST NOT re-execute /usage!
-        const second = await collectAntigravityUsage({
-            command: '/fake/agy',
-            binaryKey: '/fake/agy:100:500',
-            now: 1_700_000_010_000,
-            execCommand: execUnsafe,
-        });
-        expect(second.status).toBe('unavailable');
-        expect(second.errorCode).toBe('unsupported-version');
-        expect(usageCalls).toBe(1);
-
-        // Replacing the binary in-place (new mtime/size fingerprint) re-evaluates cleanly.
-        const replaced = await collectAntigravityUsage({
-            command: '/fake/agy',
-            binaryKey: '/fake/agy:200:600',
-            now: 1_700_000_020_000,
-            execCommand: async (_cmd, args) => {
-                if (args[0] === '--version') return { stdout: '1.6.0\n', stderr: '' };
+    it('persists unsafe binary hold across daemon restarts and deduplicates concurrent probes', async () => {
+        const tempDir = await mkdtemp(join(tmpdir(), 'paws-agy-hold-'));
+        const storePath = join(tempDir, 'unsafe.json');
+        try {
+            let usageCalls = 0;
+            let releaseFirst!: () => void;
+            const gate = new Promise<void>((resolve) => {
+                releaseFirst = resolve;
+            });
+            const execUnsafe = async (_cmd: string, args: readonly string[]) => {
+                if (args[0] === '--version') return { stdout: '1.5.21\n', stderr: '' };
                 usageCalls++;
+                await gate;
                 return {
                     stdout: JSON.stringify({
-                        conversation_id: '',
+                        conversation_id: 'conv-123',
                         status: 'SUCCESS',
-                        num_turns: 0,
-                        command: {
-                            name: 'usage',
-                            data: {
-                                groups: [{
-                                    name: 'Gemini Models',
-                                    buckets: [{
-                                        id: 'gemini-weekly',
-                                        window: 'weekly',
-                                        remaining_fraction: 1,
-                                        reset_time: '1970-01-01T00:00:00Z',
-                                    }],
-                                }],
-                            },
-                        },
+                        num_turns: 1,
                     }),
                     stderr: '',
                 };
-            },
-        });
-        expect(usageCalls).toBe(2);
-        expect(replaced.status).toBe('ok');
-        expect(replaced.windows[0]?.usedPercent).toBe(0);
+            };
+
+            // Two concurrent probes for the exact same binaryKey MUST coalesce to one /usage invocation.
+            const p1 = collectAntigravityUsage({
+                command: '/fake/agy',
+                binaryKey: '/fake/agy:100:500',
+                unsafeStorePath: storePath,
+                now: 1_700_000_000_000,
+                execCommand: execUnsafe,
+            });
+            const p2 = collectAntigravityUsage({
+                command: '/fake/agy',
+                binaryKey: '/fake/agy:100:500',
+                unsafeStorePath: storePath,
+                now: 1_700_000_000_000,
+                execCommand: execUnsafe,
+            });
+            releaseFirst();
+            const [first, concurrent] = await Promise.all([p1, p2]);
+            expect(first.status).toBe('unavailable');
+            expect(first.errorCode).toBe('unsupported-version');
+            expect(concurrent.errorCode).toBe('unsupported-version');
+            expect(usageCalls).toBe(1);
+
+            // Simulate daemon restart by clearing all in-memory caches: disk-persisted hold STILL blocks!
+            resetAntigravityUsageCachesForTest();
+            const afterRestart = await collectAntigravityUsage({
+                command: '/fake/agy',
+                binaryKey: '/fake/agy:100:500',
+                unsafeStorePath: storePath,
+                now: 1_700_000_010_000,
+                execCommand: execUnsafe,
+            });
+            expect(afterRestart.status).toBe('unavailable');
+            expect(afterRestart.errorCode).toBe('unsupported-version');
+            expect(usageCalls).toBe(1);
+
+            // Replacing the binary in-place (new mtime/size fingerprint) re-evaluates cleanly.
+            const replaced = await collectAntigravityUsage({
+                command: '/fake/agy',
+                binaryKey: '/fake/agy:200:600',
+                unsafeStorePath: storePath,
+                now: 1_700_000_020_000,
+                execCommand: async (_cmd, args) => {
+                    if (args[0] === '--version') return { stdout: '1.6.0\n', stderr: '' };
+                    usageCalls++;
+                    return {
+                        stdout: JSON.stringify({
+                            conversation_id: '',
+                            status: 'SUCCESS',
+                            num_turns: 0,
+                            command: {
+                                name: 'usage',
+                                data: {
+                                    groups: [{
+                                        name: 'Gemini Models',
+                                        buckets: [{
+                                            id: 'gemini-weekly',
+                                            window: 'weekly',
+                                            remaining_fraction: 1,
+                                            reset_time: '1970-01-01T00:00:00Z',
+                                        }],
+                                    }],
+                                },
+                            },
+                        }),
+                        stderr: '',
+                    };
+                },
+            });
+            expect(usageCalls).toBe(2);
+            expect(replaced.status).toBe('ok');
+            expect(replaced.windows[0]?.usedPercent).toBe(0);
+        } finally {
+            await rm(tempDir, { recursive: true, force: true });
+        }
     });
 
     it('reports empty-quota instead of ok when agy returns zero active windows', async () => {
@@ -275,11 +304,14 @@ describe('claudeUsage', () => {
         }));
         expect(creds).toEqual({ accessToken: 'tok-123', planType: 'Max 5x' });
 
-        expect(shouldBypassProxyForHost('api.anthropic.com', 'localhost,.anthropic.com')).toBe(true);
-        expect(shouldBypassProxyForHost('api.anthropic.com', 'localhost,example.com')).toBe(false);
-        expect(shouldBypassProxyForHost('api.anthropic.com', '*')).toBe(true);
+        expect(shouldBypassProxyForHost('api.anthropic.com', 'localhost,.anthropic.com', 443)).toBe(true);
+        expect(shouldBypassProxyForHost('api.anthropic.com', 'api.anthropic.com:8080', 443)).toBe(false);
+        expect(shouldBypassProxyForHost('api.anthropic.com', 'api.anthropic.com:443', 443)).toBe(true);
+        expect(shouldBypassProxyForHost('api.anthropic.com', 'localhost,example.com', 443)).toBe(false);
+        expect(shouldBypassProxyForHost('api.anthropic.com', '*', 443)).toBe(true);
 
         expect(parseRetryAfterMs('120', 1_000_000)).toBe(120_000);
+        expect(parseRetryAfterMs('7200', 1_000_000)).toBe(7_200_000);
         expect(parseRetryAfterMs(new Date(1_060_000).toUTCString(), 1_000_000)).toBe(60_000);
     });
 
@@ -415,7 +447,7 @@ describe('claudeUsage', () => {
         expect(rateLimited.retryAt).toBe(t0 + 10_000 + 120_000);
         expect(rateLimited.windows).toHaveLength(2);
 
-        // Call during cooldown MUST NOT issue another HTTP request.
+        // Call during cooldown for SAME account MUST NOT issue another HTTP request.
         const suppressed = await collectClaudeUsage({
             now: t0 + 30_000,
             env: {},
@@ -431,6 +463,54 @@ describe('claudeUsage', () => {
         expect(fetchCount).toBe(2);
         expect(suppressed.stale).toBe(true);
         expect(suppressed.windows).toHaveLength(2);
+
+        // Switching to Account B (same Pro plan, different access token) MUST NOT inherit A's cooldown or stale windows!
+        const switchedAccountB = await collectClaudeUsage({
+            now: t0 + 35_000,
+            env: {},
+            previous: rateLimited,
+            isInstalled: async () => true,
+            readSettings: async () => cleanSettings,
+            readCredentials: async () => ({ accessToken: 'tok-account-b', planType: 'Pro' }),
+            fetchUsage: async () => {
+                fetchCount++;
+                return {
+                    status: 200,
+                    body: {
+                        five_hour: { utilization: 8, resets_at: '2026-12-11T21:00:00Z' },
+                    },
+                };
+            },
+        });
+        expect(fetchCount).toBe(3);
+        expect(switchedAccountB.status).toBe('ok');
+        expect(switchedAccountB.stale).toBe(false);
+        expect(switchedAccountB.windows).toEqual([
+            expect.objectContaining({ id: '5h', usedPercent: 8 }),
+        ]);
+
+        // Background keychain-deferred scan preserves prior valid OAuth snapshot instead of wiping it with not-signed-in.
+        const bgDeferred = await collectClaudeUsage({
+            now: t0 + 40_000,
+            env: {},
+            previous: switchedAccountB,
+            isInstalled: async () => true,
+            readSettings: async () => cleanSettings,
+            readCredentials: async () => ({ accessToken: null, planType: null, keychainDeferred: true }),
+        });
+        expect(bgDeferred.status).toBe('ok');
+        expect(bgDeferred.windows).toEqual(switchedAccountB.windows);
+
+        const bgDeferredCold = await collectClaudeUsage({
+            now: t0 + 40_000,
+            env: {},
+            previous: null,
+            isInstalled: async () => true,
+            readSettings: async () => cleanSettings,
+            readCredentials: async () => ({ accessToken: null, planType: null, keychainDeferred: true }),
+        });
+        expect(bgDeferredCold.status).toBe('unavailable');
+        expect(bgDeferredCold.errorCode).toBe('keychain-deferred');
     });
 });
 
@@ -546,24 +626,46 @@ describe('codexAgentUsage & atomic patch concurrency', () => {
         ]);
     });
 
-    it('preserves prior valid local Codex probe during background scans and never borrows managed/heatmap data', async () => {
-        // Without a prior local probe and with probeLocal=false, returns unavailable (never leaks managed accounts).
+    it('preserves prior valid local Codex probe only when source=local and identity fingerprint match', async () => {
+        // Without a prior local probe and with probeLocal=false, returns unavailable.
         const emptyBg = await collectCodexProviderUsage({
             probeLocal: false,
             isInstalled: async () => true,
             hasLocalAuth: () => true,
+            localIdentityFingerprint: 'fp-a',
             now: 6000,
         });
         expect(emptyBg.status).toBe('unavailable');
         expect(emptyBg.windows).toEqual([]);
 
-        // With a prior valid local probe, background scan preserves it instead of overwriting with unavailable.
+        // Legacy Round 1 snapshot without `source: 'local'` MUST NOT be preserved.
+        const legacyUnattributed = {
+            provider: 'codex' as const,
+            status: 'ok' as const,
+            planType: 'Pro',
+            updatedAt: 5000,
+            windows: [{ id: 'weekly', windowMinutes: 10080, usedPercent: 91, resetsAt: 1797500000_000, observedAt: 5000 }],
+        };
+        const afterLegacy = await collectCodexProviderUsage({
+            probeLocal: false,
+            previous: legacyUnattributed,
+            isInstalled: async () => true,
+            hasLocalAuth: () => true,
+            localIdentityFingerprint: 'fp-a',
+            now: 6000,
+        });
+        expect(afterLegacy.status).toBe('unavailable');
+        expect(afterLegacy.windows).toEqual([]);
+
+        // Verified local snapshot with matching fingerprint IS preserved during background scan.
         const previousLocal = {
             provider: 'codex' as const,
             status: 'ok' as const,
             source: 'local' as const,
+            accountFingerprint: 'fp-a',
             planType: 'Pro',
             updatedAt: 5000,
+            checkedAt: 5000,
             windows: [{ id: 'weekly', windowMinutes: 10080, usedPercent: 31, resetsAt: 1797500000_000, observedAt: 5000 }],
         };
         const preserved = await collectCodexProviderUsage({
@@ -571,9 +673,23 @@ describe('codexAgentUsage & atomic patch concurrency', () => {
             previous: previousLocal,
             isInstalled: async () => true,
             hasLocalAuth: () => true,
+            localIdentityFingerprint: 'fp-a',
             now: 6000,
         });
-        expect(preserved).toEqual(previousLocal);
+        expect(preserved.status).toBe('ok');
+        expect(preserved.windows).toEqual(previousLocal.windows);
+
+        // Switching local Codex login (`fp-a` -> `fp-b`) invalidates prior snapshot immediately.
+        const switchedLogin = await collectCodexProviderUsage({
+            probeLocal: false,
+            previous: previousLocal,
+            isInstalled: async () => true,
+            hasLocalAuth: () => true,
+            localIdentityFingerprint: 'fp-b',
+            now: 7000,
+        });
+        expect(switchedLogin.status).toBe('unavailable');
+        expect(switchedLogin.windows).toEqual([]);
     });
 
     it('merges concurrent deferred Claude refresh and Codex account window updates without clobbering either', async () => {

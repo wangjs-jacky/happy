@@ -18,6 +18,13 @@ export interface SidebarUsageStripProps {
 export interface SidebarUsageProviderProps {
     enabled?: boolean;
     popoverOpen?: boolean;
+    railMode?: boolean;
+    onOpenChange?: (open: boolean, reason?: UsagePopoverCloseReason) => void;
+    onOpenUsageDialog?: (options: { initialTab: UsagePanelTab; initialProvider?: AgentUsageProviderId | null }) => void;
+    onManageAccounts?: () => void;
+    restoreFocusOnClose?: boolean;
+    triggerRef?: React.RefObject<any>;
+    popoverRef?: React.RefObject<any>;
     children: React.ReactNode;
 }
 

@@ -91,4 +91,23 @@ describe('UsageChart', () => {
 
         act(() => renderer.unmount());
     });
+
+    it('renders all 31 calendar buckets for a 30-day span so chart and totals share one bucket set', () => {
+        const data = Array.from({ length: 31 }, (_, idx) => ({
+            timestamp: 1794000000 + idx * 86_400,
+            tokens: { total: (idx + 1) * 1000, input: (idx + 1) * 1000 },
+            cost: { total: 0.1 },
+            reportCount: 1,
+        }));
+        let renderer: any;
+        act(() => {
+            renderer = TestRenderer.create(<UsageChart data={data} metric="tokens" height={200} />);
+        });
+        const bars = renderer.root.findAllByType('View').filter((node: any) => {
+            const style = Array.isArray(node.props.style) ? Object.assign({}, ...node.props.style) : node.props.style;
+            return style?.borderRadius === 4 && typeof style?.height === 'number';
+        });
+        expect(bars).toHaveLength(31);
+        act(() => renderer.unmount());
+    });
 });

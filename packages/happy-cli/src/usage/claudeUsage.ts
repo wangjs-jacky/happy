@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { homedir, platform } from 'node:os';
 import { join } from 'node:path';
@@ -17,18 +18,20 @@ const execFileAsync = promisify(execFile);
 
 const CLAUDE_OAUTH_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const CLAUDE_USAGE_HOST = 'api.anthropic.com';
+const CLAUDE_USAGE_PORT = 443;
 const CLAUDE_USAGE_TIMEOUT_MS = 10_000;
 const KEYCHAIN_TIMEOUT_MS = 3_000;
 const FIVE_HOUR_MINUTES = 300;
 const WEEKLY_MINUTES = 10_080;
 const MIN_RETRY_AFTER_MS = 30_000;
-const MAX_RETRY_AFTER_MS = 3_600_000;
+const MAX_RETRY_AFTER_MS = 24 * 60 * 60_000;
 const DEFAULT_RATE_LIMIT_BACKOFF_MS = 120_000;
 
 export interface ClaudeOAuthCredentials {
     accessToken: string | null;
     planType: string | null;
     keychainLocked?: boolean;
+    keychainDeferred?: boolean;
 }
 
 interface ClaudeSettingsInfo {
@@ -55,14 +58,24 @@ function isCustomNonAnthropicBaseUrl(rawUrl: string | null): boolean {
     }
 }
 
-export function shouldBypassProxyForHost(host: string, noProxyRaw: string | null): boolean {
+export function shouldBypassProxyForHost(
+    host: string,
+    noProxyRaw: string | null,
+    port = CLAUDE_USAGE_PORT,
+): boolean {
     if (!noProxyRaw) return false;
     const normalizedHost = host.toLowerCase();
     for (const rawEntry of noProxyRaw.split(',')) {
         const entry = rawEntry.trim().toLowerCase();
         if (!entry) continue;
         if (entry === '*') return true;
-        const cleanEntry = entry.replace(/:\d+$/, '');
+        const portMatch = /:(\d+)$/.exec(entry);
+        if (portMatch) {
+            const entryPort = Number(portMatch[1]);
+            if (entryPort !== port) continue;
+        }
+        const cleanEntry = portMatch ? entry.slice(0, -portMatch[0].length) : entry;
+        if (!cleanEntry) continue;
         if (cleanEntry.startsWith('.')) {
             if (normalizedHost === cleanEntry.slice(1) || normalizedHost.endsWith(cleanEntry)) {
                 return true;
@@ -201,12 +214,13 @@ async function readClaudeSettingsInfo(configDir: string): Promise<ClaudeSettings
     try {
         const raw = await readFile(join(configDir, 'settings.json'), 'utf8');
         const parsed: unknown = JSON.parse(raw);
-        if (!isRecord(parsed) || !isRecord(parsed.env)) {
+        if (!isRecord(parsed)) {
             return { proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false };
         }
-        const envMap = parsed.env;
+        const envMap = isRecord(parsed.env) ? parsed.env : {};
         const usesApiKeyOrCustomGateway = Boolean(
-            readString(envMap.ANTHROPIC_API_KEY)
+            readString(parsed.apiKeyHelper)
+            || readString(envMap.ANTHROPIC_API_KEY)
             || readString(envMap.ANTHROPIC_AUTH_TOKEN)
             || isCustomNonAnthropicBaseUrl(readString(envMap.ANTHROPIC_BASE_URL)),
         );
@@ -248,10 +262,14 @@ async function readLocalClaudeCredentials(options: {
         // Credentials file absent; fall through only if eligible for non-blocking keychain read.
     }
 
-    // Never read the default macOS Keychain login for a custom CLAUDE_CONFIG_DIR,
-    // and never touch macOS Keychain during unattended background polling.
-    if (options.isCustomConfigDir || !options.allowKeychain || platform() !== 'darwin') {
+    // Never read the default macOS Keychain login for a custom CLAUDE_CONFIG_DIR.
+    if (options.isCustomConfigDir || platform() !== 'darwin') {
         return null;
+    }
+
+    // Never touch macOS Keychain during unattended background polling; signal deferred instead of signed-out.
+    if (!options.allowKeychain) {
+        return { accessToken: null, planType: null, keychainDeferred: true };
     }
 
     const unlocked = await isMacKeychainUnlocked();
@@ -328,21 +346,28 @@ async function defaultFetchUsage(
     }
 }
 
+function computeClaudeAccountFingerprint(configDir: string, accessToken: string): string {
+    return createHash('sha256').update(`claude:${configDir}:${accessToken}`).digest('hex').slice(0, 16);
+}
+
 function preserveStaleOnTransientError(params: {
     previous: AgentUsageProviderSnapshot | null | undefined;
+    accountFingerprint: string;
     planType: string | null;
     now: number;
     errorCode: AgentUsageErrorCode;
     retryAt?: number | null;
 }): AgentUsageProviderSnapshot {
-    const { previous, planType, now, errorCode, retryAt } = params;
+    const { previous, accountFingerprint, planType, now, errorCode, retryAt } = params;
     const canPreserve = previous
         && previous.status === 'ok'
         && previous.windows.length > 0
-        && (!planType || !previous.planType || previous.planType === planType);
+        && previous.accountFingerprint != null
+        && previous.accountFingerprint === accountFingerprint;
     if (canPreserve) {
         return {
             ...previous,
+            checkedAt: now,
             stale: true,
             errorCode,
             ...(retryAt !== undefined ? { retryAt } : {}),
@@ -352,8 +377,10 @@ function preserveStaleOnTransientError(params: {
         provider: 'claude',
         status: 'error',
         source: 'oauth',
+        accountFingerprint,
         planType,
         updatedAt: now,
+        checkedAt: now,
         windows: [],
         errorCode,
         ...(retryAt !== undefined ? { retryAt } : {}),
@@ -374,6 +401,7 @@ export async function collectClaudeUsage(
             status: 'unavailable',
             source: 'oauth',
             updatedAt: now,
+            checkedAt: now,
             windows: [],
             errorCode: 'probe-failed',
         };
@@ -387,7 +415,7 @@ export async function collectClaudeUsage(
         ? await options.isInstalled()
         : Boolean(await resolveExecutable('claude', env.PATH, [join(homedir(), '.local/bin/claude')]));
 
-    // Check API-key / custom non-Anthropic gateway FIRST before inspecting leftover OAuth or Keychain.
+    // Check API-key / custom non-Anthropic gateway / apiKeyHelper FIRST before inspecting OAuth or Keychain.
     const settingsInfo = options.readSettings
         ? await options.readSettings(configDir)
         : await readClaudeSettingsInfo(configDir);
@@ -402,22 +430,14 @@ export async function collectClaudeUsage(
             status: 'unavailable',
             source: 'oauth',
             updatedAt: now,
+            checkedAt: now,
             windows: [],
             errorCode: 'api-key-mode',
         };
     }
 
-    // Honor server-dictated Retry-After cooldown before making another OAuth request.
-    if (previous?.retryAt && now < previous.retryAt) {
-        return preserveStaleOnTransientError({
-            previous,
-            planType: previous.planType ?? null,
-            now,
-            errorCode: 'rate-limited',
-            retryAt: previous.retryAt,
-        });
-    }
-
+    // Resolve credential identity BEFORE reusing prior Retry-After cooldown or stale readings
+    // so switching from Account A to Account B never leaks A's cooldown or quota to B.
     const credentials = options.readCredentials
         ? await options.readCredentials()
         : await readLocalClaudeCredentials({
@@ -426,12 +446,42 @@ export async function collectClaudeUsage(
             allowKeychain: options.allowKeychain === true,
         });
 
+    if (credentials?.keychainDeferred) {
+        if (previous && previous.status === 'ok' && previous.source === 'oauth' && previous.windows.length > 0) {
+            return {
+                ...previous,
+                checkedAt: now,
+            };
+        }
+        if (!installed) {
+            return {
+                provider: 'claude',
+                status: 'unavailable',
+                source: 'oauth',
+                updatedAt: now,
+                checkedAt: now,
+                windows: [],
+                errorCode: 'not-installed',
+            };
+        }
+        return {
+            provider: 'claude',
+            status: 'unavailable',
+            source: 'oauth',
+            updatedAt: now,
+            checkedAt: now,
+            windows: [],
+            errorCode: 'keychain-deferred',
+        };
+    }
+
     if (credentials?.keychainLocked) {
         return {
             provider: 'claude',
             status: 'unavailable',
             source: 'oauth',
             updatedAt: now,
+            checkedAt: now,
             windows: [],
             errorCode: 'keychain-locked',
         };
@@ -444,6 +494,7 @@ export async function collectClaudeUsage(
                 status: 'unavailable',
                 source: 'oauth',
                 updatedAt: now,
+                checkedAt: now,
                 windows: [],
                 errorCode: 'not-installed',
             };
@@ -453,9 +504,29 @@ export async function collectClaudeUsage(
             status: 'unauthenticated',
             source: 'oauth',
             updatedAt: now,
+            checkedAt: now,
             windows: [],
             errorCode: 'not-signed-in',
         };
+    }
+
+    const accountFingerprint = computeClaudeAccountFingerprint(configDir, credentials.accessToken);
+
+    // Honor server-dictated Retry-After cooldown ONLY for the exact same credential identity.
+    if (
+        previous?.retryAt
+        && now < previous.retryAt
+        && previous.accountFingerprint != null
+        && previous.accountFingerprint === accountFingerprint
+    ) {
+        return preserveStaleOnTransientError({
+            previous,
+            accountFingerprint,
+            planType: credentials.planType ?? previous.planType ?? null,
+            now,
+            errorCode: 'rate-limited',
+            retryAt: previous.retryAt,
+        });
     }
 
     const noProxy = settingsInfo.noProxy ?? readString(env.NO_PROXY) ?? readString(env.no_proxy);
@@ -466,7 +537,7 @@ export async function collectClaudeUsage(
         ?? readString(env.http_proxy)
         ?? readString(env.ALL_PROXY)
         ?? readString(env.all_proxy);
-    const proxyUrl = shouldBypassProxyForHost(CLAUDE_USAGE_HOST, noProxy) ? null : rawProxyUrl;
+    const proxyUrl = shouldBypassProxyForHost(CLAUDE_USAGE_HOST, noProxy, CLAUDE_USAGE_PORT) ? null : rawProxyUrl;
 
     try {
         const fetchUsage = options.fetchUsage ?? defaultFetchUsage;
@@ -477,8 +548,10 @@ export async function collectClaudeUsage(
                 provider: 'claude',
                 status: 'unauthenticated',
                 source: 'oauth',
+                accountFingerprint,
                 planType: credentials.planType,
                 updatedAt: observedAt,
+                checkedAt: observedAt,
                 windows: [],
                 errorCode: 'not-signed-in',
             };
@@ -488,8 +561,10 @@ export async function collectClaudeUsage(
                 provider: 'claude',
                 status: 'error',
                 source: 'oauth',
+                accountFingerprint,
                 planType: credentials.planType,
                 updatedAt: observedAt,
+                checkedAt: observedAt,
                 windows: [],
                 errorCode: 'forbidden',
             };
@@ -498,6 +573,7 @@ export async function collectClaudeUsage(
             const retryAt = observedAt + parseRetryAfterMs(retryAfter, observedAt);
             return preserveStaleOnTransientError({
                 previous,
+                accountFingerprint,
                 planType: credentials.planType,
                 now: observedAt,
                 errorCode: 'rate-limited',
@@ -507,6 +583,7 @@ export async function collectClaudeUsage(
         if (status < 200 || status >= 300) {
             return preserveStaleOnTransientError({
                 previous,
+                accountFingerprint,
                 planType: credentials.planType,
                 now: observedAt,
                 errorCode: 'probe-failed',
@@ -519,8 +596,10 @@ export async function collectClaudeUsage(
                 provider: 'claude',
                 status: 'unavailable',
                 source: 'oauth',
+                accountFingerprint,
                 planType: credentials.planType,
                 updatedAt: observedAt,
+                checkedAt: observedAt,
                 windows: [],
                 errorCode: 'empty-quota',
             };
@@ -530,8 +609,10 @@ export async function collectClaudeUsage(
             provider: 'claude',
             status: 'ok',
             source: 'oauth',
+            accountFingerprint,
             planType: credentials.planType,
             updatedAt: observedAt,
+            checkedAt: observedAt,
             windows,
             stale: false,
             retryAt: null,
@@ -542,6 +623,7 @@ export async function collectClaudeUsage(
         const isAbort = error instanceof Error && error.name === 'AbortError';
         return preserveStaleOnTransientError({
             previous,
+            accountFingerprint,
             planType: credentials.planType,
             now: options.now ?? Date.now(),
             errorCode: isAbort ? 'timeout' : 'network',

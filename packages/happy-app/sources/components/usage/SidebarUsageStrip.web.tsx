@@ -12,6 +12,7 @@ import {
     getDisplayPercent,
     getHealthTone,
     type AgentUsageProviderId,
+    type UsageRefreshErrorKind,
 } from './agentUsageModel';
 import { AgentProviderIcon } from './AgentProviderIcon';
 import { AgentUsageRosterView } from './AgentUsageRosterView';
@@ -26,6 +27,15 @@ const POPOVER_WIDTH = 368;
 const POPOVER_GUTTER = 12;
 const PREFERRED_MIN_VISIBLE_HEIGHT = 180;
 
+export type ViewportMetrics = {
+    width: number;
+    height: number;
+    offsetLeft?: number;
+    offsetTop?: number;
+    layoutWidth?: number;
+    layoutHeight?: number;
+};
+
 export type PopoverPosition = {
     left: number;
     bottom: number;
@@ -37,83 +47,40 @@ type SharedSidebarUsageContextValue = {
     controller: AgentUsageController;
     selectedProvider: AgentUsageProviderId | null;
     setSelectedProvider: React.Dispatch<React.SetStateAction<AgentUsageProviderId | null>>;
+    portalOwnedByProvider: boolean;
+    markLocalCloseReason: (reason: UsagePopoverCloseReason) => void;
 };
 
 const SidebarUsageContext = React.createContext<SharedSidebarUsageContextValue | null>(null);
 
-function SidebarUsageProviderActive({
-    popoverOpen,
-    children,
-}: {
-    popoverOpen?: boolean;
-    children: React.ReactNode;
-}) {
-    const controller = useAgentUsage();
-    const [selectedProvider, setSelectedProvider] = React.useState<AgentUsageProviderId | null>(null);
-    const prevOpenRef = React.useRef(Boolean(popoverOpen));
-
-    React.useEffect(() => {
-        const wasOpen = prevOpenRef.current;
-        prevOpenRef.current = Boolean(popoverOpen);
-        if (wasOpen && !popoverOpen) {
-            setSelectedProvider(null);
-        }
-    }, [popoverOpen]);
-
-    const value = React.useMemo<SharedSidebarUsageContextValue>(
-        () => ({
-            controller,
-            selectedProvider,
-            setSelectedProvider,
-        }),
-        [controller, selectedProvider],
-    );
-
-    return (
-        <SidebarUsageContext.Provider value={value}>
-            {children}
-        </SidebarUsageContext.Provider>
-    );
-}
-
-/**
- * Keeps a single stable multi-agent usage controller across collapsed icon-rail and expanded
- * sidebar strip transitions so toggling the sidebar neither refetches accounts nor drops drill-down state.
- */
-export function SidebarUsageProvider({
-    enabled = true,
-    popoverOpen = false,
-    children,
-}: SidebarUsageProviderProps) {
-    if (!enabled) {
-        return <>{children}</>;
-    }
-    return (
-        <SidebarUsageProviderActive popoverOpen={popoverOpen}>
-            {children}
-        </SidebarUsageProviderActive>
-    );
-}
-
 export function computePopoverPosition(
     anchorRect: { left: number; right: number; top: number; bottom: number; width: number },
-    viewport: { width: number; height: number },
+    viewport: ViewportMetrics,
     railMode: boolean,
 ): PopoverPosition {
-    const availableWidth = Math.max(0, viewport.width - POPOVER_GUTTER * 2);
+    const visLeft = viewport.offsetLeft ?? 0;
+    const visTop = viewport.offsetTop ?? 0;
+    const visWidth = Math.max(0, viewport.width);
+    const visHeight = Math.max(0, viewport.height);
+    const visRight = visLeft + visWidth;
+    const visBottom = visTop + visHeight;
+    const layoutHeight = viewport.layoutHeight ?? visBottom;
+
+    const availableWidth = Math.max(0, visWidth - POPOVER_GUTTER * 2);
     const width = Math.min(POPOVER_WIDTH, availableWidth);
     const preferredLeft = railMode ? anchorRect.right + 8 : anchorRect.left;
-    const maxLeft = Math.max(POPOVER_GUTTER, viewport.width - width - POPOVER_GUTTER);
-    const left = Math.max(POPOVER_GUTTER, Math.min(preferredLeft, maxLeft));
+    const minLeft = visLeft + POPOVER_GUTTER;
+    const maxLeft = Math.max(minLeft, visRight - width - POPOVER_GUTTER);
+    const left = Math.max(minLeft, Math.min(preferredLeft, maxLeft));
 
-    const availableHeight = Math.max(0, viewport.height - POPOVER_GUTTER * 2);
-    const rawBottom = railMode
-        ? Math.max(POPOVER_GUTTER, viewport.height - anchorRect.bottom)
-        : Math.max(POPOVER_GUTTER, viewport.height - anchorRect.top + 8);
+    const availableHeight = Math.max(0, visHeight - POPOVER_GUTTER * 2);
+    const preferredBottomEdge = railMode ? anchorRect.bottom : anchorRect.top - 8;
     const reserveHeight = Math.min(PREFERRED_MIN_VISIBLE_HEIGHT, availableHeight);
-    const maxBottom = Math.max(POPOVER_GUTTER, viewport.height - POPOVER_GUTTER - reserveHeight);
-    const bottom = Math.min(rawBottom, maxBottom);
-    const maxHeight = Math.max(0, Math.min(availableHeight, viewport.height - bottom - POPOVER_GUTTER));
+    const minBottomEdge = visTop + POPOVER_GUTTER + reserveHeight;
+    const maxBottomEdge = Math.max(minBottomEdge, visBottom - POPOVER_GUTTER);
+    const clampedBottomEdge = Math.max(minBottomEdge, Math.min(preferredBottomEdge, maxBottomEdge));
+    const bottom = Math.max(0, layoutHeight - clampedBottomEdge);
+    const maxHeight = Math.max(0, Math.min(availableHeight, clampedBottomEdge - (visTop + POPOVER_GUTTER)));
 
     return { left, bottom, width, maxHeight };
 }
@@ -172,20 +139,28 @@ export function isEventOwnedByUsagePopover(
     return true;
 }
 
-function getViewportSize(): { width: number; height: number } {
+function getViewportMetrics(): ViewportMetrics {
     if (typeof window === 'undefined') {
-        return { width: 1280, height: 800 };
+        return { width: 1280, height: 800, offsetLeft: 0, offsetTop: 0, layoutWidth: 1280, layoutHeight: 800 };
     }
     const visual = window.visualViewport;
     if (visual && visual.width > 0 && visual.height > 0) {
         return {
-            width: Math.min(window.innerWidth, visual.width),
-            height: Math.min(window.innerHeight, visual.height),
+            width: visual.width,
+            height: visual.height,
+            offsetLeft: visual.offsetLeft ?? 0,
+            offsetTop: visual.offsetTop ?? 0,
+            layoutWidth: window.innerWidth,
+            layoutHeight: window.innerHeight,
         };
     }
     return {
         width: window.innerWidth,
         height: window.innerHeight,
+        offsetLeft: 0,
+        offsetTop: 0,
+        layoutWidth: window.innerWidth,
+        layoutHeight: window.innerHeight,
     };
 }
 
@@ -194,38 +169,65 @@ function getMachineDisplayName(machine: AgentUsageController['selectedMachine'])
     return machine.metadata?.displayName || machine.metadata?.host || machine.id;
 }
 
-type SidebarUsageStripInnerProps = SidebarUsageStripProps & {
+function formatStripRefreshError(kind: UsageRefreshErrorKind): string {
+    if (kind === 'unsupported-daemon') return t('usage.daemonUnsupported');
+    if (kind === 'offline') return t('usage.offlineMachine');
+    return t('usage.refreshFailed');
+}
+
+interface UsagePopoverHostProps {
+    open: boolean;
+    onOpenChange: (open: boolean, reason?: UsagePopoverCloseReason) => void;
+    onOpenUsageDialog: (options: { initialTab: 'overview' | 'history'; initialProvider?: AgentUsageProviderId | null }) => void;
+    onManageAccounts: () => void;
+    railMode: boolean;
+    restoreFocusOnClose: boolean;
+    triggerRef: React.RefObject<any>;
+    popoverRef: React.RefObject<any>;
     controller: AgentUsageController;
     selectedProvider: AgentUsageProviderId | null;
     setSelectedProvider: React.Dispatch<React.SetStateAction<AgentUsageProviderId | null>>;
-    managedByProvider: boolean;
-};
+    localCloseReasonRef: React.MutableRefObject<UsagePopoverCloseReason>;
+}
 
-const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
+/**
+ * Owns the single fixed Portal, Escape gesture lifecycle, iframe blur dismiss, and focus restoration.
+ * Mounted once inside SidebarUsageProviderActive so toggling collapsed/expanded sidebar triggers
+ * NEVER unmounts the Portal DOM node or drops focus / scroll position.
+ */
+const UsagePopoverHost = React.memo(function UsagePopoverHost({
     open,
     onOpenChange,
     onOpenUsageDialog,
     onManageAccounts,
-    railMode = false,
-    restoreFocusOnClose = true,
-    triggerRef: externalTriggerRef,
-    popoverRef: externalPopoverRef,
+    railMode,
+    restoreFocusOnClose,
+    triggerRef,
+    popoverRef,
     controller,
     selectedProvider,
     setSelectedProvider,
-    managedByProvider,
-}: SidebarUsageStripInnerProps) {
+    localCloseReasonRef,
+}: UsagePopoverHostProps) {
     const { theme } = useUnistyles();
-    const internalTriggerRef = React.useRef<any>(null);
-    const triggerRef = externalTriggerRef ?? internalTriggerRef;
-    const internalPopoverRef = React.useRef<any>(null);
-    const popoverRef = externalPopoverRef ?? internalPopoverRef;
     const firstFocusableRef = React.useRef<any>(null);
     const wasOpenRef = React.useRef(false);
-    const localCloseReasonRef = React.useRef<UsagePopoverCloseReason>('trigger');
+    // Keep selectedProvider in a ref so detail -> overview transition NEVER tears down the Escape
+    // listener or clears the in-progress Escape repeat/keyup swallow gesture.
+    const selectedProviderRef = React.useRef<AgentUsageProviderId | null>(selectedProvider);
+    selectedProviderRef.current = selectedProvider;
     const swallowEscapeRepeatRef = React.useRef(false);
     const swallowEscapeKeyUpRef = React.useRef(false);
     const pendingCloseKeyUpRef = React.useRef<((event: KeyboardEvent) => void) | null>(null);
+    const [position, setPosition] = React.useState<PopoverPosition>(() => {
+        const vp = getViewportMetrics();
+        return {
+            left: (vp.offsetLeft ?? 0) + POPOVER_GUTTER,
+            bottom: 52,
+            width: Math.min(POPOVER_WIDTH, Math.max(0, vp.width - POPOVER_GUTTER * 2)),
+            maxHeight: Math.max(0, vp.height - 64),
+        };
+    });
 
     const clearPendingCloseKeyUp = React.useCallback(() => {
         if (pendingCloseKeyUpRef.current && typeof window !== 'undefined') {
@@ -237,20 +239,8 @@ const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
     React.useEffect(() => () => {
         clearPendingCloseKeyUp();
     }, [clearPendingCloseKeyUp]);
-    const [hovered, setHovered] = React.useState(false);
-    const [focused, setFocused] = React.useState(false);
-    const [refreshHovered, setRefreshHovered] = React.useState(false);
-    const [position, setPosition] = React.useState<PopoverPosition>(() => ({
-        left: POPOVER_GUTTER,
-        bottom: 52,
-        width: Math.min(POPOVER_WIDTH, Math.max(0, getViewportSize().width - POPOVER_GUTTER * 2)),
-        maxHeight: Math.max(0, getViewportSize().height - 64),
-    }));
 
-    const machineOffline = !controller.selectedMachine || controller.selectedMachine.active === false;
-
-    // Reset drill-down when standalone popover closes, and coordinate keyboard focus cleanly
-    // without stealing focus from modals (UsageDialog / Settings) or outside-click targets.
+    // Manage open/close focus without stealing focus from modals (UsageDialog / Settings) or outside-click targets.
     React.useEffect(() => {
         const wasOpen = wasOpenRef.current;
         wasOpenRef.current = open;
@@ -259,7 +249,7 @@ const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
             localCloseReasonRef.current = 'trigger';
             swallowEscapeRepeatRef.current = false;
             swallowEscapeKeyUpRef.current = false;
-        } else if (!managedByProvider) {
+        } else if (wasOpen) {
             setSelectedProvider(null);
         }
         const closeReason = localCloseReasonRef.current;
@@ -285,15 +275,15 @@ const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
             }
         }, 0);
         return () => clearTimeout(timeout);
-    }, [managedByProvider, open, popoverRef, restoreFocusOnClose, setSelectedProvider, triggerRef]);
+    }, [clearPendingCloseKeyUp, localCloseReasonRef, open, popoverRef, restoreFocusOnClose, setSelectedProvider, triggerRef]);
 
-    // Measure trigger anchor for portal positioning; respond to viewport, zoom, scroll, and sidebar transitions.
+    // Measure trigger anchor against visual viewport (with offsetLeft/offsetTop for pinch-zoom/pan).
     const updatePosition = React.useCallback(() => {
         if (typeof window === 'undefined') return;
         const node = triggerRef.current as HTMLElement | null;
         if (!node || typeof node.getBoundingClientRect !== 'function') return;
         const rect = node.getBoundingClientRect();
-        setPosition(computePopoverPosition(rect, getViewportSize(), railMode));
+        setPosition(computePopoverPosition(rect, getViewportMetrics(), railMode));
     }, [railMode, triggerRef]);
 
     React.useLayoutEffect(() => {
@@ -350,10 +340,10 @@ const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
         };
         window.addEventListener('blur', handleWindowBlur);
         return () => window.removeEventListener('blur', handleWindowBlur);
-    }, [onOpenChange, open, popoverRef]);
+    }, [localCloseReasonRef, onOpenChange, open, popoverRef]);
 
-    // Top-layer Escape: ignores IME composition, key-repeat, and events belonging to higher modals.
-    // First Escape backs out of provider detail; second fresh Escape closes the popover.
+    // Top-layer Escape: owns the entire physical Escape gesture through keyup (including repeats across
+    // detail -> overview transitions) so held Escape NEVER leaks through to underlying drawers or modals.
     React.useEffect(() => {
         if (!open || typeof window === 'undefined') return;
         const handleKeyDown = (event: KeyboardEvent) => {
@@ -363,19 +353,19 @@ const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
             if (!isEventOwnedByUsagePopover(popoverRef.current, triggerRef.current, event.target)) {
                 return;
             }
+            // Swallow ALL held Escape repeats while popover owns Escape so underlying drawers never receive them.
             if (event.repeat) {
-                if (swallowEscapeRepeatRef.current) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    event.stopImmediatePropagation();
-                }
+                event.preventDefault();
+                event.stopPropagation();
+                event.stopImmediatePropagation();
+                swallowEscapeKeyUpRef.current = true;
                 return;
             }
             event.preventDefault();
             event.stopPropagation();
             event.stopImmediatePropagation();
             swallowEscapeKeyUpRef.current = true;
-            if (selectedProvider !== null) {
+            if (selectedProviderRef.current !== null) {
                 swallowEscapeRepeatRef.current = true;
                 setSelectedProvider(null);
                 return;
@@ -411,7 +401,173 @@ const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
             swallowEscapeRepeatRef.current = false;
             swallowEscapeKeyUpRef.current = false;
         };
-    }, [clearPendingCloseKeyUp, onOpenChange, open, popoverRef, selectedProvider, setSelectedProvider, triggerRef]);
+    }, [clearPendingCloseKeyUp, localCloseReasonRef, onOpenChange, open, popoverRef, setSelectedProvider, triggerRef]);
+
+    const handleOpenHistory = React.useCallback(() => {
+        localCloseReasonRef.current = 'handoff';
+        onOpenChange(false, 'handoff');
+        onOpenUsageDialog({ initialTab: 'history' });
+    }, [localCloseReasonRef, onOpenChange, onOpenUsageDialog]);
+
+    const handleManageAccounts = React.useCallback(() => {
+        localCloseReasonRef.current = 'handoff';
+        onOpenChange(false, 'handoff');
+        onManageAccounts();
+    }, [localCloseReasonRef, onManageAccounts, onOpenChange]);
+
+    if (!open || typeof document === 'undefined') {
+        return null;
+    }
+
+    return createPortal(
+        <div
+            ref={popoverRef}
+            role="dialog"
+            aria-modal="false"
+            aria-label={t('usage.title')}
+            data-testid="sidebar-usage-popover"
+            style={{
+                position: 'fixed',
+                left: position.left,
+                bottom: position.bottom,
+                width: position.width,
+                maxHeight: position.maxHeight,
+                overflowY: 'auto',
+                zIndex: 1000,
+                borderRadius: 14,
+                boxShadow: `0 12px 32px ${theme.colors.shadow.color}`,
+            }}
+        >
+            <AgentUsageRosterView
+                controller={controller}
+                variant="popover"
+                selectedProvider={selectedProvider}
+                onSelectProvider={setSelectedProvider}
+                onOpenDetailsAndHistory={handleOpenHistory}
+                onManageAccounts={handleManageAccounts}
+                firstFocusableRef={firstFocusableRef}
+            />
+        </div>,
+        document.body,
+    );
+});
+
+function SidebarUsageProviderActive({
+    popoverOpen = false,
+    railMode = false,
+    onOpenChange,
+    onOpenUsageDialog,
+    onManageAccounts,
+    restoreFocusOnClose = true,
+    triggerRef: externalTriggerRef,
+    popoverRef: externalPopoverRef,
+    children,
+}: Omit<SidebarUsageProviderProps, 'enabled'>) {
+    const controller = useAgentUsage();
+    const [selectedProvider, setSelectedProvider] = React.useState<AgentUsageProviderId | null>(null);
+    const localCloseReasonRef = React.useRef<UsagePopoverCloseReason>('trigger');
+    const internalTriggerRef = React.useRef<any>(null);
+    const internalPopoverRef = React.useRef<any>(null);
+    const triggerRef = externalTriggerRef ?? internalTriggerRef;
+    const popoverRef = externalPopoverRef ?? internalPopoverRef;
+
+    const portalOwnedByProvider = Boolean(onOpenChange && onOpenUsageDialog && onManageAccounts);
+    const prevOpenRef = React.useRef(Boolean(popoverOpen));
+    React.useEffect(() => {
+        const wasOpen = prevOpenRef.current;
+        prevOpenRef.current = Boolean(popoverOpen);
+        if (!portalOwnedByProvider && wasOpen && !popoverOpen) {
+            setSelectedProvider(null);
+        }
+    }, [popoverOpen, portalOwnedByProvider]);
+
+    const markLocalCloseReason = React.useCallback((reason: UsagePopoverCloseReason) => {
+        localCloseReasonRef.current = reason;
+    }, []);
+
+    const value = React.useMemo<SharedSidebarUsageContextValue>(
+        () => ({
+            controller,
+            selectedProvider,
+            setSelectedProvider,
+            portalOwnedByProvider,
+            markLocalCloseReason,
+        }),
+        [controller, markLocalCloseReason, portalOwnedByProvider, selectedProvider],
+    );
+
+    return (
+        <SidebarUsageContext.Provider value={value}>
+            {children}
+            {portalOwnedByProvider ? (
+                <UsagePopoverHost
+                    open={Boolean(popoverOpen)}
+                    onOpenChange={onOpenChange!}
+                    onOpenUsageDialog={onOpenUsageDialog!}
+                    onManageAccounts={onManageAccounts!}
+                    railMode={railMode}
+                    restoreFocusOnClose={restoreFocusOnClose}
+                    triggerRef={triggerRef}
+                    popoverRef={popoverRef}
+                    controller={controller}
+                    selectedProvider={selectedProvider}
+                    setSelectedProvider={setSelectedProvider}
+                    localCloseReasonRef={localCloseReasonRef}
+                />
+            ) : null}
+        </SidebarUsageContext.Provider>
+    );
+}
+
+/**
+ * Keeps a single stable multi-agent usage controller AND single Portal DOM node across
+ * collapsed icon-rail and expanded sidebar strip transitions.
+ */
+export function SidebarUsageProvider({
+    enabled = true,
+    ...rest
+}: SidebarUsageProviderProps) {
+    if (!enabled) {
+        return <>{rest.children}</>;
+    }
+    return <SidebarUsageProviderActive {...rest} />;
+}
+
+type SidebarUsageStripInnerProps = SidebarUsageStripProps & {
+    controller: AgentUsageController;
+    selectedProvider: AgentUsageProviderId | null;
+    setSelectedProvider: React.Dispatch<React.SetStateAction<AgentUsageProviderId | null>>;
+    portalOwnedByProvider: boolean;
+    markLocalCloseReason?: (reason: UsagePopoverCloseReason) => void;
+};
+
+const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
+    open,
+    onOpenChange,
+    onOpenUsageDialog,
+    onManageAccounts,
+    railMode = false,
+    restoreFocusOnClose = true,
+    triggerRef: externalTriggerRef,
+    popoverRef: externalPopoverRef,
+    controller,
+    selectedProvider,
+    setSelectedProvider,
+    portalOwnedByProvider,
+    markLocalCloseReason,
+}: SidebarUsageStripInnerProps) {
+    const { theme } = useUnistyles();
+    const internalTriggerRef = React.useRef<any>(null);
+    const triggerRef = externalTriggerRef ?? internalTriggerRef;
+    const internalPopoverRef = React.useRef<any>(null);
+    const popoverRef = externalPopoverRef ?? internalPopoverRef;
+    const localCloseReasonRef = React.useRef<UsagePopoverCloseReason>('trigger');
+    const [hovered, setHovered] = React.useState(false);
+    const [focused, setFocused] = React.useState(false);
+    const [refreshHovered, setRefreshHovered] = React.useState(false);
+
+    const machineOffline = !controller.selectedMachine || controller.selectedMachine.active === false;
+    const stripRefreshError = controller.lastRefreshAllError;
 
     const highestUsed = React.useMemo(() => {
         let max = 0;
@@ -424,80 +580,66 @@ const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
     }, [controller.providers]);
     const highestTone = getHealthTone(highestUsed);
 
+    // Include stale / rate-limited / refresh error status alongside percentages so screen readers
+    // never miss error or cached-reading states when a live percentage is also shown.
     const stripAccessibilityLabel = React.useMemo(() => {
         const modeLabel = controller.percentageDisplay === 'used'
             ? t('usage.usedLabel')
             : t('usage.remainingLabel');
         const deviceLabel = getMachineDisplayName(controller.selectedMachine);
         const providerSummaries = controller.providers.map((provider) => {
+            const refreshError = controller.getProviderRefreshError(provider.provider);
+            const extraStatus = refreshError
+                ? formatStripRefreshError(refreshError)
+                : (provider.stale
+                    ? (provider.errorCode === 'rate-limited' ? t('usage.rateLimited') : t('usage.staleHint'))
+                    : null);
             if (provider.tightestWindow) {
                 const pct = getDisplayPercent(provider.tightestWindow.usedPercent, controller.percentageDisplay);
-                return `${provider.displayName} ${pct}%`;
+                return extraStatus
+                    ? `${provider.displayName} ${pct}% (${extraStatus})`
+                    : `${provider.displayName} ${pct}%`;
             }
-            return `${provider.displayName} ${formatProviderStatusLabel(provider)}`;
+            const baseStatus = formatProviderStatusLabel(provider);
+            return extraStatus && extraStatus !== baseStatus
+                ? `${provider.displayName} ${baseStatus} (${extraStatus})`
+                : `${provider.displayName} ${baseStatus}`;
         });
         return [
             t('usage.openUsagePopover'),
             deviceLabel,
             modeLabel,
             providerSummaries.join(' · '),
+            stripRefreshError ? formatStripRefreshError(stripRefreshError) : null,
         ].filter(Boolean).join(' · ');
-    }, [controller.percentageDisplay, controller.providers, controller.selectedMachine]);
+    }, [controller, stripRefreshError]);
 
     const handleTriggerPress = React.useCallback(() => {
         if (open) {
             localCloseReasonRef.current = 'trigger';
+            markLocalCloseReason?.('trigger');
             onOpenChange(false, 'trigger');
             return;
         }
         onOpenChange(true, 'trigger');
-    }, [onOpenChange, open]);
+    }, [markLocalCloseReason, onOpenChange, open]);
 
-    const handleOpenHistory = React.useCallback(() => {
-        localCloseReasonRef.current = 'handoff';
-        onOpenChange(false, 'handoff');
-        onOpenUsageDialog({ initialTab: 'history' });
-    }, [onOpenChange, onOpenUsageDialog]);
-
-    const handleManageAccounts = React.useCallback(() => {
-        localCloseReasonRef.current = 'handoff';
-        onOpenChange(false, 'handoff');
-        onManageAccounts();
-    }, [onManageAccounts, onOpenChange]);
-
-    const popoverPortal = open && typeof document !== 'undefined'
-        ? createPortal(
-            <div
-                ref={popoverRef}
-                role="dialog"
-                aria-modal="false"
-                aria-label={t('usage.title')}
-                data-testid="sidebar-usage-popover"
-                style={{
-                    position: 'fixed',
-                    left: position.left,
-                    bottom: position.bottom,
-                    width: position.width,
-                    maxHeight: position.maxHeight,
-                    overflowY: 'auto',
-                    zIndex: 1000,
-                    borderRadius: 14,
-                    boxShadow: `0 12px 32px ${theme.colors.shadow.color}`,
-                }}
-            >
-                <AgentUsageRosterView
-                    controller={controller}
-                    variant="popover"
-                    selectedProvider={selectedProvider}
-                    onSelectProvider={setSelectedProvider}
-                    onOpenDetailsAndHistory={handleOpenHistory}
-                    onManageAccounts={handleManageAccounts}
-                    firstFocusableRef={firstFocusableRef}
-                />
-            </div>,
-            document.body,
-        )
-        : null;
+    const standalonePortal = !portalOwnedByProvider ? (
+        <UsagePopoverHost
+            open={open}
+            onOpenChange={onOpenChange}
+            onOpenUsageDialog={onOpenUsageDialog}
+            onManageAccounts={onManageAccounts}
+            railMode={railMode}
+            restoreFocusOnClose={restoreFocusOnClose}
+            triggerRef={triggerRef}
+            popoverRef={popoverRef}
+            controller={controller}
+            selectedProvider={selectedProvider}
+            setSelectedProvider={setSelectedProvider}
+            localCloseReasonRef={localCloseReasonRef}
+        />
+    ) : null;
 
     if (railMode) {
         return (
@@ -526,21 +668,31 @@ const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
                     <Ionicons
                         name="speedometer-outline"
                         size={19}
-                        color={highestTone !== 'healthy' ? getUsageToneColor(highestTone, theme.colors) : theme.colors.textSecondary}
+                        color={stripRefreshError
+                            ? theme.colors.status.error
+                            : highestTone !== 'healthy'
+                                ? getUsageToneColor(highestTone, theme.colors)
+                                : theme.colors.textSecondary}
                     />
-                    {highestTone !== 'healthy' ? (
+                    {stripRefreshError || highestTone !== 'healthy' ? (
                         <View
                             style={[
                                 styles.railStatusDot,
-                                { backgroundColor: getUsageToneColor(highestTone, theme.colors) },
+                                {
+                                    backgroundColor: stripRefreshError
+                                        ? theme.colors.status.error
+                                        : getUsageToneColor(highestTone, theme.colors),
+                                },
                             ]}
                         />
                     ) : null}
                 </Pressable>
-                {popoverPortal}
+                {standalonePortal}
             </View>
         );
     }
+
+    const refreshErrorText = stripRefreshError ? formatStripRefreshError(stripRefreshError) : null;
 
     return (
         <View style={styles.stripContainer} testID="sidebar-usage-strip">
@@ -606,7 +758,7 @@ const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
             </Pressable>
 
             <Pressable
-                accessibilityLabel={t('usage.refreshAll')}
+                accessibilityLabel={refreshErrorText ? `${t('usage.refreshAll')} · ${refreshErrorText}` : t('usage.refreshAll')}
                 accessibilityRole="button"
                 accessibilityState={{ disabled: machineOffline || controller.isRefreshingAll }}
                 disabled={machineOffline || controller.isRefreshingAll}
@@ -622,15 +774,34 @@ const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
                     (machineOffline || controller.isRefreshingAll) && styles.disabled,
                 ]}
                 testID="sidebar-usage-strip-refresh"
+                {...(refreshErrorText ? { title: refreshErrorText } as any : {})}
             >
                 {controller.isRefreshingAll ? (
                     <ActivityIndicator size="small" color={theme.colors.textSecondary} />
+                ) : stripRefreshError ? (
+                    <Ionicons
+                        name="alert-circle-outline"
+                        size={14}
+                        color={theme.colors.status.error}
+                        testID="sidebar-usage-strip-refresh-error"
+                    />
                 ) : (
                     <Ionicons name="refresh-outline" size={14} color={theme.colors.textSecondary} />
                 )}
             </Pressable>
 
-            {popoverPortal}
+            {refreshErrorText ? (
+                <View
+                    accessibilityLiveRegion="polite"
+                    style={styles.srOnly}
+                    testID="sidebar-usage-strip-error-status"
+                    {...({ role: 'status', 'aria-live': 'polite' } as any)}
+                >
+                    <Text>{refreshErrorText}</Text>
+                </View>
+            ) : null}
+
+            {standalonePortal}
         </View>
     );
 });
@@ -644,7 +815,7 @@ function StandaloneSidebarUsageStrip(props: SidebarUsageStripProps) {
             controller={controller}
             selectedProvider={selectedProvider}
             setSelectedProvider={setSelectedProvider}
-            managedByProvider={false}
+            portalOwnedByProvider={false}
         />
     );
 }
@@ -658,7 +829,8 @@ export const SidebarUsageStrip = React.memo(function SidebarUsageStrip(props: Si
                 controller={shared.controller}
                 selectedProvider={shared.selectedProvider}
                 setSelectedProvider={shared.setSelectedProvider}
-                managedByProvider
+                portalOwnedByProvider={shared.portalOwnedByProvider}
+                markLocalCloseReason={shared.markLocalCloseReason}
             />
         );
     }
@@ -757,5 +929,12 @@ const styles = StyleSheet.create((theme) => ({
         width: 6,
         height: 6,
         borderRadius: 3,
+    },
+    srOnly: {
+        position: 'absolute',
+        width: 1,
+        height: 1,
+        overflow: 'hidden',
+        opacity: 0,
     },
 }));

@@ -885,7 +885,17 @@ export const SidebarView = React.memo(({
     );
 
     return (
-        <SidebarUsageProvider enabled={desktopDensity} popoverOpen={footerMenu === 'usage'}>
+        <SidebarUsageProvider
+            enabled={desktopDensity}
+            popoverOpen={footerMenu === 'usage'}
+            railMode={desktopPrimaryNavigation && !desktopSecondaryVisible}
+            onOpenChange={setUsageMenuOpen}
+            onOpenUsageDialog={openUsageDialogFromStrip}
+            onManageAccounts={openDeviceEnvironmentFromSidebar}
+            restoreFocusOnClose={usageRestoreFocusOnClose}
+            triggerRef={usageTriggerRef}
+            popoverRef={usagePopoverRef}
+        >
         <View
             style={[
                 styles.container,

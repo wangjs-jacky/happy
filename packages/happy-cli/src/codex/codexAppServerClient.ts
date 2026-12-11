@@ -269,16 +269,46 @@ export async function isAppServerAvailableAsync(
     command: string,
     timeoutMs = CODEX_VERSION_CHECK_TIMEOUT_MS,
 ): Promise<boolean> {
-    try {
-        const { stdout } = await execFileAsync(command, ['--version'], {
-            encoding: 'utf8',
-            timeout: timeoutMs,
-            windowsHide: true,
-        });
-        return isSupportedAppServerVersionOutput(typeof stdout === 'string' ? stdout : String(stdout ?? ''));
-    } catch {
-        return false;
-    }
+    return await new Promise<boolean>((resolve) => {
+        let settled = false;
+        const finish = (value: boolean) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(hardTimer);
+            resolve(value);
+        };
+        let child: ReturnType<typeof execFile> | null = null;
+        const hardTimer = setTimeout(() => {
+            try {
+                child?.kill('SIGKILL');
+            } catch {
+                // Ignore kill errors after exit.
+            }
+            finish(false);
+        }, timeoutMs);
+        hardTimer.unref?.();
+        try {
+            child = execFile(
+                command,
+                ['--version'],
+                {
+                    encoding: 'utf8',
+                    timeout: timeoutMs,
+                    killSignal: 'SIGKILL',
+                    windowsHide: true,
+                },
+                (error, stdout) => {
+                    if (error) {
+                        finish(false);
+                        return;
+                    }
+                    finish(isSupportedAppServerVersionOutput(typeof stdout === 'string' ? stdout : String(stdout ?? '')));
+                },
+            );
+        } catch {
+            finish(false);
+        }
+    });
 }
 
 function buildCodexProcessEnv(base: NodeJS.ProcessEnv = process.env): Record<string, string> {

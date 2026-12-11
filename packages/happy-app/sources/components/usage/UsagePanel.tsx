@@ -287,8 +287,17 @@ export const UsagePanel: React.FC<{
     const [reloadToken, setReloadToken] = useState(0);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
-    const [usageData, setUsageData] = useState<UsageDataPoint[]>([]);
-    const [totals, setTotals] = useState(emptyTotals);
+    const [usageResult, setUsageResult] = useState<{
+        queryKey: string;
+        data: UsageDataPoint[];
+        totals: typeof emptyTotals;
+    } | null>(null);
+
+    const currentQueryKey = `${period}::${sessionId ?? 'all'}`;
+    const isQueryCurrent = usageResult?.queryKey === currentQueryKey;
+    const usageData = isQueryCurrent ? usageResult.data : [];
+    const totals = isQueryCurrent ? usageResult.totals : emptyTotals;
+    const isHistoryLoading = loading || (activeTab === 'history' && !isQueryCurrent && !error);
 
     useEffect(() => {
         setActiveTab(initialTab);
@@ -329,23 +338,21 @@ export const UsagePanel: React.FC<{
         ).catch(() => {});
     }, [activeTab, activityMachineId]);
 
-    // Lazy-load server API usage only when History & Stats is active; clear stale data on query change.
+    // Lazy-load server API usage only when History & Stats is active; key results by query to prevent stale flashes.
     useEffect(() => {
         if (activeTab !== 'history') return;
         let cancelled = false;
+        const queryKey = `${period}::${sessionId ?? 'all'}`;
 
         const loadUsageData = async () => {
             const credentials = auth.credentials;
             if (!credentials) {
-                setUsageData([]);
-                setTotals(emptyTotals);
+                setUsageResult({ queryKey, data: [], totals: emptyTotals });
                 setError('Not authenticated');
                 setLoading(false);
                 return;
             }
 
-            setUsageData([]);
-            setTotals(emptyTotals);
             setLoading(true);
             setError(null);
 
@@ -353,11 +360,11 @@ export const UsagePanel: React.FC<{
                 const response = await getUsageForPeriod(credentials, period, sessionId);
                 if (cancelled) return;
                 const nextUsage = response.usage || [];
-                setUsageData(nextUsage);
-                setTotals(calculateTotals(nextUsage));
+                setUsageResult({ queryKey, data: nextUsage, totals: calculateTotals(nextUsage) });
             } catch (err) {
                 if (cancelled) return;
                 console.error('Failed to load usage data:', err);
+                setUsageResult({ queryKey, data: [], totals: emptyTotals });
                 if (err instanceof HappyError) {
                     setError(err.message);
                 } else {
@@ -483,7 +490,7 @@ export const UsagePanel: React.FC<{
                         ))}
                     </View>
 
-                    {loading ? (
+                    {isHistoryLoading ? (
                         <View style={styles.loadingContainer}>
                             <ActivityIndicator size="large" color={theme.colors.accent} />
                         </View>
@@ -504,7 +511,7 @@ export const UsagePanel: React.FC<{
                         </View>
                     ) : null}
 
-                    {!loading && !error && hasApiUsage ? (
+                    {!isHistoryLoading && !error && hasApiUsage ? (
                         <>
                             <View style={styles.statsContainer}>
                                 <View style={styles.statRow}>
@@ -576,7 +583,7 @@ export const UsagePanel: React.FC<{
                                 </ItemGroup>
                             ) : null}
                         </>
-                    ) : !loading && !error ? (
+                    ) : !isHistoryLoading && !error ? (
                         <View style={styles.emptyHistoryCard}>
                             <Ionicons name="analytics-outline" size={26} color={theme.colors.textSecondary} />
                             <Text style={styles.emptyHistoryText}>{t('usage.noData')}</Text>

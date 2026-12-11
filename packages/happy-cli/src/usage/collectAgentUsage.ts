@@ -35,7 +35,9 @@ export function mergeAgentUsageSnapshots(
         const incoming = patch.providers?.[providerId];
         if (!incoming) continue;
         const existing = providers[providerId];
-        if (!existing || incoming.updatedAt >= existing.updatedAt) {
+        const incomingOrder = incoming.checkedAt ?? incoming.updatedAt;
+        const existingOrder = existing ? (existing.checkedAt ?? existing.updatedAt) : -1;
+        if (!existing || incomingOrder >= existingOrder) {
             providers[providerId] = incoming;
         }
     }

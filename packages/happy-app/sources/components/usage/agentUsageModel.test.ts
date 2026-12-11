@@ -8,6 +8,7 @@ import {
     getDisplayPercent,
     getHealthTone,
     getTightestWindow,
+    LOCAL_CODEX_PROFILE_ID,
     mergeAgentUsageSnapshots,
     parseAgentUsageSnapshot,
 } from './agentUsageModel';
@@ -339,6 +340,92 @@ describe('agentUsageModel', () => {
         // Keeps newer Claude from RPC (t=2000) AND newer Codex account window from daemon (t=2500)!
         expect(merged.providers.claude?.windows[0]?.usedPercent).toBe(15);
         expect(merged.codexAccountWindows?.p1?.windows[0]?.usedPercent).toBe(22);
+
+        // Newer stale/rate-limited transition at the SAME updatedAt (t=2000) with higher checkedAt MUST NOT be dropped!
+        const staleRpc = parseAgentUsageSnapshot({
+            agentUsage: {
+                version: 1,
+                scannedAt: 3000,
+                providers: {
+                    claude: {
+                        provider: 'claude',
+                        status: 'ok',
+                        updatedAt: 2000,
+                        checkedAt: 3000,
+                        stale: true,
+                        errorCode: 'rate-limited',
+                        windows: [{ id: '5h', windowMinutes: 300, usedPercent: 15, resetsAt: NOW + 3600_000 }],
+                    },
+                },
+            },
+        });
+        const mergedWithStale = mergeAgentUsageSnapshots(merged, staleRpc)!;
+        expect(mergedWithStale.providers.claude?.stale).toBe(true);
+        expect(mergedWithStale.providers.claude?.errorCode).toBe('rate-limited');
+    });
+
+    it('invalidates legacy unattributed Round-1 Codex snapshots without source=local and supports unbound local selection', () => {
+        const machine = makeMachine({ id: 'unbound-mac' });
+        const legacySnapshot = parseAgentUsageSnapshot({
+            agentUsage: {
+                version: 1,
+                scannedAt: NOW,
+                providers: {
+                    codex: {
+                        provider: 'codex',
+                        status: 'ok',
+                        // Missing `source` (Round 1 mixed snapshot)
+                        updatedAt: NOW,
+                        windows: [{ id: 'weekly', windowMinutes: 10080, usedPercent: 91, resetsAt: NOW + 3600_000 }],
+                    },
+                },
+            },
+        });
+        const afterLegacy = buildUnifiedProviders({
+            machine,
+            machines: [machine],
+            snapshot: legacySnapshot,
+            codexProfiles: [],
+            codexBindings: [],
+            codexAccountsLoading: false,
+            activeCodexProfileId: null,
+            now: NOW,
+        });
+        const legacyCodex = afterLegacy.find((p) => p.provider === 'codex')!;
+        expect(legacyCodex.windows).toEqual([]);
+        expect(legacyCodex.status).toBe('unavailable');
+
+        // Unbound machine with verified `source: 'local'` can select LOCAL_CODEX_PROFILE_ID even when other profiles exist.
+        const verifiedLocalSnapshot = parseAgentUsageSnapshot({
+            agentUsage: {
+                version: 1,
+                scannedAt: NOW,
+                providers: {
+                    codex: {
+                        provider: 'codex',
+                        status: 'ok',
+                        source: 'local',
+                        updatedAt: NOW,
+                        windows: [{ id: 'weekly', windowMinutes: 10080, usedPercent: 27, resetsAt: NOW + 3600_000 }],
+                    },
+                },
+            },
+        });
+        const otherProfile = makeCodexProfile({ id: '00000000-0000-4000-8000-0000000000ff', displayName: 'Other Mac Profile' });
+        const unboundProviders = buildUnifiedProviders({
+            machine,
+            machines: [machine],
+            snapshot: verifiedLocalSnapshot,
+            codexProfiles: [otherProfile],
+            codexBindings: [{ machineId: 'other-mac', profileId: otherProfile.id, version: 1 }],
+            codexAccountsLoading: false,
+            activeCodexProfileId: LOCAL_CODEX_PROFILE_ID,
+            now: NOW,
+        });
+        const unboundCodex = unboundProviders.find((p) => p.provider === 'codex')!;
+        expect(unboundCodex.hasLocalCodexOption).toBe(true);
+        expect(unboundCodex.windows[0]?.usedPercent).toBe(27);
+        expect(unboundCodex.refreshTarget).toEqual({ kind: 'machine-provider', provider: 'codex', machineId: 'unbound-mac' });
     });
 
     it('drops expired windows from tightest selection and computes display percent, health tones, and new error labels', () => {

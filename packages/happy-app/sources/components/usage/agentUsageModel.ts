@@ -9,6 +9,8 @@ export type UsageRosterMode = 'detailed' | 'compact';
 export type UsageHealthTone = 'healthy' | 'warning' | 'critical';
 export type UsageRefreshErrorKind = 'unsupported-daemon' | 'offline' | 'failed';
 
+export const LOCAL_CODEX_PROFILE_ID = '__local__';
+
 export type AgentUsageErrorCode =
     | 'not-installed'
     | 'not-signed-in'
@@ -16,6 +18,7 @@ export type AgentUsageErrorCode =
     | 'rate-limited'
     | 'forbidden'
     | 'keychain-locked'
+    | 'keychain-deferred'
     | 'proxy-error'
     | 'empty-quota'
     | 'unsupported-version'
@@ -37,8 +40,10 @@ export interface AgentUsageProviderSnapshot {
     provider: AgentUsageProviderId;
     status: AgentUsageStatus;
     source?: 'local' | 'managed-profile' | 'cli' | 'oauth';
+    accountFingerprint?: string | null;
     planType?: string | null;
     updatedAt: number;
+    checkedAt?: number;
     windows: AgentUsageWindow[];
     accountLabel?: string | null;
     stale?: boolean;
@@ -96,6 +101,8 @@ export interface UnifiedProviderUsage {
         | { kind: 'managed-codex'; profileId: string; machineId: string | null }
         | { kind: 'machine-provider'; provider: AgentUsageProviderId; machineId: string | null };
     codexAccounts?: CodexAccountUsageEntry[];
+    /** True when the selected machine is unbound and can switch to its own local Codex login. */
+    hasLocalCodexOption?: boolean;
 }
 
 export const PROVIDER_DISPLAY_NAMES: Record<AgentUsageProviderId, string> = {
@@ -153,6 +160,7 @@ function parseProviderSnapshot(raw: unknown): AgentUsageProviderSnapshot | null 
         return null;
     }
     const updatedAt = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now();
+    const checkedAt = typeof raw.checkedAt === 'number' && Number.isFinite(raw.checkedAt) ? raw.checkedAt : undefined;
     const windows = Array.isArray(raw.windows)
         ? raw.windows.map(parseWindow).filter((item): item is AgentUsageWindow => item !== null)
         : [];
@@ -163,8 +171,12 @@ function parseProviderSnapshot(raw: unknown): AgentUsageProviderSnapshot | null 
         ...(raw.source === 'local' || raw.source === 'managed-profile' || raw.source === 'cli' || raw.source === 'oauth'
             ? { source: raw.source }
             : {}),
+        ...(typeof raw.accountFingerprint === 'string' && raw.accountFingerprint
+            ? { accountFingerprint: raw.accountFingerprint }
+            : {}),
         planType: typeof raw.planType === 'string' && raw.planType ? raw.planType : null,
         updatedAt,
+        ...(checkedAt !== undefined ? { checkedAt } : {}),
         windows,
         accountLabel: typeof raw.accountLabel === 'string' && raw.accountLabel ? raw.accountLabel : null,
         stale: raw.stale === true,
@@ -275,7 +287,10 @@ export function mergeAgentUsageSnapshots(
         const a = first.providers[id];
         const b = second.providers[id];
         if (!b) continue;
-        if (!a || b.updatedAt > a.updatedAt) {
+        const aOrder = a ? (a.checkedAt ?? a.updatedAt) : -1;
+        const bOrder = b.checkedAt ?? b.updatedAt;
+        // Prefer second on >= when it carries a fresher status/stale/error transition at the same updatedAt.
+        if (!a || bOrder > aOrder || (bOrder === aOrder && (b.stale !== a.stale || b.errorCode !== a.errorCode || b.status !== a.status))) {
             providers[id] = b;
         }
     }
@@ -422,6 +437,8 @@ export function formatProviderStatusLabel(provider: UnifiedProviderUsage): strin
             return t('usage.forbidden');
         case 'keychain-locked':
             return t('usage.keychainLocked');
+        case 'keychain-deferred':
+            return t('usage.keychainDeferred');
         case 'proxy-error':
         case 'network':
             return t('usage.proxyError');
@@ -570,9 +587,20 @@ export function buildUnifiedProviders(params: {
     const rows: UnifiedProviderUsage[] = [];
 
     // 1. Codex provider row — strictly bind displayed account and refresh target.
-    const activeCodexEntry = codexEntries.find((entry) => entry.profile.id === activeCodexProfileId)
-        ?? codexEntries[0];
-    const localCodex = snapshot?.providers.codex;
+    // Only trust local machine snapshots explicitly stamped `source: 'local'` (invalidates legacy mixed snapshots).
+    const localCodex = snapshot?.providers.codex?.source === 'local' ? snapshot.providers.codex : null;
+    const selectedMachineBoundProfileId = machine
+        ? (codexBindings.find((binding) => binding.machineId === machine.id)?.profileId ?? null)
+        : null;
+    const isUnboundMachine = Boolean(machine && !selectedMachineBoundProfileId);
+    const hasLocalCodexOption = Boolean(
+        isUnboundMachine && (localCodex !== null || cliAvailability?.codex !== false),
+    );
+    const preferLocalView = activeCodexProfileId === LOCAL_CODEX_PROFILE_ID
+        || (activeCodexProfileId === null && codexEntries.length === 0);
+    const activeCodexEntry = preferLocalView
+        ? undefined
+        : (codexEntries.find((entry) => entry.profile.id === activeCodexProfileId) ?? codexEntries[0]);
 
     if (activeCodexEntry) {
         const windows = activeCodexEntry.windows;
@@ -605,8 +633,9 @@ export function buildUnifiedProviders(params: {
                 machineId: activeCodexEntry.refreshableMachineId,
             },
             codexAccounts: codexEntries,
+            hasLocalCodexOption,
         });
-    } else if (codexAccountsLoading) {
+    } else if (codexAccountsLoading && activeCodexProfileId !== LOCAL_CODEX_PROFILE_ID) {
         // Do not fall back to local machine Codex while managed accounts are still loading.
         rows.push({
             provider: 'codex',
@@ -624,15 +653,16 @@ export function buildUnifiedProviders(params: {
             awaitingInitialRead: true,
             refreshTarget: { kind: 'machine-provider', provider: 'codex', machineId: null },
             codexAccounts: [],
+            hasLocalCodexOption: false,
         });
-    } else if (localCodex && localCodex.source !== 'managed-profile') {
+    } else if (localCodex) {
         const activeWindows = getActiveWindows(localCodex.windows, now);
         rows.push({
             provider: 'codex',
             displayName: PROVIDER_DISPLAY_NAMES.codex,
             status: localCodex.status === 'ok' && activeWindows.length === 0 ? 'unavailable' : localCodex.status,
             planType: localCodex.planType ?? null,
-            accountLabel: localCodex.accountLabel ?? null,
+            accountLabel: localCodex.accountLabel ?? (codexEntries.length > 0 ? t('usage.localAccount') : null),
             sourceMachineName: machineLabel,
             updatedAt: localCodex.updatedAt,
             windows: activeWindows,
@@ -642,7 +672,8 @@ export function buildUnifiedProviders(params: {
             retryAt: localCodex.retryAt ?? null,
             awaitingInitialRead: localCodex.status === 'unavailable' && localCodex.errorCode === null,
             refreshTarget: { kind: 'machine-provider', provider: 'codex', machineId: machine?.id ?? null },
-            codexAccounts: [],
+            codexAccounts: codexEntries,
+            hasLocalCodexOption,
         });
     } else {
         const installed = cliAvailability?.codex !== false;
@@ -651,7 +682,7 @@ export function buildUnifiedProviders(params: {
             displayName: PROVIDER_DISPLAY_NAMES.codex,
             status: 'unavailable',
             planType: null,
-            accountLabel: null,
+            accountLabel: codexEntries.length > 0 ? t('usage.localAccount') : null,
             sourceMachineName: machineLabel,
             updatedAt: null,
             windows: [],
@@ -661,7 +692,8 @@ export function buildUnifiedProviders(params: {
             retryAt: null,
             awaitingInitialRead: installed && Boolean(machine),
             refreshTarget: { kind: 'machine-provider', provider: 'codex', machineId: machine?.id ?? null },
-            codexAccounts: [],
+            codexAccounts: codexEntries,
+            hasLocalCodexOption,
         });
     }
 

@@ -14,6 +14,7 @@ import {
     getDisplayPercent,
     getHealthTone,
     getTightestWindow,
+    LOCAL_CODEX_PROFILE_ID,
     type AgentUsageProviderId,
     type AgentUsageWindow,
     type CodexAccountUsageEntry,
@@ -230,13 +231,23 @@ const ProviderRosterRow = React.forwardRef<any, {
     const countdown = hasLive ? formatCountdownDuration(tightest.resetsAt, now) : null;
     const statusLabel = formatProviderStatusLabel(provider);
     const showGroupHint = hasLive && Boolean(tightest.group) && provider.windows.some((w) => w.group && w.group !== tightest.group);
+    const liveStatusNote = refreshError
+        ? formatRefreshErrorText(refreshError)
+        : (provider.stale && hasLive
+            ? (provider.errorCode === 'rate-limited' ? t('usage.rateLimited') : t('usage.staleHint'))
+            : null);
+    const rowAccessibilityLabel = [
+        `${provider.displayName}${provider.planType ? ` ${provider.planType}` : ''}`,
+        hasLive ? `${displayPercent}%` : statusLabel,
+        liveStatusNote,
+    ].filter(Boolean).join(' · ');
 
     return (
         <View style={styles.rosterRowOuter}>
             <View style={styles.rosterRowHeaderLine}>
                 <InteractiveButton
                     ref={ref}
-                    accessibilityLabel={`${provider.displayName}${provider.planType ? ` ${provider.planType}` : ''}${hasLive ? ` ${displayPercent}%` : ` ${statusLabel}`}`}
+                    accessibilityLabel={rowAccessibilityLabel}
                     onPress={onSelect}
                     style={styles.rosterRowButton}
                     testID={`agent-usage-row-${provider.provider}`}
@@ -334,14 +345,23 @@ const ProviderRosterRow = React.forwardRef<any, {
             </View>
 
             {refreshError ? (
-                <View style={styles.inlineFeedbackRow} testID={`agent-usage-error-${provider.provider}`}>
+                <View
+                    accessibilityLiveRegion="polite"
+                    style={styles.inlineFeedbackRow}
+                    testID={`agent-usage-error-${provider.provider}`}
+                    {...(Platform.OS === 'web' ? { role: 'status', 'aria-live': 'polite' } as any : {})}
+                >
                     <Ionicons name="alert-circle-outline" size={13} color={theme.colors.status.error} />
                     <Text style={styles.inlineErrorText} numberOfLines={2}>
                         {formatRefreshErrorText(refreshError)}
                     </Text>
                 </View>
             ) : provider.stale && hasLive ? (
-                <View style={styles.inlineFeedbackRow}>
+                <View
+                    accessibilityLiveRegion="polite"
+                    style={styles.inlineFeedbackRow}
+                    {...(Platform.OS === 'web' ? { role: 'status', 'aria-live': 'polite' } as any : {})}
+                >
                     <Ionicons name="time-outline" size={12} color={theme.colors.box.warning.text} />
                     <Text style={styles.inlineStaleText} numberOfLines={1}>
                         {provider.errorCode === 'rate-limited' ? t('usage.rateLimited') : t('usage.staleHint')}
@@ -360,9 +380,11 @@ function CodexDetailBody({
     provider: UnifiedProviderUsage;
 }) {
     const accounts = provider.codexAccounts ?? [];
-    const activeEntry: CodexAccountUsageEntry | undefined = accounts.find(
-        (entry) => entry.profile.id === controller.activeCodexProfileId,
-    ) ?? accounts[0];
+    const showLocalOption = Boolean(provider.hasLocalCodexOption);
+    const isLocalSelected = controller.activeCodexProfileId === LOCAL_CODEX_PROFILE_ID;
+    const activeEntry: CodexAccountUsageEntry | undefined = isLocalSelected
+        ? undefined
+        : (accounts.find((entry) => entry.profile.id === controller.activeCodexProfileId) ?? accounts[0]);
 
     if (accounts.length === 0) {
         return (
@@ -397,8 +419,31 @@ function CodexDetailBody({
         <View style={styles.codexDetailStack}>
             <ScrollView horizontal showsHorizontalScrollIndicator={false}>
                 <View style={styles.accountChipsRow} accessibilityRole="tablist">
+                    {showLocalOption ? (
+                        <InteractiveButton
+                            key={LOCAL_CODEX_PROFILE_ID}
+                            accessibilityRole="tab"
+                            ariaSelected={isLocalSelected}
+                            selected={isLocalSelected}
+                            onPress={() => controller.setSelectedCodexProfileId(LOCAL_CODEX_PROFILE_ID)}
+                            style={styles.accountChip}
+                            testID={`codex-usage-scope-${LOCAL_CODEX_PROFILE_ID}`}
+                        >
+                            <View style={styles.accountChipInner}>
+                                <Text
+                                    style={[
+                                        styles.accountChipText,
+                                        isLocalSelected && styles.accountChipTextActive,
+                                    ]}
+                                    numberOfLines={1}
+                                >
+                                    {t('usage.localAccount')}
+                                </Text>
+                            </View>
+                        </InteractiveButton>
+                    ) : null}
                     {accounts.map((entry) => {
-                        const selected = entry.profile.id === activeEntry?.profile.id;
+                        const selected = !isLocalSelected && entry.profile.id === activeEntry?.profile.id;
                         const tightest = getTightestWindow(entry.windows, controller.now);
                         const pct = tightest
                             ? `${getDisplayPercent(tightest.usedPercent, controller.percentageDisplay)}%`
@@ -433,7 +478,41 @@ function CodexDetailBody({
                 </View>
             </ScrollView>
 
-            {activeEntry ? (
+            {isLocalSelected ? (
+                <View style={styles.detailCard}>
+                    <View style={styles.detailCardTop}>
+                        <View style={styles.codexAccountMeta}>
+                            <Text style={styles.codexAccountTitle} numberOfLines={1}>
+                                {t('usage.localAccount')}
+                            </Text>
+                            {provider.sourceMachineName ? (
+                                <Text style={styles.detailSubcaption} numberOfLines={1}>
+                                    {t('usage.sourceDevice', { machine: provider.sourceMachineName })}
+                                </Text>
+                            ) : null}
+                        </View>
+                        <DisplayModeToggle
+                            display={controller.percentageDisplay}
+                            onToggle={controller.togglePercentageDisplay}
+                            testID="agent-usage-detail-display-toggle"
+                        />
+                    </View>
+                    {provider.windows.length > 0 ? (
+                        <View style={styles.detailWindowsList}>
+                            {provider.windows.map((window) => (
+                                <WindowRow
+                                    key={window.id}
+                                    window={window}
+                                    display={controller.percentageDisplay}
+                                    now={controller.now}
+                                />
+                            ))}
+                        </View>
+                    ) : (
+                        <Text style={styles.emptyDetailText}>{formatProviderStatusLabel(provider)}</Text>
+                    )}
+                </View>
+            ) : activeEntry ? (
                 <View style={styles.detailCard}>
                     <View style={styles.detailCardTop}>
                         <View style={styles.codexAccountMeta}>
@@ -578,7 +657,12 @@ export const AgentUsageRosterView = React.memo(function AgentUsageRosterView({
                 </View>
 
                 {refreshError ? (
-                    <View style={styles.detailErrorBanner} testID="agent-usage-detail-error">
+                    <View
+                        accessibilityLiveRegion="polite"
+                        style={styles.detailErrorBanner}
+                        testID="agent-usage-detail-error"
+                        {...(Platform.OS === 'web' ? { role: 'status', 'aria-live': 'polite' } as any : {})}
+                    >
                         <Ionicons name="alert-circle-outline" size={14} color={theme.colors.status.error} />
                         <Text style={styles.inlineErrorText}>{formatRefreshErrorText(refreshError)}</Text>
                     </View>

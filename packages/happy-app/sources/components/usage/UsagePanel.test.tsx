@@ -256,6 +256,7 @@ describe('UsagePanel', () => {
                         codex: {
                             provider: 'codex',
                             status: 'ok',
+                            source: 'local',
                             planType: 'Pro',
                             updatedAt: Date.parse('2026-12-11T09:59:00.000Z'),
                             windows: [
@@ -379,7 +380,7 @@ describe('UsagePanel', () => {
         act(() => renderer.unmount());
     });
 
-    it('surfaces explicit inline error feedback when daemon lacks refresh-agent-usage RPC', async () => {
+    it('surfaces explicit inline error feedback on real server RPC method not available and decrypted { error } payloads', async () => {
         mocks.machines = [{
             id: 'legacy-mac',
             active: true,
@@ -395,11 +396,18 @@ describe('UsagePanel', () => {
                             updatedAt: Date.now(),
                             windows: [{ id: 'gemini-weekly', group: 'Gemini', windowMinutes: 10080, usedPercent: 18, resetsAt: Date.now() + 3600_000 }],
                         },
+                        claude: {
+                            provider: 'claude',
+                            status: 'ok',
+                            updatedAt: Date.now(),
+                            windows: [{ id: '5h', windowMinutes: 300, usedPercent: 10, resetsAt: Date.now() + 3600_000 }],
+                        },
                     },
                 },
             },
         }];
-        mocks.machineRPC.mockRejectedValue(new Error('Method not found: refresh-agent-usage'));
+        // Real happy-server rpcHandler error string when old daemon lacks refresh-agent-usage.
+        mocks.machineRPC.mockRejectedValueOnce(new Error('RPC method not available'));
 
         const renderer = await renderUsagePanel();
         await act(async () => {
@@ -407,8 +415,17 @@ describe('UsagePanel', () => {
             await Promise.resolve();
         });
 
-        const texts = renderer.root.findAllByType('Text').map(textValue);
+        let texts = renderer.root.findAllByType('Text').map(textValue);
         expect(texts).toContain('usage.daemonUnsupported');
+
+        // Registered handler returning decrypted `{ type: 'error', error: '...' }` must also surface failure!
+        mocks.machineRPC.mockResolvedValueOnce({ type: 'error', error: 'probe failed' });
+        await act(async () => {
+            findPressableByTestID(renderer, 'agent-usage-refresh-claude').props.onPress();
+            await Promise.resolve();
+        });
+        texts = renderer.root.findAllByType('Text').map(textValue);
+        expect(texts).toContain('usage.refreshFailed');
 
         act(() => renderer.unmount());
     });

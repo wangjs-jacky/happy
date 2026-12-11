@@ -27,6 +27,8 @@ const mocks = vi.hoisted(() => ({
     activeElement: null as any,
     percentageDisplay: 'used' as 'used' | 'remaining',
     rosterMode: 'compact' as 'detailed' | 'compact',
+    lastRefreshAllError: null as 'unsupported-daemon' | 'offline' | 'failed' | null,
+    codexStale: false,
 }));
 
 vi.mock('react-dom', () => ({
@@ -106,7 +108,9 @@ vi.mock('@/hooks/useAgentUsage', () => ({
                         { id: '5h', windowMinutes: 300, usedPercent: 12, resetsAt: Date.parse('2026-12-11T14:00:00.000Z') },
                     ],
                     tightestWindow: { id: 'weekly', windowMinutes: 10080, usedPercent: 56, resetsAt: Date.parse('2026-12-17T09:00:00.000Z') },
-                    errorCode: null,
+                    errorCode: mocks.codexStale ? 'rate-limited' : null,
+                    stale: mocks.codexStale,
+                    retryAt: null,
                     awaitingInitialRead: false,
                     refreshTarget: { kind: 'machine-provider', provider: 'codex', machineId: 'mac-1' },
                     codexAccounts: [],
@@ -153,6 +157,7 @@ vi.mock('@/hooks/useAgentUsage', () => ({
             isCodexProfileRefreshing: () => false,
             canRefreshProvider: () => true,
             getProviderRefreshError: () => null,
+            lastRefreshAllError: mocks.lastRefreshAllError,
             refreshAll: mocks.refreshAll,
             refreshProvider: mocks.refreshProvider,
             refreshCodexProfile: mocks.refreshCodexProfile,
@@ -192,6 +197,8 @@ describe('SidebarUsageStrip.web', () => {
         mocks.activeElement = null;
         mocks.percentageDisplay = 'used';
         mocks.rosterMode = 'compact';
+        mocks.lastRefreshAllError = null;
+        mocks.codexStale = false;
         (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
         (globalThis as any).window = {
             innerWidth: 1280,
@@ -234,10 +241,10 @@ describe('SidebarUsageStrip.web', () => {
         vi.useRealTimers();
     });
 
-    it('clamps popover geometry strictly within narrow and short viewports', () => {
+    it('clamps popover geometry strictly within narrow, short, and zoomed/panned visual viewports', () => {
         const narrow = computePopoverPosition(
             { left: 10, right: 230, top: 556, bottom: 596, width: 220 },
-            { width: 240, height: 600 },
+            { width: 240, height: 600, offsetLeft: 0, offsetTop: 0, layoutHeight: 600 },
             false,
         );
         expect(narrow.width).toBe(216);
@@ -246,11 +253,24 @@ describe('SidebarUsageStrip.web', () => {
 
         const shortViewport = computePopoverPosition(
             { left: 56, right: 320, top: 156, bottom: 196, width: 264 },
-            { width: 800, height: 200 },
+            { width: 800, height: 200, offsetLeft: 0, offsetTop: 0, layoutHeight: 200 },
             false,
         );
         expect(shortViewport.bottom).toBeGreaterThanOrEqual(12);
         expect(shortViewport.bottom + shortViewport.maxHeight).toBeLessThanOrEqual(200 - 12);
+
+        // Zoomed & panned visualViewport: visible rect is [200..620] x [150..470] inside 1280x900 layout viewport.
+        const panned = computePopoverPosition(
+            { left: 20, right: 280, top: 820, bottom: 860, width: 260 },
+            { width: 420, height: 320, offsetLeft: 200, offsetTop: 150, layoutWidth: 1280, layoutHeight: 900 },
+            false,
+        );
+        expect(panned.left).toBeGreaterThanOrEqual(200 + 12);
+        expect(panned.left + panned.width).toBeLessThanOrEqual(200 + 420 - 12);
+        const bottomEdge = 900 - panned.bottom;
+        const topEdge = bottomEdge - panned.maxHeight;
+        expect(bottomEdge).toBeLessThanOrEqual(150 + 320 - 12);
+        expect(topEdge).toBeGreaterThanOrEqual(150 + 12);
     });
 
     it('renders compact provider chips with rich accessible summary and refreshes without toggling the popover', () => {
@@ -342,12 +362,23 @@ describe('SidebarUsageStrip.web', () => {
         expect(renderer.root.findByProps({ testID: 'agent-usage-roster' })).toBeTruthy();
         expect(mocks.rowAgyFocus).toHaveBeenCalledOnce();
 
-        // Held-down Escape key repeat MUST NOT immediately close the popover!
-        const repeatEscape = { key: 'Escape', repeat: true, preventDefault: vi.fn(), stopPropagation: vi.fn(), stopImmediatePropagation: vi.fn() };
+        // Held-down Escape key repeat MUST NOT close popover OR leak to an underlying drawer listener!
+        const underlyingDrawerEscape = vi.fn();
+        const dispatchEscapeChain = (evt: any) => {
+            let stopped = false;
+            evt.stopImmediatePropagation = vi.fn(() => { stopped = true; });
+            for (const listener of [...mocks.keydownListeners]) {
+                listener(evt);
+                if (stopped) return;
+            }
+            underlyingDrawerEscape(evt);
+        };
+        const repeatEscape = { key: 'Escape', repeat: true, preventDefault: vi.fn(), stopPropagation: vi.fn() };
         act(() => {
-            mocks.keydownListeners.forEach((listener) => listener(repeatEscape));
+            dispatchEscapeChain(repeatEscape);
         });
         expect(mocks.onOpenChange).not.toHaveBeenCalled();
+        expect(underlyingDrawerEscape).not.toHaveBeenCalled();
 
         // Release Escape keyup, then press second fresh Escape -> closes popover with reason 'escape'.
         act(() => {
@@ -447,17 +478,43 @@ describe('SidebarUsageStrip.web', () => {
         act(() => renderer.unmount());
     });
 
-    it('shares a single stable controller and drill-down state across collapsed rail and expanded strip transitions', () => {
+    it('shares a single stable controller and Portal instance across distinct collapsed rail and expanded strip mounts', () => {
+        const sharedTriggerRef = React.createRef<any>();
+        const sharedPopoverRef = React.createRef<any>();
         let renderer: any;
-        const renderTree = (railMode: boolean, open: boolean) => (
-            <SidebarUsageProvider enabled popoverOpen={open}>
-                <SidebarUsageStrip
-                    railMode={railMode}
-                    open={open}
-                    onOpenChange={mocks.onOpenChange}
-                    onOpenUsageDialog={mocks.onOpenUsageDialog}
-                    onManageAccounts={mocks.onManageAccounts}
-                />
+        const renderTree = (collapsed: boolean, open: boolean) => (
+            <SidebarUsageProvider
+                enabled
+                popoverOpen={open}
+                railMode={collapsed}
+                onOpenChange={mocks.onOpenChange}
+                onOpenUsageDialog={mocks.onOpenUsageDialog}
+                onManageAccounts={mocks.onManageAccounts}
+                triggerRef={sharedTriggerRef}
+                popoverRef={sharedPopoverRef}
+            >
+                {collapsed ? (
+                    <SidebarUsageStrip
+                        key="rail"
+                        railMode
+                        open={open}
+                        onOpenChange={mocks.onOpenChange}
+                        onOpenUsageDialog={mocks.onOpenUsageDialog}
+                        onManageAccounts={mocks.onManageAccounts}
+                        triggerRef={sharedTriggerRef}
+                        popoverRef={sharedPopoverRef}
+                    />
+                ) : (
+                    <SidebarUsageStrip
+                        key="expanded"
+                        open={open}
+                        onOpenChange={mocks.onOpenChange}
+                        onOpenUsageDialog={mocks.onOpenUsageDialog}
+                        onManageAccounts={mocks.onManageAccounts}
+                        triggerRef={sharedTriggerRef}
+                        popoverRef={sharedPopoverRef}
+                    />
+                )}
             </SidebarUsageProvider>
         );
 
@@ -465,6 +522,7 @@ describe('SidebarUsageStrip.web', () => {
             renderer = TestRenderer.create(renderTree(true, true));
         });
         expect(mocks.useAgentUsageCalls).toBe(1);
+        const initialPopoverNode = renderer.root.findByProps({ 'data-testid': 'sidebar-usage-popover' });
 
         // Drill into Antigravity while collapsed in railMode.
         act(() => {
@@ -472,11 +530,12 @@ describe('SidebarUsageStrip.web', () => {
         });
         expect(renderer.root.findByProps({ testID: 'agent-usage-detail-antigravity' })).toBeTruthy();
 
-        // Expand sidebar (railMode=false): controller MUST NOT remount and drill-down stays preserved!
+        // Expand sidebar (distinct unmounted/mounted strip instance): controller AND Portal stay mounted!
         act(() => {
             renderer.update(renderTree(false, true));
         });
         expect(mocks.useAgentUsageCalls).toBe(1);
+        expect(renderer.root.findByProps({ 'data-testid': 'sidebar-usage-popover' })).toBe(initialPopoverNode);
         expect(renderer.root.findByProps({ testID: 'agent-usage-detail-antigravity' })).toBeTruthy();
 
         // Toggle rail trigger when closed.
@@ -487,6 +546,31 @@ describe('SidebarUsageStrip.web', () => {
             renderer.root.findByProps({ testID: 'sidebar-usage-rail-trigger' }).props.onPress();
         });
         expect(mocks.onOpenChange).toHaveBeenCalledWith(true, 'trigger');
+
+        act(() => renderer.unmount());
+    });
+
+    it('surfaces strip-level refresh errors and stale/rate-limited status in accessible summary alongside live percentages', () => {
+        mocks.lastRefreshAllError = 'unsupported-daemon';
+        mocks.codexStale = true;
+        let renderer: any;
+        act(() => {
+            renderer = TestRenderer.create(
+                <SidebarUsageStrip
+                    open={false}
+                    onOpenChange={mocks.onOpenChange}
+                    onOpenUsageDialog={mocks.onOpenUsageDialog}
+                    onManageAccounts={mocks.onManageAccounts}
+                />,
+            );
+        });
+
+        const trigger = renderer.root.findByProps({ testID: 'sidebar-usage-strip-trigger' });
+        expect(trigger.props.accessibilityLabel).toContain('Codex 56%');
+        expect(trigger.props.accessibilityLabel).toContain('usage.rateLimited');
+        expect(trigger.props.accessibilityLabel).toContain('usage.daemonUnsupported');
+        expect(renderer.root.findByProps({ testID: 'sidebar-usage-strip-refresh-error' })).toBeTruthy();
+        expect(renderer.root.findByProps({ testID: 'sidebar-usage-strip-error-status' }).props['aria-live']).toBe('polite');
 
         act(() => renderer.unmount());
     });
