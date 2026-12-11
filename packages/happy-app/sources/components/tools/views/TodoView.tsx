@@ -143,16 +143,25 @@ export const TodoView = React.memo<ToolViewProps>(({ tool }) => {
                                 key={todo.id || `todo-${index}`}
                                 style={styles.stepRow}
                                 testID={`todo-checklist-step-${index}`}
+                                accessible={true}
                                 accessibilityLabel={`${statusLabel}: ${todo.content}`}
                             >
-                                <View style={styles.stepIcon}>
+                                <View
+                                    style={styles.stepIcon}
+                                    importantForAccessibility="no-hide-descendants"
+                                    accessibilityElementsHidden
+                                >
                                     <Ionicons
                                         name={iconName}
                                         size={14}
                                         color={iconColor}
                                     />
                                 </View>
-                                <Text style={textStyle}>
+                                <Text
+                                    style={textStyle}
+                                    importantForAccessibility="no"
+                                    accessibilityElementsHidden
+                                >
                                     {todo.content}
                                 </Text>
                             </View>
@@ -166,7 +175,7 @@ export const TodoView = React.memo<ToolViewProps>(({ tool }) => {
 
 const styles = StyleSheet.create((theme) => ({
     card: {
-        backgroundColor: theme.colors.surfaceHigh,
+        backgroundColor: theme.colors.surface,
         borderColor: theme.colors.divider,
         borderWidth: StyleSheet.hairlineWidth,
         borderRadius: theme.borderRadius.md,

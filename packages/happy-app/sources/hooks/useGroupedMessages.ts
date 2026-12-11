@@ -8,7 +8,7 @@ import { getSkillNamesFromTool } from '@/utils/conversationActivity';
 import { isGeneratedImageFileInput } from '@/hooks/generatedImagesModel';
 import type { Session } from '@/sync/storageTypes';
 import { readAgentRoleResult } from '@/components/tools/views/agentRoleResult';
-import { isTodoChecklistTool } from '@/utils/todoChecklist';
+import { isExplicitTodoClearTool, isTodoChecklistTool } from '@/utils/todoChecklist';
 
 // Display item types for the grouped message list
 export type TextItem = {
@@ -721,18 +721,24 @@ function isTodoChecklistMessage(msg: Message): boolean {
     return msg.kind === 'tool-call' && isTodoChecklistTool(msg.tool);
 }
 
+function isExplicitTodoClearMessage(msg: Message): boolean {
+    return msg.kind === 'tool-call' && isExplicitTodoClearTool(msg.tool);
+}
+
 /**
  * Antigravity `update_steps` and Claude `TodoWrite` emit a full step snapshot on
  * each progress update. Coalesce snapshots within the same assistant turn onto the
  * earliest checklist entry in that turn so the checklist updates smoothly in place
- * with a stable key instead of repeating cards across the timeline.
+ * with a stable key instead of repeating cards across the timeline. If the latest
+ * snapshot in the turn is an explicit empty clear (`[]`), drop the cleared plan
+ * entries from that turn cleanly.
  */
 function coalesceTurnTodoChecklists(messages: Message[]): Message[] {
     const turnOf = getTurnAssignments(messages);
     const indexesByTurn = new Map<number, number[]>();
 
     for (let i = 0; i < messages.length; i++) {
-        if (!isTodoChecklistMessage(messages[i])) continue;
+        if (!isTodoChecklistMessage(messages[i]) && !isExplicitTodoClearMessage(messages[i])) continue;
         const turn = turnOf[i];
         const list = indexesByTurn.get(turn);
         if (list) list.push(i);
@@ -740,25 +746,31 @@ function coalesceTurnTodoChecklists(messages: Message[]): Message[] {
     }
 
     const latestByAnchor = new Map<number, Message>();
-    const supersededIndexes = new Set<number>();
+    const droppedIndexes = new Set<number>();
     for (const indexes of indexesByTurn.values()) {
-        if (indexes.length < 2) continue;
         // messages is newest-first: smallest index is latest snapshot, largest is anchor.
         const newestIdx = indexes[0];
+        if (isExplicitTodoClearMessage(messages[newestIdx])) {
+            for (const index of indexes) {
+                droppedIndexes.add(index);
+            }
+            continue;
+        }
+        if (indexes.length < 2) continue;
         const anchorIdx = indexes[indexes.length - 1];
         latestByAnchor.set(anchorIdx, messages[newestIdx]);
         for (let k = 0; k < indexes.length - 1; k++) {
-            supersededIndexes.add(indexes[k]);
+            droppedIndexes.add(indexes[k]);
         }
     }
 
-    if (supersededIndexes.size === 0) {
+    if (droppedIndexes.size === 0) {
         return messages;
     }
 
     const result: Message[] = [];
     for (let i = 0; i < messages.length; i++) {
-        if (supersededIndexes.has(i)) continue;
+        if (droppedIndexes.has(i)) continue;
         const latest = latestByAnchor.get(i);
         const current = messages[i];
         if (latest && latest.kind === 'tool-call' && current.kind === 'tool-call') {

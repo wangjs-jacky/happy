@@ -16,12 +16,12 @@ export function extractTodoChecklistItems(
     }
 
     const resultTodos = TodoItemsSchema.safeParse(tool.result?.newTodos);
-    if (resultTodos.success && resultTodos.data.length > 0) {
+    if (resultTodos.success) {
         return resultTodos.data;
     }
 
     const inputTodos = TodoItemsSchema.safeParse(tool.input?.todos);
-    if (inputTodos.success && inputTodos.data.length > 0) {
+    if (inputTodos.success) {
         return inputTodos.data;
     }
 
@@ -35,6 +35,20 @@ export function isTodoChecklistTool(
         return false;
     }
     return extractTodoChecklistItems(tool).length > 0;
+}
+
+export function isExplicitTodoClearTool(
+    tool: Pick<ToolCall, 'name' | 'input' | 'result' | 'state' | 'permission'>,
+): boolean {
+    if (tool.name !== 'TodoWrite' || tool.state !== 'completed' || tool.permission?.status === 'pending') {
+        return false;
+    }
+    const resultTodos = TodoItemsSchema.safeParse(tool.result?.newTodos);
+    if (resultTodos.success) {
+        return resultTodos.data.length === 0;
+    }
+    const inputTodos = TodoItemsSchema.safeParse(tool.input?.todos);
+    return inputTodos.success && inputTodos.data.length === 0;
 }
 
 export function summarizeTodoChecklist(items: readonly TodoItem[]): TodoChecklistSummary {

@@ -103,6 +103,7 @@ describe('AcpBackend plan and Antigravity update_steps handling', () => {
     });
 
     expect(emitted).toEqual([
+      { type: 'status', status: 'running' },
       {
         type: 'event',
         name: 'plan',
@@ -113,6 +114,8 @@ describe('AcpBackend plan and Antigravity update_steps handling', () => {
           ],
         },
       },
+      { type: 'status', status: 'idle' },
+      { type: 'status', status: 'running' },
       {
         type: 'event',
         name: 'plan',
@@ -123,10 +126,48 @@ describe('AcpBackend plan and Antigravity update_steps handling', () => {
           ],
         },
       },
+      { type: 'status', status: 'idle' },
     ]);
   });
 
-  it('handles standard ACP plan session updates with entries', () => {
+  it('emits idle without committing plan when an Antigravity update_steps call fails', () => {
+    const backend = new AcpBackend({
+      agentName: 'antigravity',
+      cwd: '/tmp',
+      command: 'agy',
+      args: ['acp'],
+    });
+    const emitted: AgentMessage[] = [];
+    backend.onMessage((msg) => emitted.push(msg));
+
+    const handleUpdate = (backend as unknown as { handleSessionUpdate: (params: unknown) => void }).handleSessionUpdate.bind(backend);
+    handleUpdate({
+      sessionId: 'sess-agy',
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_fail',
+        title: 'Run update_steps',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { steps: [{ title: 'Should not persist', status: 'in_progress' }] },
+      },
+    });
+    handleUpdate({
+      sessionId: 'sess-agy',
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_fail',
+        status: 'failed',
+      },
+    });
+
+    expect(emitted).toEqual([
+      { type: 'status', status: 'running' },
+      { type: 'status', status: 'idle' },
+    ]);
+  });
+
+  it('handles standard ACP plan session updates including explicit clears', async () => {
     const backend = new AcpBackend({
       agentName: 'opencode',
       cwd: '/tmp',
@@ -147,6 +188,13 @@ describe('AcpBackend plan and Antigravity update_steps handling', () => {
         ],
       },
     });
+    handleUpdate({
+      sessionId: 'sess-acp',
+      update: {
+        sessionUpdate: 'plan',
+        entries: [],
+      },
+    });
 
     expect(emitted).toEqual([
       {
@@ -159,6 +207,12 @@ describe('AcpBackend plan and Antigravity update_steps handling', () => {
           ],
         },
       },
+      {
+        type: 'event',
+        name: 'plan',
+        payload: { entries: [] },
+      },
     ]);
+    await backend.dispose();
   });
 });

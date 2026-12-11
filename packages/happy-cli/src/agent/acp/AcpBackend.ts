@@ -1012,11 +1012,17 @@ export class AcpBackend implements AgentBackend {
         notification.sessionId,
         update as Record<string, unknown>,
       );
-      if (intercepted.action === 'drop') {
-        return;
-      }
-      if (intercepted.action === 'plan') {
-        handlePlanUpdate({ sessionUpdate: 'plan', entries: intercepted.entries }, ctx);
+      if (intercepted.action !== 'pass') {
+        if (intercepted.action === 'plan') {
+          handlePlanUpdate({ sessionUpdate: 'plan', entries: intercepted.entries }, ctx);
+        }
+        if (intercepted.lifecycle === 'started') {
+          ctx.clearIdleTimeout();
+          ctx.emit({ type: 'status', status: 'running' });
+        } else if (intercepted.lifecycle === 'terminal' && ctx.activeToolCalls.size === 0) {
+          ctx.clearIdleTimeout();
+          ctx.emitIdleStatus();
+        }
         return;
       }
     }

@@ -130,7 +130,6 @@ export class AcpSessionManager {
     this.roleCalls.clear();
     this.savedRoleReceipts.clear();
     this.lastPlanFingerprint = null;
-    this.lastPlanTodos = [];
     return [
       createEnvelope('agent', { t: 'turn-start', ...(localIds?.length ? { localIds } : {}) }, { turn: this.currentTurnId, time: this.nextTime() }),
     ];
@@ -153,7 +152,6 @@ export class AcpSessionManager {
     this.roleCalls.clear();
     this.savedRoleReceipts.clear();
     this.lastPlanFingerprint = null;
-    this.lastPlanTodos = [];
     return [
       ...flushed,
       createEnvelope('agent', { t: 'turn-end', status }, { turn: turnId, time: this.nextTime() }),
@@ -188,7 +186,10 @@ export class AcpSessionManager {
 
     if (msg.type === 'event' && msg.name === 'plan') {
       const todos = normalizeAcpPlanEntries(msg.payload);
-      if (!todos || todos.length === 0) {
+      if (todos === null) {
+        return [];
+      }
+      if (todos.length === 0 && this.lastPlanTodos.length === 0) {
         return [];
       }
       const fingerprint = JSON.stringify(todos);

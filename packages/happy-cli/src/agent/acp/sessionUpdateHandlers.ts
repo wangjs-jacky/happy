@@ -552,7 +552,8 @@ export function handleLegacyMessageChunk(
 }
 
 /**
- * Handle plan update (standard ACP `sessionUpdate: "plan"` with `entries`, or legacy `update.plan`)
+ * Handle plan update (standard ACP `sessionUpdate: "plan"` with `entries`, or legacy `update.plan`).
+ * Explicit empty arrays are preserved as plan clears; malformed inputs are ignored.
  */
 export function handlePlanUpdate(
   update: SessionUpdate,
@@ -566,7 +567,7 @@ export function handlePlanUpdate(
   }
 
   const entries = normalizeAcpPlanEntries(rawPlan);
-  if (!entries || entries.length === 0) {
+  if (entries === null) {
     return { handled: update.sessionUpdate === 'plan' };
   }
 
@@ -575,6 +576,16 @@ export function handlePlanUpdate(
     name: 'plan',
     payload: { entries },
   });
+
+  if (update.sessionUpdate === 'plan') {
+    ctx.clearIdleTimeout();
+    const idleTimeoutMs = ctx.transport.getIdleTimeout?.() ?? DEFAULT_IDLE_TIMEOUT_MS;
+    ctx.setIdleTimeout(() => {
+      if (ctx.activeToolCalls.size === 0) {
+        ctx.emitIdleStatus();
+      }
+    }, idleTimeoutMs);
+  }
 
   return { handled: true };
 }

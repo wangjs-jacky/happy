@@ -623,10 +623,36 @@ describe('AcpSessionManager plan checklist mapping', () => {
     expect(nextTurn).toHaveLength(2);
   });
 
-  it('ignores empty or malformed plan payloads', () => {
+  it('emits an explicit empty TodoWrite when clearing an active plan, and ignores initial empty or malformed payloads', () => {
     const mapper = new AcpSessionManager();
     mapper.startTurn();
     expect(mapper.mapMessage({ type: 'event', name: 'plan', payload: { entries: [] } })).toEqual([]);
     expect(mapper.mapMessage({ type: 'event', name: 'plan', payload: null })).toEqual([]);
+
+    const published = mapper.mapMessage({
+      type: 'event',
+      name: 'plan',
+      payload: { entries: [{ content: 'Open step', status: 'in_progress' }] },
+    });
+    expect(published).toHaveLength(2);
+
+    const cleared = mapper.mapMessage({
+      type: 'event',
+      name: 'plan',
+      payload: { entries: [] },
+    });
+    expect(cleared).toHaveLength(2);
+    expect(cleared[0].ev).toMatchObject({ t: 'tool-call-start', name: 'TodoWrite', args: { todos: [] } });
+    expect(cleared[1].ev).toMatchObject({
+      t: 'tool-call-end',
+      status: 'completed',
+      output: {
+        oldTodos: [{ content: 'Open step', status: 'in_progress' }],
+        newTodos: [],
+      },
+    });
+
+    // Repeated clear is a no-op once already cleared
+    expect(mapper.mapMessage({ type: 'event', name: 'plan', payload: { entries: [] } })).toEqual([]);
   });
 });

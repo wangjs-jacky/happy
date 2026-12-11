@@ -4384,6 +4384,42 @@ describe('reducer', () => {
                 { content: 'Step 2', status: 'skipped' },
                 { content: 'Step 3', status: 'failed' },
             ]);
+
+            const cleared = reducer(state, [
+                {
+                    id: 'agy-todo-clear-call',
+                    localId: null,
+                    createdAt: 1020,
+                    role: 'agent',
+                    isSidechain: false,
+                    content: [{
+                        type: 'tool-call',
+                        id: 'tool-agy-clear',
+                        name: 'TodoWrite',
+                        input: { todos: [] },
+                        description: 'Update Tasks',
+                        uuid: 'tool-uuid-agy-clear',
+                        parentUUID: null,
+                    }],
+                },
+                {
+                    id: 'agy-todo-clear-result',
+                    localId: null,
+                    createdAt: 1030,
+                    role: 'agent',
+                    isSidechain: false,
+                    content: [{
+                        type: 'tool-result',
+                        tool_use_id: 'tool-agy-clear',
+                        content: { oldTodos: result.todos, newTodos: [] },
+                        is_error: false,
+                        uuid: 'tool-uuid-agy-clear',
+                        parentUUID: null,
+                    }],
+                },
+            ]);
+
+            expect(cleared.todos).toEqual([]);
         });
 
         it('ignores malformed TodoWrite input that later fails validation', () => {

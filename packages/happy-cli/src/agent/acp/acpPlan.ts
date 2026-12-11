@@ -61,10 +61,21 @@ function extractRawEntries(input: unknown): readonly unknown[] | null {
   return null;
 }
 
+/**
+ * Normalizes ACP plan entries or Antigravity `update_steps` steps.
+ *
+ * Returns:
+ * - `[]` when the payload explicitly carries an empty list (an explicit clear)
+ * - `AcpPlanTodo[]` when at least one valid entry is present
+ * - `null` when the payload has no plan list or every element is malformed
+ */
 export function normalizeAcpPlanEntries(input: unknown): AcpPlanTodo[] | null {
   const rawEntries = extractRawEntries(input);
   if (!rawEntries) {
     return null;
+  }
+  if (rawEntries.length === 0) {
+    return [];
   }
 
   const todos: AcpPlanTodo[] = [];
@@ -94,13 +105,15 @@ export function normalizeAcpPlanEntries(input: unknown): AcpPlanTodo[] | null {
     });
   }
 
-  return todos;
+  return todos.length > 0 ? todos : null;
 }
+
+export type AntigravityUpdateStepsLifecycle = 'started' | 'none' | 'terminal';
 
 export type AntigravityUpdateStepsInterceptResult =
   | { action: 'pass' }
-  | { action: 'drop' }
-  | { action: 'plan'; entries: AcpPlanTodo[] };
+  | { action: 'drop'; lifecycle: AntigravityUpdateStepsLifecycle }
+  | { action: 'plan'; entries: AcpPlanTodo[]; lifecycle: 'terminal' };
 
 const MAX_TRACKED_UPDATE_STEPS_CALLS = 512;
 
@@ -114,15 +127,18 @@ function isAntigravityUpdateStepsUpdate(update: Record<string, unknown>): boolea
 
 /**
  * Antigravity CLI (`agy acp`) reports its `update_steps` checklist as `tool_call` /
- * `tool_call_update` notifications rather than standard ACP `plan` updates, and newer
- * releases repeat identical `rawInput.steps` on both `in_progress` and `completed`.
+ * `tool_call_update` notifications rather than standard ACP `plan` updates.
  *
- * This tracker intercepts `update_steps` notifications per `toolCallId`, emits a
- * normalized ACP `plan` only when the step snapshot actually changes, and drops the
- * raw tool-call lifecycle updates so no noisy `other` tool row leaks into chat.
+ * This tracker buffers parsed steps for each tracked `toolCallId` until the call
+ * reaches `status: "completed"`:
+ * - `failed` / `cancelled` calls discard buffered steps without mutating the plan.
+ * - `agy 1.5.16` (steps on `tool_call`, bare `completed` on `tool_call_update`) and
+ *   `agy 1.5.21` (steps repeated on both) both emit exactly one plan update on completion.
+ * - Terminal lifecycle is reported back to `AcpBackend` so checklist-only turns still
+ *   emit `idle` when no other active tool calls remain.
  */
 export function createAntigravityUpdateStepsTracker() {
-  const trackedCalls = new Map<string, string | null>();
+  const trackedCalls = new Map<string, { entries: AcpPlanTodo[] | null }>();
 
   return {
     intercept(
@@ -142,9 +158,12 @@ export function createAntigravityUpdateStepsTracker() {
       }
 
       const key = `${sessionId ?? ''}\u0000${toolCallId}`;
-      const isMatched = isAntigravityUpdateStepsUpdate(update);
-      if (isMatched && !trackedCalls.has(key)) {
-        trackedCalls.set(key, null);
+      let state = trackedCalls.get(key);
+      let isFirstSeen = false;
+      if (!state && isAntigravityUpdateStepsUpdate(update)) {
+        state = { entries: null };
+        trackedCalls.set(key, state);
+        isFirstSeen = true;
         if (trackedCalls.size > MAX_TRACKED_UPDATE_STEPS_CALLS) {
           const oldest = trackedCalls.keys().next().value;
           if (oldest !== undefined) {
@@ -153,36 +172,31 @@ export function createAntigravityUpdateStepsTracker() {
         }
       }
 
-      if (!trackedCalls.has(key)) {
+      if (!state) {
         return { action: 'pass' };
       }
 
       const status = typeof update.status === 'string' ? update.status : undefined;
       if (status === 'failed' || status === 'cancelled') {
         trackedCalls.delete(key);
-        return { action: 'drop' };
+        return { action: 'drop', lifecycle: 'terminal' };
       }
 
-      const entries = normalizeAcpPlanEntries(update.rawInput ?? update.args);
-      const previousFingerprint = trackedCalls.get(key) ?? null;
-
-      if (entries && entries.length > 0) {
-        const fingerprint = JSON.stringify(entries);
-        if (status === 'completed') {
-          trackedCalls.delete(key);
-        } else {
-          trackedCalls.set(key, fingerprint);
-        }
-        if (fingerprint === previousFingerprint) {
-          return { action: 'drop' };
-        }
-        return { action: 'plan', entries };
+      const parsed = normalizeAcpPlanEntries(update.rawInput ?? update.args);
+      if (parsed !== null) {
+        state.entries = parsed;
       }
 
       if (status === 'completed') {
+        const committed = state.entries;
         trackedCalls.delete(key);
+        if (committed !== null) {
+          return { action: 'plan', entries: committed, lifecycle: 'terminal' };
+        }
+        return { action: 'drop', lifecycle: 'terminal' };
       }
-      return { action: 'drop' };
+
+      return { action: 'drop', lifecycle: isFirstSeen ? 'started' : 'none' };
     },
 
     clear(): void {

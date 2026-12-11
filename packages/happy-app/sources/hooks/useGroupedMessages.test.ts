@@ -1232,4 +1232,13 @@ describe('TodoWrite task checklist coalescing and grouping', () => {
             ['tool-group', 'group-bash-before'],
         ]);
     });
+
+    it.each([true, false])('removes a turn checklist when explicitly cleared with an empty TodoWrite (groupToolCalls=%s)', (enabled) => {
+        const initial = todoMessage('todo-1', 10, [{ content: 'Unfinished step', status: 'in_progress' }]);
+        const cleared = todoMessage('todo-clear', 20, []);
+        const user: Message = { kind: 'user-text', id: 'user-1', localId: null, createdAt: 5, text: 'Run' };
+
+        const items = groupMessagesForDisplay([cleared, initial, user], enabled, { currentTurnActive: true });
+        expect(items.some((item) => item.type === 'message' && item.message.kind === 'tool-call' && item.message.tool.name === 'TodoWrite')).toBe(false);
+    });
 });

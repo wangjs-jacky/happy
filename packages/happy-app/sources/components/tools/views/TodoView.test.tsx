@@ -135,7 +135,8 @@ describe('TodoView task checklist', () => {
         });
 
         const card = renderer.root.findByProps({ testID: 'todo-checklist-card' });
-        expect(card.props.style.backgroundColor).toBe(theme.colors.surfaceHigh);
+        expect(card.props.style.backgroundColor).toBe(theme.colors.surface);
+        expect(card.props.style.backgroundColor).not.toBe(theme.colors.surfacePressed);
         expect(card.props.style.borderColor).toBe(theme.colors.divider);
 
         const toggle = renderer.root.findByProps({ testID: 'todo-checklist-toggle' });
@@ -152,6 +153,7 @@ describe('TodoView task checklist', () => {
 
         for (const expected of stepExpectations) {
             const row = renderer.root.findByProps({ testID: `todo-checklist-step-${expected.index}` });
+            expect(row.props.accessible).toBe(true);
             expect(row.props.accessibilityLabel).toBe(expected.label);
             const icon = row.findByType('Ionicons');
             expect(icon.props.name).toBe(expected.icon);
