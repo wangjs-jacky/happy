@@ -176,6 +176,13 @@ describe('ToolView MCP App presentation', () => {
         });
         expect(renderer.root.findAllByProps({ testID: 'tool-card-header' })).toHaveLength(1);
         act(() => renderer.unmount());
+
+        const cancelledTool = { ...checklistTool, state: 'cancelled' as const, result: undefined };
+        act(() => {
+            renderer = TestRenderer.create(<ToolView metadata={null} tool={cancelledTool} sessionId="session-1" />);
+        });
+        expect(renderer.root.findAllByProps({ testID: 'tool-card-header' })).toHaveLength(1);
+        act(() => renderer.unmount());
     });
 });
 

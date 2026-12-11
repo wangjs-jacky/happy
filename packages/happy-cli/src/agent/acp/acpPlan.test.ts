@@ -66,7 +66,7 @@ describe('createAntigravityUpdateStepsTracker', () => {
           ],
         },
       }),
-    ).toEqual({ action: 'drop', lifecycle: 'started' });
+    ).toEqual({ action: 'drop', toolCallId: 'update-steps-1', lifecycle: 'started' });
 
     expect(
       tracker.intercept('sess-1', {
@@ -76,6 +76,7 @@ describe('createAntigravityUpdateStepsTracker', () => {
       }),
     ).toEqual({
       action: 'plan',
+      toolCallId: 'update-steps-1',
       lifecycle: 'terminal',
       entries: [
         { content: 'Create a.txt', status: 'in_progress' },
@@ -84,7 +85,7 @@ describe('createAntigravityUpdateStepsTracker', () => {
     });
   });
 
-  it('commits agy 1.5.21 repeated rawInput once on completed', () => {
+  it('commits agy 1.5.21 repeated rawInput once on completed and ignores stale replays of terminal IDs', () => {
     const tracker = createAntigravityUpdateStepsTracker();
     const steps = [
       { status: 'in_progress', title: 'Step A' },
@@ -103,7 +104,7 @@ describe('createAntigravityUpdateStepsTracker', () => {
         args: { steps },
         rawInput: { steps },
       }),
-    ).toEqual({ action: 'drop', lifecycle: 'started' });
+    ).toEqual({ action: 'drop', toolCallId: 'call_1', lifecycle: 'started' });
 
     expect(
       tracker.intercept('sess-1', {
@@ -118,6 +119,7 @@ describe('createAntigravityUpdateStepsTracker', () => {
       }),
     ).toEqual({
       action: 'plan',
+      toolCallId: 'call_1',
       lifecycle: 'terminal',
       entries: [
         { content: 'Step A', status: 'in_progress' },
@@ -125,6 +127,19 @@ describe('createAntigravityUpdateStepsTracker', () => {
         { content: 'Step C', status: 'skipped' },
       ],
     });
+
+    // Replaying the completed call_1 after a newer checklist cannot roll back the plan
+    expect(
+      tracker.intercept('sess-1', {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_1',
+        name: 'update_steps',
+        title: 'Run update_steps',
+        kind: 'other',
+        status: 'completed',
+        rawInput: { steps },
+      }),
+    ).toEqual({ action: 'drop', toolCallId: 'call_1', lifecycle: 'none' });
   });
 
   it('never commits steps when an in_progress update_steps call later fails or cancels', () => {
@@ -139,7 +154,7 @@ describe('createAntigravityUpdateStepsTracker', () => {
         status: 'in_progress',
         rawInput: { steps: [{ title: 'Rejected plan', status: 'in_progress' }] },
       }),
-    ).toEqual({ action: 'drop', lifecycle: 'started' });
+    ).toEqual({ action: 'drop', toolCallId: 'call_rejected', lifecycle: 'started' });
 
     expect(
       tracker.intercept('sess-1', {
@@ -147,7 +162,7 @@ describe('createAntigravityUpdateStepsTracker', () => {
         toolCallId: 'call_rejected',
         status: 'failed',
       }),
-    ).toEqual({ action: 'drop', lifecycle: 'terminal' });
+    ).toEqual({ action: 'drop', toolCallId: 'call_rejected', lifecycle: 'terminal' });
 
     expect(
       tracker.intercept('sess-1', {
@@ -158,7 +173,7 @@ describe('createAntigravityUpdateStepsTracker', () => {
         status: 'in_progress',
         rawInput: { steps: [{ title: 'Cancelled plan', status: 'pending' }] },
       }),
-    ).toEqual({ action: 'drop', lifecycle: 'started' });
+    ).toEqual({ action: 'drop', toolCallId: 'call_cancelled', lifecycle: 'started' });
 
     expect(
       tracker.intercept('sess-1', {
@@ -166,7 +181,7 @@ describe('createAntigravityUpdateStepsTracker', () => {
         toolCallId: 'call_cancelled',
         status: 'cancelled',
       }),
-    ).toEqual({ action: 'drop', lifecycle: 'terminal' });
+    ).toEqual({ action: 'drop', toolCallId: 'call_cancelled', lifecycle: 'terminal' });
   });
 
   it('commits late rawInput on completion and supports explicit empty clear', () => {
@@ -180,7 +195,7 @@ describe('createAntigravityUpdateStepsTracker', () => {
         kind: 'other',
         status: 'pending',
       }),
-    ).toEqual({ action: 'drop', lifecycle: 'started' });
+    ).toEqual({ action: 'drop', toolCallId: 'call_late', lifecycle: 'started' });
 
     expect(
       tracker.intercept('sess-1', {
@@ -191,6 +206,7 @@ describe('createAntigravityUpdateStepsTracker', () => {
       }),
     ).toEqual({
       action: 'plan',
+      toolCallId: 'call_late',
       lifecycle: 'terminal',
       entries: [{ content: 'Late step', status: 'completed' }],
     });
@@ -206,6 +222,7 @@ describe('createAntigravityUpdateStepsTracker', () => {
       }),
     ).toEqual({
       action: 'plan',
+      toolCallId: 'call_clear',
       lifecycle: 'terminal',
       entries: [],
     });

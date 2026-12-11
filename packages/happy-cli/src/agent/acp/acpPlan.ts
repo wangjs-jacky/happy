@@ -112,10 +112,14 @@ export type AntigravityUpdateStepsLifecycle = 'started' | 'none' | 'terminal';
 
 export type AntigravityUpdateStepsInterceptResult =
   | { action: 'pass' }
-  | { action: 'drop'; lifecycle: AntigravityUpdateStepsLifecycle }
-  | { action: 'plan'; entries: AcpPlanTodo[]; lifecycle: 'terminal' };
+  | { action: 'drop'; toolCallId: string; lifecycle: AntigravityUpdateStepsLifecycle }
+  | { action: 'plan'; toolCallId: string; entries: AcpPlanTodo[]; lifecycle: 'terminal' };
 
 const MAX_TRACKED_UPDATE_STEPS_CALLS = 512;
+
+type TrackedCallState =
+  | { terminal: false; entries: AcpPlanTodo[] | null }
+  | { terminal: true };
 
 function isAntigravityUpdateStepsUpdate(update: Record<string, unknown>): boolean {
   const nameMatches = update.name === 'update_steps' || update.title === 'Run update_steps';
@@ -132,13 +136,25 @@ function isAntigravityUpdateStepsUpdate(update: Record<string, unknown>): boolea
  * This tracker buffers parsed steps for each tracked `toolCallId` until the call
  * reaches `status: "completed"`:
  * - `failed` / `cancelled` calls discard buffered steps without mutating the plan.
- * - `agy 1.5.16` (steps on `tool_call`, bare `completed` on `tool_call_update`) and
- *   `agy 1.5.21` (steps repeated on both) both emit exactly one plan update on completion.
- * - Terminal lifecycle is reported back to `AcpBackend` so checklist-only turns still
- *   emit `idle` when no other active tool calls remain.
+ * - Completed/failed/cancelled IDs are retained (bounded) as terminal so replayed
+ *   updates for an older call cannot roll back a newer checklist.
+ * - Call IDs and lifecycle transitions are returned to `AcpBackend` so active
+ *   `update_steps` calls participate in `activeToolCalls` without emitting tool rows.
  */
 export function createAntigravityUpdateStepsTracker() {
-  const trackedCalls = new Map<string, { entries: AcpPlanTodo[] | null }>();
+  const trackedCalls = new Map<string, TrackedCallState>();
+
+  const setTracked = (key: string, value: TrackedCallState) => {
+    // Refresh insertion order so recently seen IDs stay retained when bounding size.
+    trackedCalls.delete(key);
+    trackedCalls.set(key, value);
+    if (trackedCalls.size > MAX_TRACKED_UPDATE_STEPS_CALLS) {
+      const oldest = trackedCalls.keys().next().value;
+      if (oldest !== undefined) {
+        trackedCalls.delete(oldest);
+      }
+    }
+  };
 
   return {
     intercept(
@@ -159,17 +175,15 @@ export function createAntigravityUpdateStepsTracker() {
 
       const key = `${sessionId ?? ''}\u0000${toolCallId}`;
       let state = trackedCalls.get(key);
+      if (state?.terminal) {
+        return { action: 'drop', toolCallId, lifecycle: 'none' };
+      }
+
       let isFirstSeen = false;
       if (!state && isAntigravityUpdateStepsUpdate(update)) {
-        state = { entries: null };
-        trackedCalls.set(key, state);
+        state = { terminal: false, entries: null };
+        setTracked(key, state);
         isFirstSeen = true;
-        if (trackedCalls.size > MAX_TRACKED_UPDATE_STEPS_CALLS) {
-          const oldest = trackedCalls.keys().next().value;
-          if (oldest !== undefined) {
-            trackedCalls.delete(oldest);
-          }
-        }
       }
 
       if (!state) {
@@ -178,8 +192,8 @@ export function createAntigravityUpdateStepsTracker() {
 
       const status = typeof update.status === 'string' ? update.status : undefined;
       if (status === 'failed' || status === 'cancelled') {
-        trackedCalls.delete(key);
-        return { action: 'drop', lifecycle: 'terminal' };
+        setTracked(key, { terminal: true });
+        return { action: 'drop', toolCallId, lifecycle: 'terminal' };
       }
 
       const parsed = normalizeAcpPlanEntries(update.rawInput ?? update.args);
@@ -189,14 +203,14 @@ export function createAntigravityUpdateStepsTracker() {
 
       if (status === 'completed') {
         const committed = state.entries;
-        trackedCalls.delete(key);
+        setTracked(key, { terminal: true });
         if (committed !== null) {
-          return { action: 'plan', entries: committed, lifecycle: 'terminal' };
+          return { action: 'plan', toolCallId, entries: committed, lifecycle: 'terminal' };
         }
-        return { action: 'drop', lifecycle: 'terminal' };
+        return { action: 'drop', toolCallId, lifecycle: 'terminal' };
       }
 
-      return { action: 'drop', lifecycle: isFirstSeen ? 'started' : 'none' };
+      return { action: 'drop', toolCallId, lifecycle: isFirstSeen ? 'started' : 'none' };
     },
 
     clear(): void {

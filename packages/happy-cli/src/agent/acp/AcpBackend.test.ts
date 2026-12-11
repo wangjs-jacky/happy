@@ -167,6 +167,85 @@ describe('AcpBackend plan and Antigravity update_steps handling', () => {
     ]);
   });
 
+  it('keeps activeToolCalls busy while an intercepted update_steps overlaps another tool', () => {
+    const backend = new AcpBackend({
+      agentName: 'antigravity',
+      cwd: '/tmp',
+      command: 'agy',
+      args: ['acp'],
+    });
+    const statuses: string[] = [];
+    backend.onMessage((msg) => {
+      if (msg.type === 'status') statuses.push(msg.status);
+    });
+
+    const handleUpdate = (backend as unknown as { handleSessionUpdate: (params: unknown) => void }).handleSessionUpdate.bind(backend);
+    handleUpdate({
+      sessionId: 'sess-agy',
+      update: { sessionUpdate: 'tool_call', toolCallId: 'read-1', kind: 'read', status: 'in_progress' },
+    });
+    handleUpdate({
+      sessionId: 'sess-agy',
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'plan-1',
+        title: 'Run update_steps',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { steps: [{ title: 'Read', status: 'in_progress' }] },
+      },
+    });
+    handleUpdate({
+      sessionId: 'sess-agy',
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'read-1', status: 'completed' },
+    });
+    // read-1 finished, but plan-1 is still active -> no premature idle!
+    expect(statuses).toEqual(['running', 'running']);
+
+    handleUpdate({
+      sessionId: 'sess-agy',
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'plan-1', status: 'completed' },
+    });
+    expect(statuses).toEqual(['running', 'running', 'idle']);
+  });
+
+  it('does not emit premature idle from a standard ACP plan update and emits idle on plan-only prompt completion', async () => {
+    const backend = new AcpBackend({
+      agentName: 'opencode',
+      cwd: '/tmp',
+      command: 'opencode',
+      args: ['acp'],
+    });
+    const emitted: AgentMessage[] = [];
+    backend.onMessage((msg) => emitted.push(msg));
+
+    const handleUpdate = (backend as unknown as { handleSessionUpdate: (params: unknown) => void }).handleSessionUpdate.bind(backend);
+    let resolvePrompt!: (value: { stopReason: string }) => void;
+    (backend as unknown as { acpSessionId: string }).acpSessionId = 'sess-acp';
+    (backend as unknown as { connection: { prompt: () => Promise<{ stopReason: string }> } }).connection = {
+      prompt: () => new Promise((resolve) => {
+        resolvePrompt = resolve;
+      }),
+    };
+
+    const promptPromise = backend.sendPrompt('sess-acp', 'Plan this work');
+    handleUpdate({
+      sessionId: 'sess-acp',
+      update: {
+        sessionUpdate: 'plan',
+        entries: [{ content: 'Audit code', status: 'in_progress', priority: 'high' }],
+      },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(emitted.some((msg) => msg.type === 'status' && msg.status === 'idle')).toBe(false);
+
+    resolvePrompt({ stopReason: 'end_turn' });
+    await promptPromise;
+    expect(emitted.filter((msg) => msg.type === 'status' && msg.status === 'idle')).toHaveLength(1);
+    await backend.dispose();
+  });
+
   it('handles standard ACP plan session updates including explicit clears', async () => {
     const backend = new AcpBackend({
       agentName: 'opencode',

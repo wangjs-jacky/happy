@@ -1241,4 +1241,23 @@ describe('TodoWrite task checklist coalescing and grouping', () => {
         const items = groupMessagesForDisplay([cleared, initial, user], enabled, { currentTurnActive: true });
         expect(items.some((item) => item.type === 'message' && item.message.kind === 'tool-call' && item.message.tool.name === 'TodoWrite')).toBe(false);
     });
+
+    it.each([true, false])('never lets a cancelled TodoWrite overwrite an earlier completed checklist (groupToolCalls=%s)', (enabled) => {
+        const committed = todoMessage('todo-ok', 10, [{ content: 'Accepted step', status: 'completed' }]);
+        const cancelled = todoMessage('todo-cancelled', 20, [{ content: 'Cancelled draft', status: 'in_progress' }], { state: 'cancelled' });
+        cancelled.tool.result = undefined;
+        const user: Message = { kind: 'user-text', id: 'user-1', localId: null, createdAt: 5, text: 'Run' };
+
+        const items = groupMessagesForDisplay([cancelled, committed, user], enabled, { currentTurnActive: true });
+        const committedItem = items.find((item) => item.type === 'message' && item.id === 'todo-ok');
+        expect(committedItem).toMatchObject({
+            type: 'message',
+            id: 'todo-ok',
+            message: {
+                tool: {
+                    result: { newTodos: [{ content: 'Accepted step', status: 'completed' }] },
+                },
+            },
+        });
+    });
 });

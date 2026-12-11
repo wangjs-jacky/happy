@@ -4,10 +4,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 // @ts-expect-error react-test-renderer has no declarations in this workspace.
 import TestRenderer from 'react-test-renderer';
 
-const mocks = vi.hoisted(() => ({ themes: null as any, theme: null as any }));
+const mocks = vi.hoisted(() => ({ themes: null as any, theme: null as any, platformOS: 'web' as 'web' | 'ios' }));
 
 vi.mock('react-native', () => ({
-    Platform: { OS: 'web', select: (values: Record<string, unknown>) => values.web ?? values.default },
+    Platform: {
+        get OS() {
+            return mocks.platformOS;
+        },
+        select: (values: Record<string, unknown>) => values[mocks.platformOS] ?? values.default,
+    },
     Pressable: 'Pressable',
     Text: 'Text',
     View: 'View',
@@ -65,10 +70,11 @@ function makeTodoTool(todos: Array<{ content: string; status: string; id?: strin
 describe('TodoView task checklist', () => {
     beforeEach(() => {
         (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+        mocks.platformOS = 'web';
         mocks.theme = mocks.themes.caramelLight;
     });
 
-    it('renders progress summary with current step, starts expanded while incomplete, and toggles cleanly', () => {
+    it('renders progress summary with current step, starts expanded while incomplete, and toggles cleanly with aria-expanded', () => {
         const tool = makeTodoTool([
             { content: 'Read Marmot release rules', status: 'in_progress' },
             { content: 'Commit and merge PR', status: 'pending' },
@@ -83,6 +89,7 @@ describe('TodoView task checklist', () => {
         const toggle = renderer.root.findByProps({ testID: 'todo-checklist-toggle' });
         expect(toggle.props.accessibilityRole).toBe('button');
         expect(toggle.props.accessibilityState).toEqual({ expanded: true });
+        expect(toggle.props['aria-expanded']).toBe(true);
         expect(toggle.props.accessibilityLabel).toBe('Tasks 0/3 · Read Marmot release rules');
         expect(renderer.root.findAllByProps({ testID: 'todo-checklist-items' })).toHaveLength(1);
         expect(renderer.root.findByProps({ testID: 'todo-checklist-chevron' }).props.name).toBe('chevron-down');
@@ -92,6 +99,7 @@ describe('TodoView task checklist', () => {
         });
 
         expect(renderer.root.findByProps({ testID: 'todo-checklist-toggle' }).props.accessibilityState).toEqual({ expanded: false });
+        expect(renderer.root.findByProps({ testID: 'todo-checklist-toggle' }).props['aria-expanded']).toBe(false);
         expect(renderer.root.findAllByProps({ testID: 'todo-checklist-items' })).toHaveLength(0);
         expect(renderer.root.findByProps({ testID: 'todo-checklist-chevron' }).props.name).toBe('chevron-forward');
     });
@@ -153,19 +161,48 @@ describe('TodoView task checklist', () => {
 
         for (const expected of stepExpectations) {
             const row = renderer.root.findByProps({ testID: `todo-checklist-step-${expected.index}` });
-            expect(row.props.accessible).toBe(true);
-            expect(row.props.accessibilityLabel).toBe(expected.label);
+            expect(row.props.role).toBe('listitem');
+            const statusText = renderer.root.findByProps({ testID: `todo-checklist-step-status-${expected.index}` });
+            expect(statusText.props.children).toBe(`${expected.label.split(':')[0]}: `);
             const icon = row.findByType('Ionicons');
             expect(icon.props.name).toBe(expected.icon);
             expect(icon.props.color).toBe(expected.color);
+            expect(icon.props['aria-hidden']).toBe(true);
         }
     });
 
-    it('returns null when there are no valid todos', () => {
+    it('exposes combined VoiceOver accessibilityLabel on native iOS rows', () => {
+        mocks.platformOS = 'ios';
+        const tool = makeTodoTool([
+            { content: 'Verify PROD', status: 'failed' },
+        ]);
+
+        let renderer!: TestRenderer.ReactTestRenderer;
+        act(() => {
+            renderer = TestRenderer.create(<TodoView tool={tool} metadata={null} messages={[]} />);
+        });
+
+        const row = renderer.root.findByProps({ testID: 'todo-checklist-step-0' });
+        expect(row.props.accessible).toBe(true);
+        expect(row.props.accessibilityLabel).toBe('tools.todoChecklist.statusFailed: Verify PROD');
+        expect(renderer.root.findAllByProps({ testID: 'todo-checklist-step-status-0' })).toHaveLength(0);
+    });
+
+    it('returns null when there are no valid todos or the call was cancelled', () => {
         const emptyTool = makeTodoTool([]);
         let renderer!: TestRenderer.ReactTestRenderer;
         act(() => {
             renderer = TestRenderer.create(<TodoView tool={emptyTool} metadata={null} messages={[]} />);
+        });
+        expect(renderer.toJSON()).toBeNull();
+
+        const cancelledTool: ToolCall = {
+            ...makeTodoTool([{ content: 'Aborted step', status: 'in_progress' }]),
+            state: 'cancelled',
+            result: undefined,
+        };
+        act(() => {
+            renderer = TestRenderer.create(<TodoView tool={cancelledTool} metadata={null} messages={[]} />);
         });
         expect(renderer.toJSON()).toBeNull();
     });

@@ -84,6 +84,8 @@ export const TodoView = React.memo<ToolViewProps>(({ tool }) => {
         }
     };
 
+    const isWeb = Platform.OS === 'web';
+
     return (
         <View style={styles.card} testID="todo-checklist-card">
             <Pressable
@@ -91,18 +93,19 @@ export const TodoView = React.memo<ToolViewProps>(({ tool }) => {
                 accessibilityRole="button"
                 accessibilityLabel={headerLabel}
                 accessibilityState={{ expanded }}
+                aria-expanded={expanded}
                 onPress={handleToggle}
-                onHoverIn={Platform.OS === 'web' ? () => setHovered(true) : undefined}
-                onHoverOut={Platform.OS === 'web' ? () => setHovered(false) : undefined}
-                onFocus={Platform.OS === 'web' ? () => setFocused(true) : undefined}
-                onBlur={Platform.OS === 'web' ? () => setFocused(false) : undefined}
+                onHoverIn={isWeb ? () => setHovered(true) : undefined}
+                onHoverOut={isWeb ? () => setHovered(false) : undefined}
+                onFocus={isWeb ? () => setFocused(true) : undefined}
+                onBlur={isWeb ? () => setFocused(false) : undefined}
                 style={({ pressed }) => [
                     styles.header,
                     (hovered || pressed) && styles.headerInteractive,
                     focused && styles.headerFocused,
                 ]}
             >
-                <View style={styles.headerIcon}>
+                <View style={styles.headerIcon} aria-hidden={isWeb ? true : undefined}>
                     <Ionicons
                         name="list-outline"
                         size={15}
@@ -117,11 +120,16 @@ export const TodoView = React.memo<ToolViewProps>(({ tool }) => {
                     name={expanded ? 'chevron-down' : 'chevron-forward'}
                     size={14}
                     color={theme.colors.textSecondary}
+                    aria-hidden={isWeb ? true : undefined}
                 />
             </Pressable>
 
             {expanded && (
-                <View style={styles.list} testID="todo-checklist-items">
+                <View
+                    style={styles.list}
+                    testID="todo-checklist-items"
+                    role={isWeb ? 'list' : undefined}
+                >
                     {todosList.map((todo, index) => {
                         const statusLabel = getStepStatusLabel(todo.status);
                         const iconName = getStepIconName(todo.status);
@@ -143,24 +151,36 @@ export const TodoView = React.memo<ToolViewProps>(({ tool }) => {
                                 key={todo.id || `todo-${index}`}
                                 style={styles.stepRow}
                                 testID={`todo-checklist-step-${index}`}
-                                accessible={true}
-                                accessibilityLabel={`${statusLabel}: ${todo.content}`}
+                                role={isWeb ? 'listitem' : undefined}
+                                accessible={!isWeb ? true : undefined}
+                                accessibilityLabel={!isWeb ? `${statusLabel}: ${todo.content}` : undefined}
                             >
                                 <View
                                     style={styles.stepIcon}
-                                    importantForAccessibility="no-hide-descendants"
-                                    accessibilityElementsHidden
+                                    aria-hidden={isWeb ? true : undefined}
+                                    importantForAccessibility={!isWeb ? 'no-hide-descendants' : undefined}
+                                    accessibilityElementsHidden={!isWeb ? true : undefined}
                                 >
                                     <Ionicons
                                         name={iconName}
                                         size={14}
                                         color={iconColor}
+                                        aria-hidden={isWeb ? true : undefined}
                                     />
                                 </View>
+                                {isWeb ? (
+                                    <Text
+                                        selectable={false}
+                                        style={styles.srOnly}
+                                        testID={`todo-checklist-step-status-${index}`}
+                                    >
+                                        {`${statusLabel}: `}
+                                    </Text>
+                                ) : null}
                                 <Text
                                     style={textStyle}
-                                    importantForAccessibility="no"
-                                    accessibilityElementsHidden
+                                    importantForAccessibility={!isWeb ? 'no' : undefined}
+                                    accessibilityElementsHidden={!isWeb ? true : undefined}
                                 >
                                     {todo.content}
                                 </Text>
@@ -252,5 +272,14 @@ const styles = StyleSheet.create((theme) => ({
     },
     failedText: {
         color: theme.colors.textDestructive,
+    },
+    srOnly: {
+        position: 'absolute',
+        width: 1,
+        height: 1,
+        margin: -1,
+        padding: 0,
+        overflow: 'hidden',
+        opacity: 0,
     },
 }));

@@ -8,10 +8,19 @@ export type TodoChecklistSummary = {
     hasIncomplete: boolean;
 };
 
+function isRejectedOrCancelledTodoTool(
+    tool: Pick<ToolCall, 'state' | 'permission'>,
+): boolean {
+    return tool.state === 'error'
+        || tool.state === 'cancelled'
+        || tool.permission?.status === 'denied'
+        || tool.permission?.status === 'canceled';
+}
+
 export function extractTodoChecklistItems(
-    tool: Pick<ToolCall, 'name' | 'input' | 'result' | 'state'>,
+    tool: Pick<ToolCall, 'name' | 'input' | 'result' | 'state' | 'permission'>,
 ): TodoItem[] {
-    if (tool.name !== 'TodoWrite' || tool.state === 'error') {
+    if (tool.name !== 'TodoWrite' || isRejectedOrCancelledTodoTool(tool)) {
         return [];
     }
 
@@ -31,7 +40,7 @@ export function extractTodoChecklistItems(
 export function isTodoChecklistTool(
     tool: Pick<ToolCall, 'name' | 'input' | 'result' | 'state' | 'permission'>,
 ): boolean {
-    if (tool.name !== 'TodoWrite' || tool.state === 'error' || tool.permission?.status === 'pending') {
+    if (tool.name !== 'TodoWrite' || tool.permission?.status === 'pending' || isRejectedOrCancelledTodoTool(tool)) {
         return false;
     }
     return extractTodoChecklistItems(tool).length > 0;
@@ -40,7 +49,7 @@ export function isTodoChecklistTool(
 export function isExplicitTodoClearTool(
     tool: Pick<ToolCall, 'name' | 'input' | 'result' | 'state' | 'permission'>,
 ): boolean {
-    if (tool.name !== 'TodoWrite' || tool.state !== 'completed' || tool.permission?.status === 'pending') {
+    if (tool.name !== 'TodoWrite' || tool.state !== 'completed' || tool.permission?.status === 'pending' || isRejectedOrCancelledTodoTool(tool)) {
         return false;
     }
     const resultTodos = TodoItemsSchema.safeParse(tool.result?.newTodos);

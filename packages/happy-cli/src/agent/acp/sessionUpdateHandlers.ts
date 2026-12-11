@@ -563,12 +563,12 @@ export function handlePlanUpdate(
     ? (update.entries ?? update.plan)
     : update.plan;
   if (rawPlan === undefined || rawPlan === null) {
-    return { handled: update.sessionUpdate === 'plan' };
+    return { handled: false };
   }
 
   const entries = normalizeAcpPlanEntries(rawPlan);
   if (entries === null) {
-    return { handled: update.sessionUpdate === 'plan' };
+    return { handled: false };
   }
 
   ctx.emit({
@@ -576,16 +576,6 @@ export function handlePlanUpdate(
     name: 'plan',
     payload: { entries },
   });
-
-  if (update.sessionUpdate === 'plan') {
-    ctx.clearIdleTimeout();
-    const idleTimeoutMs = ctx.transport.getIdleTimeout?.() ?? DEFAULT_IDLE_TIMEOUT_MS;
-    ctx.setIdleTimeout(() => {
-      if (ctx.activeToolCalls.size === 0) {
-        ctx.emitIdleStatus();
-      }
-    }, idleTimeoutMs);
-  }
 
   return { handled: true };
 }

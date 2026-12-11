@@ -454,6 +454,10 @@ export class AcpBackend implements AgentBackend {
   private readonly transport: TransportHandler;
   /** Intercepts Antigravity `update_steps` tool calls into standard ACP plan events */
   private readonly antigravityUpdateSteps = createAntigravityUpdateStepsTracker();
+  /** Tracks active intercepted `update_steps` call IDs so prompt teardown cleans them up */
+  private readonly activeUpdateStepsCalls = new Set<string>();
+  /** Tracks whether a standard ACP plan update arrived during the active prompt */
+  private emittedPlanThisPrompt = false;
 
   constructor(private options: AcpBackendOptions) {
     this.transport = options.transportHandler ?? new DefaultTransport(options.agentName);
@@ -1013,15 +1017,22 @@ export class AcpBackend implements AgentBackend {
         update as Record<string, unknown>,
       );
       if (intercepted.action !== 'pass') {
-        if (intercepted.action === 'plan') {
-          handlePlanUpdate({ sessionUpdate: 'plan', entries: intercepted.entries }, ctx);
-        }
         if (intercepted.lifecycle === 'started') {
+          this.activeToolCalls.add(intercepted.toolCallId);
+          this.activeUpdateStepsCalls.add(intercepted.toolCallId);
           ctx.clearIdleTimeout();
           ctx.emit({ type: 'status', status: 'running' });
-        } else if (intercepted.lifecycle === 'terminal' && ctx.activeToolCalls.size === 0) {
-          ctx.clearIdleTimeout();
-          ctx.emitIdleStatus();
+        } else if (intercepted.lifecycle === 'terminal') {
+          this.activeToolCalls.delete(intercepted.toolCallId);
+          this.activeUpdateStepsCalls.delete(intercepted.toolCallId);
+          if (intercepted.action === 'plan') {
+            handlePlanUpdate({ sessionUpdate: 'plan', entries: intercepted.entries }, ctx);
+            this.emittedPlanThisPrompt = true;
+          }
+          if (ctx.activeToolCalls.size === 0) {
+            ctx.clearIdleTimeout();
+            ctx.emitIdleStatus();
+          }
         }
         return;
       }
@@ -1052,7 +1063,10 @@ export class AcpBackend implements AgentBackend {
     }
 
     if (sessionUpdateType === 'plan') {
-      handlePlanUpdate(update as SessionUpdate, ctx);
+      const result = handlePlanUpdate(update as SessionUpdate, ctx);
+      if (result.handled) {
+        this.emittedPlanThisPrompt = true;
+      }
       return;
     }
 
@@ -1094,7 +1108,10 @@ export class AcpBackend implements AgentBackend {
 
     // Handle legacy and auxiliary update types
     handleLegacyMessageChunk(update as SessionUpdate, ctx);
-    handlePlanUpdate(update as SessionUpdate, ctx);
+    const legacyPlanResult = handlePlanUpdate(update as SessionUpdate, ctx);
+    if (legacyPlanResult.handled) {
+      this.emittedPlanThisPrompt = true;
+    }
     handleThinkingUpdate(update as SessionUpdate, ctx);
 
     // Log unhandled session update types for debugging
@@ -1159,6 +1176,7 @@ export class AcpBackend implements AgentBackend {
 
     this.emit({ type: 'status', status: 'running' });
     this.waitingForResponse = true;
+    this.emittedPlanThisPrompt = false;
 
     let nativePrompt: Promise<unknown> | null = null;
     try {
@@ -1183,8 +1201,15 @@ export class AcpBackend implements AgentBackend {
       nativePrompt = this.connection.prompt(promptRequest);
       this.activePrompt = nativePrompt;
       const response = await nativePrompt;
+      const hadUnfinishedUpdateSteps = this.activeUpdateStepsCalls.size > 0;
+      for (const callId of this.activeUpdateStepsCalls) {
+        this.activeToolCalls.delete(callId);
+      }
+      this.activeUpdateStepsCalls.clear();
       if (response && typeof response === 'object' && 'stopReason' in response && response.stopReason === 'cancelled') {
         this.emit({ type: 'event', name: 'prompt_cancelled', payload: {} });
+        this.emitIdleStatus();
+      } else if (this.waitingForResponse && (this.emittedPlanThisPrompt || hadUnfinishedUpdateSteps) && this.activeToolCalls.size === 0 && !this.idleTimeout) {
         this.emitIdleStatus();
       }
       logger.debug('[AcpBackend] Prompt request sent to ACP connection');
@@ -1227,6 +1252,10 @@ export class AcpBackend implements AgentBackend {
       });
       throw error;
     } finally {
+      for (const callId of this.activeUpdateStepsCalls) {
+        this.activeToolCalls.delete(callId);
+      }
+      this.activeUpdateStepsCalls.clear();
       if (this.activePrompt === nativePrompt) this.activePrompt = null;
     }
   }
@@ -1449,7 +1478,9 @@ export class AcpBackend implements AgentBackend {
     this.acpSessionId = null;
     this.activeToolCalls.clear();
     this.toolCallStates.clear();
+    this.activeUpdateStepsCalls.clear();
     this.antigravityUpdateSteps.clear();
+    this.emittedPlanThisPrompt = false;
     // Clear all tool call timeouts
     for (const timeout of this.toolCallTimeouts.values()) {
       clearTimeout(timeout);
