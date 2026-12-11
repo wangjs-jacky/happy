@@ -162,6 +162,7 @@ type MachineRpcHandlers = {
     requestShutdown: () => void;
     refreshCodexUsage?: () => Promise<void>;
     refreshCodexAccountQuota?: (grant: string) => Promise<{ type: 'success'; accepted: boolean } | { type: 'error'; errorMessage: string }>;
+    refreshAgentUsage?: (params?: { providers?: Array<'codex' | 'antigravity' | 'claude'>; force?: boolean }) => Promise<{ type: 'success'; agentUsage?: unknown }>;
     projectGoals?: Pick<ProjectGoalDependencies, 'history' | 'send' | 'conversationCatalog' | 'conversationIndex' | 'releaseConversationCatalog' | 'disposeConversationCatalog'>;
     tailscaleDirect?: TailscaleDirectManager;
 }
@@ -302,6 +303,7 @@ export class ApiMachineClient {
         requestShutdown,
         refreshCodexUsage,
         refreshCodexAccountQuota,
+        refreshAgentUsage,
         projectGoals,
         resolveMotionSession,
         getMotionSessionAuthority,
@@ -498,6 +500,20 @@ export class ApiMachineClient {
                 const grant = typeof (params as { grant?: unknown } | null)?.grant === 'string' ? (params as { grant: string }).grant : '';
                 if (!/^[A-Za-z0-9_-]{43}$/.test(grant)) throw new Error('A valid Codex quota probe grant is required');
                 return refreshCodexAccountQuota(grant);
+            });
+        }
+        if (refreshAgentUsage) {
+            this.rpcHandlerManager.registerHandler('refresh-agent-usage', async (params: unknown) => {
+                const raw = (params && typeof params === 'object') ? params as { providers?: unknown; force?: unknown } : {};
+                const validProviders = Array.isArray(raw.providers)
+                    ? raw.providers.filter((item): item is 'codex' | 'antigravity' | 'claude' => (
+                        item === 'codex' || item === 'antigravity' || item === 'claude'
+                    ))
+                    : undefined;
+                return refreshAgentUsage({
+                    ...(validProviders && validProviders.length > 0 ? { providers: validProviders } : {}),
+                    force: raw.force === true,
+                });
             });
         }
 

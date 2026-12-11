@@ -23,15 +23,26 @@ async function readRateLimits(environment: NodeJS.ProcessEnv): Promise<CodexAcco
 
 export type CodexQuotaProbeResult = { type: 'success'; accepted: boolean } | { type: 'error'; errorMessage: string };
 
+export type CodexQuotaProbeObserver = (info: {
+  profileId: string;
+  limits: CodexAccountRateLimitsResponse;
+}) => Promise<void> | void;
+
 /** Reads account rate limits without starting a Codex turn or spending model tokens. */
-export async function refreshCodexAccountQuota(api: AccountApi, machineId: string, grant: string): Promise<CodexQuotaProbeResult> {
-  return withCodexQuotaProbe(api, machineId, grant, readRateLimits);
+export async function refreshCodexAccountQuota(
+  api: AccountApi,
+  machineId: string,
+  grant: string,
+  onLimitsObserved?: CodexQuotaProbeObserver,
+): Promise<CodexQuotaProbeResult> {
+  return withCodexQuotaProbe(api, machineId, grant, readRateLimits, onLimitsObserved);
 }
 
 /** Keep credential finalization independent from rate-limit reads and reporting failures. */
 export async function withCodexQuotaProbe(
   api: AccountApi, machineId: string, grant: string,
   readLimits: (environment: NodeJS.ProcessEnv) => Promise<CodexAccountRateLimitsResponse>,
+  onLimitsObserved?: CodexQuotaProbeObserver,
 ): Promise<CodexQuotaProbeResult> {
   let launch: CodexAccountLaunch | undefined;
   let result: CodexQuotaProbeResult;
@@ -40,6 +51,9 @@ export async function withCodexQuotaProbe(
     const limits = await readLimits(applyCodexNetworkEnv(launch.environment(process.env)));
     await launch.syncProbeCredential();
     const { accepted } = await launch.reportQuotaProbe(limits);
+    if (onLimitsObserved) {
+      await Promise.resolve(onLimitsObserved({ profileId: launch.profileId, limits })).catch(() => undefined);
+    }
     result = { type: 'success', accepted };
   } catch (error) {
     if (error instanceof ProbeShutdownError) {

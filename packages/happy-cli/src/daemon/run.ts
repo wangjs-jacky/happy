@@ -70,6 +70,9 @@ import { refreshCodexAccountQuota } from './codexQuotaProbe';
 import { EXPECT_MAGPIE_CONNECTION_ENV, readMagpieModelCatalog } from '@/codex/magpieModelCatalog';
 import { collectCodexUsageSnapshot, codexUsageSignature, mergeRecentCodexUsageSnapshot } from '@/codex/codexUsage';
 import { collectRetainedCodexAccountUsage, copyCodexSourceThread, getCodexSourceAccountProfileId } from '@/codex/codexAccountHistory';
+import { collectAgentUsageSnapshot, mergeCodexProbeIntoAgentUsage } from '@/usage/collectAgentUsage';
+import { buildCodexAccountWindowsFromUsage } from '@/usage/codexAgentUsage';
+import type { AgentUsageProviderId, AgentUsageSnapshot } from '@/usage/agentUsageTypes';
 import { retryPendingCodexProbeCredentials } from './codexQuotaProbeRecovery';
 import { retryPendingCodexSessionCredentials } from './codexSessionCredentialRecovery';
 import { AsyncLock } from '@/utils/lock';
@@ -1499,15 +1502,28 @@ export async function startDaemon(): Promise<void> {
             return;
           }
           lastCodexUsageSignature = signature;
-          await apiMachine.updateDaemonState((state: DaemonState | null) => ({
-            ...(state || {}),
-            status: state?.status || 'running',
-            pid: process.pid,
-            httpPort: controlPort,
-            startedAt: state?.startedAt || Date.now(),
-            codexUsage,
-            codexAccountUsage,
-          }));
+          await apiMachine.updateDaemonState((state: DaemonState | null) => {
+            const codexAccountWindows = buildCodexAccountWindowsFromUsage(
+              codexAccountUsage,
+              state?.agentUsage?.codexAccountWindows,
+            );
+            const agentUsage = state?.agentUsage
+              ? {
+                ...state.agentUsage,
+                ...(Object.keys(codexAccountWindows).length > 0 ? { codexAccountWindows } : {}),
+              }
+              : undefined;
+            return {
+              ...(state || {}),
+              status: state?.status || 'running',
+              pid: process.pid,
+              httpPort: controlPort,
+              startedAt: state?.startedAt || Date.now(),
+              codexUsage,
+              codexAccountUsage,
+              ...(agentUsage ? { agentUsage } : {}),
+            };
+          });
         } catch (error) {
           logger.debug('[DAEMON RUN] Failed to sync Codex usage snapshot', error);
         }
@@ -1547,7 +1563,93 @@ export async function startDaemon(): Promise<void> {
         };
       });
     });
-    const refreshBoundCodexAccountQuota = async (grant: string) => refreshCodexAccountQuota(api, machineId, grant);
+    let lastAgentUsageScanAt = 0;
+    let lastImmediateAgentUsageScanAt = 0;
+    let lastAgentUsageSnapshot: AgentUsageSnapshot | null = null;
+    const agentUsageRefreshIntervalMs = parseInt(process.env.HAPPY_AGENT_USAGE_REFRESH_INTERVAL || '900000');
+    const agentUsageSyncLock = new AsyncLock();
+    const syncAgentUsage = async (
+      options: { force?: boolean; providers?: AgentUsageProviderId[]; probeLocalCodex?: boolean } = {},
+    ): Promise<AgentUsageSnapshot | null> => agentUsageSyncLock.inLock(async () => {
+      const now = Date.now();
+      const isTargeted = Boolean(options.providers && options.providers.length > 0);
+      if (!options.force && !isTargeted && now - lastAgentUsageScanAt < agentUsageRefreshIntervalMs) {
+        return lastAgentUsageSnapshot;
+      }
+      if (!apiMachine.isConnected()) {
+        return lastAgentUsageSnapshot;
+      }
+      if (!isTargeted) {
+        lastAgentUsageScanAt = now;
+      }
+      try {
+        const currentState = machine.daemonState;
+        const snapshot = await collectAgentUsageSnapshot({
+          previous: currentState?.agentUsage ?? lastAgentUsageSnapshot,
+          providers: options.providers,
+          codexUsage: currentState?.codexUsage,
+          codexAccountUsage: currentState?.codexAccountUsage,
+          probeLocalCodex: options.probeLocalCodex === true,
+          now,
+        });
+        lastAgentUsageSnapshot = snapshot;
+        await apiMachine.updateDaemonState((state: DaemonState | null) => ({
+          ...(state || {}),
+          status: state?.status || 'running',
+          pid: process.pid,
+          httpPort: controlPort,
+          startedAt: state?.startedAt || Date.now(),
+          agentUsage: snapshot,
+        }));
+        return snapshot;
+      } catch (error) {
+        logger.debug('[DAEMON RUN] Failed to sync multi-agent usage snapshot', error);
+        return lastAgentUsageSnapshot;
+      }
+    });
+    const refreshAgentUsage = async (
+      params?: { providers?: AgentUsageProviderId[]; force?: boolean },
+    ): Promise<{ type: 'success'; agentUsage?: AgentUsageSnapshot | null }> => {
+      const now = Date.now();
+      const targeted = Boolean(params?.providers && params.providers.length > 0);
+      if (!params?.force && !targeted && now - lastImmediateAgentUsageScanAt < 5000 && lastAgentUsageSnapshot) {
+        return { type: 'success', agentUsage: lastAgentUsageSnapshot };
+      }
+      lastImmediateAgentUsageScanAt = now;
+      const snapshot = await syncAgentUsage({
+        force: true,
+        providers: params?.providers,
+        probeLocalCodex: !targeted || params?.providers?.includes('codex'),
+      });
+      return { type: 'success', agentUsage: snapshot };
+    };
+    const refreshBoundCodexAccountQuota = async (grant: string) => refreshCodexAccountQuota(
+      api,
+      machineId,
+      grant,
+      async ({ profileId, limits }) => {
+        await agentUsageSyncLock.inLock(async () => {
+          const now = Date.now();
+          await apiMachine.updateDaemonState((state: DaemonState | null) => {
+            const merged = mergeCodexProbeIntoAgentUsage(
+              state?.agentUsage ?? lastAgentUsageSnapshot,
+              profileId,
+              limits,
+              now,
+            );
+            lastAgentUsageSnapshot = merged;
+            return {
+              ...(state || {}),
+              status: state?.status || 'running',
+              pid: process.pid,
+              httpPort: controlPort,
+              startedAt: state?.startedAt || Date.now(),
+              agentUsage: merged,
+            };
+          });
+        });
+      },
+    );
 
     const continueWithAgent = createCrossAgentContinuation({
       root: join(configuration.happyHomeDir, 'cross-agent-continuations', machineId),
@@ -1916,6 +2018,7 @@ export async function startDaemon(): Promise<void> {
       requestShutdown: () => requestShutdown('happy-app'),
       refreshCodexUsage,
       refreshCodexAccountQuota: refreshBoundCodexAccountQuota,
+      refreshAgentUsage,
       projectGoals: createProjectGoalRuntime({
         serverUrl: configuration.serverUrl, token: credentials.token, machineId,
         legacyKey: credentials.encryption.type === 'legacy' ? credentials.encryption.secret : undefined,
@@ -1947,8 +2050,8 @@ export async function startDaemon(): Promise<void> {
     const initialCodexUsageTimer = setTimeout(() => {
       void retryPendingCodexProbeCredentials(api, machineId);
       void retryPendingCodexSessionCredentials(api, machineId);
-      syncCodexUsage(true).catch((error) => {
-        logger.debug('[DAEMON RUN] Initial Codex usage sync failed', error);
+      syncCodexUsage(true).then(() => syncAgentUsage({ force: true })).catch((error) => {
+        logger.debug('[DAEMON RUN] Initial Codex/Agent usage sync failed', error);
       });
     }, 5000);
 
@@ -2064,6 +2167,7 @@ export async function startDaemon(): Promise<void> {
       }
 
       await syncCodexUsage(false);
+      void syncAgentUsage({ force: false });
 
       // Stopped tmux sessions may already be absent from the regular tracking map.
       for (const pid of codexLaunches.keys()) {

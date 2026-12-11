@@ -137,8 +137,10 @@ export type CodexApprovalAuthority = 'desktop' | 'paws';
 export type CodexAccountRateLimitsResponse = {
     rateLimits: {
         limitId?: string | null;
+        planType?: string | null;
         primary?: { usedPercent?: number; windowDurationMins?: number; resetsAt?: number } | null;
         secondary?: { usedPercent?: number; windowDurationMins?: number; resetsAt?: number } | null;
+        credits?: unknown;
     } | null;
 };
 

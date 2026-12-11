@@ -2608,6 +2608,7 @@ failedContinueTask: "Kontynuuj niedokończone zadanie",
     },
 
     usage: {
+        ...projectGoalsBase.usage,
         // Usage panel strings
         apiUsage: 'Użycie API',
         today: 'Dzisiaj',

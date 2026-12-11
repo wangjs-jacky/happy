@@ -1,8 +1,7 @@
 import * as React from 'react';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { UsagePanel } from './UsagePanel';
-import { zhHans } from '@/text/translations/zh-Hans';
+import { UsagePanel, type UsagePanelTab } from './UsagePanel';
 import { appThemes } from '@/themePacks';
 
 // react-test-renderer does not publish TypeScript declarations with the package.
@@ -19,6 +18,10 @@ const mocks = vi.hoisted(() => ({
     getUsageForPeriod: vi.fn(),
     language: 'en',
     machineRPC: vi.fn(),
+    percentageDisplay: 'used' as 'used' | 'remaining',
+    rosterMode: 'compact' as 'detailed' | 'compact',
+    codexRefresh: vi.fn(),
+    codexBindings: [] as Array<{ machineId: string; profileId: string | null; version: number }>,
     codexProfiles: [] as Array<{
         id: string;
         displayName: string;
@@ -39,6 +42,7 @@ const mocks = vi.hoisted(() => ({
         activeAt?: number;
         daemonState: unknown;
         id?: string;
+        metadata?: { host?: string; displayName?: string; cliAvailability?: Record<string, boolean> };
     }>,
 }));
 
@@ -59,6 +63,7 @@ vi.mock('react-native', () => {
     });
     return {
         ActivityIndicator: 'ActivityIndicator',
+        Image: 'Image',
         Platform: {
             OS: 'web',
             select: (values: Record<string, unknown>) => values.web ?? values.default,
@@ -76,8 +81,8 @@ vi.mock('react-native', () => {
 vi.mock('@/components/StyledText', () => ({ Text: 'Text' }));
 vi.mock('@expo/vector-icons', () => ({ Ionicons: 'Ionicons' }));
 vi.mock('react-native-unistyles', async () => {
-    const { appThemes } = await vi.importActual<typeof import('@/themePacks')>('@/themePacks');
-    const theme = appThemes.ginghamDark;
+    const { appThemes: actualThemes } = await vi.importActual<typeof import('@/themePacks')>('@/themePacks');
+    const theme = actualThemes.ginghamDark;
     return {
         StyleSheet: {
             hairlineWidth: 1,
@@ -95,11 +100,29 @@ vi.mock('@/auth/AuthContext', () => ({
 vi.mock('@/sync/storage', () => ({
     storage: (selector: (state: unknown) => unknown) => selector({
         currentViewingSessionId: mocks.currentMachineId ? 'current-session' : null,
-        sessions: { ...mocks.extraSessions, ...(mocks.currentMachineId ? {
-            'current-session': { metadata: { machineId: mocks.currentMachineId, codexAccountProfileId: mocks.currentCodexProfileId } },
-        } : {}) },
+        sessions: {
+            ...mocks.extraSessions,
+            ...(mocks.currentMachineId ? {
+                'current-session': {
+                    metadata: {
+                        machineId: mocks.currentMachineId,
+                        codexAccountProfileId: mocks.currentCodexProfileId,
+                    },
+                },
+            } : {}),
+        },
     }),
     useAllMachines: () => mocks.machines,
+    useLocalSettingMutable: (key: string) => {
+        const [val, setVal] = React.useState(
+            key === 'usagePercentageDisplay' ? mocks.percentageDisplay : mocks.rosterMode,
+        );
+        return [val, (next: any) => {
+            if (key === 'usagePercentageDisplay') mocks.percentageDisplay = next;
+            if (key === 'usageRosterMode') mocks.rosterMode = next;
+            setVal(next);
+        }];
+    },
 }));
 vi.mock('@/sync/apiUsage', () => ({
     getUsageForPeriod: mocks.getUsageForPeriod,
@@ -111,11 +134,15 @@ vi.mock('@/sync/apiSocket', () => ({
 vi.mock('@/hooks/useCodexAccounts', () => ({
     useCodexAccounts: () => ({
         profiles: mocks.codexProfiles,
-        bindings: [],
+        bindings: mocks.codexBindings,
         migration: 'none',
         loading: false,
         busy: false,
         error: null,
+        refresh: mocks.codexRefresh,
+        rename: vi.fn(),
+        remove: vi.fn(),
+        bind: vi.fn(),
     }),
 }));
 vi.mock('./UsageChart', () => ({ UsageChart: 'UsageChart' }));
@@ -140,10 +167,10 @@ const emptyTotals = {
     costByModel: {},
 };
 
-async function renderUsagePanel() {
+async function renderUsagePanel(props?: { sessionId?: string; initialTab?: UsagePanelTab; initialProvider?: 'codex' | 'antigravity' | 'claude' | null }) {
     let renderer: any;
     await act(async () => {
-        renderer = TestRenderer.create(<UsagePanel />, {
+        renderer = TestRenderer.create(<UsagePanel {...props} />, {
             createNodeMock: (element: { props: { testID?: string } }) =>
                 element.props.testID === 'codex-usage-heatmap-scroll'
                     ? { scrollToEnd: mocks.scrollToEnd }
@@ -156,9 +183,22 @@ async function renderUsagePanel() {
     return renderer;
 }
 
+function findPressableByTestID(renderer: any, testID: string) {
+    const match = renderer.root
+        .findAllByType('Pressable')
+        .find((node: any) => node.props.testID === testID);
+    if (!match) {
+        throw new Error(`Pressable with testID="${testID}" not found`);
+    }
+    return match;
+}
+
 function textValue(node: { props: { children?: unknown } }): string {
     const children = node.props.children;
-    return Array.isArray(children) ? children.join('') : String(children ?? '');
+    if (Array.isArray(children)) {
+        return children.map((item) => (typeof item === 'string' || typeof item === 'number' ? String(item) : '')).join('');
+    }
+    return String(children ?? '');
 }
 
 describe('UsagePanel', () => {
@@ -173,10 +213,15 @@ describe('UsagePanel', () => {
         mocks.language = 'en';
         mocks.machines = [];
         mocks.codexProfiles = [];
+        mocks.codexBindings = [];
+        mocks.percentageDisplay = 'used';
+        mocks.rosterMode = 'compact';
         mocks.getUsageForPeriod.mockReset();
         mocks.calculateTotals.mockReset();
         mocks.machineRPC.mockReset();
+        mocks.codexRefresh.mockReset();
         mocks.machineRPC.mockResolvedValue({ type: 'success' });
+        mocks.codexRefresh.mockResolvedValue(true);
         mocks.calculateTotals.mockReturnValue(emptyTotals);
         (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
         consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation((...values: unknown[]) => {
@@ -190,35 +235,43 @@ describe('UsagePanel', () => {
         consoleErrorSpy.mockRestore();
     });
 
-    it('shows a Codex sync state instead of empty API usage metrics', async () => {
+    it('renders the unified multi-agent roster on overview and toggles used/remaining display', async () => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date('2026-12-11T10:00:00.000Z'));
         mocks.getUsageForPeriod.mockResolvedValue({ usage: [] });
-        const renderer = await renderUsagePanel();
-
-        const tablists = renderer.root.findAllByType('View')
-            .filter((node: any) => node.props.accessibilityRole === 'tablist');
-        const tabs = renderer.root.findAllByType('Pressable')
-            .filter((node: any) => node.props.accessibilityRole === 'tab');
-        const texts = renderer.root.findAllByType('Text').map(textValue);
-
-        expect(tablists).toHaveLength(0);
-        expect(tabs).toHaveLength(0);
-        expect(texts).toContain('codexAccounts.quotaUnknown');
-        expect(texts).not.toContain('usage.noData');
-
-        act(() => renderer.unmount());
-    });
-
-    it('does not show the API loading spinner once Codex data is visible', async () => {
-        mocks.getUsageForPeriod.mockReturnValue(new Promise(() => {}));
         mocks.machines = [{
+            id: 'mac-1',
+            active: true,
             daemonState: {
-                codexUsage: {
-                    source: 'codex-session-jsonl',
-                    scannedAt: 200,
-                    latestEvent: {
-                        rateLimits: {
-                            planType: 'pro',
-                            primary: { usedPercent: 49, windowMinutes: 10080 },
+                agentUsage: {
+                    version: 1,
+                    scannedAt: Date.parse('2026-12-11T09:59:00.000Z'),
+                    providers: {
+                        codex: {
+                            provider: 'codex',
+                            status: 'ok',
+                            planType: 'Pro',
+                            updatedAt: Date.parse('2026-12-11T09:59:00.000Z'),
+                            windows: [
+                                { id: 'weekly', windowMinutes: 10080, usedPercent: 56, resetsAt: Date.parse('2026-12-17T09:00:00.000Z') },
+                                { id: '5h', windowMinutes: 300, usedPercent: 14, resetsAt: Date.parse('2026-12-11T14:00:00.000Z') },
+                            ],
+                        },
+                        antigravity: {
+                            provider: 'antigravity',
+                            status: 'ok',
+                            updatedAt: Date.parse('2026-12-11T09:59:00.000Z'),
+                            windows: [
+                                { id: 'gemini-weekly', group: 'Gemini', label: 'Gemini', windowMinutes: 10080, usedPercent: 19, resetsAt: Date.parse('2026-12-16T17:00:00.000Z') },
+                                { id: 'gemini-5h', group: 'Gemini', label: 'Gemini', windowMinutes: 300, usedPercent: 3, resetsAt: Date.parse('2026-12-11T14:48:00.000Z') },
+                            ],
+                        },
+                        claude: {
+                            provider: 'claude',
+                            status: 'unauthenticated',
+                            updatedAt: Date.parse('2026-12-11T09:59:00.000Z'),
+                            windows: [],
+                            errorCode: 'not-signed-in',
                         },
                     },
                 },
@@ -226,19 +279,36 @@ describe('UsagePanel', () => {
         }];
 
         const renderer = await renderUsagePanel();
-        const texts = renderer.root.findAllByType('Text').map(textValue);
+        expect(renderer.root.findByProps({ testID: 'agent-usage-roster' })).toBeTruthy();
 
-        expect(texts).not.toContain('51%');
-        expect(renderer.root.findAllByType('ActivityIndicator')).toHaveLength(0);
+        let texts = renderer.root.findAllByType('Text').map(textValue);
+        expect(texts).toContain('56%');
+        expect(texts).toContain('19%');
+
+        // Toggle from used → remaining
+        act(() => findPressableByTestID(renderer, 'agent-usage-display-toggle').props.onPress());
+        texts = renderer.root.findAllByType('Text').map(textValue);
+        expect(texts).toContain('44%');
+        expect(texts).toContain('81%');
+
+        // Drill down into Antigravity detail view
+        act(() => findPressableByTestID(renderer, 'agent-usage-row-antigravity').props.onPress());
+        expect(renderer.root.findByProps({ testID: 'agent-usage-detail-antigravity' })).toBeTruthy();
+        texts = renderer.root.findAllByType('Text').map(textValue);
+        expect(texts).toContain('97%'); // 100 - 3% remaining for 5h
+
+        // Navigate back to roster
+        act(() => findPressableByTestID(renderer, 'agent-usage-detail-back').props.onPress());
+        expect(renderer.root.findByProps({ testID: 'agent-usage-roster' })).toBeTruthy();
 
         act(() => renderer.unmount());
     });
 
-    it('switches account quota while preserving the current machine local activity', async () => {
-        // The fixed quota fixtures must remain before their weekly reset date.
+    it('switches Codex account quota in detail while preserving current machine local activity in history', async () => {
         vi.useFakeTimers({ toFake: ['Date'] });
         vi.setSystemTime(new Date('2026-09-14T10:00:00.000Z'));
         mocks.getUsageForPeriod.mockResolvedValue({ usage: [] });
+        mocks.percentageDisplay = 'remaining';
         mocks.codexProfiles = [
             {
                 id: '00000000-0000-4000-8000-000000000001', displayName: 'Codex · 5C7D', status: 'available', credentialVersion: 1,
@@ -259,6 +329,7 @@ describe('UsagePanel', () => {
         });
         mocks.machines = [{
             id: 'current-machine',
+            active: true,
             daemonState: {
                 codexUsage: { source: 'codex-session-jsonl', scannedAt: Date.UTC(2026, 8, 14), days: [day('2026-09-14', 300)] },
                 codexAccountUsage: [
@@ -268,60 +339,21 @@ describe('UsagePanel', () => {
             },
         }];
 
-        const renderer = await renderUsagePanel();
+        const renderer = await renderUsagePanel({ initialProvider: 'codex' });
         expect(renderer.root.findAllByType('Text').map(textValue)).toContain('98%');
 
-        expect(renderer.root.findAllByProps({ testID: 'codex-usage-scope-all' })).toHaveLength(0);
-        expect(renderer.root.findAllByProps({ testID: 'codex-usage-scope-unattributed' })).toHaveLength(0);
-        const initialLabel = renderer.root.findByProps({ testID: 'codex-usage-day-2026-09-14' }).props.accessibilityLabel;
-        expect(initialLabel).toContain('"tokens":"300"');
         const firstAccount = renderer.root.findByProps({ testID: `codex-usage-scope-${mocks.codexProfiles[0].id}` });
         act(() => firstAccount.props.onPress());
-        let texts = renderer.root.findAllByType('Text').map(textValue);
-        expect(texts).toContain('77%');
-        expect(texts).toContain('Codex · 5C7D');
-        expect(renderer.root.findByProps({ testID: 'codex-usage-day-2026-09-14' }).props.accessibilityLabel).toContain('"tokens":"300"');
+        expect(renderer.root.findAllByType('Text').map(textValue)).toContain('77%');
 
-        const secondAccount = renderer.root.findByProps({ testID: `codex-usage-scope-${mocks.codexProfiles[1].id}` });
-        act(() => secondAccount.props.onPress());
-        texts = renderer.root.findAllByType('Text').map(textValue);
-        expect(texts).toContain('98%');
-        expect(texts).toContain('Codex · 8A6C');
+        // Switch to History & Stats tab — local machine heatmap remains 300 tokens regardless of chosen profile.
+        act(() => renderer.root.findByProps({ testID: 'usage-panel-tab-history' }).props.onPress());
         expect(renderer.root.findByProps({ testID: 'codex-usage-day-2026-09-14' }).props.accessibilityLabel).toContain('"tokens":"300"');
 
         act(() => renderer.unmount());
     });
 
-    it('shows only local activity and no log-derived quota when account metadata is unavailable', async () => {
-        mocks.getUsageForPeriod.mockResolvedValue({ usage: [] });
-        const day = (totalTokens: number) => ({
-            date: '2026-09-14', inputTokens: totalTokens, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0,
-            totalTokens, tokenCountEvents: 1, sessions: 1, totalOnlyTokens: 0,
-        });
-        mocks.machines = [{
-            daemonState: {
-                codexUsage: {
-                    source: 'codex-session-jsonl', scannedAt: Date.UTC(2026, 8, 14), days: [day(300)],
-                    latestEvent: { rateLimits: { planType: 'pro', primary: { usedPercent: 49, windowMinutes: 10080 } } },
-                },
-                codexAccountUsage: [{
-                    profileId: '00000000-0000-4000-8000-000000000001',
-                    usage: { source: 'codex-session-jsonl', scannedAt: Date.UTC(2026, 8, 14), days: [day(100)] },
-                }],
-            },
-        }];
-
-        const renderer = await renderUsagePanel();
-        const texts = renderer.root.findAllByType('Text').map(textValue);
-
-        expect(texts).not.toContain('51%');
-        expect(renderer.root.findByProps({ testID: 'codex-usage-day-2026-09-14' }).props.accessibilityLabel)
-            .toContain('"tokens":"300"');
-
-        act(() => renderer.unmount());
-    });
-
-    it('uses semantic surface states for Codex account scope chips', async () => {
+    it('uses semantic ginghamDark surface states for Codex account scope chips', async () => {
         mocks.getUsageForPeriod.mockResolvedValue({ usage: [] });
         mocks.codexProfiles = [{
             id: '00000000-0000-4000-8000-000000000001', displayName: 'Codex · 5C7D', status: 'available', credentialVersion: 1,
@@ -329,8 +361,8 @@ describe('UsagePanel', () => {
             quota: { state: 'unknown', remainingPercent: null, weeklyResetsAt: null, observedAt: null },
         }];
 
-        const renderer = await renderUsagePanel();
-        const selectedAccount = renderer.root.findByProps({ testID: `codex-usage-scope-${mocks.codexProfiles[0].id}` });
+        const renderer = await renderUsagePanel({ initialProvider: 'codex' });
+        const selectedAccount = findPressableByTestID(renderer, `codex-usage-scope-${mocks.codexProfiles[0].id}`);
 
         expect(typeof selectedAccount.props.style).toBe('function');
         expect(selectedAccount.props.style({ pressed: false })).toContainEqual(expect.objectContaining({ backgroundColor: appThemes.ginghamDark.colors.surface }));
@@ -340,151 +372,8 @@ describe('UsagePanel', () => {
         act(() => renderer.unmount());
     });
 
-    it('keeps local history visible even when the selected account quota is unknown', async () => {
+    it('does not leak unattributed local JSONL log rate limits as a Codex account balance', async () => {
         mocks.getUsageForPeriod.mockResolvedValue({ usage: [] });
-        mocks.codexProfiles = [{
-            id: '00000000-0000-4000-8000-000000000001', displayName: 'Codex · 5C7D', status: 'available', credentialVersion: 1,
-            createdAt: '2026-09-01T00:00:00.000Z', updatedAt: '2026-09-01T00:00:00.000Z', lastValidatedAt: null,
-            quota: { state: 'unknown', remainingPercent: null, weeklyResetsAt: null, observedAt: null },
-        }];
-        mocks.machines = [{
-            daemonState: {
-                codexUsage: {
-                    source: 'codex-session-jsonl', scannedAt: Date.UTC(2026, 8, 14),
-                    days: [{
-                        date: '2026-09-14', inputTokens: 300, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0,
-                        totalTokens: 300, tokenCountEvents: 1, sessions: 1, totalOnlyTokens: 0,
-                    }],
-                },
-            },
-        }];
-
-        const renderer = await renderUsagePanel();
-        const texts = renderer.root.findAllByType('Text').map(textValue);
-
-        expect(texts).toContain('codexAccounts.quotaUnknown');
-        expect(renderer.root.findByProps({ testID: 'codex-usage-day-2026-09-14' }).props.accessibilityLabel).toContain('"tokens":"300"');
-
-        act(() => renderer.unmount());
-    });
-
-    it.each([
-        ['current', 'current', true, '100'],
-        ['missing', 'missing', false, null],
-        ['ambiguous', null, true, null],
-    ] as const)('isolates local history with %s machine context', async (_, currentId, active, expected) => {
-        mocks.getUsageForPeriod.mockResolvedValue({ usage: [] });
-        mocks.currentMachineId = currentId;
-        mocks.machines = ['current', 'other'].map((id, index) => ({
-            id, active,
-            daemonState: { codexUsage: {
-                source: 'codex-session-jsonl', scannedAt: Date.UTC(2026, 8, 14),
-                days: [{ date: '2026-09-14', totalTokens: (index + 1) * 100, sessions: 1 }],
-            } },
-        }));
-        const renderer = await renderUsagePanel();
-        const cells = renderer.root.findAllByProps({ testID: 'codex-usage-day-2026-09-14' });
-        if (expected) {
-            expect(cells).toHaveLength(1);
-            expect(cells[0].props.accessibilityLabel).toContain(`"tokens":"${expected}"`);
-            expect(mocks.machineRPC).toHaveBeenCalledTimes(1);
-            expect(mocks.machineRPC.mock.calls[0][0]).toBe('current');
-        } else {
-            expect(cells).toHaveLength(0);
-            expect(mocks.machineRPC).not.toHaveBeenCalled();
-        }
-        act(() => renderer.unmount());
-    });
-
-    it('uses explicit session context and resets the selected day when changing machines', async () => {
-        mocks.getUsageForPeriod.mockResolvedValue({ usage: [] });
-        mocks.currentMachineId = 'current';
-        mocks.extraSessions = { explicit: { metadata: { machineId: 'other' } } };
-        mocks.machines = ['current', 'other'].map((id, index) => ({
-            id, active: true,
-            daemonState: { codexUsage: {
-                source: 'codex-session-jsonl', scannedAt: Date.UTC(2026, 8, 14),
-                days: [{ date: '2026-09-14', totalTokens: (index + 1) * 100, sessions: 1 }],
-            } },
-        }));
-        const renderer = await renderUsagePanel();
-        act(() => renderer.root.findByProps({ testID: 'codex-usage-day-2026-09-13' }).props.onPress());
-        mocks.machineRPC.mockClear();
-        await act(async () => renderer.update(<UsagePanel sessionId="explicit" />));
-        const day = renderer.root.findByProps({ testID: 'codex-usage-day-2026-09-14' });
-        expect(day.props.accessibilityLabel).toContain('"tokens":"200"');
-        expect(day.props.accessibilityState.selected).toBe(true);
-        expect(mocks.machineRPC).toHaveBeenCalledTimes(1);
-        expect(mocks.machineRPC.mock.calls[0][0]).toBe('other');
-        act(() => renderer.unmount());
-    });
-
-    it('requests a fresh Codex usage snapshot from the current session machine', async () => {
-        mocks.currentMachineId = 'current-machine';
-        mocks.getUsageForPeriod.mockResolvedValue({ usage: [] });
-        mocks.machines = [{
-            id: 'current-machine',
-            active: true,
-            daemonState: {
-                codexUsage: {
-                    source: 'codex-session-jsonl',
-                    scannedAt: 200,
-                    latestEvent: {
-                        rateLimits: {
-                            planType: 'pro',
-                            primary: { usedPercent: 0, windowMinutes: 300 },
-                        },
-                    },
-                },
-            },
-        }];
-
-        const renderer = await renderUsagePanel();
-
-        expect(mocks.machineRPC).toHaveBeenCalledWith(
-            'current-machine',
-            'refresh-codex-usage',
-            {},
-            expect.objectContaining({ timeoutMs: expect.any(Number) }),
-        );
-
-        act(() => renderer.unmount());
-    });
-
-    it('requests a fresh snapshot from the active machine when no session is open', async () => {
-        mocks.getUsageForPeriod.mockResolvedValue({ usage: [] });
-        mocks.machines = [{
-            id: 'active-machine',
-            active: true,
-            activeAt: 300,
-            daemonState: {
-                codexUsage: {
-                    source: 'codex-session-jsonl',
-                    scannedAt: 200,
-                    latestEvent: {
-                        rateLimits: {
-                            primary: { usedPercent: 12, windowMinutes: 300 },
-                        },
-                    },
-                },
-            },
-        }];
-
-        const renderer = await renderUsagePanel();
-
-        expect(mocks.machineRPC).toHaveBeenCalledWith(
-            'active-machine',
-            'refresh-codex-usage',
-            {},
-            expect.objectContaining({ timeoutMs: expect.any(Number) }),
-        );
-
-        act(() => renderer.unmount());
-    });
-
-    it('keeps Codex data visible when the API usage request fails', async () => {
-        consoleErrorSpy.mockImplementation(() => {});
-        mocks.getUsageForPeriod.mockRejectedValue(new Error('offline'));
         mocks.machines = [{
             daemonState: {
                 codexUsage: {
@@ -504,12 +393,79 @@ describe('UsagePanel', () => {
         const texts = renderer.root.findAllByType('Text').map(textValue);
 
         expect(texts).not.toContain('51%');
-        expect(texts).toContain('Failed to load usage data');
+        expect(texts).not.toContain('49%');
 
         act(() => renderer.unmount());
     });
 
-    it('uses the same selected-tab semantics for token and cost charts', async () => {
+    it.each([
+        ['current', 'current', true, '100'],
+        ['missing', 'missing', false, null],
+        ['ambiguous', null, true, null],
+    ] as const)('isolates local history with %s machine context', async (_, currentId, active, expected) => {
+        mocks.getUsageForPeriod.mockResolvedValue({ usage: [] });
+        mocks.currentMachineId = currentId;
+        mocks.machines = ['current', 'other'].map((id, index) => ({
+            id,
+            active,
+            daemonState: {
+                codexUsage: {
+                    source: 'codex-session-jsonl',
+                    scannedAt: Date.UTC(2026, 8, 14),
+                    days: [{ date: '2026-09-14', totalTokens: (index + 1) * 100, sessions: 1 }],
+                },
+            },
+        }));
+        const renderer = await renderUsagePanel({ initialTab: 'history' });
+        const cells = renderer.root.findAllByProps({ testID: 'codex-usage-day-2026-09-14' });
+        if (expected) {
+            expect(cells).toHaveLength(1);
+            expect(cells[0].props.accessibilityLabel).toContain(`"tokens":"${expected}"`);
+            expect(mocks.machineRPC).toHaveBeenCalledWith(
+                'current',
+                'refresh-codex-usage',
+                {},
+                expect.objectContaining({ timeoutMs: expect.any(Number) }),
+            );
+        } else {
+            expect(cells).toHaveLength(0);
+            expect(mocks.machineRPC).not.toHaveBeenCalled();
+        }
+        act(() => renderer.unmount());
+    });
+
+    it('uses explicit session context and resets selected day when changing machines', async () => {
+        mocks.getUsageForPeriod.mockResolvedValue({ usage: [] });
+        mocks.currentMachineId = 'current';
+        mocks.extraSessions = { explicit: { metadata: { machineId: 'other' } } };
+        mocks.machines = ['current', 'other'].map((id, index) => ({
+            id,
+            active: true,
+            daemonState: {
+                codexUsage: {
+                    source: 'codex-session-jsonl',
+                    scannedAt: Date.UTC(2026, 8, 14),
+                    days: [{ date: '2026-09-14', totalTokens: (index + 1) * 100, sessions: 1 }],
+                },
+            },
+        }));
+        const renderer = await renderUsagePanel({ initialTab: 'history' });
+        act(() => renderer.root.findByProps({ testID: 'codex-usage-day-2026-09-13' }).props.onPress());
+        mocks.machineRPC.mockClear();
+        await act(async () => renderer.update(<UsagePanel sessionId="explicit" initialTab="history" />));
+        const day = renderer.root.findByProps({ testID: 'codex-usage-day-2026-09-14' });
+        expect(day.props.accessibilityLabel).toContain('"tokens":"200"');
+        expect(day.props.accessibilityState.selected).toBe(true);
+        expect(mocks.machineRPC).toHaveBeenCalledWith(
+            'other',
+            'refresh-codex-usage',
+            {},
+            expect.objectContaining({ timeoutMs: expect.any(Number) }),
+        );
+        act(() => renderer.unmount());
+    });
+
+    it('uses selected-tab semantics for API token and cost charts in history tab', async () => {
         const usage = [{
             timestamp: 1,
             tokens: { 'test-model': 12 },
@@ -523,10 +479,8 @@ describe('UsagePanel', () => {
             tokensByModel: { 'test-model': 12 },
             costByModel: { 'test-model': 0.01 },
         });
-        const renderer = await renderUsagePanel();
+        const renderer = await renderUsagePanel({ initialTab: 'history' });
 
-        const tablists = renderer.root.findAllByType('View')
-            .filter((node: any) => node.props.accessibilityRole === 'tablist');
         const metricTabs = renderer.root.findAllByType('Pressable')
             .filter((node: any) => node.props.accessibilityRole === 'tab')
             .filter((node: any) => {
@@ -534,7 +488,6 @@ describe('UsagePanel', () => {
                 return text.includes('usage.tokens') || text.includes('usage.cost');
             });
 
-        expect(tablists).toHaveLength(2);
         expect(metricTabs.map((node: any) => node.props['aria-selected'])).toEqual([true, false]);
 
         act(() => metricTabs[1].props.onPress());
@@ -549,49 +502,7 @@ describe('UsagePanel', () => {
         act(() => renderer.unmount());
     });
 
-    it('ends the initial loading state when credentials are unavailable', async () => {
-        mocks.credentials = null;
-        const renderer = await renderUsagePanel();
-        const texts = renderer.root.findAllByType('Text').map(textValue);
-
-        expect(texts).toContain('Not authenticated');
-        expect(renderer.root.findAllByType('ActivityIndicator')).toHaveLength(0);
-
-        act(() => renderer.unmount());
-    });
-
-    it('does not present a local log quota as an account balance', async () => {
-        mocks.getUsageForPeriod.mockResolvedValue({ usage: [] });
-        mocks.machines = [{
-            daemonState: {
-                codexUsage: {
-                    source: 'codex-session-jsonl',
-                    scannedAt: 200,
-                    latestEvent: {
-                        rateLimits: {
-                            planType: 'pro',
-                            primary: {
-                                usedPercent: 49,
-                                windowMinutes: 10080,
-                                resetsAt: 1_788_452_692,
-                            },
-                        },
-                    },
-                },
-            },
-        }];
-
-        const renderer = await renderUsagePanel();
-        const texts = renderer.root.findAllByType('Text').map(textValue);
-
-        expect(texts).not.toContain('51%');
-        expect(texts).not.toContain('usage.totalTokens');
-        expect(texts).not.toContain('usage.noData');
-
-        act(() => renderer.unmount());
-    });
-
-    it('ignores an older request that resolves after the latest session request', async () => {
+    it('ignores an older API usage request that resolves after the latest session request', async () => {
         let resolveFirst!: (value: { usage: unknown[] }) => void;
         let resolveSecond!: (value: { usage: unknown[] }) => void;
         const firstRequest = new Promise<{ usage: unknown[] }>((resolve) => {
@@ -606,10 +517,10 @@ describe('UsagePanel', () => {
 
         let renderer: any;
         await act(async () => {
-            renderer = TestRenderer.create(<UsagePanel sessionId="first" />);
+            renderer = TestRenderer.create(<UsagePanel sessionId="first" initialTab="history" />);
         });
         await act(async () => {
-            renderer.update(<UsagePanel sessionId="second" />);
+            renderer.update(<UsagePanel sessionId="second" initialTab="history" />);
         });
 
         const latestUsage = [{

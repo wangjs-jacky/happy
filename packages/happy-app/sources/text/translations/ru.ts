@@ -2607,6 +2607,7 @@ failedContinueTask: "Продолжить незавершённую задач�
     },
 
     usage: {
+        ...projectGoalsBase.usage,
         // Usage panel strings
         apiUsage: 'Использование API',
         today: 'Сегодня',

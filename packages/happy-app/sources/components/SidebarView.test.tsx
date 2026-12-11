@@ -184,6 +184,13 @@ vi.mock('./SidebarHelpMenu', async () => {
         },
     };
 });
+vi.mock('./usage/SidebarUsageStrip', async () => {
+    const ReactModule = await import('react');
+    return {
+        SidebarUsageStrip: (props: any) => ReactModule.createElement('SidebarUsageStrip', props),
+    };
+});
+vi.mock('./usage/UsageDialog', () => ({ UsageDialog: () => null }));
 vi.mock('./plugins/PluginMarketplaceModal', () => ({ PluginMarketplaceModal: 'PluginMarketplaceModal' }));
 vi.mock('@/hooks/useAgentSpace', () => ({
     useAgentSpace: () => ({
