@@ -13,9 +13,34 @@ import { TrackedSession, SessionEncryptionData } from './types';
 import type { CodexEffort, SpawnSessionOptions, SpawnSessionResult } from '@/modules/common/registerCommonHandlers';
 
 import { independentTaskSchema, delegationContextSchema, type DelegationContext, type IndependentTask, type IndependentTaskResult } from './independentSessions';
-import { DelegationRequestSchema, type DelegationRequest, type DelegationResponse } from '@slopus/happy-wire';
+import {
+  DelegationRequestSchema,
+  SessionMailActivityRequestSchema,
+  SessionMailKeepOpenRequestSchema,
+  SessionMailListRequestSchema,
+  SessionMailReportDoneRequestSchema,
+  SessionMailSendRequestSchema,
+  type DelegationRequest,
+  type DelegationResponse,
+  type ListLinkedSessionsResponse,
+  type SessionMailActivityRequest,
+  type SessionMailKeepOpenRequest,
+  type SessionMailKeepOpenResponse,
+  type SessionMailListRequest,
+  type SessionMailReportDoneRequest,
+  type SessionMailSendRequest,
+  type SessionMailSendResponse,
+} from '@slopus/happy-wire';
 import type { createMotionContextControlHandler, createMotionActivityControlHandler } from '@/modules/motionWorkbench/contextTools';
 import type { createProjectCanvasControlHandler } from './projectCanvasLocal';
+
+export interface DaemonSessionMailboxHandlers {
+  listLinkedSessions(request: SessionMailListRequest): Promise<ListLinkedSessionsResponse>;
+  sendMessage(request: SessionMailSendRequest): Promise<SessionMailSendResponse>;
+  reportTaskDone(request: SessionMailReportDoneRequest): Promise<SessionMailSendResponse>;
+  setKeepOpen(request: SessionMailKeepOpenRequest): Promise<SessionMailKeepOpenResponse> | SessionMailKeepOpenResponse;
+  recordActivity(request: SessionMailActivityRequest): Promise<{ success: boolean }> | { success: boolean };
+}
 
 const codexEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
 
@@ -23,6 +48,7 @@ export function startDaemonControlServer({
   getChildren,
   launchIndependentSession,
   delegation,
+  sessionMailbox,
   projectCanvas,
   motionProjectContext,
   motionProjectActivity,
@@ -34,6 +60,7 @@ export function startDaemonControlServer({
   getChildren: () => TrackedSession[];
   launchIndependentSession?: (parentSessionId: string, task: IndependentTask, context?: DelegationContext) => Promise<IndependentTaskResult>;
   delegation?: (request: DelegationRequest, context?: DelegationContext) => Promise<DelegationResponse>;
+  sessionMailbox?: DaemonSessionMailboxHandlers;
   projectCanvas?: ReturnType<typeof createProjectCanvasControlHandler>;
   motionProjectContext?: ReturnType<typeof createMotionContextControlHandler>;
   motionProjectActivity?: ReturnType<typeof createMotionActivityControlHandler>;
@@ -184,6 +211,41 @@ export function startDaemonControlServer({
       const context = delegationContextSchema.safeParse(delegationContext);
       if (!parsed.success || (delegationContext !== undefined && !context.success)) return reply.code(400).send({ success: false, error: 'Invalid delegation request' });
       return delegation(parsed.data, context.success ? context.data : undefined);
+    });
+
+    typed.post('/session-mail/list', async (request, reply) => {
+      if (!sessionMailbox) return reply.code(503).send({ success: false, error: 'Session mailbox is unavailable in this daemon' });
+      const parsed = SessionMailListRequestSchema.safeParse(request.body);
+      if (!parsed.success) return reply.code(400).send({ success: false, error: 'Invalid session mail list request' });
+      return sessionMailbox.listLinkedSessions(parsed.data);
+    });
+
+    typed.post('/session-mail/send', async (request, reply) => {
+      if (!sessionMailbox) return reply.code(503).send({ success: false, delivered: false, reason: 'delivery_failed', error: 'Session mailbox is unavailable in this daemon' });
+      const parsed = SessionMailSendRequestSchema.safeParse(request.body);
+      if (!parsed.success) return reply.code(400).send({ success: false, delivered: false, reason: 'invalid_request', error: 'Invalid session message request' });
+      return sessionMailbox.sendMessage(parsed.data);
+    });
+
+    typed.post('/session-mail/report-done', async (request, reply) => {
+      if (!sessionMailbox) return reply.code(503).send({ success: false, delivered: false, reason: 'delivery_failed', error: 'Session mailbox is unavailable in this daemon' });
+      const parsed = SessionMailReportDoneRequestSchema.safeParse(request.body);
+      if (!parsed.success) return reply.code(400).send({ success: false, delivered: false, reason: 'invalid_request', error: 'Invalid task completion report request' });
+      return sessionMailbox.reportTaskDone(parsed.data);
+    });
+
+    typed.post('/session-mail/keep-open', async (request, reply) => {
+      if (!sessionMailbox) return reply.code(503).send({ success: false, error: 'Session mailbox is unavailable in this daemon' });
+      const parsed = SessionMailKeepOpenRequestSchema.safeParse(request.body);
+      if (!parsed.success) return reply.code(400).send({ success: false, error: 'Invalid keepOpen request' });
+      return sessionMailbox.setKeepOpen(parsed.data);
+    });
+
+    typed.post('/session-mail/activity', async (request, reply) => {
+      if (!sessionMailbox) return reply.code(503).send({ success: false });
+      const parsed = SessionMailActivityRequestSchema.safeParse(request.body);
+      if (!parsed.success) return reply.code(400).send({ success: false });
+      return sessionMailbox.recordActivity(parsed.data);
     });
 
     typed.post('/spawn-session', {

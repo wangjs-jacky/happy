@@ -516,14 +516,22 @@ describe('native preparation durability before relay delivery', () => {
         expect((await service.handle(input)).task).toMatchObject({ status: 'completed', model: 'native-first', effort: 'high' });
         expect(f.delivered).toHaveLength(1);
         f.nativeDefault.model = 'native-later'; f.nativeDefault.effort = 'low';
-        await service.handle({ protocolVersion: 2, action: 'start', parentSessionId: 'parent', requestId: 'revision',
+        // Revision while child-1 is still online reuses the live child with the retained native ACK.
+        await service.handle({ protocolVersion: 3, action: 'start', parentSessionId: 'parent', requestId: 'revision',
             intent: 'explicit', taskId: first.taskId!, prompt: 'Shorten the draft' });
         await new Promise<void>(resolve => setImmediate(resolve));
         expect(f.delivered.map(({ model, effort, version }) => ({ model, effort, version }))).toEqual([
             { model: 'native-first', effort: 'high', version: 1 }, { model: 'native-first', effort: 'high', version: 2 },
         ]);
+        expect(f.spawn).toHaveBeenCalledTimes(1);
+        // Once child-1 exits, a subsequent revision spawns a fresh child still keeping the saved native ACK.
+        await service.workerExited('child-1');
+        await service.handle({ protocolVersion: 3, action: 'start', parentSessionId: 'parent', requestId: 'revision-fresh',
+            intent: 'explicit', taskId: first.taskId!, prompt: 'Expand conclusions' });
+        await new Promise<void>(resolve => setImmediate(resolve));
         expect(f.spawn).toHaveBeenCalledTimes(2);
         expect(new Set(f.delivered.map(value => value.child)).size).toBe(2);
+        expect(f.delivered[2]).toMatchObject({ model: 'native-first', effort: 'high', version: 3 });
     });
 
     it('does not dispatch or expose an unpersisted native ACK when its task snapshot save fails', async () => {

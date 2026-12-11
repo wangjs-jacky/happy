@@ -2,7 +2,7 @@ import { createArtifactRuntime } from '@/modules/artifacts/runtime';
 import { registerArtifactHandlers } from '@/modules/artifacts/rpc';
 import { registerMotionWorkbenchHandlers } from '@/modules/motionWorkbench/bridge';
 import { createMotionActivityReporter, motionActivityIsBusy } from '@/modules/motionWorkbench/activity';
-import { notifyDaemonMotionActivity } from '@/daemon/controlClient';
+import { notifyDaemonMotionActivity, notifyDaemonSessionMailActivity } from '@/daemon/controlClient';
 import { readMotionProjectContext } from '@/modules/motionWorkbench/projectContext';
 import { registerMotionEditorHandlers } from '@/modules/motionWorkbench/editor';
 import { runArtifactTurn } from '@/modules/artifacts/turn';
@@ -183,6 +183,7 @@ export class ApiSessionClient extends EventEmitter {
     private ignoreArchiveSignal = false;
     private readonly initialMessageSeq: number;
     private hasObservedRootTurnLifecycle = false;
+    private hasSeenSessionMail = false;
     private artifactRunId?: string;
     private claudeSessionProtocolState: ClaudeSessionProtocolState = {
         currentTurnId: null,
@@ -479,6 +480,18 @@ export class ApiSessionClient extends EventEmitter {
                 if (this.activeRootTurnId || this.pendingUserInputIds.size || this.agentState?.turnStatus?.status === 'running' || Object.keys(this.agentState?.requests ?? {}).length) {
                     this.scheduledRunTracker.rejectMessage(message.localId); return;
                 }
+            }
+            if (message.meta?.sessionMail) {
+                this.hasSeenSessionMail = true;
+            } else if (
+                !message.meta?.delegation
+                && !message.meta?.scheduledRun
+                && message.meta?.sentFrom !== 'paws-delegation'
+                && message.meta?.sentFrom !== 'paws-session-mail'
+                && (this.hasSeenSessionMail || this.delegatedBinding || this.metadata?.parentSessionId)
+            ) {
+                // Human input resets automatic mail hop counters and extends child idle sleep windows.
+                void notifyDaemonSessionMailActivity({ sessionId: this.sessionId, source: 'human' });
             }
             if (message.localId) this.pendingUserInputIds.add(message.localId);
             callback(message);

@@ -56,6 +56,8 @@ import { initialMachineMetadata } from './machineMetadata';
 import { TailscaleDirectManager } from '@/tailscale/tailscaleDirectManager';
 import { createDaemonScheduledTaskRunner } from './scheduledTasks/integration';
 import { createDaemonDelegationRuntime } from './delegationRuntime';
+import { createIdleSleepManager, parseIdleSleepTimeoutMs } from './sessionMailbox/idleSleep';
+import { createDaemonSessionMailboxRuntime, type SessionMailboxService } from './sessionMailbox/service';
 import { artifactAccountScope } from '@/modules/artifacts/runtime';
 import { buildResumeLaunch } from '@/resume/handleResumeCommand';
 import { retiredAgentMessage } from '@/utils/retiredAgent';
@@ -1205,6 +1207,10 @@ export async function startDaemon(): Promise<void> {
       return false;
     };
 
+    const childIdleSleep = createIdleSleepManager({
+      defaultTimeoutMs: parseIdleSleepTimeoutMs(process.env.HAPPY_CHILD_IDLE_SLEEP_MS),
+    });
+    let sessionMailboxRuntime: SessionMailboxService | undefined;
     let delegationRuntime: Awaited<ReturnType<typeof createDaemonDelegationRuntime>> | undefined;
     let conversationSubmissions: Awaited<ReturnType<typeof createDaemonConversationSubmissionRuntime>> | undefined;
 
@@ -1230,6 +1236,7 @@ export async function startDaemon(): Promise<void> {
         void forwardMotionProjectActivity({ sessionId: session.happySessionId, busy: false, workerPid: pid }).catch(() => {});
       }
       if (session?.happySessionId) {
+        sessionMailboxRuntime?.sessionExited(session.happySessionId);
         void delegationRuntime?.workerExited(session.happySessionId)
           .catch(() => logger.debug('[DELEGATION] Worker exit receipt could not be reconciled'));
       }
@@ -1248,6 +1255,23 @@ export async function startDaemon(): Promise<void> {
         if (!delegationRuntime) throw new Error('The delegation coordinator is still starting');
         return delegationRuntime.handle(request, context);
       },
+      sessionMailbox: {
+        listLinkedSessions: async request => sessionMailboxRuntime
+          ? sessionMailboxRuntime.listLinkedSessions(request)
+          : { success: false, sessionId: request.sessionId, error: 'The session mailbox is still starting' },
+        sendMessage: async request => sessionMailboxRuntime
+          ? sessionMailboxRuntime.sendMessage(request)
+          : { success: false, delivered: false, toSessionId: request.toSessionId, reason: 'delivery_failed', error: 'The session mailbox is still starting' },
+        reportTaskDone: async request => sessionMailboxRuntime
+          ? sessionMailboxRuntime.reportTaskDone(request)
+          : { success: false, delivered: false, reason: 'delivery_failed', error: 'The session mailbox is still starting' },
+        setKeepOpen: request => sessionMailboxRuntime
+          ? sessionMailboxRuntime.setKeepOpen(request)
+          : { success: false, sessionId: request.sessionId, error: 'The session mailbox is still starting' },
+        recordActivity: request => sessionMailboxRuntime
+          ? sessionMailboxRuntime.recordActivity(request)
+          : { success: false },
+      },
       launchIndependentSession: createIndependentSessionLauncher({
         findSession: findTrackedSessionById,
         readMetadata: async parent => {
@@ -1260,6 +1284,9 @@ export async function startDaemon(): Promise<void> {
         // withCodexAccountLaunch checks the parent's account audit before spawn.
         grant: async () => (await api.createCodexSessionGrant({ machineId })).grant,
         spawn: spawnSession,
+        onChildLinked: link => {
+          sessionMailboxRuntime?.registerLink({ ...link, source: 'independent' });
+        },
         send: async (child, prompt, localId, permissionMode, appendSystemPrompt, options) => {
           const encryption = child.encryption!;
           const content = encodeBase64(encrypt(encryption.encryptionKey, encryption.encryptionVariant, independentTaskMessage(prompt, permissionMode, appendSystemPrompt, options)));
@@ -1328,9 +1355,48 @@ export async function startDaemon(): Promise<void> {
       const metadata = 'sessionId' in request ? findTrackedSessionById(request.sessionId)?.happySessionMetadataFromLocalWebhook : undefined;
       return apiMachine.invokeProjectCanvas(request, metadata);
     }
+    const daemonAccountScope = artifactAccountScope(machine.encryptionKey, configuration.serverUrl, machineId);
+    sessionMailboxRuntime = createDaemonSessionMailboxRuntime({
+      directory: join(configuration.happyHomeDir, 'session-mailbox', daemonAccountScope),
+      machineId,
+      serverUrl: configuration.serverUrl,
+      token: credentials.token,
+      idleSleep: childIdleSleep,
+      findSession: findTrackedSessionById,
+      fetchSnapshot: (id, tracked) => tracked.encryption
+        ? fetchServerSessionSnapshot(id, tracked.encryption.encryptionKey, tracked.encryption.encryptionVariant, true)
+        : Promise.resolve(null),
+      resolveChildTask: childSessionId => delegationRuntime?.findLatestTaskByChildSessionId(childSessionId),
+      listDelegationLinks: () => delegationRuntime?.listTaskLinks() ?? [],
+    });
     delegationRuntime = await createDaemonDelegationRuntime({
-      directory: join(configuration.happyHomeDir, 'delegation', artifactAccountScope(machine.encryptionKey, configuration.serverUrl, machineId)),
+      directory: join(configuration.happyHomeDir, 'delegation', daemonAccountScope),
       machineId, serverUrl: configuration.serverUrl, token: credentials.token, api, machineClient: apiMachine,
+      idleSleep: childIdleSleep,
+      hooks: {
+        onChildBound: info => {
+          sessionMailboxRuntime?.registerLink({
+            childSessionId: info.childSessionId,
+            parentSessionId: info.parentSessionId,
+            source: 'delegation',
+            taskId: info.taskId,
+            title: info.title,
+            agent: info.agent,
+          });
+        },
+        onTaskSettled: info => {
+          void sessionMailboxRuntime?.handleTaskSettled(info).catch(error => {
+            logger.warn('[SESSION MAILBOX] Auto-fallback task completion delivery failed', {
+              taskId: info.task.id,
+              version: info.version,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        },
+        onChildBusy: childSessionId => {
+          childIdleSleep.cancel(childSessionId);
+        },
+      },
       findSession: findTrackedSessionById,
       retainRecoveredSession: recovered => {
         const id = recovered.happySessionId;
@@ -1936,6 +2002,8 @@ export async function startDaemon(): Promise<void> {
         await nativeHooks.dispose();
         await conversationSubmissions?.dispose();
         delegationRuntime?.dispose();
+        sessionMailboxRuntime?.dispose();
+        childIdleSleep.dispose();
         await tailscaleDirect.dispose();
         apiMachine.shutdown();
         await stopControlServer();
@@ -2022,6 +2090,8 @@ export async function startDaemon(): Promise<void> {
       await nativeHooks.dispose();
       await conversationSubmissions?.dispose();
       delegationRuntime?.dispose();
+      sessionMailboxRuntime?.dispose();
+      childIdleSleep.dispose();
       await tailscaleDirect.dispose();
       apiMachine.shutdown();
       await stopControlServer();

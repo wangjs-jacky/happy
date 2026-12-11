@@ -1,0 +1,681 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import axios from 'axios';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+    createEnvelope,
+    type DelegationRoleInput,
+    type SessionMailMeta,
+} from '@slopus/happy-wire';
+import { decodeBase64, decrypt } from '@/api/encryption';
+import type { Metadata } from '@/api/types';
+import type { TrackedSession } from '@/daemon/types';
+import { createDelegationService, type DelegationDependencies, type DelegationParent } from '@/daemon/delegation/service';
+import { createDelegationReporter, DELEGATION_REPORTER_ENV, parseDelegationReporterDescriptor } from '@/daemon/delegation/journal';
+import { createIdleSleepManager, DEFAULT_IDLE_SLEEP_MS, parseIdleSleepTimeoutMs } from './idleSleep';
+import {
+    AUTO_FALLBACK_TEXT_LIMIT,
+    createDaemonSessionMailboxRuntime,
+    createSessionMailboxService,
+    type SessionMailboxDependencies,
+    type SessionMailboxSessionInfo,
+} from './service';
+
+vi.mock('axios', () => ({ default: { post: vi.fn() } }));
+
+const directories: string[] = [];
+const disposers: Array<() => void> = [];
+
+afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    for (const dispose of disposers.splice(0)) dispose();
+    for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function makeTempDir(prefix: string): string {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    directories.push(dir);
+    return dir;
+}
+
+type DeliveredMail = Parameters<SessionMailboxDependencies['deliverMessage']>[0];
+
+function createMailboxFixture(options?: { maxAutoHops?: number; defaultTimeoutMs?: number }) {
+    const directory = makeTempDir('paws-session-mailbox-');
+    const idleSleep = createIdleSleepManager({ defaultTimeoutMs: options?.defaultTimeoutMs ?? DEFAULT_IDLE_SLEEP_MS });
+    disposers.push(() => idleSleep.dispose());
+
+    const sessions = new Map<string, SessionMailboxSessionInfo>([
+        ['parent', { sessionId: 'parent', title: 'Main Coordinator', agent: 'antigravity', status: 'idle', deliverable: true }],
+        ['child-1', { sessionId: 'child-1', title: 'Codex Worker', agent: 'codex', parentSessionId: 'parent', taskId: 'task-1', status: 'idle', deliverable: true }],
+        ['child-2', { sessionId: 'child-2', title: 'Claude Worker', agent: 'claude', parentSessionId: 'parent', status: 'idle', deliverable: true }],
+        ['unrelated', { sessionId: 'unrelated', title: 'Other Session', agent: 'codex', status: 'idle', deliverable: true }],
+    ]);
+    const delivered: DeliveredMail[] = [];
+    const childTasks = new Map<string, { taskId: string; version: number; parentSessionId: string; title?: string; agent?: string }>();
+
+    const deps: SessionMailboxDependencies = {
+        inspectSession: vi.fn(async id => sessions.get(id) ?? null),
+        deliverMessage: vi.fn(async mail => { delivered.push(mail); }),
+        resolveChildTask: id => childTasks.get(id),
+    };
+
+    const service = createSessionMailboxService({
+        directory,
+        deps,
+        idleSleep,
+        maxAutoHops: options?.maxAutoHops,
+    });
+    disposers.push(() => service.dispose());
+
+    service.registerLink({
+        childSessionId: 'child-1',
+        parentSessionId: 'parent',
+        source: 'delegation',
+        taskId: 'task-1',
+        title: 'Codex Worker',
+        agent: 'codex',
+    });
+    service.registerLink({
+        childSessionId: 'child-2',
+        parentSessionId: 'parent',
+        source: 'independent',
+        title: 'Claude Worker',
+        agent: 'claude',
+    });
+
+    return { directory, idleSleep, sessions, delivered, childTasks, deps, service };
+}
+
+describe('IdleSleepManager', () => {
+    it('defaults to 5 minutes, resets on touch, and cancels/re-arms on keepOpen toggles', async () => {
+        vi.useFakeTimers();
+        expect(DEFAULT_IDLE_SLEEP_MS).toBe(5 * 60_000);
+        expect(parseIdleSleepTimeoutMs(undefined)).toBe(5 * 60_000);
+        expect(parseIdleSleepTimeoutMs('120000')).toBe(120_000);
+        expect(parseIdleSleepTimeoutMs('-10')).toBe(5 * 60_000);
+
+        const manager = createIdleSleepManager();
+        disposers.push(() => manager.dispose());
+        const onExpire = vi.fn();
+
+        manager.schedule('child-1', onExpire);
+        expect(manager.isScheduled('child-1')).toBe(true);
+
+        await vi.advanceTimersByTimeAsync(4 * 60_000);
+        expect(onExpire).not.toHaveBeenCalled();
+
+        // Human or mail activity resets the 5-minute window
+        expect(manager.touch('child-1')).toBe(true);
+        await vi.advanceTimersByTimeAsync(4 * 60_000);
+        expect(onExpire).not.toHaveBeenCalled();
+
+        // Setting keepOpen cancels auto-sleep
+        manager.setKeepOpen('child-1', true);
+        expect(manager.isKeepOpen('child-1')).toBe(true);
+        expect(manager.isScheduled('child-1')).toBe(false);
+        await vi.advanceTimersByTimeAsync(20 * 60_000);
+        expect(onExpire).not.toHaveBeenCalled();
+
+        // Clearing keepOpen re-arms the idle sleep timer
+        manager.setKeepOpen('child-1', false);
+        expect(manager.isScheduled('child-1')).toBe(true);
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(onExpire).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('SessionMailboxService', () => {
+    it('lists linked parent, children, and siblings with status and keepOpen flags', async () => {
+        const f = createMailboxFixture();
+        f.service.setKeepOpen({ sessionId: 'child-1', keepOpen: true });
+
+        const parentList = await f.service.listLinkedSessions({ sessionId: 'parent' });
+        expect(parentList.success).toBe(true);
+        expect(parentList.sessions).toEqual(expect.arrayContaining([
+            expect.objectContaining({ sessionId: 'child-1', relation: 'child', agent: 'codex', keepOpen: true }),
+            expect.objectContaining({ sessionId: 'child-2', relation: 'child', agent: 'claude', keepOpen: false }),
+        ]));
+        expect(parentList.sessions?.map(s => s.sessionId)).not.toContain('unrelated');
+
+        const childList = await f.service.listLinkedSessions({ sessionId: 'child-1' });
+        expect(childList.sessions).toEqual(expect.arrayContaining([
+            expect.objectContaining({ sessionId: 'parent', relation: 'parent' }),
+            expect.objectContaining({ sessionId: 'child-2', relation: 'sibling' }),
+        ]));
+    });
+
+    it('deduplicates (fromSessionId, requestId) retries and rejects reused requestId with changed payload', async () => {
+        const f = createMailboxFixture();
+        const request = {
+            fromSessionId: 'child-1',
+            requestId: 'req-hello',
+            toSessionId: 'parent',
+            kind: 'message' as const,
+            subject: 'Greeting',
+            body: 'Hello from Codex',
+        };
+        const first = await f.service.sendMessage(request);
+        const replay = await f.service.sendMessage(request);
+
+        expect(first).toMatchObject({ success: true, delivered: true, toSessionId: 'parent', hopCount: 1 });
+        expect(replay).toMatchObject({ success: true, delivered: true, mailId: first.mailId, duplicate: true });
+        expect(f.delivered).toHaveLength(1);
+        expect(f.delivered[0].displayText).toBe('[来自 codex · Codex Worker] Greeting\n\nHello from Codex');
+        expect(f.delivered[0].text).toContain('<paws-session-mail');
+        expect(f.delivered[0].text).toContain('NOT a direct message from the human user');
+
+        const conflict = await f.service.sendMessage({ ...request, body: 'Different body' });
+        expect(conflict).toMatchObject({ success: false, delivered: false, reason: 'invalid_request' });
+        expect(f.delivered).toHaveLength(1);
+    });
+
+    it('rejects unauthorized sends to unlinked, self, application-bound, or sandboxed sessions and reports archived targets', async () => {
+        const f = createMailboxFixture();
+
+        // Unlinked target
+        expect(await f.service.sendMessage({
+            fromSessionId: 'child-1',
+            requestId: 'unauth-1',
+            toSessionId: 'unrelated',
+            subject: 'Ping',
+            body: 'Should fail',
+        })).toMatchObject({ success: false, delivered: false, reason: 'not_linked' });
+
+        // Self-send
+        expect(await f.service.sendMessage({
+            fromSessionId: 'child-1',
+            requestId: 'self-1',
+            toSessionId: 'child-1',
+            subject: 'Loop',
+            body: 'Should fail',
+        })).toMatchObject({ success: false, delivered: false, reason: 'not_linked' });
+
+        // Sibling send IS allowed
+        expect(await f.service.sendMessage({
+            fromSessionId: 'child-1',
+            requestId: 'sib-1',
+            toSessionId: 'child-2',
+            subject: 'Sync',
+            body: 'API ready',
+        })).toMatchObject({ success: true, delivered: true, toSessionId: 'child-2' });
+
+        // Sandboxed sender rejected
+        f.sessions.set('child-2', { ...f.sessions.get('child-2')!, sandbox: true });
+        expect(await f.service.sendMessage({
+            fromSessionId: 'child-2',
+            requestId: 'sandbox-1',
+            toSessionId: 'parent',
+            subject: 'Blocked',
+            body: 'Should fail',
+        })).toMatchObject({ success: false, delivered: false, reason: 'not_linked' });
+
+        // Application-bound target rejected
+        f.sessions.set('parent', { ...f.sessions.get('parent')!, application: true });
+        expect(await f.service.sendMessage({
+            fromSessionId: 'child-1',
+            requestId: 'app-1',
+            toSessionId: 'parent',
+            subject: 'Blocked',
+            body: 'Should fail',
+        })).toMatchObject({ success: false, delivered: false, reason: 'not_linked' });
+
+        // Archived target explicitly reported
+        f.sessions.set('parent', { ...f.sessions.get('parent')!, application: false, status: 'archived', deliverable: false });
+        expect(await f.service.sendMessage({
+            fromSessionId: 'child-1',
+            requestId: 'arch-1',
+            toSessionId: 'parent',
+            subject: 'Offline',
+            body: 'Hello?',
+        })).toMatchObject({ success: false, delivered: false, reason: 'target_archived' });
+    });
+
+    it('trips the loop guard when autonomous hops exceed 3 and resets immediately upon human activity', async () => {
+        const f = createMailboxFixture();
+
+        // Hop 1: child -> parent
+        const m1 = await f.service.sendMessage({
+            fromSessionId: 'child-1', requestId: 'h1', toSessionId: 'parent',
+            kind: 'message', subject: 'Hi', body: 'Hop 1',
+        });
+        expect(m1).toMatchObject({ success: true, delivered: true, hopCount: 1 });
+
+        // Hop 2: parent -> child
+        const m2 = await f.service.sendMessage({
+            fromSessionId: 'parent', requestId: 'h2', toSessionId: 'child-1',
+            kind: 'reply', replyToMailId: m1.mailId, subject: 'Re: Hi', body: 'Hop 2',
+        });
+        expect(m2).toMatchObject({ success: true, delivered: true, hopCount: 2 });
+
+        // Hop 3: child -> parent
+        const m3 = await f.service.sendMessage({
+            fromSessionId: 'child-1', requestId: 'h3', toSessionId: 'parent',
+            kind: 'reply', replyToMailId: m2.mailId, subject: 'Re: Re: Hi', body: 'Hop 3',
+        });
+        expect(m3).toMatchObject({ success: true, delivered: true, hopCount: 3 });
+
+        // Hop 4: parent -> child (BLOCKED by loop guard!)
+        const m4 = await f.service.sendMessage({
+            fromSessionId: 'parent', requestId: 'h4', toSessionId: 'child-1',
+            kind: 'reply', replyToMailId: m3.mailId, subject: 'Stop', body: 'Hop 4',
+        });
+        expect(m4).toMatchObject({
+            success: false,
+            delivered: false,
+            reason: 'hop_limit_reached',
+            hopCount: 4,
+            error: expect.stringContaining('Auto-reply hop limit reached'),
+        });
+        expect(f.delivered).toHaveLength(3);
+
+        // Human sends a message to parent -> hop count resets to 0
+        expect(f.service.recordActivity({ sessionId: 'parent', source: 'human' })).toEqual({ success: true });
+        expect(f.service.getHopCount('parent')).toBe(0);
+
+        const m5 = await f.service.sendMessage({
+            fromSessionId: 'parent', requestId: 'h5', toSessionId: 'child-1',
+            kind: 'message', subject: 'Fresh human follow-up', body: 'Please check again',
+        });
+        expect(m5).toMatchObject({ success: true, delivered: true, hopCount: 1 });
+        expect(f.delivered).toHaveLength(4);
+    });
+
+    it('supports report_task_done for start_session independent children without taskId', async () => {
+        const f = createMailboxFixture();
+        const result = await f.service.reportTaskDone({
+            fromSessionId: 'child-2',
+            requestId: 'indep-done-1',
+            status: 'succeeded',
+            summary: 'Inspected logs and fixed race condition',
+            details: 'Updated 2 files.',
+        });
+        expect(result).toMatchObject({ success: true, delivered: true, toSessionId: 'parent', hopCount: 1 });
+        expect(f.delivered).toHaveLength(1);
+        expect(f.delivered[0].sessionMail).toMatchObject({
+            kind: 'task_done',
+            fromSessionId: 'child-2',
+            fromAgent: 'claude',
+            toSessionId: 'parent',
+        });
+        expect(f.delivered[0].text).toContain('Updated 2 files.');
+    });
+});
+
+describe('Async delegation + SessionMailbox integration', () => {
+    async function createIntegratedFixture(idleSleepTimeoutMs = 5 * 60_000) {
+        const delegationDir = makeTempDir('paws-int-delegation-');
+        const mailboxDir = makeTempDir('paws-int-mailbox-');
+        const idleSleep = createIdleSleepManager({ defaultTimeoutMs: idleSleepTimeoutMs });
+        disposers.push(() => idleSleep.dispose());
+
+        const role: DelegationRoleInput = {
+            id: 'codex-reviewer',
+            name: 'Codex Reviewer',
+            description: 'Review code carefully.',
+            agent: 'codex',
+            model: 'gpt-5.4',
+            autoDelegate: true,
+        };
+        const parent: DelegationParent = {
+            id: 'parent-agy',
+            agent: 'antigravity',
+            directory: '/project',
+            permissionMode: 'bypassPermissions',
+            delegationRoutes: true,
+        };
+        const alive = new Set<string>(['parent-agy']);
+        const reporters = new Map<string, ReturnType<typeof createDelegationReporter>>();
+        const sentPrompts: Array<{ child: string; localId: string; prompt: string; version: number; taskId: string }> = [];
+        const deliveredMails: DeliveredMail[] = [];
+        let spawnDelayMs = 0;
+
+        let delegationService!: Awaited<ReturnType<typeof createDelegationService>>;
+
+        const mailbox = createSessionMailboxService({
+            directory: mailboxDir,
+            idleSleep,
+            deps: {
+                inspectSession: async id => {
+                    if (!alive.has(id)) {
+                        return { sessionId: id, status: 'archived', deliverable: false };
+                    }
+                    return {
+                        sessionId: id,
+                        title: id === 'parent-agy' ? 'Main Session' : 'Codex Reviewer',
+                        agent: id === 'parent-agy' ? 'antigravity' : 'codex',
+                        status: 'idle',
+                        deliverable: true,
+                    };
+                },
+                deliverMessage: async mail => { deliveredMails.push(mail); },
+                resolveChildTask: id => delegationService.findLatestTaskByChildSessionId(id),
+                listDelegationLinks: () => delegationService.listTaskLinks(),
+            },
+        });
+        disposers.push(() => mailbox.dispose());
+
+        const deps: DelegationDependencies = {
+            resolveParent: vi.fn(async id => ({ ...parent, id })),
+            spawn: vi.fn(async (_parent, _role, env) => {
+                if (spawnDelayMs > 0) await new Promise(resolve => setTimeout(resolve, spawnDelayMs));
+                const childId = `child-${reporters.size + 1}`;
+                alive.add(childId);
+                reporters.set(childId, createDelegationReporter({
+                    descriptor: parseDelegationReporterDescriptor(env[DELEGATION_REPORTER_ENV])!,
+                    sessionId: childId,
+                }));
+                return childId;
+            }),
+            send: vi.fn(async (child, prompt, localId, opts) => {
+                await opts.assertCurrent();
+                const reporter = reporters.get(child)!;
+                expect(reporter.acceptMessage({ localId, meta: { delegation: opts.delegation } })).toBe(true);
+                sentPrompts.push({ child, localId, prompt, version: opts.delegation.version, taskId: opts.delegation.taskId });
+                return { model: 'gpt-5.4', effort: 'high' };
+            }),
+            cancel: vi.fn(async () => {}),
+            retire: vi.fn(async childId => {
+                alive.delete(childId);
+                return { archived: true as const };
+            }),
+            isChildAlive: childId => alive.has(childId),
+            publish: vi.fn(async () => {}),
+        };
+
+        delegationService = await createDelegationService({
+            directory: delegationDir,
+            deps,
+            idleSleep,
+            idleSleepTimeoutMs,
+            hooks: {
+                onChildBound: info => mailbox.registerLink({ ...info, source: 'delegation' }),
+                onTaskSettled: info => { void mailbox.handleTaskSettled(info); },
+                onChildBusy: childId => idleSleep.cancel(childId),
+            },
+        });
+        disposers.push(() => delegationService.dispose());
+        await delegationService.handle({ action: 'roles-save', parentSessionId: parent.id, protocolVersion: 3, role });
+
+        return {
+            parent,
+            role,
+            alive,
+            reporters,
+            sentPrompts,
+            deliveredMails,
+            deps,
+            idleSleep,
+            mailbox,
+            delegationService,
+            setSpawnDelay(ms: number) { spawnDelayMs = ms; },
+            completeChild(index: number, text: string, status: 'completed' | 'failed' = 'completed') {
+                const entry = sentPrompts[index];
+                const reporter = reporters.get(entry.child)!;
+                const turn = `turn-${entry.version}`;
+                reporter.observe(createEnvelope('agent', { t: 'turn-start', localIds: [entry.localId] }, { turn }));
+                if (text) reporter.observe(createEnvelope('agent', { t: 'text', text }, { turn }));
+                reporter.observe(createEnvelope('agent', { t: 'turn-end', status }, { turn }));
+            },
+        };
+    }
+
+    it('returns immediately on async delegate_task (< 100ms) without blocking for child execution', async () => {
+        const f = await createIntegratedFixture();
+        f.setSpawnDelay(250);
+
+        const startedAt = Date.now();
+        const response = await f.delegationService.handle({
+            action: 'start',
+            parentSessionId: f.parent.id,
+            protocolVersion: 3,
+            requestId: 'async-fast-1',
+            roleId: f.role.id,
+            intent: 'explicit',
+            prompt: 'Long running task',
+            wait: false,
+        });
+        const elapsed = Date.now() - startedAt;
+
+        expect(response.success).toBe(true);
+        expect(response.task?.status).toBe('starting');
+        expect(elapsed).toBeLessThan(100);
+    });
+
+    it('delivers explicit report_task_done once and suppresses autoFallback when applyReport(completed) follows', async () => {
+        const f = await createIntegratedFixture();
+        const started = await f.delegationService.handle({
+            action: 'start',
+            parentSessionId: f.parent.id,
+            protocolVersion: 3,
+            requestId: 'explicit-report-1',
+            roleId: f.role.id,
+            intent: 'explicit',
+            prompt: 'Check model version',
+            wait: false,
+        });
+        await vi.waitFor(() => expect(f.sentPrompts).toHaveLength(1));
+        expect(f.sentPrompts[0].prompt).toContain('report_task_done');
+        expect(f.sentPrompts[0].prompt).toContain(f.parent.id);
+
+        // Child explicitly calls report_task_done before finishing its turn
+        const reportResult = await f.mailbox.reportTaskDone({
+            fromSessionId: 'child-1',
+            requestId: 'child-done-1',
+            status: 'succeeded',
+            summary: 'Current model is gpt-5.4',
+        });
+        expect(reportResult).toMatchObject({ success: true, delivered: true, toSessionId: f.parent.id });
+        expect(f.deliveredMails).toHaveLength(1);
+        expect(f.deliveredMails[0].sessionMail.autoFallback).toBeUndefined();
+
+        // Child finishes turn -> applyReport(completed) runs -> MUST NOT send a second mail
+        f.completeChild(0, 'Current model is gpt-5.4');
+        await f.delegationService.handle({
+            action: 'read',
+            parentSessionId: f.parent.id,
+            protocolVersion: 3,
+            taskId: started.taskId!,
+        });
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(f.deliveredMails).toHaveLength(1);
+        expect(f.mailbox.hasDoneMail(started.taskId!, 1)).toBe(true);
+    });
+
+    it('automatically sends an autoFallback task_done receipt when child completes without calling report_task_done', async () => {
+        const f = await createIntegratedFixture();
+        const started = await f.delegationService.handle({
+            action: 'start',
+            parentSessionId: f.parent.id,
+            protocolVersion: 3,
+            requestId: 'auto-fallback-1',
+            roleId: f.role.id,
+            intent: 'explicit',
+            prompt: 'Analyze large file',
+            wait: false,
+        });
+        await vi.waitFor(() => expect(f.sentPrompts).toHaveLength(1));
+
+        const hugeText = 'A'.repeat(AUTO_FALLBACK_TEXT_LIMIT + 500);
+        f.completeChild(0, hugeText);
+        await f.delegationService.handle({
+            action: 'read',
+            parentSessionId: f.parent.id,
+            protocolVersion: 3,
+            taskId: started.taskId!,
+        });
+        await vi.waitFor(() => expect(f.deliveredMails).toHaveLength(1));
+
+        const mail = f.deliveredMails[0];
+        expect(mail.sessionMail).toMatchObject({
+            kind: 'task_done',
+            fromSessionId: 'child-1',
+            toSessionId: f.parent.id,
+            taskId: started.taskId,
+            autoFallback: true,
+        });
+        expect(mail.text).toContain('read_delegated_task');
+        expect(mail.displayText.length).toBeLessThanOrEqual(AUTO_FALLBACK_TEXT_LIMIT + 200);
+    });
+
+    it('keeps completed child alive, reuses live child on revision, resets idle sleep on activity, and falls back to fresh worker after sleep', async () => {
+        vi.useFakeTimers();
+        const f = await createIntegratedFixture(5 * 60_000);
+        const started = await f.delegationService.handle({
+            action: 'start',
+            parentSessionId: f.parent.id,
+            protocolVersion: 3,
+            requestId: 'rev-1',
+            roleId: f.role.id,
+            intent: 'explicit',
+            prompt: 'Draft v1',
+            wait: false,
+        });
+        await vi.waitFor(() => expect(f.sentPrompts).toHaveLength(1));
+
+        f.completeChild(0, 'Result v1');
+        await f.delegationService.handle({
+            action: 'read',
+            parentSessionId: f.parent.id,
+            protocolVersion: 3,
+            taskId: started.taskId!,
+        });
+
+        // Completed child is NOT retired immediately; idle sleep timer is scheduled
+        expect(f.deps.retire).not.toHaveBeenCalled();
+        expect(f.idleSleep.isScheduled('child-1')).toBe(true);
+
+        // Activity at 4 min resets the timer
+        await vi.advanceTimersByTimeAsync(4 * 60_000);
+        f.mailbox.recordActivity({ sessionId: 'child-1', source: 'human' });
+        await vi.advanceTimersByTimeAsync(2 * 60_000);
+        expect(f.deps.retire).not.toHaveBeenCalled();
+
+        // Revision while child-1 is still online reuses child-1 without spawning a new worker
+        const rev2 = await f.delegationService.handle({
+            action: 'start',
+            parentSessionId: f.parent.id,
+            protocolVersion: 3,
+            requestId: 'rev-2',
+            taskId: started.taskId!,
+            intent: 'explicit',
+            prompt: 'Polish v1',
+            wait: false,
+        });
+        expect(rev2.task?.childSessionId).toBe('child-1');
+        await vi.waitFor(() => expect(f.sentPrompts).toHaveLength(2));
+        expect(f.sentPrompts[1].child).toBe('child-1');
+        expect(f.deps.spawn).toHaveBeenCalledTimes(1);
+
+        // Finish v2 -> child-1 schedules idle sleep -> 5 minutes elapse -> retires child-1
+        f.completeChild(1, 'Result v2');
+        await f.delegationService.handle({
+            action: 'read',
+            parentSessionId: f.parent.id,
+            protocolVersion: 3,
+            taskId: started.taskId!,
+        });
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        await vi.waitFor(() => expect(f.deps.retire).toHaveBeenCalledTimes(1));
+
+        // Revision AFTER child-1 slept/retired spawns fresh child-2 with revision context
+        await f.delegationService.handle({
+            action: 'start',
+            parentSessionId: f.parent.id,
+            protocolVersion: 3,
+            requestId: 'rev-3',
+            taskId: started.taskId!,
+            intent: 'explicit',
+            prompt: 'Add appendix',
+            wait: false,
+        });
+        await vi.waitFor(() => expect(f.sentPrompts).toHaveLength(3));
+        expect(f.sentPrompts[2].child).toBe('child-2');
+        expect(f.sentPrompts[2].prompt).toContain('Result v2');
+        expect(f.deps.spawn).toHaveBeenCalledTimes(2);
+    });
+});
+
+describe('createDaemonSessionMailboxRuntime encrypted delivery', () => {
+    it('encrypts mail with meta.sessionMail and displayText without escalating target permissionMode', async () => {
+        vi.spyOn(process, 'kill').mockReturnValue(true);
+        vi.mocked(axios.post).mockReset().mockResolvedValue({ status: 200, data: {} });
+        const directory = makeTempDir('paws-mailbox-runtime-');
+
+        const parentKey = new Uint8Array(32).fill(5);
+        const parentTracked: TrackedSession = {
+            happySessionId: 'parent',
+            pid: 1001,
+            startedBy: 'daemon',
+            encryption: { encryptionKey: parentKey, encryptionVariant: 'legacy', seq: 1, metadataVersion: 1, agentStateVersion: 1 },
+            happySessionMetadataFromLocalWebhook: { path: '/repo', flavor: 'antigravity', machineId: 'm1', hostPid: 1001 } as Metadata,
+        };
+        const childTracked: TrackedSession = {
+            happySessionId: 'child',
+            pid: 1002,
+            startedBy: 'daemon',
+            encryption: { encryptionKey: new Uint8Array(32).fill(6), encryptionVariant: 'legacy', seq: 1, metadataVersion: 1, agentStateVersion: 1 },
+            happySessionMetadataFromLocalWebhook: { path: '/repo', flavor: 'codex', machineId: 'm1', hostPid: 1002, parentSessionId: 'parent' } as Metadata,
+        };
+        const map = new Map<string, TrackedSession>([['parent', parentTracked], ['child', childTracked]]);
+
+        const runtime = createDaemonSessionMailboxRuntime({
+            directory,
+            machineId: 'm1',
+            serverUrl: 'https://relay.test',
+            token: 'token-123',
+            findSession: id => map.get(id),
+            fetchSnapshot: async (_id, tracked) => ({
+                metadata: tracked.happySessionMetadataFromLocalWebhook!,
+                agentState: null,
+            }),
+        });
+        disposers.push(() => runtime.dispose());
+        runtime.registerLink({
+            childSessionId: 'child',
+            parentSessionId: 'parent',
+            source: 'independent',
+            title: 'Audit Worker',
+            agent: 'codex',
+        });
+
+        const res = await runtime.sendMessage({
+            fromSessionId: 'child',
+            requestId: 'enc-1',
+            toSessionId: 'parent',
+            kind: 'message',
+            subject: 'Audit ready',
+            body: 'No vulnerabilities found',
+        });
+
+        expect(res).toMatchObject({ success: true, delivered: true, toSessionId: 'parent', hopCount: 1 });
+        expect(axios.post).toHaveBeenCalledTimes(1);
+        const [url, body] = vi.mocked(axios.post).mock.calls[0];
+        expect(url).toBe('https://relay.test/v3/sessions/parent/messages');
+        const wireMessage = (body as { messages: Array<{ localId: string; content: string }> }).messages[0];
+        expect(wireMessage.localId).toBe(`session-mail:${res.mailId}`);
+
+        const decrypted = decrypt(parentKey, 'legacy', decodeBase64(wireMessage.content)) as {
+            role: string;
+            content: { type: string; text: string };
+            meta: { sentFrom: string; displayText: string; sessionMail: SessionMailMeta; permissionMode?: unknown; model?: unknown };
+        };
+        expect(decrypted.role).toBe('user');
+        expect(decrypted.content.text).toContain('<paws-session-mail');
+        expect(decrypted.meta.sentFrom).toBe('paws-session-mail');
+        expect(decrypted.meta.displayText).toBe('[来自 codex · Audit Worker] Audit ready\n\nNo vulnerabilities found');
+        expect(decrypted.meta.sessionMail).toMatchObject({
+            mailId: res.mailId,
+            kind: 'message',
+            fromSessionId: 'child',
+            toSessionId: 'parent',
+            hopCount: 1,
+        });
+        // Never escalate or override target session permissions/model
+        expect(decrypted.meta.permissionMode).toBeUndefined();
+        expect(decrypted.meta.model).toBeUndefined();
+    });
+});

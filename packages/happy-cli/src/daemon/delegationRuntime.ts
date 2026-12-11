@@ -7,7 +7,8 @@ import type { AgentState, Metadata } from '@/api/types';
 import { encodeBase64, encrypt } from '@/api/encryption';
 import type { SpawnSessionOptions, SpawnSessionResult } from '@/modules/common/registerCommonHandlers';
 import type { TrackedSession } from './types';
-import { createDelegationService, DelegationDeliveryError } from './delegation/service';
+import { createDelegationService, DelegationDeliveryError, type DelegationLifecycleHooks } from './delegation/service';
+import type { IdleSleepManager } from './sessionMailbox/idleSleep';
 import { DelegationMessageBindingSchema, delegationLocalId, waitForDelegationReady } from './delegation/journal';
 import { delegationPermissionMode } from './delegationPermissions';
 import { projectDelegationSnapshotV1 } from '@/delegation/compatibility';
@@ -31,6 +32,9 @@ export async function createDaemonDelegationRuntime(input: {
     fetchSnapshot(id: string, tracked: TrackedSession): Promise<{ metadata: Metadata; agentState: AgentState | null; metadataVersion?: number } | null>;
     spawn(options: SpawnSessionOptions): Promise<SpawnSessionResult>;
     retainRecoveredSession(tracked: TrackedSession): void;
+    idleSleep?: IdleSleepManager;
+    idleSleepTimeoutMs?: number;
+    hooks?: DelegationLifecycleHooks;
 }) {
     function sessionRecord(id: string) {
         const tracked = input.findSession(id);
@@ -91,7 +95,12 @@ export async function createDaemonDelegationRuntime(input: {
             throw new Error('The delegated worker changed during preparation');
         }
     }
-    return createDelegationService({ directory: input.directory, deps: {
+    return createDelegationService({
+        directory: input.directory,
+        ...(input.idleSleep ? { idleSleep: input.idleSleep } : {}),
+        ...(input.idleSleepTimeoutMs !== undefined ? { idleSleepTimeoutMs: input.idleSleepTimeoutMs } : {}),
+        ...(input.hooks ? { hooks: input.hooks } : {}),
+        deps: {
         async resolveParent(id, options) {
             const tracked = options?.inspection ? sessionRecord(id) : ownedSession(id);
             const snapshot = await input.fetchSnapshot(id, tracked);

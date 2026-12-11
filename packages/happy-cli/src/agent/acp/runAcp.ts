@@ -463,6 +463,9 @@ class GenericAcpPermissionHandler extends BasePermissionHandler implements AcpPe
     'change_title',
     'archive_session',
     'start_session',
+    'list_linked_sessions',
+    'report_task_done',
+    'send_session_message',
   ];
 
   constructor(session: ApiSessionClient, agentName: string, private readonly sessionCallId: (id: string) => string) {
@@ -1192,7 +1195,7 @@ export async function runAcp(opts: {
         const failed = results.find((result): result is { error: string } => 'error' in result);
         messageQueue.push(message.content.text || 'Please describe the attached image.',
           failed ? { ...mode, attachmentError: failed.error } : mode,
-          failed ? [] : results.flatMap(result => 'image' in result ? [result.image] : []), message.localId, Boolean(message.meta?.delegation));
+          failed ? [] : results.flatMap(result => 'image' in result ? [result.image] : []), message.localId, Boolean(message.meta?.delegation || message.meta?.sessionMail));
       } finally {
         pendingInputCount -= 1;
       }

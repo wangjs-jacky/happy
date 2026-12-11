@@ -117,4 +117,34 @@ describe('startDaemonControlServer', () => {
     expect(launchIndependentSession).toHaveBeenCalledTimes(1);
   });
 
+  it('validates and routes /session-mail/* local control endpoints', async () => {
+    const sessionMailbox = {
+      listLinkedSessions: vi.fn(async () => ({ success: true, sessionId: 'parent', sessions: [] })),
+      sendMessage: vi.fn(async () => ({ success: true, delivered: true, mailId: 'mail_1', toSessionId: 'child', hopCount: 1 })),
+      reportTaskDone: vi.fn(async () => ({ success: true, delivered: true, mailId: 'mail_2', toSessionId: 'parent', hopCount: 1 })),
+      setKeepOpen: vi.fn(() => ({ success: true, sessionId: 'child', keepOpen: true })),
+      recordActivity: vi.fn(() => ({ success: true })),
+    };
+    const { port, stop } = await startDaemonControlServer({
+      getChildren: () => [], stopSession: () => false, spawnSession: vi.fn(),
+      sessionMailbox, requestShutdown: () => {}, onHappySessionWebhook: () => {},
+    });
+    stopServer = stop;
+    const post = (path: string, body: unknown) => fetch(`http://127.0.0.1:${port}${path}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+
+    expect(await (await post('/session-mail/list', { sessionId: 'parent' })).json()).toEqual({ success: true, sessionId: 'parent', sessions: [] });
+    expect(await (await post('/session-mail/send', { fromSessionId: 'parent', requestId: 'r1', toSessionId: 'child', subject: 'Hi', body: 'Hello' })).json()).toMatchObject({ success: true, delivered: true, mailId: 'mail_1' });
+    expect(await (await post('/session-mail/report-done', { fromSessionId: 'child', requestId: 'r2', status: 'succeeded', summary: 'Done' })).json()).toMatchObject({ success: true, delivered: true, mailId: 'mail_2' });
+    expect(await (await post('/session-mail/keep-open', { sessionId: 'child', keepOpen: true })).json()).toEqual({ success: true, sessionId: 'child', keepOpen: true });
+    expect(await (await post('/session-mail/activity', { sessionId: 'child', source: 'human' })).json()).toEqual({ success: true });
+
+    // Invalid payloads rejected with HTTP 400 without invoking handler
+    expect((await post('/session-mail/send', { fromSessionId: 'parent', requestId: 'r1', toSessionId: 'child', subject: '', body: 'Hello' })).status).toBe(400);
+    expect((await post('/session-mail/report-done', { fromSessionId: 'child', requestId: 'r2', status: 'invalid', summary: 'Done' })).status).toBe(400);
+    expect(sessionMailbox.sendMessage).toHaveBeenCalledTimes(1);
+    expect(sessionMailbox.reportTaskDone).toHaveBeenCalledTimes(1);
+  });
+
 });
