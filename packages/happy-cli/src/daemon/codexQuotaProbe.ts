@@ -10,18 +10,33 @@ function applyCodexNetworkEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return proxyUrl ? { ...env, HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, http_proxy: proxyUrl, https_proxy: proxyUrl } : env;
 }
 
+const CODEX_QUOTA_PROBE_READ_TIMEOUT_MS = 30_000;
+
 async function readRateLimits(
   environment: NodeJS.ProcessEnv,
   markObserved: (observedAt: number) => void,
 ): Promise<CodexAccountRateLimitsResponse> {
   const client = new CodexAppServerClient(undefined, { type: 'spawn' }, environment);
+  let timer: ReturnType<typeof setTimeout> | null = null;
   try {
-    await client.connect();
-    const response = await client.readAccountRateLimits();
-    // Stamp exact response arrival BEFORE waiting for child process shutdown.
-    markObserved(Date.now());
-    return response;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`Codex quota probe timed out after ${CODEX_QUOTA_PROBE_READ_TIMEOUT_MS}ms`));
+      }, CODEX_QUOTA_PROBE_READ_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    return await Promise.race([
+      (async () => {
+        await client.connect();
+        const response = await client.readAccountRateLimits();
+        // Stamp exact response arrival BEFORE waiting for child process shutdown.
+        markObserved(Date.now());
+        return response;
+      })(),
+      timeoutPromise,
+    ]);
   } finally {
+    if (timer) clearTimeout(timer);
     try { await client.disconnect({ waitForExit: true }); }
     catch { throw new ProbeShutdownError('Codex probe shutdown could not be confirmed'); }
   }

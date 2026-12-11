@@ -116,17 +116,18 @@ function mergeProviderSnapshots(
                 const older = fresher === existing ? incoming : existing;
                 const olderOrder = older.checkedAt ?? older.updatedAt;
                 const fresherOrder = fresher.checkedAt ?? fresher.updatedAt;
+                // Keep the fresher live windows AND retain any active 429 cooldown whenever
+                // `fresherOrder < older.retryAt` (even if the in-flight 200 landed same-ms or slightly after 429).
                 if (
                     older.retryAt != null
-                    && olderOrder > fresherOrder
                     && fresherOrder < older.retryAt
                     && (fresher.retryAt == null || older.retryAt > fresher.retryAt)
                 ) {
                     return {
                         ...fresher,
-                        checkedAt: olderOrder,
-                        stale: true,
-                        errorCode: 'rate-limited',
+                        checkedAt: Math.max(fresherOrder, olderOrder),
+                        stale: olderOrder >= fresherOrder ? true : fresher.stale,
+                        errorCode: olderOrder >= fresherOrder ? 'rate-limited' : fresher.errorCode,
                         retryAt: older.retryAt,
                     };
                 }

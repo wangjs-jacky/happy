@@ -608,5 +608,31 @@ describe('agentUsageModel', () => {
         expect(mergeAgentUsageSnapshots(claude429, claudeLate200)?.providers.claude?.retryAt).toBe(1999 + 7_200_000);
         expect(mergeAgentUsageSnapshots(claudeLate200, claude429)?.providers.claude?.windows[0]?.usedPercent).toBe(31);
         expect(mergeAgentUsageSnapshots(claudeLate200, claude429)?.providers.claude?.retryAt).toBe(1999 + 7_200_000);
+
+        // Warm-cache 429 (with preserved 22% windows) + concurrent late 200 (65%) retains BOTH 65% AND retryAt in both orders.
+        const warm429WithWindows = parseAgentUsageSnapshot({
+            agentUsage: {
+                version: 1,
+                scannedAt: 1999,
+                providers: {
+                    claude: {
+                        provider: 'claude',
+                        status: 'ok',
+                        source: 'oauth',
+                        accountFingerprint: 'fp-claude',
+                        updatedAt: 1000,
+                        checkedAt: 1999,
+                        stale: true,
+                        errorCode: 'rate-limited',
+                        retryAt: 1999 + 7_200_000,
+                        windows: [{ id: '5h', windowMinutes: 300, usedPercent: 22, resetsAt: NOW + 3600_000 }],
+                    },
+                },
+            },
+        });
+        expect(mergeAgentUsageSnapshots(warm429WithWindows, claudeLate200)?.providers.claude?.windows[0]?.usedPercent).toBe(31);
+        expect(mergeAgentUsageSnapshots(warm429WithWindows, claudeLate200)?.providers.claude?.retryAt).toBe(1999 + 7_200_000);
+        expect(mergeAgentUsageSnapshots(claudeLate200, warm429WithWindows)?.providers.claude?.windows[0]?.usedPercent).toBe(31);
+        expect(mergeAgentUsageSnapshots(claudeLate200, warm429WithWindows)?.providers.claude?.retryAt).toBe(1999 + 7_200_000);
     });
 });

@@ -301,18 +301,18 @@ function mergeProviderSnapshots(
             const olderOrder = older.checkedAt ?? older.updatedAt;
             const fresherOrder = fresher.checkedAt ?? fresher.updatedAt;
             // Never let a pushed stale 500 (`updatedAt` older, `checkedAt` newer) roll back
-            // a fresher live reading (`updatedAt` newer), while keeping any newer active 429 hold.
+            // a fresher live reading (`updatedAt` newer), while keeping any active 429 hold
+            // whenever `fresherOrder < older.retryAt` in all orderings.
             if (
                 older.retryAt != null
-                && olderOrder > fresherOrder
                 && fresherOrder < older.retryAt
                 && (fresher.retryAt == null || older.retryAt > fresher.retryAt)
             ) {
                 return {
                     ...fresher,
-                    checkedAt: olderOrder,
-                    stale: true,
-                    errorCode: 'rate-limited',
+                    checkedAt: Math.max(fresherOrder, olderOrder),
+                    stale: olderOrder >= fresherOrder ? true : fresher.stale,
+                    errorCode: olderOrder >= fresherOrder ? 'rate-limited' : fresher.errorCode,
                     retryAt: older.retryAt,
                 };
             }

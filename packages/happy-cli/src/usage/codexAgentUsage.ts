@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import {
     CodexAppServerClient,
     resolveCodexExecutablePath,
@@ -288,8 +288,12 @@ export async function collectCodexProviderUsage(
     const installed = options.isInstalled
         ? await options.isInstalled()
         : resolvedCodexPath !== null;
-    const probeEnv = resolvedCodexPath && !env.HAPPY_CODEX_PATH?.trim()
-        ? { ...env, HAPPY_CODEX_PATH: resolvedCodexPath }
+    // Prepend discovered directory (e.g. ~/.local/bin) to PATH rather than setting HAPPY_CODEX_PATH,
+    // because HAPPY_CODEX_PATH enforces custom-build sibling host checks that reject standard npm launchers.
+    const resolvedDir = resolvedCodexPath ? dirname(resolvedCodexPath) : null;
+    const pathParts = (env.PATH ?? '').split(delimiter).filter(Boolean);
+    const probeEnv = resolvedDir && !env.HAPPY_CODEX_PATH?.trim() && !pathParts.includes(resolvedDir)
+        ? { ...env, PATH: [resolvedDir, ...pathParts].join(delimiter) }
         : env;
     const localFingerprint = resolveFingerprint();
     const hasLocalAuth = options.hasLocalAuth

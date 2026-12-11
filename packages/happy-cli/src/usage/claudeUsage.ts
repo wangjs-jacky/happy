@@ -336,7 +336,11 @@ async function defaultFetchUsage(
         });
         // Capture header arrival time BEFORE reading body so slow body streaming doesn't delay relative Retry-After.
         const observedAt = Date.now();
-        const body: unknown = await response.json().catch(() => null);
+        // For 2xx responses, do NOT swallow JSON/abort errors as `null` (which would falsely clear previous
+        // windows as `empty-quota`); let them throw so `collectClaudeUsage` preserves stale windows cleanly.
+        const body: unknown = response.status >= 200 && response.status < 300
+            ? await response.json()
+            : await response.json().catch(() => null);
         return {
             status: response.status,
             body,
@@ -554,6 +558,30 @@ export async function collectClaudeUsage(
         const fetchUsage = options.fetchUsage ?? defaultFetchUsage;
         const { status, body, retryAfter, observedAt: headerObservedAt } = await fetchUsage(credentials.accessToken, proxyUrl);
         const observedAt = options.now ?? headerObservedAt ?? Date.now();
+        // Re-verify active credential identity AFTER HTTP completes so an in-flight response for
+        // Account A can NEVER overwrite a newer Account B snapshot after a mid-request account switch.
+        const postCredentials = options.readCredentials
+            ? await options.readCredentials()
+            : await readLocalClaudeCredentials({
+                configDir,
+                isCustomConfigDir,
+                allowKeychain: options.allowKeychain === true,
+            });
+        const postFingerprint = postCredentials?.accessToken
+            ? computeClaudeAccountFingerprint(configDir, postCredentials.accessToken)
+            : null;
+        if (postFingerprint !== accountFingerprint) {
+            return {
+                provider: 'claude',
+                status: 'unavailable',
+                source: 'oauth',
+                accountFingerprint: postFingerprint,
+                updatedAt: observedAt,
+                checkedAt: observedAt,
+                windows: [],
+                errorCode: 'probe-failed',
+            };
+        }
         if (status === 401) {
             return {
                 provider: 'claude',

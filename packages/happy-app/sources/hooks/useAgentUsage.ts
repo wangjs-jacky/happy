@@ -147,10 +147,10 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         (binding) => binding.machineId === selectedMachineId,
     )?.profileId ?? null;
     const localCodexSnap = effectiveSnapshot?.providers.codex;
-    // Keep unbound machine pinned to local Codex whenever the daemon reports a signed-in local Codex
-    // snapshot (even if awaiting a probe or recovering from a transient probe failure) so subsequent
-    // background pushes (`unavailable` + `errorCode: null`) never hijack the view to another device.
-    const hasActiveLocalCodex = localCodexSnap?.source === 'local'
+    // Only consider local Codex as default after managed bindings finish loading so Refresh All /
+    // single refresh never fire a speculative local Codex probe on a bound machine during initial load.
+    const hasActiveLocalCodex = !codexAccounts.loading
+        && localCodexSnap?.source === 'local'
         && localCodexSnap.status !== 'unauthenticated'
         && localCodexSnap.errorCode !== 'not-installed'
         && localCodexSnap.errorCode !== 'not-signed-in';
@@ -261,8 +261,17 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
             )));
         const dedupKey = `profile:${profileId}:${targetMachine?.id ?? (preferredMachineId ?? 'unbound')}`;
         const errorKey = `${originMachineKey}:profile:${profileId}`;
+        const stampProfileErrorBaseline = () => {
+            const profile = codexAccounts.profiles.find((p) => p.id === profileId);
+            const observedMs = profile?.quota.observedAt ? Date.parse(profile.quota.observedAt) : 0;
+            setRefreshErrorUpdatedAt((prev) => ({
+                ...prev,
+                [errorKey]: Number.isFinite(observedMs) ? observedMs : 0,
+            }));
+        };
         if (!targetMachine) {
             setRefreshErrors((prev) => ({ ...prev, [errorKey]: 'offline' }));
+            stampProfileErrorBaseline();
             setRefreshErrorNoncesByMachine((prev) => ({ ...prev, [originMachineKey]: (prev[originMachineKey] ?? 0) + 1 }));
             return;
         }
@@ -270,23 +279,35 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         const ok = await runDeduplicated(dedupKey, () => codexAccounts.refresh(profileId, targetMachine.id));
         if (!ok) {
             setRefreshErrors((prev) => ({ ...prev, [errorKey]: 'failed' }));
+            stampProfileErrorBaseline();
             setRefreshErrorNoncesByMachine((prev) => ({ ...prev, [originMachineKey]: (prev[originMachineKey] ?? 0) + 1 }));
         } else {
             setNow(Date.now());
         }
     }, [codexAccounts, machines, runDeduplicated, selectedMachineId]);
 
-    // Automatically clear a provider's refresh error once a later healthy daemon push arrives
-    // with a strictly newer `updatedAt` (e.g. a slow background probe completing after a timeout).
+    // Automatically clear a provider's or managed Codex profile's refresh error once a later
+    // healthy update arrives with a strictly newer observation timestamp.
     React.useEffect(() => {
-        if (!selectedMachineId || !effectiveSnapshot) return;
+        if (!selectedMachineId) return;
         const keysToClear: string[] = [];
-        for (const providerId of ['codex', 'antigravity', 'claude'] as const) {
-            const key = `${selectedMachineId}:${providerId}`;
+        if (effectiveSnapshot) {
+            for (const providerId of ['codex', 'antigravity', 'claude'] as const) {
+                const key = `${selectedMachineId}:${providerId}`;
+                if (!refreshErrors[key]) continue;
+                const snap = effectiveSnapshot.providers[providerId];
+                const errorBaseline = refreshErrorUpdatedAt[key] ?? 0;
+                if (snap && snap.status === 'ok' && !snap.stale && !snap.errorCode && snap.updatedAt > errorBaseline) {
+                    keysToClear.push(key);
+                }
+            }
+        }
+        for (const profile of codexAccounts.profiles) {
+            const key = `${selectedMachineId}:profile:${profile.id}`;
             if (!refreshErrors[key]) continue;
-            const snap = effectiveSnapshot.providers[providerId];
+            const obsMs = profile.quota.observedAt ? Date.parse(profile.quota.observedAt) : 0;
             const errorBaseline = refreshErrorUpdatedAt[key] ?? 0;
-            if (snap && snap.status === 'ok' && !snap.stale && !snap.errorCode && snap.updatedAt > errorBaseline) {
+            if (profile.status === 'available' && Number.isFinite(obsMs) && obsMs > errorBaseline) {
                 keysToClear.push(key);
             }
         }
@@ -299,7 +320,7 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
                 return next;
             });
         }
-    }, [effectiveSnapshot, refreshErrorUpdatedAt, refreshErrors, selectedMachineId]);
+    }, [codexAccounts.profiles, effectiveSnapshot, refreshErrorUpdatedAt, refreshErrors, selectedMachineId]);
 
     const refreshMachineProviders = React.useCallback(async (
         machineId: string,

@@ -1222,6 +1222,79 @@ describe('UsagePanel', () => {
         expect(latest.getProviderRefreshError('codex')).toBe('failed');
         expect(latest.lastRefreshAllError).toBe('failed');
 
+        // Once a fresher server quota observation arrives for this profile, the stale failure clears automatically.
+        mocks.codexProfiles = [{
+            ...mocks.codexProfiles[0],
+            quota: {
+                ...mocks.codexProfiles[0].quota,
+                remainingPercent: 70,
+                observedAt: '2026-12-11T10:05:00.000Z',
+            },
+        }];
+        await act(async () => {
+            renderer.update(<Harness tick={2} />);
+            await Promise.resolve();
+        });
+        expect(latest.getProviderRefreshError('codex')).toBeNull();
+
+        act(() => renderer.unmount());
+    });
+
+    it('does not fire speculative local Codex RPC during Refresh All while managed account bindings are still loading', async () => {
+        mocks.codexLoading = true;
+        mocks.codexProfiles = [];
+        mocks.codexBindings = [];
+        mocks.machines = [{
+            id: 'mac-loading',
+            active: true,
+            metadata: { displayName: 'Loading Mac' },
+            daemonState: {
+                agentUsage: {
+                    version: 1,
+                    scannedAt: Date.now(),
+                    providers: {
+                        codex: {
+                            provider: 'codex',
+                            status: 'ok',
+                            source: 'local',
+                            updatedAt: Date.now(),
+                            windows: [{ id: 'weekly', windowMinutes: 10080, usedPercent: 19, resetsAt: Date.now() + 3600_000 }],
+                        },
+                    },
+                },
+            },
+        }];
+        mocks.machineRPC.mockResolvedValueOnce({
+            type: 'success',
+            agentUsage: { version: 1, scannedAt: Date.now(), providers: { antigravity: { provider: 'antigravity', status: 'ok', updatedAt: Date.now(), windows: [] }, claude: { provider: 'claude', status: 'ok', updatedAt: Date.now(), windows: [] } } },
+        });
+
+        let latest!: AgentUsageController;
+        function Harness() {
+            latest = useAgentUsage();
+            return null;
+        }
+        let renderer: any;
+        await act(async () => {
+            renderer = TestRenderer.create(<Harness />);
+            await Promise.resolve();
+        });
+
+        expect(latest.providers.find((p) => p.provider === 'codex')?.refreshTarget).toEqual({
+            kind: 'machine-provider',
+            provider: 'codex',
+            machineId: null,
+        });
+        await act(async () => {
+            await latest.refreshAll();
+        });
+        expect(mocks.machineRPC).toHaveBeenCalledWith(
+            'mac-loading',
+            'refresh-agent-usage',
+            { providers: ['antigravity', 'claude'], force: true },
+            expect.anything(),
+        );
+
         act(() => renderer.unmount());
     });
 });

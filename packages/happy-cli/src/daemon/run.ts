@@ -1843,10 +1843,32 @@ export async function startDaemon(): Promise<void> {
       }
     };
 
+    const CODEX_PROBE_QUEUE_WAIT_BUDGET_MS = 15_000;
+    let codexQuotaProbeInFlight = false;
     const refreshBoundCodexAccountQuota = async (grant: string) => {
-      // Serialize managed Codex quota probes on this daemon so two clients cannot spawn
-      // overlapping Codex app-server probes simultaneously while every grant cleans up safely.
-      const run = codexQuotaProbeQueue.catch(() => undefined).then(() => refreshCodexAccountQuota(
+      // Serialize managed Codex quota probes on this daemon with a hard queue-wait deadline
+      // so queued callers never exceed the 55s RPC relay or 60s grant TTL.
+      const waitDeadline = Date.now() + CODEX_PROBE_QUEUE_WAIT_BUDGET_MS;
+      while (codexQuotaProbeInFlight) {
+        const remaining = waitDeadline - Date.now();
+        if (remaining <= 0) {
+          return {
+            type: 'error' as const,
+            errorMessage: 'Another Codex quota refresh is already in progress on this device. Please try again in a moment.',
+          };
+        }
+        let queueTimer: ReturnType<typeof setTimeout> | null = null;
+        await Promise.race([
+          codexQuotaProbeQueue.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            queueTimer = setTimeout(resolve, remaining);
+            queueTimer.unref?.();
+          }),
+        ]);
+        if (queueTimer) clearTimeout(queueTimer);
+      }
+      codexQuotaProbeInFlight = true;
+      const run = refreshCodexAccountQuota(
         api,
         machineId,
         grant,
@@ -1874,7 +1896,9 @@ export async function startDaemon(): Promise<void> {
             logger.debug('[DAEMON RUN] Failed to publish Codex probe windows to daemonState', error);
           });
         },
-      ));
+      ).finally(() => {
+        codexQuotaProbeInFlight = false;
+      });
       codexQuotaProbeQueue = run.catch(() => undefined);
       return run;
     };

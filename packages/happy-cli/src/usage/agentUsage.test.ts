@@ -1235,5 +1235,69 @@ describe('codexAgentUsage & atomic patch concurrency', () => {
         );
         expect(afterLate200Then429.providers.claude?.windows[0]?.usedPercent).toBe(41);
         expect(afterLate200Then429.providers.claude?.retryAt).toBe(2_000 + 7_200_000);
+
+        // Warm-cache 429 (preserving old 22% windows) + concurrent late 200 (65%) retains BOTH 65% AND retryAt in both orders.
+        const warm22 = await collectClaudeUsage({
+            allowKeychain: true,
+            now: 1_000,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-warm-race', planType: 'max' }),
+            fetchUsage: async () => ({
+                status: 200,
+                body: { five_hour: { utilization: 22, resets_at: '2026-12-11T15:00:00.000Z' } },
+            }),
+        });
+        const warm429 = await collectClaudeUsage({
+            allowKeychain: true,
+            previous: warm22,
+            now: 1_999,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-warm-race', planType: 'max' }),
+            fetchUsage: async () => ({ status: 429, body: {}, retryAfter: '7200' }),
+        });
+        const warmLate200 = await collectClaudeUsage({
+            allowKeychain: true,
+            previous: warm22,
+            now: 2_000,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-warm-race', planType: 'max' }),
+            fetchUsage: async () => ({
+                status: 200,
+                body: { five_hour: { utilization: 65, resets_at: '2026-12-11T15:00:00.000Z' } },
+            }),
+        });
+        const warm429Then200 = mergeAgentUsageSnapshots(
+            mergeAgentUsageSnapshots(null, { scannedAt: 1_999, providers: { claude: warm429 } }),
+            { scannedAt: 2_000, providers: { claude: warmLate200 } },
+        );
+        expect(warm429Then200.providers.claude?.windows[0]?.usedPercent).toBe(65);
+        expect(warm429Then200.providers.claude?.retryAt).toBe(1_999 + 7_200_000);
+        const warm200Then429 = mergeAgentUsageSnapshots(
+            mergeAgentUsageSnapshots(null, { scannedAt: 2_000, providers: { claude: warmLate200 } }),
+            { scannedAt: 1_999, providers: { claude: warm429 } },
+        );
+        expect(warm200Then429.providers.claude?.windows[0]?.usedPercent).toBe(65);
+        expect(warm200Then429.providers.claude?.retryAt).toBe(1_999 + 7_200_000);
+    });
+
+    it('discards Claude OAuth response if local credentials switch mid-request (Account A -> Account B)', async () => {
+        let activeToken = 'tok-account-a';
+        const snap = await collectClaudeUsage({
+            allowKeychain: true,
+            now: 2_000,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: activeToken, planType: 'max' }),
+            fetchUsage: async () => {
+                // Account switches to B while Account A's HTTP call is in flight.
+                activeToken = 'tok-account-b';
+                return {
+                    status: 200,
+                    body: { five_hour: { utilization: 91, resets_at: '2026-12-11T15:00:00.000Z' } },
+                };
+            },
+        });
+        expect(snap.status).toBe('unavailable');
+        expect(snap.errorCode).toBe('probe-failed');
+        expect(snap.windows).toEqual([]);
     });
 });
