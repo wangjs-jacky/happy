@@ -554,12 +554,7 @@ export async function collectClaudeUsage(
         ?? readString(env.all_proxy);
     const proxyUrl = shouldBypassProxyForHost(CLAUDE_USAGE_HOST, noProxy, CLAUDE_USAGE_PORT) ? null : rawProxyUrl;
 
-    try {
-        const fetchUsage = options.fetchUsage ?? defaultFetchUsage;
-        const { status, body, retryAfter, observedAt: headerObservedAt } = await fetchUsage(credentials.accessToken, proxyUrl);
-        const observedAt = options.now ?? headerObservedAt ?? Date.now();
-        // Re-verify active credential identity AFTER HTTP completes so an in-flight response for
-        // Account A can NEVER overwrite a newer Account B snapshot after a mid-request account switch.
+    const verifyActiveIdentity = async (): Promise<string | null> => {
         const postCredentials = options.readCredentials
             ? await options.readCredentials()
             : await readLocalClaudeCredentials({
@@ -567,20 +562,33 @@ export async function collectClaudeUsage(
                 isCustomConfigDir,
                 allowKeychain: options.allowKeychain === true,
             });
-        const postFingerprint = postCredentials?.accessToken
+        return postCredentials?.accessToken
             ? computeClaudeAccountFingerprint(configDir, postCredentials.accessToken)
             : null;
+    };
+
+    const buildAccountSwitchedDiscard = (postFingerprint: string | null, at: number): AgentUsageProviderSnapshot => ({
+        provider: 'claude',
+        status: 'unavailable',
+        source: 'oauth',
+        accountFingerprint: postFingerprint,
+        updatedAt: at,
+        // Use checkedAt: 0 so merging this discarded Account A response NEVER overwrites
+        // an already-published Account B reading, while still invalidating stale Account A data.
+        checkedAt: 0,
+        windows: [],
+        errorCode: 'probe-failed',
+    });
+
+    try {
+        const fetchUsage = options.fetchUsage ?? defaultFetchUsage;
+        const { status, body, retryAfter, observedAt: headerObservedAt } = await fetchUsage(credentials.accessToken, proxyUrl);
+        const observedAt = options.now ?? headerObservedAt ?? Date.now();
+        // Re-verify active credential identity AFTER HTTP completes so an in-flight response for
+        // Account A can NEVER overwrite a newer Account B snapshot after a mid-request account switch.
+        const postFingerprint = await verifyActiveIdentity();
         if (postFingerprint !== accountFingerprint) {
-            return {
-                provider: 'claude',
-                status: 'unavailable',
-                source: 'oauth',
-                accountFingerprint: postFingerprint,
-                updatedAt: observedAt,
-                checkedAt: observedAt,
-                windows: [],
-                errorCode: 'probe-failed',
-            };
+            return buildAccountSwitchedDiscard(postFingerprint, observedAt);
         }
         if (status === 401) {
             return {
@@ -659,12 +667,19 @@ export async function collectClaudeUsage(
             errorMessage: null,
         };
     } catch (error) {
+        const failedAt = options.now ?? Date.now();
+        // Re-verify credential identity even on timeout/network failure so a late Account A
+        // timeout can NEVER write Account A's cached windows back after switching to Account B.
+        const postFingerprint = await verifyActiveIdentity().catch(() => null);
+        if (postFingerprint !== accountFingerprint) {
+            return buildAccountSwitchedDiscard(postFingerprint, failedAt);
+        }
         const isAbort = error instanceof Error && error.name === 'AbortError';
         return preserveStaleOnTransientError({
             previous,
             accountFingerprint,
             planType: credentials.planType,
-            now: options.now ?? Date.now(),
+            now: failedAt,
             errorCode: isAbort ? 'timeout' : 'network',
         });
     }

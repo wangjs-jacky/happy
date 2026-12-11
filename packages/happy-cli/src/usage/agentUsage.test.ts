@@ -1280,15 +1280,36 @@ describe('codexAgentUsage & atomic patch concurrency', () => {
         expect(warm200Then429.providers.claude?.retryAt).toBe(1_999 + 7_200_000);
     });
 
-    it('discards Claude OAuth response if local credentials switch mid-request (Account A -> Account B)', async () => {
-        let activeToken = 'tok-account-a';
-        const snap = await collectClaudeUsage({
+    it('discards Claude OAuth 200 and timeout responses on Account A -> B switch without wiping B or keeping stale A', async () => {
+        const accountA = await collectClaudeUsage({
             allowKeychain: true,
+            now: 1_000,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-account-a', planType: 'max' }),
+            fetchUsage: async () => ({
+                status: 200,
+                body: { five_hour: { utilization: 22, resets_at: '2026-12-11T15:00:00.000Z' } },
+            }),
+        });
+        const accountB = await collectClaudeUsage({
+            allowKeychain: true,
+            now: 1_500,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-account-b', planType: 'max' }),
+            fetchUsage: async () => ({
+                status: 200,
+                body: { five_hour: { utilization: 55, resets_at: '2026-12-11T16:00:00.000Z' } },
+            }),
+        });
+
+        let activeToken = 'tok-account-a';
+        const discardedLate200 = await collectClaudeUsage({
+            allowKeychain: true,
+            previous: accountA,
             now: 2_000,
             readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
             readCredentials: async () => ({ accessToken: activeToken, planType: 'max' }),
             fetchUsage: async () => {
-                // Account switches to B while Account A's HTTP call is in flight.
                 activeToken = 'tok-account-b';
                 return {
                     status: 200,
@@ -1296,8 +1317,58 @@ describe('codexAgentUsage & atomic patch concurrency', () => {
                 };
             },
         });
-        expect(snap.status).toBe('unavailable');
-        expect(snap.errorCode).toBe('probe-failed');
-        expect(snap.windows).toEqual([]);
+        expect(discardedLate200.status).toBe('unavailable');
+        expect(discardedLate200.errorCode).toBe('probe-failed');
+        expect(discardedLate200.checkedAt).toBe(0);
+        expect(discardedLate200.windows).toEqual([]);
+
+        activeToken = 'tok-account-a';
+        const discardedLateTimeout = await collectClaudeUsage({
+            allowKeychain: true,
+            previous: accountA,
+            now: 2_100,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: activeToken, planType: 'max' }),
+            fetchUsage: async () => {
+                activeToken = 'tok-account-b';
+                const err = new Error('timed out');
+                err.name = 'AbortError';
+                throw err;
+            },
+        });
+        expect(discardedLateTimeout.status).toBe('unavailable');
+        expect(discardedLateTimeout.errorCode).toBe('probe-failed');
+        expect(discardedLateTimeout.checkedAt).toBe(0);
+        expect(discardedLateTimeout.windows).toEqual([]);
+
+        // (a) Account B already published: neither A's late 200 nor A's late timeout may wipe B (in either order).
+        const bThenLate200 = mergeAgentUsageSnapshots(
+            { version: 1, scannedAt: 1_500, providers: { claude: accountB } },
+            { scannedAt: 2_000, providers: { claude: discardedLate200 } },
+        );
+        expect(bThenLate200.providers.claude?.status).toBe('ok');
+        expect(bThenLate200.providers.claude?.windows[0]?.usedPercent).toBe(55);
+
+        const late200ThenB = mergeAgentUsageSnapshots(
+            { version: 1, scannedAt: 2_000, providers: { claude: discardedLate200 } },
+            { scannedAt: 1_500, providers: { claude: accountB } },
+        );
+        expect(late200ThenB.providers.claude?.status).toBe('ok');
+        expect(late200ThenB.providers.claude?.windows[0]?.usedPercent).toBe(55);
+
+        const bThenLateTimeout = mergeAgentUsageSnapshots(
+            { version: 1, scannedAt: 1_500, providers: { claude: accountB } },
+            { scannedAt: 2_100, providers: { claude: discardedLateTimeout } },
+        );
+        expect(bThenLateTimeout.providers.claude?.status).toBe('ok');
+        expect(bThenLateTimeout.providers.claude?.windows[0]?.usedPercent).toBe(55);
+
+        // (b) Account B not yet published (daemonState still holds Account A): discarded snapshot clears stale Account A.
+        const aThenDiscard = mergeAgentUsageSnapshots(
+            { version: 1, scannedAt: 1_000, providers: { claude: accountA } },
+            { scannedAt: 2_000, providers: { claude: discardedLate200 } },
+        );
+        expect(aThenDiscard.providers.claude?.status).toBe('unavailable');
+        expect(aThenDiscard.providers.claude?.windows).toEqual([]);
     });
 });

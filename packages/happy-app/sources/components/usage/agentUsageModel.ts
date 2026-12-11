@@ -653,6 +653,7 @@ export function buildUnifiedProviders(params: {
     codexProfiles: readonly CodexAccountProfile[];
     codexBindings: readonly CodexMachineBinding[];
     codexAccountsLoading?: boolean;
+    codexAccountsError?: boolean;
     activeCodexProfileId?: string | null;
     now: number;
 }): UnifiedProviderUsage[] {
@@ -664,6 +665,7 @@ export function buildUnifiedProviders(params: {
         codexProfiles,
         codexBindings,
         codexAccountsLoading = false,
+        codexAccountsError = false,
         activeCodexProfileId,
         now,
     } = params;
@@ -687,15 +689,25 @@ export function buildUnifiedProviders(params: {
     const selectedMachineBoundProfileId = machine
         ? (codexBindings.find((binding) => binding.machineId === machine.id)?.profileId ?? null)
         : null;
-    const isUnboundMachine = Boolean(machine && !selectedMachineBoundProfileId);
+    const bindingsUnknown = codexAccountsLoading
+        || (codexAccountsError && codexBindings.length === 0);
+    const isUnboundMachine = Boolean(machine && !selectedMachineBoundProfileId && !bindingsUnknown);
     const hasLocalCodexOption = Boolean(
         isUnboundMachine && (localCodex !== null || cliAvailability?.codex !== false),
     );
-    const preferLocalView = activeCodexProfileId === LOCAL_CODEX_PROFILE_ID
-        || (activeCodexProfileId === null && codexEntries.length === 0);
+    const preferLocalView = !bindingsUnknown
+        && !selectedMachineBoundProfileId
+        && (
+            activeCodexProfileId === LOCAL_CODEX_PROFILE_ID
+            || (activeCodexProfileId === null && codexEntries.length === 0)
+        );
     const activeCodexEntry = preferLocalView
         ? undefined
-        : (codexEntries.find((entry) => entry.profile.id === activeCodexProfileId) ?? codexEntries[0]);
+        : (codexEntries.find((entry) => entry.profile.id === activeCodexProfileId)
+            ?? (selectedMachineBoundProfileId
+                ? codexEntries.find((entry) => entry.profile.id === selectedMachineBoundProfileId)
+                : undefined)
+            ?? codexEntries[0]);
 
     if (activeCodexEntry) {
         const windows = activeCodexEntry.windows;
@@ -730,22 +742,22 @@ export function buildUnifiedProviders(params: {
             codexAccounts: codexEntries,
             hasLocalCodexOption,
         });
-    } else if (codexAccountsLoading && activeCodexProfileId !== LOCAL_CODEX_PROFILE_ID) {
-        // Do not fall back to local machine Codex while managed accounts are still loading.
+    } else if (bindingsUnknown) {
+        // Do not fall back to local machine Codex while managed bindings are loading or unknown after a failed read.
         rows.push({
             provider: 'codex',
             displayName: PROVIDER_DISPLAY_NAMES.codex,
-            status: 'unavailable',
+            status: codexAccountsError && !codexAccountsLoading ? 'error' : 'unavailable',
             planType: null,
             accountLabel: null,
             sourceMachineName: machineLabel,
             updatedAt: null,
             windows: [],
             tightestWindow: null,
-            errorCode: null,
+            errorCode: codexAccountsError && !codexAccountsLoading ? 'network' : null,
             stale: false,
             retryAt: null,
-            awaitingInitialRead: true,
+            awaitingInitialRead: codexAccountsLoading,
             refreshTarget: { kind: 'machine-provider', provider: 'codex', machineId: null },
             codexAccounts: [],
             hasLocalCodexOption: false,

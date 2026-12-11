@@ -1843,13 +1843,28 @@ export async function startDaemon(): Promise<void> {
       }
     };
 
-    const CODEX_PROBE_QUEUE_WAIT_BUDGET_MS = 15_000;
+    const CODEX_PROBE_QUEUE_WAIT_BUDGET_MS = 8_000;
+    const CODEX_PROBE_END_TO_END_BUDGET_MS = 50_000;
     let codexQuotaProbeInFlight = false;
+    let codexQuotaProbeShuttingDown = false;
     const refreshBoundCodexAccountQuota = async (grant: string) => {
+      if (codexQuotaProbeShuttingDown) {
+        return {
+          type: 'error' as const,
+          errorMessage: 'Daemon is shutting down; please retry after reconnect.',
+        };
+      }
       // Serialize managed Codex quota probes on this daemon with a hard queue-wait deadline
-      // so queued callers never exceed the 55s RPC relay or 60s grant TTL.
+      // and a single end-to-end budget (50s) well inside the 55s server relay and 60s grant TTL.
+      const rpcDeadlineMs = Date.now() + CODEX_PROBE_END_TO_END_BUDGET_MS;
       const waitDeadline = Date.now() + CODEX_PROBE_QUEUE_WAIT_BUDGET_MS;
       while (codexQuotaProbeInFlight) {
+        if (codexQuotaProbeShuttingDown) {
+          return {
+            type: 'error' as const,
+            errorMessage: 'Daemon is shutting down; please retry after reconnect.',
+          };
+        }
         const remaining = waitDeadline - Date.now();
         if (remaining <= 0) {
           return {
@@ -1866,6 +1881,12 @@ export async function startDaemon(): Promise<void> {
           }),
         ]);
         if (queueTimer) clearTimeout(queueTimer);
+      }
+      if (codexQuotaProbeShuttingDown) {
+        return {
+          type: 'error' as const,
+          errorMessage: 'Daemon is shutting down; please retry after reconnect.',
+        };
       }
       codexQuotaProbeInFlight = true;
       const run = refreshCodexAccountQuota(
@@ -1896,6 +1917,7 @@ export async function startDaemon(): Promise<void> {
             logger.debug('[DAEMON RUN] Failed to publish Codex probe windows to daemonState', error);
           });
         },
+        { deadlineMs: rpcDeadlineMs },
       ).finally(() => {
         codexQuotaProbeInFlight = false;
       });
@@ -2452,14 +2474,22 @@ export async function startDaemon(): Promise<void> {
         logger.debug('[DAEMON RUN] Health check interval cleared');
       }
       clearTimeout(initialCodexUsageTimer);
+      codexQuotaProbeShuttingDown = true;
       await Promise.allSettled(Array.from(codexLaunches.values(), launch => launch.sync()));
-      await Promise.race([
-        codexQuotaProbeQueue.catch(() => undefined),
-        new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 5_000);
-          timer.unref?.();
-        }),
-      ]);
+      const probeDrainDeadline = Date.now() + 5_000;
+      while (codexQuotaProbeInFlight) {
+        const remaining = probeDrainDeadline - Date.now();
+        if (remaining <= 0) break;
+        let drainTimer: ReturnType<typeof setTimeout> | null = null;
+        await Promise.race([
+          codexQuotaProbeQueue.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            drainTimer = setTimeout(resolve, remaining);
+            drainTimer.unref?.();
+          }),
+        ]);
+        if (drainTimer) clearTimeout(drainTimer);
+      }
       await drainCodexFinalizers();
 
       // Update daemon state before shutting down (bounded so lost/rejected ACK never blocks exit).

@@ -10,19 +10,24 @@ function applyCodexNetworkEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return proxyUrl ? { ...env, HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, http_proxy: proxyUrl, https_proxy: proxyUrl } : env;
 }
 
-const CODEX_QUOTA_PROBE_READ_TIMEOUT_MS = 30_000;
+const CODEX_QUOTA_PROBE_READ_TIMEOUT_MS = 20_000;
+// Reserve worst-case post-read cleanup/reporting time: 5s exit + 10s sync + 10s report/finish.
+const CODEX_QUOTA_PROBE_END_TO_END_RESERVE_MS = 25_000;
+const CODEX_QUOTA_PROBE_MIN_READ_BUDGET_MS = 1_000;
 
 async function readRateLimits(
   environment: NodeJS.ProcessEnv,
   markObserved: (observedAt: number) => void,
+  timeoutMs: number = CODEX_QUOTA_PROBE_READ_TIMEOUT_MS,
 ): Promise<CodexAccountRateLimitsResponse> {
+  const effectiveTimeoutMs = Math.min(CODEX_QUOTA_PROBE_READ_TIMEOUT_MS, Math.max(CODEX_QUOTA_PROBE_MIN_READ_BUDGET_MS, timeoutMs));
   const client = new CodexAppServerClient(undefined, { type: 'spawn' }, environment);
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
-        reject(new Error(`Codex quota probe timed out after ${CODEX_QUOTA_PROBE_READ_TIMEOUT_MS}ms`));
-      }, CODEX_QUOTA_PROBE_READ_TIMEOUT_MS);
+        reject(new Error(`Codex quota probe timed out after ${effectiveTimeoutMs}ms`));
+      }, effectiveTimeoutMs);
       timer.unref?.();
     });
     return await Promise.race([
@@ -57,8 +62,23 @@ export async function refreshCodexAccountQuota(
   machineId: string,
   grant: string,
   onLimitsObserved?: CodexQuotaProbeObserver,
+  options?: { deadlineMs?: number },
 ): Promise<CodexQuotaProbeResult> {
-  return withCodexQuotaProbe(api, machineId, grant, readRateLimits, onLimitsObserved);
+  return withCodexQuotaProbe(
+    api,
+    machineId,
+    grant,
+    (env, markObserved) => {
+      const remaining = options?.deadlineMs !== undefined
+        ? options.deadlineMs - Date.now() - CODEX_QUOTA_PROBE_END_TO_END_RESERVE_MS
+        : CODEX_QUOTA_PROBE_READ_TIMEOUT_MS;
+      if (remaining < CODEX_QUOTA_PROBE_MIN_READ_BUDGET_MS) {
+        return Promise.reject(new Error('Codex quota probe exceeded end-to-end RPC deadline before spawning'));
+      }
+      return readRateLimits(env, markObserved, remaining);
+    },
+    onLimitsObserved,
+  );
 }
 
 /** Keep credential finalization independent from rate-limit reads, reporting, and state publishing. */

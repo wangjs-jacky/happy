@@ -77,7 +77,10 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
     const [percentageDisplay, setPercentageDisplay] = useLocalSettingMutable('usagePercentageDisplay');
     const [rosterMode, setRosterMode] = useLocalSettingMutable('usageRosterMode');
     const [manualMachineId, setManualMachineId] = React.useState<string | null>(null);
-    const [selectedCodexProfileId, setSelectedCodexProfileId] = React.useState<string | null>(null);
+    // Scope any manual Codex account pin (including LOCAL_CODEX_PROFILE_ID) strictly to the
+    // machine it was picked on so switching sessions across machines NEVER leaks `__local__`
+    // onto a bound machine for even a single render.
+    const [selectedCodexPin, setSelectedCodexPin] = React.useState<{ machineId: string | null; profileId: string } | null>(null);
     const [liveSnapshotsByMachine, setLiveSnapshotsByMachine] = React.useState<Record<string, AgentUsageSnapshot>>({});
     const [refreshingKeys, setRefreshingKeys] = React.useState<Record<string, boolean>>({});
     const [refreshErrors, setRefreshErrors] = React.useState<Record<string, UsageRefreshErrorKind | null>>({});
@@ -118,10 +121,17 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
 
     const selectedMachineId = selectedMachine?.id ?? null;
 
+    const selectedCodexProfileId = selectedCodexPin && selectedCodexPin.machineId === selectedMachineId
+        ? selectedCodexPin.profileId
+        : null;
+    const setSelectedCodexProfileId = React.useCallback((profileId: string | null) => {
+        setSelectedCodexPin(profileId ? { machineId: selectedMachineId, profileId } : null);
+    }, [selectedMachineId]);
+
     // Switching machines clears any manually pinned Codex account so the new machine's binding leads.
     const handleSelectMachine = React.useCallback((machineId: string) => {
         setManualMachineId(machineId);
-        setSelectedCodexProfileId(null);
+        setSelectedCodexPin(null);
     }, []);
 
     // Validate selected Codex profile still exists (allowing LOCAL_CODEX_PROFILE_ID sentinel).
@@ -131,7 +141,7 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
             && selectedCodexProfileId !== LOCAL_CODEX_PROFILE_ID
             && !codexAccounts.profiles.some((profile) => profile.id === selectedCodexProfileId)
         ) {
-            setSelectedCodexProfileId(null);
+            setSelectedCodexPin(null);
         }
     }, [codexAccounts.profiles, selectedCodexProfileId]);
 
@@ -146,10 +156,12 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
     const boundProfileOnSelectedMachine = codexAccounts.bindings.find(
         (binding) => binding.machineId === selectedMachineId,
     )?.profileId ?? null;
+    const codexBindingsUnknown = codexAccounts.loading
+        || (Boolean(codexAccounts.error) && codexAccounts.bindings.length === 0);
     const localCodexSnap = effectiveSnapshot?.providers.codex;
-    // Only consider local Codex as default after managed bindings finish loading so Refresh All /
-    // single refresh never fire a speculative local Codex probe on a bound machine during initial load.
-    const hasActiveLocalCodex = !codexAccounts.loading
+    // Only consider local Codex as default after managed bindings are known so Refresh All /
+    // single refresh never fire a speculative local Codex probe while bindings are loading or errored.
+    const hasActiveLocalCodex = !codexBindingsUnknown
         && localCodexSnap?.source === 'local'
         && localCodexSnap.status !== 'unauthenticated'
         && localCodexSnap.errorCode !== 'not-installed'
@@ -179,6 +191,7 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
             codexProfiles: codexAccounts.profiles,
             codexBindings: codexAccounts.bindings,
             codexAccountsLoading: codexAccounts.loading,
+            codexAccountsError: Boolean(codexAccounts.error),
             activeCodexProfileId,
             now,
         }),
@@ -190,6 +203,7 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
             codexAccounts.profiles,
             codexAccounts.bindings,
             codexAccounts.loading,
+            codexAccounts.error,
             activeCodexProfileId,
             now,
         ],
@@ -263,10 +277,11 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         const errorKey = `${originMachineKey}:profile:${profileId}`;
         const stampProfileErrorBaseline = () => {
             const profile = codexAccounts.profiles.find((p) => p.id === profileId);
-            const observedMs = profile?.quota.observedAt ? Date.parse(profile.quota.observedAt) : 0;
+            const serverObsMs = profile?.quota.observedAt ? Date.parse(profile.quota.observedAt) : 0;
+            const daemonObsMs = allCodexAccountWindows[profileId]?.updatedAt ?? 0;
             setRefreshErrorUpdatedAt((prev) => ({
                 ...prev,
-                [errorKey]: Number.isFinite(observedMs) ? observedMs : 0,
+                [errorKey]: Math.max(Number.isFinite(serverObsMs) ? serverObsMs : 0, daemonObsMs),
             }));
         };
         if (!targetMachine) {
@@ -284,10 +299,10 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         } else {
             setNow(Date.now());
         }
-    }, [codexAccounts, machines, runDeduplicated, selectedMachineId]);
+    }, [allCodexAccountWindows, codexAccounts, machines, runDeduplicated, selectedMachineId]);
 
     // Automatically clear a provider's or managed Codex profile's refresh error once a later
-    // healthy update arrives with a strictly newer observation timestamp.
+    // healthy update arrives with a strictly newer observation timestamp (server weekly OR daemon 5h push).
     React.useEffect(() => {
         if (!selectedMachineId) return;
         const keysToClear: string[] = [];
@@ -305,9 +320,11 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         for (const profile of codexAccounts.profiles) {
             const key = `${selectedMachineId}:profile:${profile.id}`;
             if (!refreshErrors[key]) continue;
-            const obsMs = profile.quota.observedAt ? Date.parse(profile.quota.observedAt) : 0;
+            const serverObsMs = profile.quota.observedAt ? Date.parse(profile.quota.observedAt) : 0;
+            const daemonObsMs = allCodexAccountWindows[profile.id]?.updatedAt ?? 0;
+            const latestObsMs = Math.max(Number.isFinite(serverObsMs) ? serverObsMs : 0, daemonObsMs);
             const errorBaseline = refreshErrorUpdatedAt[key] ?? 0;
-            if (profile.status === 'available' && Number.isFinite(obsMs) && obsMs > errorBaseline) {
+            if (profile.status === 'available' && latestObsMs > errorBaseline) {
                 keysToClear.push(key);
             }
         }
@@ -320,7 +337,7 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
                 return next;
             });
         }
-    }, [codexAccounts.profiles, effectiveSnapshot, refreshErrorUpdatedAt, refreshErrors, selectedMachineId]);
+    }, [allCodexAccountWindows, codexAccounts.profiles, effectiveSnapshot, refreshErrorUpdatedAt, refreshErrors, selectedMachineId]);
 
     const refreshMachineProviders = React.useCallback(async (
         machineId: string,
@@ -533,10 +550,7 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
             if (refreshingKeys[key]) return true;
             if (selectedMachineId && refreshingAllByMachine[selectedMachineId]) {
                 const row = providers.find((item) => item.provider === provider);
-                if (row?.refreshTarget.kind === 'managed-codex') {
-                    return Boolean(row.refreshTarget.machineId);
-                }
-                return true;
+                return Boolean(row?.refreshTarget.machineId);
             }
             return false;
         },

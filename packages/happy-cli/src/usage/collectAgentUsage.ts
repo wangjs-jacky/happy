@@ -87,10 +87,29 @@ function mergeProviderSnapshots(
     // 2. Claude:
     //    (a) background `keychain-deferred` placeholder NEVER overrides verified OAuth live windows
     //        or an active 429 Retry-After cooldown, in EITHER commit order;
-    //    (b) for the same credential identity, a fresher live OAuth reading (`updatedAt`) NEVER
-    //        rolls back to an older cached/stale reading (e.g. a concurrent background 500
-    //        preserving old windows with a newer checkedAt), while retaining any newer active 429 hold.
+    //    (b) discarded mid-request account-switch snapshot (`checkedAt === 0`) clears old Account A
+    //        when existing still holds a DIFFERENT fingerprint, while NEVER overwriting already-published Account B;
+    //    (c) for the same credential identity, a fresher live OAuth reading (`updatedAt`) NEVER
+    //        rolls back to an older cached/stale reading while retaining any active 429 hold.
     if (providerId === 'claude') {
+        const isAccountSwitchDiscard = (snap: AgentUsageProviderSnapshot): boolean => (
+            snap.source === 'oauth'
+            && snap.status === 'unavailable'
+            && snap.errorCode === 'probe-failed'
+            && snap.checkedAt === 0
+        );
+        if (isAccountSwitchDiscard(incoming)) {
+            if (existing.accountFingerprint != null && incoming.accountFingerprint === existing.accountFingerprint) {
+                return existing;
+            }
+            return incoming.updatedAt >= existing.updatedAt ? incoming : existing;
+        }
+        if (isAccountSwitchDiscard(existing)) {
+            if (incoming.accountFingerprint != null && incoming.accountFingerprint === existing.accountFingerprint) {
+                return incoming;
+            }
+            return existing.updatedAt > incoming.updatedAt ? existing : incoming;
+        }
         if (
             isAuthoritativeClaudeOAuth(existing, incomingOrder)
             && incoming.errorCode === 'keychain-deferred'

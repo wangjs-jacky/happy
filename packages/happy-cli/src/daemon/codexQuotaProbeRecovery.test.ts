@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { configuration } from '@/configuration';
 import type { AccountApi } from './codexAccountLaunch';
-import { withCodexQuotaProbe } from './codexQuotaProbe';
+import { refreshCodexAccountQuota, withCodexQuotaProbe } from './codexQuotaProbe';
 import { finishCodexQuotaProbe, prepareCodexQuotaProbe, retryPendingCodexProbeCredentials } from './codexQuotaProbeRecovery';
 
 const auth = { tokens: { id_token: 'synthetic-id', access_token: 'synthetic-access', refresh_token: 'synthetic-old', account_id: 'synthetic-account' } };
@@ -326,6 +326,19 @@ describe('quota probe credential preservation', () => {
     );
     expect(result.type).toBe('error');
     expect(observed5h).toEqual({ accepted: false, has5h: true });
+    expect(await pendingHomes()).toEqual([]);
+  });
+
+  it('fails fast and cleans up probe home when end-to-end RPC deadline leaves insufficient read budget', async () => {
+    const result = await refreshCodexAccountQuota(
+      api,
+      'machine',
+      'g'.repeat(43),
+      undefined,
+      { deadlineMs: Date.now() + 5_000 },
+    );
+    expect(result.type).toBe('error');
+    expect(lastQuota).toBeUndefined();
     expect(await pendingHomes()).toEqual([]);
   });
 });

@@ -266,6 +266,7 @@ export function isAppServerAvailable(command: string): boolean {
 export async function isAppServerAvailableAsync(
     command: string,
     timeoutMs = CODEX_VERSION_CHECK_TIMEOUT_MS,
+    env: NodeJS.ProcessEnv = process.env,
 ): Promise<boolean> {
     return await new Promise<boolean>((resolve) => {
         let settled = false;
@@ -293,6 +294,7 @@ export async function isAppServerAvailableAsync(
                     encoding: 'utf8',
                     timeout: timeoutMs,
                     killSignal: 'SIGKILL',
+                    env,
                     windowsHide: true,
                 },
                 (error, stdout) => {
@@ -1130,7 +1132,7 @@ export class CodexAppServerClient {
         const codexCommand = this.connection.type === 'spawn'
             ? resolveCodexExecutablePath(this.processEnv)
             : undefined;
-        if (codexCommand && !await isAppServerAvailableAsync(codexCommand)) {
+        if (codexCommand && !await isAppServerAvailableAsync(codexCommand, CODEX_VERSION_CHECK_TIMEOUT_MS, this.processEnv)) {
             throw new Error(
                 'Codex CLI is not installed\n\n' +
                 'Please install Codex CLI using one of these methods:\n\n' +

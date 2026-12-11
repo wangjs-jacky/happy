@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
     rosterMode: 'compact' as 'detailed' | 'compact',
     codexRefresh: vi.fn(),
     codexLoading: false,
+    codexError: null as string | null,
     codexBindings: [] as Array<{ machineId: string; profileId: string | null; version: number }>,
     codexProfiles: [] as Array<{
         id: string;
@@ -151,7 +152,7 @@ vi.mock('@/hooks/useCodexAccounts', () => ({
         migration: 'none',
         loading: mocks.codexLoading,
         busy: false,
-        error: null,
+        error: mocks.codexError,
         refresh: mocks.codexRefresh,
         rename: vi.fn(),
         remove: vi.fn(),
@@ -221,6 +222,7 @@ describe('UsagePanel', () => {
         mocks.codexProfiles = [];
         mocks.codexBindings = [];
         mocks.codexLoading = false;
+        mocks.codexError = null;
         mocks.percentageDisplay = 'used';
         mocks.rosterMode = 'compact';
         mocks.getUsageForPeriod.mockReset();
@@ -1294,6 +1296,277 @@ describe('UsagePanel', () => {
             { providers: ['antigravity', 'claude'], force: true },
             expect.anything(),
         );
+
+        act(() => renderer.unmount());
+    });
+
+    it('clears a pinned local Codex selection synchronously when switching sessions to a bound machine', async () => {
+        const boundProfileId = '00000000-0000-4000-8000-000000000031';
+        mocks.codexProfiles = [{
+            id: boundProfileId,
+            displayName: 'Bound B Pro',
+            status: 'available',
+            credentialVersion: 1,
+            createdAt: '2026-09-01T00:00:00.000Z',
+            updatedAt: '2026-09-01T00:00:00.000Z',
+            lastValidatedAt: '2026-09-01T00:00:00.000Z',
+            quota: { state: 'current', remainingPercent: 60, weeklyResetsAt: '2026-12-20T00:00:00.000Z', observedAt: '2026-12-11T09:00:00.000Z' },
+        }];
+        mocks.codexBindings = [{ machineId: 'mac-b', profileId: boundProfileId, version: 1 }];
+        mocks.extraSessions = {
+            'sess-a': { metadata: { machineId: 'mac-a' } },
+            'sess-b': { metadata: { machineId: 'mac-b' } },
+        };
+        mocks.machines = [
+            {
+                id: 'mac-a',
+                active: true,
+                metadata: { displayName: 'Unbound Mac A' },
+                daemonState: {
+                    agentUsage: {
+                        version: 1,
+                        scannedAt: Date.now(),
+                        providers: {
+                            codex: {
+                                provider: 'codex',
+                                status: 'ok',
+                                source: 'local',
+                                updatedAt: Date.now(),
+                                windows: [{ id: 'weekly', windowMinutes: 10080, usedPercent: 15, resetsAt: Date.now() + 3600_000 }],
+                            },
+                        },
+                    },
+                },
+            },
+            { id: 'mac-b', active: true, metadata: { displayName: 'Bound Mac B' }, daemonState: {} },
+        ];
+        mocks.machineRPC.mockResolvedValue({
+            type: 'success',
+            agentUsage: {
+                version: 1,
+                scannedAt: Date.now(),
+                providers: {
+                    antigravity: { provider: 'antigravity', status: 'ok', updatedAt: Date.now(), windows: [] },
+                    claude: { provider: 'claude', status: 'ok', updatedAt: Date.now(), windows: [] },
+                },
+            },
+        });
+
+        let latest!: AgentUsageController;
+        function Harness({ sessionId }: { sessionId: string }) {
+            latest = useAgentUsage({ sessionId });
+            return null;
+        }
+        let renderer: any;
+        await act(async () => {
+            renderer = TestRenderer.create(<Harness sessionId="sess-a" />);
+            await Promise.resolve();
+        });
+        expect(latest.selectedMachineId).toBe('mac-a');
+        // Explicitly pin local Codex on Unbound Mac A.
+        act(() => {
+            latest.setSelectedCodexProfileId('__local__');
+        });
+        expect(latest.providers.find((p) => p.provider === 'codex')?.refreshTarget).toEqual({
+            kind: 'machine-provider',
+            provider: 'codex',
+            machineId: 'mac-a',
+        });
+
+        // Switch active session to Bound Mac B — pin MUST clear synchronously on the first render!
+        act(() => {
+            renderer.update(<Harness sessionId="sess-b" />);
+        });
+        expect(latest.selectedMachineId).toBe('mac-b');
+        expect(latest.providers.find((p) => p.provider === 'codex')?.refreshTarget).toEqual({
+            kind: 'managed-codex',
+            profileId: boundProfileId,
+            machineId: 'mac-b',
+        });
+
+        await act(async () => {
+            await latest.refreshAll();
+        });
+        expect(mocks.machineRPC).toHaveBeenCalledWith(
+            'mac-b',
+            'refresh-agent-usage',
+            { providers: ['antigravity', 'claude'], force: true },
+            expect.anything(),
+        );
+        expect(mocks.codexRefresh).toHaveBeenCalledWith(boundProfileId, 'mac-b');
+
+        act(() => renderer.unmount());
+    });
+
+    it('blocks local Codex fallback when managed account binding fetch fails', async () => {
+        mocks.codexLoading = false;
+        mocks.codexError = 'codex-account-operation-failed';
+        mocks.codexProfiles = [];
+        mocks.codexBindings = [];
+        mocks.machines = [{
+            id: 'mac-err',
+            active: true,
+            metadata: { displayName: 'Error Mac' },
+            daemonState: {
+                agentUsage: {
+                    version: 1,
+                    scannedAt: Date.now(),
+                    providers: {
+                        codex: {
+                            provider: 'codex',
+                            status: 'ok',
+                            source: 'local',
+                            updatedAt: Date.now(),
+                            windows: [{ id: 'weekly', windowMinutes: 10080, usedPercent: 42, resetsAt: Date.now() + 3600_000 }],
+                        },
+                    },
+                },
+            },
+        }];
+        mocks.machineRPC.mockResolvedValueOnce({
+            type: 'success',
+            agentUsage: {
+                version: 1,
+                scannedAt: Date.now(),
+                providers: {
+                    antigravity: { provider: 'antigravity', status: 'ok', updatedAt: Date.now(), windows: [] },
+                    claude: { provider: 'claude', status: 'ok', updatedAt: Date.now(), windows: [] },
+                },
+            },
+        });
+
+        let latest!: AgentUsageController;
+        function Harness({ tick }: { tick: number }) {
+            void tick;
+            latest = useAgentUsage();
+            return null;
+        }
+        let renderer: any;
+        await act(async () => {
+            renderer = TestRenderer.create(<Harness tick={0} />);
+            await Promise.resolve();
+        });
+
+        const codexRow = latest.providers.find((p) => p.provider === 'codex');
+        expect(codexRow?.status).toBe('error');
+        expect(codexRow?.refreshTarget).toEqual({
+            kind: 'machine-provider',
+            provider: 'codex',
+            machineId: null,
+        });
+        expect(codexRow?.hasLocalCodexOption).toBe(false);
+
+        await act(async () => {
+            await latest.refreshAll();
+        });
+        expect(mocks.machineRPC).toHaveBeenCalledWith(
+            'mac-err',
+            'refresh-agent-usage',
+            { providers: ['antigravity', 'claude'], force: true },
+            expect.anything(),
+        );
+
+        // Even when profiles were cached before a reload error wiped bindings, never misclassify as unbound local Codex.
+        mocks.codexProfiles = [{
+            id: '00000000-0000-4000-8000-000000000032',
+            displayName: 'Cached Pro',
+            status: 'available',
+            credentialVersion: 1,
+            createdAt: '2026-09-01T00:00:00.000Z',
+            updatedAt: '2026-09-01T00:00:00.000Z',
+            lastValidatedAt: '2026-09-01T00:00:00.000Z',
+            quota: { state: 'current', remainingPercent: 80, weeklyResetsAt: '2026-12-20T00:00:00.000Z', observedAt: '2026-12-11T09:00:00.000Z' },
+        }];
+        act(() => {
+            renderer.update(<Harness tick={1} />);
+        });
+        const cachedCodexRow = latest.providers.find((p) => p.provider === 'codex');
+        expect(cachedCodexRow?.refreshTarget).toEqual({
+            kind: 'managed-codex',
+            profileId: '00000000-0000-4000-8000-000000000032',
+            machineId: null,
+        });
+        expect(cachedCodexRow?.hasLocalCodexOption).toBe(false);
+
+        act(() => renderer.unmount());
+    });
+
+    it('auto-clears managed Codex refresh error when a fresher daemon 5h window push arrives', async () => {
+        const profileId = '00000000-0000-4000-8000-000000000033';
+        mocks.codexRefresh.mockResolvedValueOnce(false);
+        mocks.codexProfiles = [{
+            id: profileId,
+            displayName: '5h Push Pro',
+            status: 'available',
+            credentialVersion: 1,
+            createdAt: '2026-09-01T00:00:00.000Z',
+            updatedAt: '2026-09-01T00:00:00.000Z',
+            lastValidatedAt: '2026-09-01T00:00:00.000Z',
+            quota: { state: 'current', remainingPercent: 75, weeklyResetsAt: '2026-12-20T00:00:00.000Z', observedAt: '2026-12-11T09:00:00.000Z' },
+        }];
+        mocks.codexBindings = [{ machineId: 'mac-5h', profileId, version: 1 }];
+        const initialDaemonObs = Date.parse('2026-12-11T09:05:00.000Z');
+        mocks.machines = [{
+            id: 'mac-5h',
+            active: true,
+            metadata: { displayName: '5h Mac' },
+            daemonState: {
+                agentUsage: {
+                    version: 1,
+                    scannedAt: initialDaemonObs,
+                    providers: {},
+                    codexAccountWindows: {
+                        [profileId]: {
+                            updatedAt: initialDaemonObs,
+                            windows: [{ id: 'five-hour', windowMinutes: 300, usedPercent: 12, resetsAt: initialDaemonObs + 3600_000 }],
+                        },
+                    },
+                },
+            },
+        }];
+
+        let latest!: AgentUsageController;
+        function Harness({ tick }: { tick: number }) {
+            void tick;
+            latest = useAgentUsage();
+            return null;
+        }
+        let renderer: any;
+        await act(async () => {
+            renderer = TestRenderer.create(<Harness tick={0} />);
+            await Promise.resolve();
+        });
+
+        await act(async () => {
+            await latest.refreshProvider('codex');
+        });
+        expect(latest.getProviderRefreshError('codex')).toBe('failed');
+
+        // Daemon pushes a strictly newer 5h observation (server weekly observedAt stays unchanged!).
+        const newerDaemonObs = initialDaemonObs + 60_000;
+        mocks.machines = [{
+            id: 'mac-5h',
+            active: true,
+            metadata: { displayName: '5h Mac' },
+            daemonState: {
+                agentUsage: {
+                    version: 1,
+                    scannedAt: newerDaemonObs,
+                    providers: {},
+                    codexAccountWindows: {
+                        [profileId]: {
+                            updatedAt: newerDaemonObs,
+                            windows: [{ id: 'five-hour', windowMinutes: 300, usedPercent: 18, resetsAt: newerDaemonObs + 3600_000 }],
+                        },
+                    },
+                },
+            },
+        }];
+        await act(async () => {
+            renderer.update(<Harness tick={1} />);
+            await Promise.resolve();
+        });
+        expect(latest.getProviderRefreshError('codex')).toBeNull();
 
         act(() => renderer.unmount());
     });

@@ -4039,6 +4039,33 @@ describe('CodexAppServerClient sandbox integration', () => {
         await waitPromise;
         expect(disconnectSettled).toBe(true);
     });
+
+    it('forwards custom processEnv PATH into the async codex --version pre-check', async () => {
+        const proc = createMockProcess();
+        mockSpawn.mockImplementation(() => proc);
+        mockExecFileSync.mockClear();
+
+        const customEnv = {
+            ...process.env,
+            PATH: `/Users/tester/.local/bin:${process.env.PATH ?? '/usr/bin'}`,
+        };
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+        const client = new CodexAppServerClient(undefined, { type: 'spawn' }, customEnv);
+        try {
+            await client.connect();
+            expect(mockExecFileSync).toHaveBeenCalledWith(
+                'codex',
+                ['--version'],
+                expect.objectContaining({
+                    env: expect.objectContaining({
+                        PATH: customEnv.PATH,
+                    }),
+                }),
+            );
+        } finally {
+            await client.disconnect();
+        }
+    });
 });
 
 describe('native turn steering', () => {
