@@ -153,4 +153,47 @@ describe('queryUsage / getUsageForPeriod', () => {
         await expect(abortedPromise).rejects.toMatchObject({ name: 'AbortError' });
         expect(cancelAbortBody).toHaveBeenCalledTimes(1);
     });
+
+    it('cancels a real Web ReadableStream Response body on timeout and caller abort instead of failing on a locked stream', async () => {
+        let timeoutStreamCanceled = false;
+        let abortStreamCanceled = false;
+        const makeStalledResponse = (onCancel: () => void) => new Response(
+            new ReadableStream<Uint8Array>({
+                start() {
+                    // Never enqueue or close — simulates stalled HTTP response body after headers arrive.
+                },
+                cancel() {
+                    onCancel();
+                },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(makeStalledResponse(() => { timeoutStreamCanceled = true; }))
+            .mockResolvedValueOnce(makeStalledResponse(() => { abortStreamCanceled = true; }));
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+        const timeoutErr = await queryUsage(
+            { token: 'tok', secret: 'sec' },
+            {},
+            { timeoutMs: 25 },
+        ).catch((err) => err);
+        expect(timeoutErr).toBeInstanceOf(HappyError);
+        expect(timeoutErr).toMatchObject({ message: 'Usage query timed out', canTryAgain: true });
+        await Promise.resolve();
+        expect(timeoutStreamCanceled).toBe(true);
+
+        const callerController = new AbortController();
+        const abortedPromise = queryUsage(
+            { token: 'tok', secret: 'sec' },
+            {},
+            { signal: callerController.signal, timeoutMs: 5_000 },
+        );
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        callerController.abort();
+        await expect(abortedPromise).rejects.toMatchObject({ name: 'AbortError' });
+        await Promise.resolve();
+        expect(abortStreamCanceled).toBe(true);
+    });
 });

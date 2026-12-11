@@ -485,4 +485,46 @@ describe('agentUsageModel', () => {
         expect(formatRelativeUpdatedAt(NOW - 10_000, NOW)).toBe('usage.updatedJustNow');
         expect(formatRelativeUpdatedAt(NOW - 5 * 60_000, NOW)).toBe('usage.updatedMinutesAgo:{"count":5}');
     });
+
+    it('never lets a stale 500 push with higher checkedAt roll back a fresher 65% RPC reading in App merge', () => {
+        const daemonStale500 = parseAgentUsageSnapshot({
+            agentUsage: {
+                version: 1,
+                scannedAt: 2000,
+                providers: {
+                    claude: {
+                        provider: 'claude',
+                        status: 'ok',
+                        source: 'oauth',
+                        accountFingerprint: 'fp-c',
+                        updatedAt: 1000,
+                        checkedAt: 2000,
+                        stale: true,
+                        errorCode: 'probe-failed',
+                        windows: [{ id: '5h', windowMinutes: 300, usedPercent: 22, resetsAt: NOW + 3600_000 }],
+                    },
+                },
+            },
+        });
+        const rpcFresh65 = parseAgentUsageSnapshot({
+            agentUsage: {
+                version: 1,
+                scannedAt: 1500,
+                providers: {
+                    claude: {
+                        provider: 'claude',
+                        status: 'ok',
+                        source: 'oauth',
+                        accountFingerprint: 'fp-c',
+                        updatedAt: 1500,
+                        checkedAt: 1500,
+                        windows: [{ id: '5h', windowMinutes: 300, usedPercent: 65, resetsAt: NOW + 3600_000 }],
+                    },
+                },
+            },
+        });
+
+        expect(mergeAgentUsageSnapshots(daemonStale500, rpcFresh65)?.providers.claude?.windows[0]?.usedPercent).toBe(65);
+        expect(mergeAgentUsageSnapshots(rpcFresh65, daemonStale500)?.providers.claude?.windows[0]?.usedPercent).toBe(65);
+    });
 });

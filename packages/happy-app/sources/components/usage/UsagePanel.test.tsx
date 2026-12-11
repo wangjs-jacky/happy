@@ -1018,4 +1018,143 @@ describe('UsagePanel', () => {
 
         act(() => renderer.unmount());
     });
+
+    it('keeps unbound machine pinned to local Codex on mid-probe account switch even when managed accounts exist', async () => {
+        mocks.codexProfiles = [{
+            id: '00000000-0000-4000-8000-000000000020',
+            displayName: 'Other Device Pro',
+            status: 'available',
+            credentialVersion: 1,
+            createdAt: '2026-09-01T00:00:00.000Z',
+            updatedAt: '2026-09-01T00:00:00.000Z',
+            lastValidatedAt: '2026-09-01T00:00:00.000Z',
+            quota: { state: 'current', remainingPercent: 88, weeklyResetsAt: '2026-12-20T00:00:00.000Z', observedAt: '2026-12-11T09:00:00.000Z' },
+        }];
+        mocks.codexBindings = [{ machineId: 'mac-other', profileId: mocks.codexProfiles[0].id, version: 1 }];
+        mocks.machines = [
+            {
+                id: 'mac-unbound',
+                active: true,
+                metadata: { displayName: 'Unbound Local Mac' },
+                daemonState: {
+                    agentUsage: {
+                        version: 1,
+                        scannedAt: Date.now(),
+                        providers: {
+                            codex: {
+                                provider: 'codex',
+                                status: 'ok',
+                                source: 'local',
+                                updatedAt: Date.now(),
+                                windows: [{ id: 'weekly', windowMinutes: 10080, usedPercent: 25, resetsAt: Date.now() + 3600_000 }],
+                            },
+                        },
+                    },
+                },
+            },
+            { id: 'mac-other', active: true, metadata: { displayName: 'Other Mac' }, daemonState: {} },
+        ];
+        mocks.machineRPC.mockResolvedValueOnce({
+            type: 'success',
+            agentUsage: {
+                version: 1,
+                scannedAt: Date.now() + 1000,
+                providers: {
+                    codex: {
+                        provider: 'codex',
+                        status: 'unavailable',
+                        source: 'local',
+                        errorCode: 'probe-failed',
+                        updatedAt: Date.now() + 1000,
+                        windows: [],
+                    },
+                },
+            },
+        });
+
+        let latest!: AgentUsageController;
+        function Harness() {
+            latest = useAgentUsage();
+            return null;
+        }
+        let renderer: any;
+        await act(async () => {
+            renderer = TestRenderer.create(<Harness />);
+            await Promise.resolve();
+        });
+        expect(latest.selectedMachineId).toBe('mac-unbound');
+        expect(latest.providers.find((p) => p.provider === 'codex')?.refreshTarget).toEqual({
+            kind: 'machine-provider',
+            provider: 'codex',
+            machineId: 'mac-unbound',
+        });
+
+        await act(async () => {
+            await latest.refreshProvider('codex');
+        });
+        // Must STAY on local Codex (never auto-switch to Other Device Pro!) and keep refresh failure visible.
+        expect(latest.providers.find((p) => p.provider === 'codex')?.refreshTarget).toEqual({
+            kind: 'machine-provider',
+            provider: 'codex',
+            machineId: 'mac-unbound',
+        });
+        expect(latest.getProviderRefreshError('codex')).toBe('failed');
+
+        act(() => renderer.unmount());
+    });
+
+    it('keeps managed Codex refresh failure visible when bound device goes offline mid-refresh', async () => {
+        let resolveRefresh!: (ok: boolean) => void;
+        mocks.codexRefresh.mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+            resolveRefresh = resolve;
+        }));
+        mocks.codexProfiles = [{
+            id: '00000000-0000-4000-8000-000000000021',
+            displayName: 'Bound Pro',
+            status: 'available',
+            credentialVersion: 1,
+            createdAt: '2026-09-01T00:00:00.000Z',
+            updatedAt: '2026-09-01T00:00:00.000Z',
+            lastValidatedAt: '2026-09-01T00:00:00.000Z',
+            quota: { state: 'current', remainingPercent: 75, weeklyResetsAt: '2026-12-20T00:00:00.000Z', observedAt: '2026-12-11T09:00:00.000Z' },
+        }];
+        mocks.codexBindings = [{ machineId: 'mac-bound', profileId: mocks.codexProfiles[0].id, version: 1 }];
+        mocks.machines = [{ id: 'mac-bound', active: true, metadata: { displayName: 'Bound Mac' }, daemonState: {} }];
+
+        let latest!: AgentUsageController;
+        function Harness({ tick }: { tick: number }) {
+            void tick;
+            latest = useAgentUsage();
+            return null;
+        }
+        let renderer: any;
+        await act(async () => {
+            renderer = TestRenderer.create(<Harness tick={0} />);
+            await Promise.resolve();
+        });
+
+        let pending!: Promise<void>;
+        act(() => {
+            pending = latest.refreshProvider('codex');
+        });
+        // Bound machine drops offline while refresh is in flight -> refreshTarget.machineId becomes null.
+        mocks.machines = [{ id: 'mac-bound', active: false, metadata: { displayName: 'Bound Mac' }, daemonState: {} }];
+        act(() => {
+            renderer.update(<Harness tick={1} />);
+        });
+        await act(async () => {
+            resolveRefresh(false);
+            await pending;
+        });
+
+        expect(latest.providers.find((p) => p.provider === 'codex')?.refreshTarget).toEqual({
+            kind: 'managed-codex',
+            profileId: mocks.codexProfiles[0].id,
+            machineId: null,
+        });
+        expect(latest.getProviderRefreshError('codex')).toBe('failed');
+        expect(latest.lastRefreshAllError).toBe('failed');
+
+        act(() => renderer.unmount());
+    });
 });

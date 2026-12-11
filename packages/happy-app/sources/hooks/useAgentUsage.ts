@@ -145,11 +145,19 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
     const boundProfileOnSelectedMachine = codexAccounts.bindings.find(
         (binding) => binding.machineId === selectedMachineId,
     )?.profileId ?? null;
-    const hasVerifiedLocalCodex = effectiveSnapshot?.providers.codex?.source === 'local'
-        && effectiveSnapshot.providers.codex.status === 'ok';
+    const localCodexSnap = effectiveSnapshot?.providers.codex;
+    const hasActiveLocalCodex = localCodexSnap?.source === 'local'
+        && (
+            localCodexSnap.status === 'ok'
+            || localCodexSnap.status === 'error'
+            || (
+                localCodexSnap.status === 'unavailable'
+                && Boolean(localCodexSnap.errorCode && REFRESH_FAILURE_ERROR_CODES.has(localCodexSnap.errorCode))
+            )
+        );
     const preferredCodexProfileId = sessionMatchesSelectedMachine
-        ? (currentSessionCodexProfileId || boundProfileOnSelectedMachine || (hasVerifiedLocalCodex ? LOCAL_CODEX_PROFILE_ID : null))
-        : (boundProfileOnSelectedMachine || (hasVerifiedLocalCodex ? LOCAL_CODEX_PROFILE_ID : codexAccounts.profiles[0]?.id || null));
+        ? (currentSessionCodexProfileId || boundProfileOnSelectedMachine || (hasActiveLocalCodex ? LOCAL_CODEX_PROFILE_ID : null))
+        : (boundProfileOnSelectedMachine || (hasActiveLocalCodex ? LOCAL_CODEX_PROFILE_ID : codexAccounts.profiles[0]?.id || null));
     const suggestedCodexProfileId = preferredCodexProfileId === LOCAL_CODEX_PROFILE_ID
         ? LOCAL_CODEX_PROFILE_ID
         : (codexAccounts.profiles.some((profile) => profile.id === preferredCodexProfileId)
@@ -229,7 +237,9 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         const originMachineKey = selectedMachineId ?? '__none__';
         const row = providers.find((item) => item.provider === provider);
         if (row?.refreshTarget.kind === 'managed-codex') {
-            return `${originMachineKey}:profile:${row.refreshTarget.profileId}:${row.refreshTarget.machineId ?? 'unbound'}`;
+            // Omit transient target machine ID so a bound device going offline mid-refresh
+            // does not hide the failure banner on the selected machine view.
+            return `${originMachineKey}:profile:${row.refreshTarget.profileId}`;
         }
         return `${row?.refreshTarget.machineId ?? originMachineKey}:${provider}`;
     }, [providers, selectedMachineId]);
@@ -251,7 +261,7 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
                 && codexAccounts.bindings.some((binding) => binding.machineId === machine.id && binding.profileId === profileId)
             )));
         const dedupKey = `profile:${profileId}:${targetMachine?.id ?? (preferredMachineId ?? 'unbound')}`;
-        const errorKey = `${originMachineKey}:${dedupKey}`;
+        const errorKey = `${originMachineKey}:profile:${profileId}`;
         if (!targetMachine) {
             setRefreshErrors((prev) => ({ ...prev, [errorKey]: 'offline' }));
             setRefreshErrorNoncesByMachine((prev) => ({ ...prev, [originMachineKey]: (prev[originMachineKey] ?? 0) + 1 }));

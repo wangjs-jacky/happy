@@ -1605,7 +1605,10 @@ export async function startDaemon(): Promise<void> {
           ...(agentUsage ? { agentUsage } : {}),
         };
       });
-      if (acked && pendingSignature) {
+      if (!acked) {
+        throw new Error('Failed to persist Codex usage snapshot');
+      }
+      if (pendingSignature) {
         lastCodexUsageSignature = pendingSignature;
       }
     });
@@ -1642,36 +1645,120 @@ export async function startDaemon(): Promise<void> {
         // Commit each provider's patch into `lastAgentUsageSnapshot` BEFORE deleting its dedup entry
         // so a fast Claude 429 cooldown is immediately visible to concurrent callers even while
         // another slow provider (e.g. cold-start Antigravity) is still running.
-        const providerPatches = await Promise.all(
-          requestedProviders.map((providerId) => {
-            const probeLocal = providerId === 'codex' && options.probeLocalCodex === true;
-            const allowKeychain = providerId === 'claude' && options.allowClaudeKeychain === true;
-            const dedupKey = `${providerId}:${probeLocal ? 'probe' : 'bg'}:${allowKeychain ? 'kc' : 'nokc'}`;
-            const existing = inFlightByProviderMode.get(dedupKey);
-            if (existing) {
-              return existing;
+        const INTERACTIVE_RPC_WAIT_BUDGET_MS = 24_000;
+        const providerPromises = requestedProviders.map((providerId) => {
+          const probeLocal = providerId === 'codex' && options.probeLocalCodex === true;
+          const allowKeychain = providerId === 'claude' && options.allowClaudeKeychain === true;
+          const dedupKey = `${providerId}:${probeLocal ? 'probe' : 'bg'}:${allowKeychain ? 'kc' : 'nokc'}`;
+          const existing = inFlightByProviderMode.get(dedupKey);
+          if (existing) {
+            return { providerId, promise: existing };
+          }
+          const currentState = machine.daemonState;
+          const p = collectAgentUsagePatch({
+            previous: mergeAgentUsageBaselines(currentState?.agentUsage, lastAgentUsageSnapshot),
+            providers: [providerId],
+            codexAccountUsage: providerId === 'codex' ? currentState?.codexAccountUsage : undefined,
+            probeLocalCodex: probeLocal,
+            allowClaudeKeychain: allowKeychain,
+            machineId,
+          }).then((patch) => {
+            lastAgentUsageSnapshot = mergeAgentUsageSnapshots(
+              mergeAgentUsageBaselines(machine.daemonState?.agentUsage, lastAgentUsageSnapshot),
+              patch,
+            );
+            return patch;
+          }).finally(() => {
+            inFlightByProviderMode.delete(dedupKey);
+          });
+          inFlightByProviderMode.set(dedupKey, p);
+          return { providerId, promise: p };
+        });
+
+        let providerPatches: AgentUsagePatch[];
+        if (options.awaitPersist === false) {
+          // Enforce a hard per-RPC wait budget below the server's 30s RPC relay timeout so one
+          // slow provider never blocks returning already-completed providers in Refresh All.
+          let budgetTimer: ReturnType<typeof setTimeout> | null = null;
+          const budgetExpired = new Promise<'timeout'>((resolve) => {
+            budgetTimer = setTimeout(() => resolve('timeout'), INTERACTIVE_RPC_WAIT_BUDGET_MS);
+            budgetTimer.unref?.();
+          });
+          const settledByProvider = new Map<AgentUsageProviderId, AgentUsagePatch>();
+          const tracked = providerPromises.map(({ providerId, promise }) => promise.then((patch) => {
+            settledByProvider.set(providerId, patch);
+          }));
+          const raceOutcome = await Promise.race([
+            Promise.all(tracked).then(() => 'done' as const),
+            budgetExpired,
+          ]);
+          if (budgetTimer) clearTimeout(budgetTimer);
+          const timedOutAt = Date.now();
+          providerPatches = requestedProviders.map((providerId) => {
+            const done = settledByProvider.get(providerId);
+            if (done) return done;
+            // Report timeout for still-pending provider in this RPC reply without clobbering
+            // `lastAgentUsageSnapshot` (when the slow probe finishes, it persists normally).
+            const existingSnap = mergeAgentUsageBaselines(
+              machine.daemonState?.agentUsage,
+              lastAgentUsageSnapshot,
+            )?.providers[providerId];
+            if (existingSnap && existingSnap.status === 'ok' && existingSnap.windows.length > 0) {
+              return {
+                scannedAt: timedOutAt,
+                providers: {
+                  [providerId]: {
+                    ...existingSnap,
+                    checkedAt: timedOutAt,
+                    stale: true,
+                    errorCode: 'timeout' as const,
+                  },
+                },
+              };
             }
-            const currentState = machine.daemonState;
-            const p = collectAgentUsagePatch({
-              previous: mergeAgentUsageBaselines(currentState?.agentUsage, lastAgentUsageSnapshot),
-              providers: [providerId],
-              codexAccountUsage: providerId === 'codex' ? currentState?.codexAccountUsage : undefined,
-              probeLocalCodex: probeLocal,
-              allowClaudeKeychain: allowKeychain,
-              machineId,
-            }).then((patch) => {
-              lastAgentUsageSnapshot = mergeAgentUsageSnapshots(
-                mergeAgentUsageBaselines(machine.daemonState?.agentUsage, lastAgentUsageSnapshot),
-                patch,
-              );
-              return patch;
-            }).finally(() => {
-              inFlightByProviderMode.delete(dedupKey);
+            return {
+              scannedAt: timedOutAt,
+              providers: {
+                [providerId]: {
+                  provider: providerId,
+                  status: 'error' as const,
+                  updatedAt: timedOutAt,
+                  checkedAt: timedOutAt,
+                  windows: [],
+                  errorCode: 'timeout' as const,
+                },
+              },
+            };
+          });
+          if (raceOutcome === 'timeout') {
+            // Persist already-completed providers now, and persist again once slow probes settle.
+            const persistLatest = () => updateDaemonStateBounded((state: DaemonState | null) => {
+              const next = mergeAgentUsageBaselines(state?.agentUsage, lastAgentUsageSnapshot);
+              return {
+                ...(state || {}),
+                status: state?.status || 'running',
+                pid: process.pid,
+                httpPort: controlPort,
+                startedAt: state?.startedAt || Date.now(),
+                ...(next ? { agentUsage: next } : {}),
+              };
             });
-            inFlightByProviderMode.set(dedupKey, p);
-            return p;
-          }),
-        );
+            void persistLatest();
+            void Promise.allSettled(providerPromises.map((entry) => entry.promise)).then(() => {
+              void persistLatest();
+            });
+            let partialResult: AgentUsageSnapshot | null = mergeAgentUsageBaselines(
+              machine.daemonState?.agentUsage,
+              lastAgentUsageSnapshot,
+            );
+            for (const patch of providerPatches) {
+              partialResult = mergeAgentUsageSnapshots(partialResult, patch);
+            }
+            return partialResult;
+          }
+        } else {
+          providerPatches = await Promise.all(providerPromises.map((entry) => entry.promise));
+        }
 
         let localMerged: AgentUsageSnapshot | null = mergeAgentUsageBaselines(
           machine.daemonState?.agentUsage,
@@ -2340,13 +2427,18 @@ export async function startDaemon(): Promise<void> {
       await Promise.allSettled(Array.from(codexLaunches.values(), launch => launch.sync()));
       await drainCodexFinalizers();
 
-      // Update daemon state before shutting down
-      await apiMachine.updateDaemonState((state: DaemonState | null) => ({
-        ...state,
-        status: 'shutting-down',
-        shutdownRequestedAt: Date.now(),
-        shutdownSource: source
-      }));
+      // Update daemon state before shutting down (bounded so lost/rejected ACK never blocks exit).
+      await apiMachine.updateDaemonState(
+        (state: DaemonState | null) => ({
+          ...state,
+          status: 'shutting-down',
+          shutdownRequestedAt: Date.now(),
+          shutdownSource: source,
+        }),
+        { timeoutMs: 3_000 },
+      ).catch((error) => {
+        logger.debug('[DAEMON RUN] Shutdown daemonState update did not complete before exit', error);
+      });
 
       // Give time for metadata update to send
       await new Promise(resolve => setTimeout(resolve, 100));

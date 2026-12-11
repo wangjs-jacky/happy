@@ -502,8 +502,13 @@ const SidebarUsageLiveStatus = React.memo(function SidebarUsageLiveStatus({
     React.useEffect(() => {
         const prev = prevErrorRef.current;
         prevErrorRef.current = { machineId, text: refreshErrorText, nonce };
-        if (!refreshErrorText || prev.machineId !== machineId || prev.text !== refreshErrorText) {
+        if (!refreshErrorText || prev.text !== refreshErrorText) {
             setRepeatToggle(false);
+            return;
+        }
+        // When switching devices that share the same historical error text, keep `repeatToggle`
+        // unchanged so the live region performs ZERO DOM text mutation (neither adding nor stripping `\u200B`).
+        if (prev.machineId !== machineId) {
             return;
         }
         if (prev.nonce !== nonce) {

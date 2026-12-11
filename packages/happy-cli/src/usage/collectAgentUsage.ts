@@ -8,7 +8,7 @@ import {
     type CodexAccountWindowSnapshot,
 } from './agentUsageTypes';
 import { collectAntigravityUsage } from './antigravityUsage';
-import { collectClaudeUsage } from './claudeUsage';
+import { collectClaudeUsage, type CollectClaudeUsageOptions } from './claudeUsage';
 import {
     buildCodexAccountWindowsFromUsage,
     collectCodexProviderUsage,
@@ -133,11 +133,43 @@ function mergeProviderSnapshots(
                 return fresher;
             }
 
+            // Cold-start race: one concurrent request returned live 200 windows while the other
+            // returned a cold 429 (`status: 'error', windows: [], retryAt`) — NEVER drop the valid
+            // windows, and preserve the active 429 cooldown if it arrived after the 200.
+            if (existingHasWindows !== incomingHasWindows) {
+                const withWindows = existingHasWindows ? existing : incoming;
+                const withoutWindows = existingHasWindows ? incoming : existing;
+                const withOrder = withWindows.checkedAt ?? withWindows.updatedAt;
+                const withoutOrder = withoutWindows.checkedAt ?? withoutWindows.updatedAt;
+                if (withoutWindows.status === 'error' && withoutWindows.errorCode !== 'forbidden') {
+                    if (
+                        withoutWindows.retryAt != null
+                        && withoutOrder > withOrder
+                        && withOrder < withoutWindows.retryAt
+                        && (withWindows.retryAt == null || withoutWindows.retryAt > withWindows.retryAt)
+                    ) {
+                        return {
+                            ...withWindows,
+                            checkedAt: withoutOrder,
+                            stale: true,
+                            errorCode: 'rate-limited',
+                            retryAt: withoutWindows.retryAt,
+                        };
+                    }
+                    return withWindows;
+                }
+            }
+
+            // Active 429 cooldown must not be cleared by an unrefreshed snapshot OR by a later
+            // transient 500/network error (`errorCode !== 'forbidden'`) in either commit order.
+            const isTransientNonAuthError = (snap: AgentUsageProviderSnapshot): boolean => (
+                snap.status === 'error' && snap.errorCode !== 'forbidden'
+            );
             if (
                 existing.retryAt != null
                 && incomingOrder < existing.retryAt
                 && (incoming.retryAt == null || incoming.retryAt < existing.retryAt)
-                && incoming.updatedAt <= existing.updatedAt
+                && (incoming.updatedAt <= existing.updatedAt || isTransientNonAuthError(incoming))
             ) {
                 return existing;
             }
@@ -145,7 +177,7 @@ function mergeProviderSnapshots(
                 incoming.retryAt != null
                 && existingOrder < incoming.retryAt
                 && (existing.retryAt == null || existing.retryAt < incoming.retryAt)
-                && existing.updatedAt <= incoming.updatedAt
+                && (existing.updatedAt <= incoming.updatedAt || isTransientNonAuthError(existing))
             ) {
                 return incoming;
             }
@@ -223,6 +255,7 @@ export interface CollectAgentUsageOptions {
     allowClaudeKeychain?: boolean;
     machineId?: string;
     now?: number;
+    claudeOptions?: Pick<CollectClaudeUsageOptions, 'readSettings' | 'readCredentials' | 'fetchUsage'>;
     collectors?: {
         codex?: () => Promise<AgentUsageProviderSnapshot>;
         antigravity?: () => Promise<AgentUsageProviderSnapshot>;
@@ -233,7 +266,7 @@ export interface CollectAgentUsageOptions {
 export async function collectAgentUsagePatch(
     options: CollectAgentUsageOptions = {},
 ): Promise<AgentUsagePatch> {
-    const now = options.now ?? Date.now();
+    const fixedNow = options.now;
     const targetProviders = options.providers?.length
         ? [...new Set(options.providers)]
         : [...ALL_AGENT_USAGE_PROVIDERS];
@@ -251,34 +284,38 @@ export async function collectAgentUsagePatch(
                     : await collectCodexProviderUsage({
                         previous: options.previous?.providers.codex,
                         probeLocal: options.probeLocalCodex,
-                        now,
+                        ...(fixedNow !== undefined ? { now: fixedNow } : {}),
                     });
             } else if (provider === 'antigravity') {
                 patchProviders.antigravity = options.collectors?.antigravity
                     ? await options.collectors.antigravity()
-                    : await collectAntigravityUsage({ now });
+                    : await collectAntigravityUsage(fixedNow !== undefined ? { now: fixedNow } : {});
             } else if (provider === 'claude') {
                 patchProviders.claude = options.collectors?.claude
                     ? await options.collectors.claude()
                     : await collectClaudeUsage({
                         previous: options.previous?.providers.claude,
                         allowKeychain: options.allowClaudeKeychain === true,
-                        now,
+                        ...(fixedNow !== undefined ? { now: fixedNow } : {}),
+                        ...(options.claudeOptions ?? {}),
                     });
             }
         } catch {
+            const failedAt = fixedNow ?? Date.now();
             patchProviders[provider] = {
                 provider,
                 status: 'error',
-                updatedAt: now,
+                updatedAt: failedAt,
+                checkedAt: failedAt,
                 windows: [],
                 errorCode: 'probe-failed',
             };
         }
     }));
 
+    const completedAt = fixedNow ?? Date.now();
     return {
-        scannedAt: Math.max(now, ...Object.values(patchProviders).map((item) => item?.updatedAt ?? now)),
+        scannedAt: Math.max(completedAt, ...Object.values(patchProviders).map((item) => item?.checkedAt ?? item?.updatedAt ?? completedAt)),
         providers: patchProviders,
         ...(codexAccountWindows && Object.keys(codexAccountWindows).length > 0 ? { codexAccountWindows } : {}),
     };

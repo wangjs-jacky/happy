@@ -271,9 +271,106 @@ function mergeCodexWindowRecord(
     };
 }
 
+function isSameProviderIdentity(
+    a: AgentUsageProviderSnapshot,
+    b: AgentUsageProviderSnapshot,
+): boolean {
+    if (a.source && b.source && a.source !== b.source) return false;
+    if (a.accountFingerprint && b.accountFingerprint) {
+        return a.accountFingerprint === b.accountFingerprint;
+    }
+    return true;
+}
+
+function mergeProviderSnapshots(
+    a: AgentUsageProviderSnapshot,
+    b: AgentUsageProviderSnapshot,
+): AgentUsageProviderSnapshot {
+    const aOrder = a.checkedAt ?? a.updatedAt;
+    const bOrder = b.checkedAt ?? b.updatedAt;
+
+    if (isSameProviderIdentity(a, b)) {
+        const aHasWindows = a.status === 'ok' && a.windows.length > 0;
+        const bHasWindows = b.status === 'ok' && b.windows.length > 0;
+        if (aHasWindows && bHasWindows && a.updatedAt !== b.updatedAt) {
+            const fresher = a.updatedAt > b.updatedAt ? a : b;
+            const older = fresher === a ? b : a;
+            const olderOrder = older.checkedAt ?? older.updatedAt;
+            const fresherOrder = fresher.checkedAt ?? fresher.updatedAt;
+            // Never let a pushed stale 500 (`updatedAt` older, `checkedAt` newer) roll back
+            // a fresher live reading (`updatedAt` newer), while keeping any newer active 429 hold.
+            if (
+                older.retryAt != null
+                && olderOrder > fresherOrder
+                && fresherOrder < older.retryAt
+                && (fresher.retryAt == null || older.retryAt > fresher.retryAt)
+            ) {
+                return {
+                    ...fresher,
+                    checkedAt: olderOrder,
+                    stale: true,
+                    errorCode: 'rate-limited',
+                    retryAt: older.retryAt,
+                };
+            }
+            return fresher;
+        }
+        // Cold-start race: never drop valid live windows for a transient error/429.
+        if (aHasWindows !== bHasWindows) {
+            const withWindows = aHasWindows ? a : b;
+            const withoutWindows = aHasWindows ? b : a;
+            const withOrder = withWindows.checkedAt ?? withWindows.updatedAt;
+            const withoutOrder = withoutWindows.checkedAt ?? withoutWindows.updatedAt;
+            if (withoutWindows.status === 'error' && withoutWindows.errorCode !== 'forbidden') {
+                if (
+                    withoutWindows.retryAt != null
+                    && withoutOrder > withOrder
+                    && withOrder < withoutWindows.retryAt
+                    && (withWindows.retryAt == null || withoutWindows.retryAt > withWindows.retryAt)
+                ) {
+                    return {
+                        ...withWindows,
+                        checkedAt: withoutOrder,
+                        stale: true,
+                        errorCode: 'rate-limited',
+                        retryAt: withoutWindows.retryAt,
+                    };
+                }
+                return withWindows;
+            }
+        }
+        // Keep active 429 cooldown against unrefreshed snapshots or transient 500s.
+        const isTransientNonAuthError = (snap: AgentUsageProviderSnapshot): boolean => (
+            snap.status === 'error' && snap.errorCode !== 'forbidden'
+        );
+        if (
+            a.retryAt != null
+            && bOrder < a.retryAt
+            && (b.retryAt == null || b.retryAt < a.retryAt)
+            && (b.updatedAt <= a.updatedAt || isTransientNonAuthError(b))
+        ) {
+            return a;
+        }
+        if (
+            b.retryAt != null
+            && aOrder < b.retryAt
+            && (a.retryAt == null || a.retryAt < b.retryAt)
+            && (a.updatedAt <= b.updatedAt || isTransientNonAuthError(a))
+        ) {
+            return b;
+        }
+    }
+
+    // Prefer second on >= when it carries a fresher status/stale/error transition at the same updatedAt.
+    if (bOrder > aOrder || (bOrder === aOrder && (b.stale !== a.stale || b.errorCode !== a.errorCode || b.status !== a.status))) {
+        return b;
+    }
+    return a;
+}
+
 /**
  * Granularly merges daemon-pushed and RPC-returned usage snapshots per provider and per window
- * so a slightly older RPC response can never overwrite a newer push or account probe.
+ * so a slightly older RPC response or stale error push can never roll back a newer live reading.
  */
 export function mergeAgentUsageSnapshots(
     first: AgentUsageSnapshot | null | undefined,
@@ -287,12 +384,7 @@ export function mergeAgentUsageSnapshots(
         const a = first.providers[id];
         const b = second.providers[id];
         if (!b) continue;
-        const aOrder = a ? (a.checkedAt ?? a.updatedAt) : -1;
-        const bOrder = b.checkedAt ?? b.updatedAt;
-        // Prefer second on >= when it carries a fresher status/stale/error transition at the same updatedAt.
-        if (!a || bOrder > aOrder || (bOrder === aOrder && (b.stale !== a.stale || b.errorCode !== a.errorCode || b.status !== a.status))) {
-            providers[id] = b;
-        }
+        providers[id] = a ? mergeProviderSnapshots(a, b) : b;
     }
 
     const allProfileIds = new Set([

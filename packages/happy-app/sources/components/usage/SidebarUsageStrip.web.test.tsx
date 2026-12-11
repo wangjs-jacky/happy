@@ -630,15 +630,22 @@ describe('SidebarUsageStrip.web', () => {
         const thirdText = textValue(renderer.root.findByProps({ testID: 'sidebar-usage-strip-error-status' }).findByType('Text'));
         expect(thirdText).not.toBe(secondText);
 
-        // Switching to another machine that already has the same historical error with a different nonce
-        // MUST NOT flip repeatToggle or re-announce the historical error.
+        // Toggle back to trailing \u200B on mac-1, then switch to mac-2 with the same historical error:
+        // live-region text MUST stay byte-for-byte identical (neither adding nor stripping \u200B).
+        act(() => {
+            mocks.refreshErrorNonce = 5;
+            mocks.notifyController();
+        });
+        const beforeMachineSwitchText = textValue(renderer.root.findByProps({ testID: 'sidebar-usage-strip-error-status' }).findByType('Text'));
+        expect(beforeMachineSwitchText).toBe('usage.daemonUnsupported\u200B');
+
         act(() => {
             mocks.selectedMachineId = 'mac-2';
             mocks.refreshErrorNonce = 9;
             mocks.notifyController();
         });
         const afterMachineSwitchText = textValue(renderer.root.findByProps({ testID: 'sidebar-usage-strip-error-status' }).findByType('Text'));
-        expect(afterMachineSwitchText).toBe('usage.daemonUnsupported');
+        expect(afterMachineSwitchText).toBe(beforeMachineSwitchText);
 
         // Collapsed railMode also mounts the persistent aria-live status node.
         act(() => {

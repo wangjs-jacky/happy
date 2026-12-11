@@ -190,12 +190,28 @@ function applyCodexProxyEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
         : env;
 }
 
+const LOCAL_CODEX_PROBE_TIMEOUT_MS = 18_000;
+
 async function probeLocalCodexRateLimits(env: NodeJS.ProcessEnv): Promise<CodexAccountRateLimitsResponse> {
     const client = new CodexAppServerClient(undefined, { type: 'spawn' }, applyCodexProxyEnv(env));
+    let timer: ReturnType<typeof setTimeout> | null = null;
     try {
-        await client.connect();
-        return await client.readAccountRateLimits();
+        const timeoutPromise = new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+                void client.disconnect().catch(() => undefined);
+                reject(new Error(`Local Codex quota probe timed out after ${LOCAL_CODEX_PROBE_TIMEOUT_MS}ms`));
+            }, LOCAL_CODEX_PROBE_TIMEOUT_MS);
+            timer.unref?.();
+        });
+        return await Promise.race([
+            (async () => {
+                await client.connect();
+                return await client.readAccountRateLimits();
+            })(),
+            timeoutPromise,
+        ]);
     } finally {
+        if (timer) clearTimeout(timer);
         await client.disconnect({ waitForExit: true }).catch(() => undefined);
     }
 }

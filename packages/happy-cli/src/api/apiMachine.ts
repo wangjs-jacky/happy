@@ -853,6 +853,9 @@ export class ApiMachineClient {
             }
         }
 
+        const totalTimeoutMs = options?.timeoutMs;
+        const isBounded = typeof totalTimeoutMs === 'number' && Number.isFinite(totalTimeoutMs) && totalTimeoutMs > 0;
+
         const attempt = async (ackTimeoutMs: number): Promise<void> => {
             const updated = handler(this.machine.daemonState);
             const emitter = typeof this.socket?.timeout === 'function'
@@ -880,12 +883,16 @@ export class ApiMachineClient {
                 const reason = typeof rawAnswer?.error === 'string'
                     ? rawAnswer.error
                     : String(rawAnswer?.result ?? 'unknown');
-                throw new DaemonStateRejectedError(reason);
+                if (isBounded) {
+                    throw new DaemonStateRejectedError(reason);
+                }
+                // Preserve legacy non-blocking completion for unbounded callers (e.g. shutdown)
+                // so a persistent server rejection never loops forever inside `backoff`.
+                logger.debug('[API MACHINE] Daemon state update rejected (unbounded):', reason);
             }
         };
 
-        const totalTimeoutMs = options?.timeoutMs;
-        if (typeof totalTimeoutMs === 'number' && Number.isFinite(totalTimeoutMs) && totalTimeoutMs > 0) {
+        if (isBounded) {
             const deadline = Date.now() + totalTimeoutMs;
             let failures = 0;
             while (true) {

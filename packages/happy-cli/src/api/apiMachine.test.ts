@@ -838,6 +838,11 @@ describe('ApiMachineClient socket reconnection', () => {
 
         await expect(client.updateDaemonState(updater, { timeoutMs: 2_000 })).rejects.toThrow(/rejected/i);
         expect(updater).toHaveBeenCalledTimes(1);
+
+        // Unbounded default path (e.g. daemon shutdown) must NOT loop forever on `{ result: 'error' }`.
+        mockSocket.emitWithAck.mockResolvedValueOnce({ result: 'error', error: 'shutting down rejected' });
+        await expect(client.updateDaemonState(updater)).resolves.toBeUndefined();
+        expect(updater).toHaveBeenCalledTimes(2);
         client.shutdown();
     });
 });

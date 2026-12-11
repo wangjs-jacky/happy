@@ -68,7 +68,16 @@ export function useCodexAccounts(): CodexAccountsController {
             close: () => { mounted = false; ++mountGeneration; ++readSequence; metadataChanges.delete(onMetadataChange); },
             rename: (profileId: string, name: string) => mutate(async () => {
                 const { profile } = await renameCodexAccount(credentials!, profileId, name);
-                update({ profiles: state.profiles.map(p => p.id === profileId ? profile : p) });
+                update({
+                    profiles: state.profiles.map((p) => {
+                        if (p.id !== profileId) return p;
+                        const existingObs = p.quota.observedAt ? Date.parse(p.quota.observedAt) : 0;
+                        const incomingObs = profile.quota.observedAt ? Date.parse(profile.quota.observedAt) : 0;
+                        const keepExistingQuota = Number.isFinite(existingObs)
+                            && (!Number.isFinite(incomingObs) || existingObs > incomingObs);
+                        return keepExistingQuota ? { ...profile, quota: p.quota } : profile;
+                    }),
+                });
                 notifyOthers();
             }),
             remove: (profileId: string) => mutate(async () => {

@@ -33,20 +33,61 @@ async function readJsonWithSignal<T>(response: Response, signal?: AbortSignal): 
     if (!signal) {
         return await response.json() as T;
     }
+    const makeAbortError = () => {
+        const err = new Error('Usage query aborted');
+        err.name = 'AbortError';
+        return err;
+    };
     if (signal.aborted) {
         void response.body?.cancel?.().catch(() => {});
-        const abortError = new Error('Usage query aborted');
-        abortError.name = 'AbortError';
-        throw abortError;
+        throw makeAbortError();
+    }
+
+    // Read directly via ReadableStream reader when available so we own the stream lock and
+    // `reader.cancel()` genuinely terminates underlying body streaming on timeout/abort
+    // (calling `response.json()` locks `response.body` and rejects `response.body.cancel()`).
+    if (response.body && typeof response.body.getReader === 'function' && typeof TextDecoder !== 'undefined') {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let onAbort: (() => void) | null = null;
+        const abortPromise = new Promise<never>((_resolve, reject) => {
+            onAbort = () => {
+                void reader.cancel().catch(() => {});
+                reject(makeAbortError());
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+        });
+        const readAll = async (): Promise<T> => {
+            let text = '';
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value) {
+                    text += decoder.decode(value, { stream: true });
+                }
+            }
+            text += decoder.decode();
+            return JSON.parse(text) as T;
+        };
+        try {
+            return await Promise.race([readAll(), abortPromise]);
+        } finally {
+            if (onAbort) {
+                signal.removeEventListener('abort', onAbort);
+            }
+            try {
+                reader.releaseLock();
+            } catch {
+                // Already released or canceled.
+            }
+        }
     }
 
     let onAbort: (() => void) | null = null;
     const abortPromise = new Promise<never>((_resolve, reject) => {
         onAbort = () => {
             void response.body?.cancel?.().catch(() => {});
-            const abortError = new Error('Usage query aborted');
-            abortError.name = 'AbortError';
-            reject(abortError);
+            reject(makeAbortError());
         };
         signal.addEventListener('abort', onAbort, { once: true });
     });

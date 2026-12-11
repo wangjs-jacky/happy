@@ -409,6 +409,7 @@ function normalizeRawFileChangeList(changes: unknown): LegacyPatchChanges | unde
 
 export class CodexAppServerClient {
     private process: ChildProcess | null = null;
+    private exitingProcesses = new Set<ChildProcess>();
     private readline: ReadlineInterface | null = null;
     private socket: WebSocket | null = null;
     private nextId = 1;
@@ -1384,6 +1385,13 @@ export class CodexAppServerClient {
             proc?.kill('SIGTERM');
         } catch { /* ignore */ }
 
+        if (proc && proc.exitCode === null && proc.signalCode === null) {
+            this.exitingProcesses.add(proc);
+            proc.once('exit', () => {
+                this.exitingProcesses.delete(proc);
+            });
+        }
+
         // Force kill after 2s (unref so timer doesn't block process exit)
         if (pid) {
             const killTimer = setTimeout(() => {
@@ -1454,17 +1462,33 @@ export class CodexAppServerClient {
     }
 
     async disconnect(options?: { waitForExit?: boolean }): Promise<void> {
-        const proc = options?.waitForExit ? this.process : null;
-        // Probe credentials must not be read/deleted while their producer can still write.
-        const exited = proc && proc.exitCode === null && proc.signalCode === null
-            ? new Promise<void>((resolve, reject) => {
-                const onExit = () => { clearTimeout(timer); resolve(); };
-                const timer = setTimeout(() => {
-                    proc.removeListener('exit', onExit);
-                    reject(new Error('Codex process did not exit before credential recovery'));
-                }, 5_000);
-                proc.once('exit', onExit);
-            })
+        const toAwait = new Set<ChildProcess>();
+        if (options?.waitForExit) {
+            if (this.process) toAwait.add(this.process);
+            for (const proc of this.exitingProcesses) {
+                toAwait.add(proc);
+            }
+        }
+        // Probe credentials must not be read/deleted while ANY spawned producer can still write
+        // (including processes signaled during an earlier failed `connect()` attempt).
+        const waitForProcessExit = (proc: ChildProcess): Promise<void> => (
+            proc.exitCode === null && proc.signalCode === null
+                ? new Promise<void>((resolve, reject) => {
+                    const onExit = () => {
+                        clearTimeout(timer);
+                        this.exitingProcesses.delete(proc);
+                        resolve();
+                    };
+                    const timer = setTimeout(() => {
+                        proc.removeListener('exit', onExit);
+                        reject(new Error('Codex process did not exit before credential recovery'));
+                    }, 5_000);
+                    proc.once('exit', onExit);
+                })
+                : Promise.resolve()
+        );
+        const exited = toAwait.size > 0
+            ? Promise.all([...toAwait].map(waitForProcessExit)).then(() => undefined)
             : Promise.resolve();
         await Promise.all([this.disconnectInternal(), exited]);
     }

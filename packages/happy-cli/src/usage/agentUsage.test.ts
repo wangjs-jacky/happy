@@ -1139,19 +1139,77 @@ describe('codexAgentUsage & atomic patch concurrency', () => {
         expect(bgThenManual.providers.claude?.windows[0]?.usedPercent).toBe(65);
     });
 
-    it('measures Claude relative Retry-After cooldown from HTTP response arrival rather than scan start', async () => {
+    it('measures Claude relative Retry-After cooldown from HTTP response arrival through production collectAgentUsagePatch', async () => {
         let responseArrivedAt = 0;
-        const snap = await collectClaudeUsage({
-            allowKeychain: true,
-            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
-            readCredentials: async () => ({ accessToken: 'tok-retry-after', planType: 'max' }),
-            fetchUsage: async () => {
-                await new Promise((resolve) => setTimeout(resolve, 40));
-                responseArrivedAt = Date.now();
-                return { status: 429, body: {}, retryAfter: '120' };
+        const patch = await collectAgentUsagePatch({
+            providers: ['claude'],
+            allowClaudeKeychain: true,
+            claudeOptions: {
+                readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+                readCredentials: async () => ({ accessToken: 'tok-retry-after', planType: 'max' }),
+                fetchUsage: async () => {
+                    await new Promise((resolve) => setTimeout(resolve, 50));
+                    responseArrivedAt = Date.now();
+                    return { status: 429, body: {}, retryAfter: '120' };
+                },
             },
         });
-        expect(snap.errorCode).toBe('rate-limited');
-        expect(snap.retryAt).toBeGreaterThanOrEqual(responseArrivedAt + 120_000 - 5);
+        expect(patch.providers?.claude?.errorCode).toBe('rate-limited');
+        expect(patch.providers?.claude?.retryAt).toBeGreaterThanOrEqual(responseArrivedAt + 120_000 - 5);
+    });
+
+    it('preserves Claude cold-start live 200 windows and active 429 cooldown across concurrent 429/500 in either commit order', async () => {
+        const cold200 = await collectClaudeUsage({
+            allowKeychain: true,
+            now: 1_500,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-cold-race', planType: 'max' }),
+            fetchUsage: async () => ({
+                status: 200,
+                body: { five_hour: { utilization: 37, resets_at: '2026-12-11T15:00:00.000Z' } },
+            }),
+        });
+        const cold429 = await collectClaudeUsage({
+            allowKeychain: true,
+            now: 2_000,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-cold-race', planType: 'max' }),
+            fetchUsage: async () => ({ status: 429, body: {}, retryAfter: '7200' }),
+        });
+        const cold500 = await collectClaudeUsage({
+            allowKeychain: true,
+            now: 2_500,
+            readSettings: async () => ({ proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false }),
+            readCredentials: async () => ({ accessToken: 'tok-cold-race', planType: 'max' }),
+            fetchUsage: async () => ({ status: 500, body: {} }),
+        });
+
+        // 200 + 429 in BOTH orders preserve BOTH valid 37% windows AND 2h retryAt.
+        const order200Then429 = mergeAgentUsageSnapshots(
+            mergeAgentUsageSnapshots(null, { scannedAt: 1_500, providers: { claude: cold200 } }),
+            { scannedAt: 2_000, providers: { claude: cold429 } },
+        );
+        expect(order200Then429.providers.claude?.windows[0]?.usedPercent).toBe(37);
+        expect(order200Then429.providers.claude?.retryAt).toBe(2_000 + 7_200_000);
+
+        const order429Then200 = mergeAgentUsageSnapshots(
+            mergeAgentUsageSnapshots(null, { scannedAt: 2_000, providers: { claude: cold429 } }),
+            { scannedAt: 1_500, providers: { claude: cold200 } },
+        );
+        expect(order429Then200.providers.claude?.windows[0]?.usedPercent).toBe(37);
+        expect(order429Then200.providers.claude?.retryAt).toBe(2_000 + 7_200_000);
+
+        // 429 + later 500 in BOTH orders NEVER wipes active retryAt.
+        const order429Then500 = mergeAgentUsageSnapshots(
+            mergeAgentUsageSnapshots(null, { scannedAt: 2_000, providers: { claude: cold429 } }),
+            { scannedAt: 2_500, providers: { claude: cold500 } },
+        );
+        expect(order429Then500.providers.claude?.retryAt).toBe(2_000 + 7_200_000);
+
+        const order500Then429 = mergeAgentUsageSnapshots(
+            mergeAgentUsageSnapshots(null, { scannedAt: 2_500, providers: { claude: cold500 } }),
+            { scannedAt: 2_000, providers: { claude: cold429 } },
+        );
+        expect(order500Then429.providers.claude?.retryAt).toBe(2_000 + 7_200_000);
     });
 });
