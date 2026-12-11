@@ -39,6 +39,13 @@ function getActivitySnapshot(daemonState: unknown): ActivitySnapshot | null {
     return candidate as ActivitySnapshot;
 }
 
+const emptyTotals = {
+    totalTokens: 0,
+    totalCost: 0,
+    tokensByModel: {} as Record<string, number>,
+    costByModel: {} as Record<string, number>,
+};
+
 const styles = StyleSheet.create((theme) => ({
     container: {
         flex: 1,
@@ -142,6 +149,13 @@ const styles = StyleSheet.create((theme) => ({
         marginBottom: 4,
         ...Typography.default('semiBold'),
     },
+    sectionSubtitle: {
+        fontSize: 12,
+        color: theme.colors.textSecondary,
+        marginHorizontal: 16,
+        marginBottom: 4,
+        ...Typography.default(),
+    },
     cardTitle: {
         fontSize: 16,
         color: theme.colors.text,
@@ -166,13 +180,18 @@ const styles = StyleSheet.create((theme) => ({
         ...Typography.default('semiBold'),
     },
     loadingContainer: {
-        flex: 1,
         justifyContent: 'center',
         alignItems: 'center',
-        padding: 32,
+        padding: 24,
     },
     errorContainer: {
-        padding: 24,
+        padding: 20,
+        marginHorizontal: 16,
+        marginTop: 10,
+        borderRadius: 14,
+        backgroundColor: theme.colors.surface,
+        borderColor: theme.colors.divider,
+        borderWidth: StyleSheet.hairlineWidth,
         alignItems: 'center',
         gap: 8,
     },
@@ -180,6 +199,22 @@ const styles = StyleSheet.create((theme) => ({
         fontSize: 14,
         color: theme.colors.status.error,
         textAlign: 'center',
+    },
+    retryButton: {
+        paddingHorizontal: 14,
+        paddingVertical: 6,
+        borderRadius: 8,
+        backgroundColor: theme.colors.surfaceHigh,
+        borderColor: theme.colors.divider,
+        borderWidth: StyleSheet.hairlineWidth,
+    },
+    retryButtonPressed: {
+        backgroundColor: theme.colors.surfacePressed,
+    },
+    retryButtonText: {
+        fontSize: 13,
+        color: theme.colors.text,
+        ...Typography.default('semiBold'),
     },
     metricToggle: {
         flexDirection: 'row',
@@ -213,7 +248,7 @@ const styles = StyleSheet.create((theme) => ({
     },
     emptyHistoryCard: {
         marginHorizontal: 16,
-        marginTop: 14,
+        marginTop: 8,
         padding: 24,
         borderRadius: 14,
         backgroundColor: theme.colors.surface,
@@ -249,15 +284,11 @@ export const UsagePanel: React.FC<{
     const [selectedProvider, setSelectedProvider] = useState<AgentUsageProviderId | null>(initialProvider);
     const [period, setPeriod] = useState<TimePeriod>('7days');
     const [chartMetric, setChartMetric] = useState<'tokens' | 'cost'>('tokens');
-    const [loading, setLoading] = useState(true);
+    const [reloadToken, setReloadToken] = useState(0);
+    const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [usageData, setUsageData] = useState<UsageDataPoint[]>([]);
-    const [totals, setTotals] = useState({
-        totalTokens: 0,
-        totalCost: 0,
-        tokensByModel: {} as Record<string, number>,
-        costByModel: {} as Record<string, number>,
-    });
+    const [totals, setTotals] = useState(emptyTotals);
 
     useEffect(() => {
         setActiveTab(initialTab);
@@ -287,36 +318,43 @@ export const UsagePanel: React.FC<{
     );
     const hasApiUsage = usageData.length > 0;
 
+    // Lazy-trigger Codex activity log refresh only when viewing History & Stats.
     useEffect(() => {
-        if (activityMachineId) {
-            void apiSocket.machineRPC(
-                activityMachineId,
-                'refresh-codex-usage',
-                {},
-                { timeoutMs: CODEX_USAGE_REFRESH_RPC_TIMEOUT_MS },
-            ).catch(() => {});
-        }
-    }, [activityMachineId]);
+        if (activeTab !== 'history' || !activityMachineId) return;
+        void apiSocket.machineRPC(
+            activityMachineId,
+            'refresh-codex-usage',
+            {},
+            { timeoutMs: CODEX_USAGE_REFRESH_RPC_TIMEOUT_MS },
+        ).catch(() => {});
+    }, [activeTab, activityMachineId]);
 
+    // Lazy-load server API usage only when History & Stats is active; clear stale data on query change.
     useEffect(() => {
+        if (activeTab !== 'history') return;
         let cancelled = false;
 
         const loadUsageData = async () => {
             const credentials = auth.credentials;
             if (!credentials) {
+                setUsageData([]);
+                setTotals(emptyTotals);
                 setError('Not authenticated');
                 setLoading(false);
                 return;
             }
 
+            setUsageData([]);
+            setTotals(emptyTotals);
             setLoading(true);
             setError(null);
 
             try {
                 const response = await getUsageForPeriod(credentials, period, sessionId);
                 if (cancelled) return;
-                setUsageData(response.usage || []);
-                setTotals(calculateTotals(response.usage || []));
+                const nextUsage = response.usage || [];
+                setUsageData(nextUsage);
+                setTotals(calculateTotals(nextUsage));
             } catch (err) {
                 if (cancelled) return;
                 console.error('Failed to load usage data:', err);
@@ -336,7 +374,7 @@ export const UsagePanel: React.FC<{
         return () => {
             cancelled = true;
         };
-    }, [auth.credentials, period, sessionId]);
+    }, [activeTab, auth.credentials, period, sessionId, reloadToken]);
 
     const formatTokens = (tokens: number): string => {
         if (tokens >= 1000000) {
@@ -416,7 +454,36 @@ export const UsagePanel: React.FC<{
                         language={currentLanguage}
                     />
 
-                    {loading && !codexActivity ? (
+                    {/* Period selector always stays accessible on the History tab so users can switch from an empty 7d window to 30d. */}
+                    <Text style={styles.sectionTitle}>{t('usage.apiUsage')}</Text>
+                    <Text style={styles.sectionSubtitle}>{t('usage.apiUsageScopeHint')}</Text>
+                    <View
+                        style={styles.periodSelector}
+                        accessibilityRole="tablist"
+                        accessibilityLabel={t('usage.apiUsage')}
+                        testID="usage-period-selector"
+                    >
+                        {(['today', '7days', '30days'] as TimePeriod[]).map((p) => (
+                            <Pressable
+                                key={p}
+                                style={({ pressed }) => [
+                                    styles.periodButton,
+                                    period === p && styles.periodButtonActive,
+                                    pressed && period !== p && styles.periodButtonPressed,
+                                ]}
+                                onPress={() => setPeriod(p)}
+                                accessibilityRole="tab"
+                                aria-selected={period === p}
+                                testID={`usage-period-${p}`}
+                            >
+                                <Text style={[styles.periodText, period === p && styles.periodTextActive]}>
+                                    {periodLabels[p]}
+                                </Text>
+                            </Pressable>
+                        ))}
+                    </View>
+
+                    {loading ? (
                         <View style={styles.loadingContainer}>
                             <ActivityIndicator size="large" color={theme.colors.accent} />
                         </View>
@@ -424,37 +491,21 @@ export const UsagePanel: React.FC<{
 
                     {!!error ? (
                         <View style={styles.errorContainer}>
-                            <Ionicons name="alert-circle-outline" size={36} color={theme.colors.status.error} />
+                            <Ionicons name="alert-circle-outline" size={32} color={theme.colors.status.error} />
                             <Text style={styles.errorText}>{error}</Text>
+                            <Pressable
+                                accessibilityRole="button"
+                                onPress={() => setReloadToken((value) => value + 1)}
+                                style={({ pressed }) => [styles.retryButton, pressed && styles.retryButtonPressed]}
+                                testID="usage-history-retry"
+                            >
+                                <Text style={styles.retryButtonText}>{t('usage.retry')}</Text>
+                            </Pressable>
                         </View>
                     ) : null}
 
-                    {hasApiUsage ? (
+                    {!loading && !error && hasApiUsage ? (
                         <>
-                            <Text style={styles.sectionTitle}>{t('usage.apiUsage')}</Text>
-                            <View
-                                style={styles.periodSelector}
-                                accessibilityRole="tablist"
-                                accessibilityLabel={t('usage.apiUsage')}
-                            >
-                                {(['today', '7days', '30days'] as TimePeriod[]).map((p) => (
-                                    <Pressable
-                                        key={p}
-                                        style={({ pressed }) => [
-                                            styles.periodButton,
-                                            period === p && styles.periodButtonActive,
-                                            pressed && period !== p && styles.periodButtonPressed,
-                                        ]}
-                                        onPress={() => setPeriod(p)}
-                                        accessibilityRole="tab"
-                                        aria-selected={period === p}
-                                    >
-                                        <Text style={[styles.periodText, period === p && styles.periodTextActive]}>
-                                            {periodLabels[p]}
-                                        </Text>
-                                    </Pressable>
-                                ))}
-                            </View>
                             <View style={styles.statsContainer}>
                                 <View style={styles.statRow}>
                                     <Text style={styles.statLabel}>{t('usage.totalTokens')}</Text>
@@ -525,9 +576,9 @@ export const UsagePanel: React.FC<{
                                 </ItemGroup>
                             ) : null}
                         </>
-                    ) : !loading && !codexActivity && !error ? (
+                    ) : !loading && !error ? (
                         <View style={styles.emptyHistoryCard}>
-                            <Ionicons name="analytics-outline" size={28} color={theme.colors.textSecondary} />
+                            <Ionicons name="analytics-outline" size={26} color={theme.colors.textSecondary} />
                             <Text style={styles.emptyHistoryText}>{t('usage.noData')}</Text>
                         </View>
                     ) : null}

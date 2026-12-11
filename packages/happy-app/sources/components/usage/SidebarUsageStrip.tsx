@@ -2,15 +2,30 @@ import * as React from 'react';
 import type { AgentUsageProviderId } from './agentUsageModel';
 import type { UsagePanelTab } from './UsagePanel';
 
+export type UsagePopoverCloseReason = 'trigger' | 'escape' | 'outside' | 'handoff' | 'programmatic';
+
 export interface SidebarUsageStripProps {
     open: boolean;
-    onOpenChange: (open: boolean) => void;
+    onOpenChange: (open: boolean, reason?: UsagePopoverCloseReason) => void;
     onOpenUsageDialog: (options: { initialTab: UsagePanelTab; initialProvider?: AgentUsageProviderId | null }) => void;
     onManageAccounts: () => void;
     railMode?: boolean;
     restoreFocusOnClose?: boolean;
     triggerRef?: React.RefObject<any>;
     popoverRef?: React.RefObject<any>;
+}
+
+export interface SidebarUsageProviderProps {
+    enabled?: boolean;
+    popoverOpen?: boolean;
+    children: React.ReactNode;
+}
+
+/**
+ * Native stub: passes children through without mounting desktop-only usage state.
+ */
+export function SidebarUsageProvider({ children }: SidebarUsageProviderProps) {
+    return <>{children}</>;
 }
 
 /**

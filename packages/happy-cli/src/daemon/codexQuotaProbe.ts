@@ -26,6 +26,8 @@ export type CodexQuotaProbeResult = { type: 'success'; accepted: boolean } | { t
 export type CodexQuotaProbeObserver = (info: {
   profileId: string;
   limits: CodexAccountRateLimitsResponse;
+  observedAt: number;
+  accepted: boolean;
 }) => Promise<void> | void;
 
 /** Reads account rate limits without starting a Codex turn or spending model tokens. */
@@ -38,7 +40,7 @@ export async function refreshCodexAccountQuota(
   return withCodexQuotaProbe(api, machineId, grant, readRateLimits, onLimitsObserved);
 }
 
-/** Keep credential finalization independent from rate-limit reads and reporting failures. */
+/** Keep credential finalization independent from rate-limit reads, reporting, and state publishing. */
 export async function withCodexQuotaProbe(
   api: AccountApi, machineId: string, grant: string,
   readLimits: (environment: NodeJS.ProcessEnv) => Promise<CodexAccountRateLimitsResponse>,
@@ -46,14 +48,14 @@ export async function withCodexQuotaProbe(
 ): Promise<CodexQuotaProbeResult> {
   let launch: CodexAccountLaunch | undefined;
   let result: CodexQuotaProbeResult;
+  let observed: { profileId: string; limits: CodexAccountRateLimitsResponse; observedAt: number; accepted: boolean } | undefined;
   try {
     launch = await prepareCodexQuotaProbe(api, machineId, grant);
     const limits = await readLimits(applyCodexNetworkEnv(launch.environment(process.env)));
+    const observedAt = Date.now();
     await launch.syncProbeCredential();
     const { accepted } = await launch.reportQuotaProbe(limits);
-    if (onLimitsObserved) {
-      await Promise.resolve(onLimitsObserved({ profileId: launch.profileId, limits })).catch(() => undefined);
-    }
+    observed = { profileId: launch.profileId, limits, observedAt, accepted };
     result = { type: 'success', accepted };
   } catch (error) {
     if (error instanceof ProbeShutdownError) {
@@ -64,6 +66,15 @@ export async function withCodexQuotaProbe(
   }
   if (launch && !await finishCodexQuotaProbe(launch)) {
     return { type: 'error', errorMessage: 'Codex login recovery is pending on this device. The login has been preserved and Paws will retry saving it automatically.' };
+  }
+  // Decouple state publishing from credential finalization so a slow daemon state ACK
+  // never blocks cleaning up the temporary probe home.
+  if (observed && onLimitsObserved) {
+    try {
+      void Promise.resolve(onLimitsObserved(observed)).catch(() => undefined);
+    } catch {
+      // Ignore synchronous observer errors after probe finalization.
+    }
   }
   return result;
 }

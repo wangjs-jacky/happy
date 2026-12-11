@@ -18,11 +18,12 @@ import { nativeCodexConfig, nativeCodexRequest } from '@/daemon/appDelegation/na
  * app-server wrapper or approval callbacks. See docs/plans/codex-app-server-migration.md.
  */
 
-import { execFileSync, type ChildProcess } from 'node:child_process';
+import { execFile, execFileSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
+import { promisify } from 'node:util';
 import { spawn as crossSpawn } from 'cross-spawn';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
 import WebSocket from 'ws';
@@ -239,18 +240,42 @@ export function resolveCodexExecutablePath(env: NodeJS.ProcessEnv = process.env)
     return configuredPath;
 }
 
+const execFileAsync = promisify(execFile);
+const CODEX_VERSION_CHECK_TIMEOUT_MS = 5_000;
+
+function isSupportedAppServerVersionOutput(version: string): boolean {
+    const match = version.trim().match(/codex-cli\s+(\d+\.\d+\.\d+)/);
+    if (!match) return false;
+    const [, ver] = match;
+    const [major, minor] = ver.split('.').map(Number);
+    // app-server available in recent versions
+    return major > 0 || minor >= 100;
+}
+
 export function isAppServerAvailable(command: string): boolean {
     try {
         const version = execFileSync(command, ['--version'], {
             encoding: 'utf8',
+            timeout: CODEX_VERSION_CHECK_TIMEOUT_MS,
             windowsHide: true,
-        }).trim();
-        const match = version.match(/codex-cli\s+(\d+\.\d+\.\d+)/);
-        if (!match) return false;
-        const [, ver] = match;
-        const [major, minor] = ver.split('.').map(Number);
-        // app-server available in recent versions
-        return major > 0 || minor >= 100;
+        });
+        return isSupportedAppServerVersionOutput(version);
+    } catch {
+        return false;
+    }
+}
+
+export async function isAppServerAvailableAsync(
+    command: string,
+    timeoutMs = CODEX_VERSION_CHECK_TIMEOUT_MS,
+): Promise<boolean> {
+    try {
+        const { stdout } = await execFileAsync(command, ['--version'], {
+            encoding: 'utf8',
+            timeout: timeoutMs,
+            windowsHide: true,
+        });
+        return isSupportedAppServerVersionOutput(typeof stdout === 'string' ? stdout : String(stdout ?? ''));
     } catch {
         return false;
     }
@@ -1076,7 +1101,7 @@ export class CodexAppServerClient {
         const codexCommand = this.connection.type === 'spawn'
             ? resolveCodexExecutablePath(this.processEnv)
             : undefined;
-        if (codexCommand && !isAppServerAvailable(codexCommand)) {
+        if (codexCommand && !await isAppServerAvailableAsync(codexCommand)) {
             throw new Error(
                 'Codex CLI is not installed\n\n' +
                 'Please install Codex CLI using one of these methods:\n\n' +

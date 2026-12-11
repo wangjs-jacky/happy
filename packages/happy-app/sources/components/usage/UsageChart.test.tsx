@@ -64,4 +64,31 @@ describe('UsageChart', () => {
 
         act(() => renderer.unmount());
     });
+
+    it('uses non-double-counted bucket totals for real CLI usage-report payloads', () => {
+        const data = [
+            {
+                timestamp: 1796601600,
+                tokens: { total: 100, input: 70, output: 20, cache_creation: 5, cache_read: 5 },
+                cost: { total: 0.05, input: 0.03, output: 0.02 },
+                reportCount: 1,
+            },
+        ];
+        let renderer: any;
+        act(() => {
+            renderer = TestRenderer.create(<UsageChart data={data} metric="tokens" height={200} />);
+        });
+        const tokenTexts = renderer.root.findAllByType('Text').map((n: any) => String(n.props.children ?? ''));
+        expect(tokenTexts).toContain('100');
+        expect(tokenTexts).not.toContain('200');
+
+        act(() => {
+            renderer.update(<UsageChart data={data} metric="cost" height={200} />);
+        });
+        const costTexts = renderer.root.findAllByType('Text').map((n: any) => String(n.props.children ?? ''));
+        expect(costTexts).toContain('$0.05');
+        expect(costTexts).not.toContain('$0.10');
+
+        act(() => renderer.unmount());
+    });
 });

@@ -4,15 +4,35 @@ import { storage, useAllMachines, useLocalSettingMutable } from '@/sync/storage'
 import { useCodexAccounts } from '@/hooks/useCodexAccounts';
 import {
     buildUnifiedProviders,
+    collectAllCodexAccountWindows,
+    mergeAgentUsageSnapshots,
     parseAgentUsageSnapshot,
     type AgentUsageProviderId,
     type AgentUsageSnapshot,
     type UnifiedProviderUsage,
     type UsagePercentageDisplay,
+    type UsageRefreshErrorKind,
     type UsageRosterMode,
 } from '@/components/usage/agentUsageModel';
 
 const AGENT_USAGE_REFRESH_RPC_TIMEOUT_MS = 40_000;
+
+function classifyRpcFailure(error: unknown): UsageRefreshErrorKind {
+    const message = error instanceof Error ? error.message.toLowerCase() : String(error ?? '').toLowerCase();
+    if (
+        message.includes('not found')
+        || message.includes('unknown method')
+        || message.includes('not registered')
+        || message.includes('unsupported')
+        || message.includes('no handler')
+    ) {
+        return 'unsupported-daemon';
+    }
+    if (message.includes('offline') || message.includes('disconnected')) {
+        return 'offline';
+    }
+    return 'failed';
+}
 
 export interface AgentUsageController {
     machines: ReturnType<typeof useAllMachines>;
@@ -30,6 +50,8 @@ export interface AgentUsageController {
     isRefreshingAll: boolean;
     isProviderRefreshing: (provider: AgentUsageProviderId) => boolean;
     isCodexProfileRefreshing: (profileId: string) => boolean;
+    canRefreshProvider: (provider: AgentUsageProviderId) => boolean;
+    getProviderRefreshError: (provider: AgentUsageProviderId) => UsageRefreshErrorKind | null;
     refreshAll: () => Promise<void>;
     refreshProvider: (provider: AgentUsageProviderId) => Promise<void>;
     refreshCodexProfile: (profileId: string) => Promise<void>;
@@ -44,9 +66,10 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
     const [manualMachineId, setManualMachineId] = React.useState<string | null>(null);
     const [selectedCodexProfileId, setSelectedCodexProfileId] = React.useState<string | null>(null);
     const [liveSnapshotsByMachine, setLiveSnapshotsByMachine] = React.useState<Record<string, AgentUsageSnapshot>>({});
-    const [refreshingProviders, setRefreshingProviders] = React.useState<Record<string, boolean>>({});
-    const [refreshingProfiles, setRefreshingProfiles] = React.useState<Record<string, boolean>>({});
-    const [isRefreshingAll, setIsRefreshingAll] = React.useState(false);
+    const [refreshingKeys, setRefreshingKeys] = React.useState<Record<string, boolean>>({});
+    const [refreshErrors, setRefreshErrors] = React.useState<Record<string, UsageRefreshErrorKind | null>>({});
+    const [refreshingAllByMachine, setRefreshingAllByMachine] = React.useState<Record<string, boolean>>({});
+    const inFlightRef = React.useRef<Map<string, Promise<void>>>(new Map());
     const [now, setNow] = React.useState(() => Date.now());
 
     // Keep relative countdowns & "Updated Xm ago" captions fresh every 60s.
@@ -80,6 +103,12 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
 
     const selectedMachineId = selectedMachine?.id ?? null;
 
+    // Switching machines clears any manually pinned Codex account so the new machine's binding leads.
+    const handleSelectMachine = React.useCallback((machineId: string) => {
+        setManualMachineId(machineId);
+        setSelectedCodexProfileId(null);
+    }, []);
+
     // Validate selected Codex profile still exists.
     React.useEffect(() => {
         if (
@@ -90,32 +119,39 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         }
     }, [codexAccounts.profiles, selectedCodexProfileId]);
 
-    const preferredCodexProfileId = currentSessionCodexProfileId
-        || codexAccounts.bindings.find((binding) => binding.machineId === selectedMachineId)?.profileId
-        || null;
+    // P0 #1: Only inherit the current session's Codex profile when viewing that session's machine.
+    const sessionMatchesSelectedMachine = selectedMachineId !== null && selectedMachineId === currentSessionMachineId;
+    const boundProfileOnSelectedMachine = codexAccounts.bindings.find(
+        (binding) => binding.machineId === selectedMachineId,
+    )?.profileId ?? null;
+    const preferredCodexProfileId = sessionMatchesSelectedMachine
+        ? (currentSessionCodexProfileId || boundProfileOnSelectedMachine)
+        : (boundProfileOnSelectedMachine || codexAccounts.profiles[0]?.id || null);
     const suggestedCodexProfileId = codexAccounts.profiles.some((profile) => profile.id === preferredCodexProfileId)
         ? preferredCodexProfileId
         : codexAccounts.profiles[0]?.id ?? null;
     const activeCodexProfileId = selectedCodexProfileId || suggestedCodexProfileId;
 
-    const daemonSnapshot = React.useMemo(
-        () => parseAgentUsageSnapshot(selectedMachine?.daemonState),
-        [selectedMachine?.daemonState],
+    const effectiveSnapshot = React.useMemo(() => mergeAgentUsageSnapshots(
+        parseAgentUsageSnapshot(selectedMachine?.daemonState),
+        selectedMachineId ? liveSnapshotsByMachine[selectedMachineId] : null,
+    ), [selectedMachine?.daemonState, selectedMachineId, liveSnapshotsByMachine]);
+
+    // Aggregate managed Codex 5h/weekly observations across all machines.
+    const allCodexAccountWindows = React.useMemo(
+        () => collectAllCodexAccountWindows(machines, liveSnapshotsByMachine),
+        [machines, liveSnapshotsByMachine],
     );
-    const liveOverride = selectedMachineId ? liveSnapshotsByMachine[selectedMachineId] ?? null : null;
-    const effectiveSnapshot = React.useMemo(() => {
-        if (!daemonSnapshot) return liveOverride;
-        if (!liveOverride) return daemonSnapshot;
-        return liveOverride.scannedAt >= daemonSnapshot.scannedAt ? liveOverride : daemonSnapshot;
-    }, [daemonSnapshot, liveOverride]);
 
     const providers = React.useMemo(
         () => buildUnifiedProviders({
             machine: selectedMachine,
             machines,
             snapshot: effectiveSnapshot,
+            allCodexAccountWindows,
             codexProfiles: codexAccounts.profiles,
             codexBindings: codexAccounts.bindings,
+            codexAccountsLoading: codexAccounts.loading,
             activeCodexProfileId,
             now,
         }),
@@ -123,8 +159,10 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
             selectedMachine,
             machines,
             effectiveSnapshot,
+            allCodexAccountWindows,
             codexAccounts.profiles,
             codexAccounts.bindings,
+            codexAccounts.loading,
             activeCodexProfileId,
             now,
         ],
@@ -138,88 +176,168 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         if (!raw || typeof raw !== 'object') return;
         const parsed = parseAgentUsageSnapshot({ agentUsage: (raw as { agentUsage?: unknown }).agentUsage });
         if (parsed) {
-            setLiveSnapshotsByMachine((previous) => ({ ...previous, [machineId]: parsed }));
+            setLiveSnapshotsByMachine((previous) => {
+                const merged = mergeAgentUsageSnapshots(previous[machineId], parsed);
+                return merged ? { ...previous, [machineId]: merged } : previous;
+            });
             setNow(Date.now());
         }
     }, []);
 
+    const runDeduplicated = React.useCallback((key: string, fn: () => Promise<void>): Promise<void> => {
+        const existing = inFlightRef.current.get(key);
+        if (existing) return existing;
+        setRefreshingKeys((prev) => ({ ...prev, [key]: true }));
+        setRefreshErrors((prev) => ({ ...prev, [key]: null }));
+        const promise = fn().finally(() => {
+            inFlightRef.current.delete(key);
+            setRefreshingKeys((prev) => ({ ...prev, [key]: false }));
+        });
+        inFlightRef.current.set(key, promise);
+        return promise;
+    }, []);
+
+    const getProviderKey = React.useCallback((provider: AgentUsageProviderId): string => {
+        const row = providers.find((item) => item.provider === provider);
+        if (row?.refreshTarget.kind === 'managed-codex') {
+            return `profile:${row.refreshTarget.profileId}`;
+        }
+        return `${selectedMachineId ?? 'none'}:${provider}`;
+    }, [providers, selectedMachineId]);
+
     const refreshCodexProfile = React.useCallback(async (profileId: string) => {
+        const key = `profile:${profileId}`;
         const boundMachine = machines.find((machine) => (
+            machine.id === selectedMachineId
+            && machine.active !== false
+            && codexAccounts.bindings.some((binding) => binding.machineId === machine.id && binding.profileId === profileId)
+        )) ?? machines.find((machine) => (
             machine.active !== false
             && codexAccounts.bindings.some((binding) => binding.machineId === machine.id && binding.profileId === profileId)
         ));
-        if (!boundMachine) return;
-        setRefreshingProfiles((prev) => ({ ...prev, [profileId]: true }));
-        try {
-            await codexAccounts.refresh(profileId, boundMachine.id);
-            setNow(Date.now());
-        } finally {
-            setRefreshingProfiles((prev) => ({ ...prev, [profileId]: false }));
+        if (!boundMachine) {
+            setRefreshErrors((prev) => ({ ...prev, [key]: 'offline' }));
+            return;
         }
-    }, [codexAccounts, machines]);
-
-    const refreshProvider = React.useCallback(async (provider: AgentUsageProviderId) => {
-        if (!selectedMachineId || selectedMachine?.active === false) return;
-        setRefreshingProviders((prev) => ({ ...prev, [provider]: true }));
-        try {
-            if (provider === 'codex') {
-                const boundProfileId = codexAccounts.bindings.find((b) => b.machineId === selectedMachineId)?.profileId;
-                const boundProfile = boundProfileId
-                    ? codexAccounts.profiles.find((p) => p.id === boundProfileId && p.status === 'available')
-                    : undefined;
-                if (boundProfile) {
-                    await codexAccounts.refresh(boundProfile.id, selectedMachineId);
-                }
+        await runDeduplicated(key, async () => {
+            const ok = await codexAccounts.refresh(profileId, boundMachine.id);
+            if (!ok) {
+                setRefreshErrors((prev) => ({ ...prev, [key]: 'failed' }));
+            } else {
+                setNow(Date.now());
             }
+        });
+    }, [codexAccounts, machines, runDeduplicated, selectedMachineId]);
+
+    const refreshMachineProviders = React.useCallback(async (
+        machineId: string,
+        targetProviders: AgentUsageProviderId[],
+    ) => {
+        const machine = machines.find((item) => item.id === machineId);
+        if (!machine || machine.active === false) {
+            for (const provider of targetProviders) {
+                setRefreshErrors((prev) => ({ ...prev, [`${machineId}:${provider}`]: 'offline' }));
+            }
+            return;
+        }
+        try {
             const response = await apiSocket.machineRPC<
                 { type: 'success'; agentUsage?: unknown },
                 { providers: AgentUsageProviderId[]; force: boolean }
             >(
-                selectedMachineId,
+                machineId,
                 'refresh-agent-usage',
-                { providers: [provider], force: true },
+                { providers: targetProviders, force: true },
                 { timeoutMs: AGENT_USAGE_REFRESH_RPC_TIMEOUT_MS },
-            ).catch(() => null);
-            if (response) applyRpcSnapshot(selectedMachineId, response);
-        } finally {
-            setRefreshingProviders((prev) => ({ ...prev, [provider]: false }));
+            );
+            applyRpcSnapshot(machineId, response);
+        } catch (error) {
+            const kind = classifyRpcFailure(error);
+            setRefreshErrors((prev) => {
+                const next = { ...prev };
+                for (const provider of targetProviders) {
+                    next[`${machineId}:${provider}`] = kind;
+                }
+                return next;
+            });
         }
-    }, [applyRpcSnapshot, codexAccounts, selectedMachine?.active, selectedMachineId]);
+    }, [applyRpcSnapshot, machines]);
+
+    const refreshProvider = React.useCallback(async (provider: AgentUsageProviderId) => {
+        const row = providers.find((item) => item.provider === provider);
+        if (!row) return;
+        // P0 #1: Refresh the EXACT target being displayed — never mix managed profile and local Codex.
+        if (row.refreshTarget.kind === 'managed-codex') {
+            await refreshCodexProfile(row.refreshTarget.profileId);
+            return;
+        }
+        const targetMachineId = row.refreshTarget.machineId;
+        if (!targetMachineId) return;
+        const key = `${targetMachineId}:${provider}`;
+        await runDeduplicated(key, () => refreshMachineProviders(targetMachineId, [provider]));
+    }, [providers, refreshCodexProfile, refreshMachineProviders, runDeduplicated]);
 
     const refreshAll = React.useCallback(async () => {
-        if (!selectedMachineId || selectedMachine?.active === false) return;
-        setIsRefreshingAll(true);
-        try {
-            const boundProfileId = codexAccounts.bindings.find((b) => b.machineId === selectedMachineId)?.profileId;
-            const boundProfile = boundProfileId
-                ? codexAccounts.profiles.find((p) => p.id === boundProfileId && p.status === 'available')
-                : undefined;
-            const tasks: Promise<unknown>[] = [
-                apiSocket.machineRPC<
-                    { type: 'success'; agentUsage?: unknown },
-                    { force: boolean }
-                >(
-                    selectedMachineId,
-                    'refresh-agent-usage',
-                    { force: true },
-                    { timeoutMs: AGENT_USAGE_REFRESH_RPC_TIMEOUT_MS },
-                ).then((response) => applyRpcSnapshot(selectedMachineId, response)).catch(() => undefined),
-            ];
-            if (boundProfile) {
-                tasks.push(codexAccounts.refresh(boundProfile.id, selectedMachineId).catch(() => false));
+        if (!selectedMachineId) return;
+        const allKey = `all:${selectedMachineId}`;
+        if (inFlightRef.current.has(allKey)) {
+            await inFlightRef.current.get(allKey);
+            return;
+        }
+        setRefreshingAllByMachine((prev) => ({ ...prev, [selectedMachineId]: true }));
+        const task = (async () => {
+            const codexRow = providers.find((item) => item.provider === 'codex');
+            const tasks: Promise<unknown>[] = [];
+
+            if (codexRow?.refreshTarget.kind === 'managed-codex') {
+                // Only probe antigravity + claude via refresh-agent-usage; managed Codex uses its own bound profile probe.
+                tasks.push(
+                    runDeduplicated(
+                        `${selectedMachineId}:antigravity,claude`,
+                        () => refreshMachineProviders(selectedMachineId, ['antigravity', 'claude']),
+                    ),
+                );
+                if (codexRow.refreshTarget.machineId) {
+                    tasks.push(refreshCodexProfile(codexRow.refreshTarget.profileId));
+                }
+            } else {
+                tasks.push(
+                    runDeduplicated(
+                        `${selectedMachineId}:codex,antigravity,claude`,
+                        () => refreshMachineProviders(selectedMachineId, ['codex', 'antigravity', 'claude']),
+                    ),
+                );
             }
             await Promise.allSettled(tasks);
             setNow(Date.now());
-        } finally {
-            setIsRefreshingAll(false);
+        })().finally(() => {
+            inFlightRef.current.delete(allKey);
+            setRefreshingAllByMachine((prev) => ({ ...prev, [selectedMachineId]: false }));
+        });
+        inFlightRef.current.set(allKey, task);
+        await task;
+    }, [providers, refreshCodexProfile, refreshMachineProviders, runDeduplicated, selectedMachineId]);
+
+    const canRefreshProvider = React.useCallback((provider: AgentUsageProviderId): boolean => {
+        const row = providers.find((item) => item.provider === provider);
+        if (!row) return false;
+        const target = row.refreshTarget;
+        if (target.kind === 'managed-codex') {
+            const entry = row.codexAccounts?.find((item) => item.profile.id === target.profileId);
+            return Boolean(target.machineId && entry?.profile.status === 'available');
         }
-    }, [applyRpcSnapshot, codexAccounts, selectedMachine?.active, selectedMachineId]);
+        if (!target.machineId) return false;
+        const targetMachine = machines.find((machine) => machine.id === target.machineId);
+        return Boolean(targetMachine && targetMachine.active !== false);
+    }, [machines, providers]);
+
+    const isRefreshingAll = Boolean(selectedMachineId && refreshingAllByMachine[selectedMachineId]);
 
     return {
         machines,
         selectedMachine,
         selectedMachineId,
-        setSelectedMachineId: setManualMachineId,
+        setSelectedMachineId: handleSelectMachine,
         providers,
         codexAccounts,
         activeCodexProfileId,
@@ -229,8 +347,21 @@ export function useAgentUsage(options?: { sessionId?: string }): AgentUsageContr
         rosterMode,
         setRosterMode,
         isRefreshingAll,
-        isProviderRefreshing: (provider) => Boolean(refreshingProviders[provider] || isRefreshingAll),
-        isCodexProfileRefreshing: (profileId) => Boolean(refreshingProfiles[profileId] || codexAccounts.busy),
+        isProviderRefreshing: (provider) => {
+            const key = getProviderKey(provider);
+            if (refreshingKeys[key]) return true;
+            if (selectedMachineId && refreshingAllByMachine[selectedMachineId]) {
+                const row = providers.find((item) => item.provider === provider);
+                if (row?.refreshTarget.kind === 'managed-codex') {
+                    return Boolean(row.refreshTarget.machineId);
+                }
+                return true;
+            }
+            return false;
+        },
+        isCodexProfileRefreshing: (profileId) => Boolean(refreshingKeys[`profile:${profileId}`]),
+        canRefreshProvider,
+        getProviderRefreshError: (provider) => refreshErrors[getProviderKey(provider)] ?? null,
         refreshAll,
         refreshProvider,
         refreshCodexProfile,

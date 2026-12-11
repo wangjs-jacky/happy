@@ -1,7 +1,11 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { CodexAppServerClient, type CodexAccountRateLimitsResponse } from '@/codex/codexAppServerClient';
+import {
+    CodexAppServerClient,
+    resolveCodexExecutablePath,
+    type CodexAccountRateLimitsResponse,
+} from '@/codex/codexAppServerClient';
 import type { CodexUsageRateLimits, CodexUsageSnapshot } from '@/codex/codexUsage';
 import { resolveExecutable } from '@/environment/processRunner';
 import {
@@ -31,6 +35,7 @@ function normalizeResetMs(resetsAt: number | undefined): number | null {
 function classifyCodexWindow(
     raw: RawCodexWindow | null | undefined,
     fallbackSlot: 'primary' | 'secondary',
+    observedAt?: number,
 ): AgentUsageWindow | null {
     if (!raw || typeof raw.usedPercent !== 'number' || !Number.isFinite(raw.usedPercent)) {
         return null;
@@ -56,29 +61,100 @@ function classifyCodexWindow(
         windowMinutes,
         usedPercent: clampPercent(raw.usedPercent),
         resetsAt: normalizeResetMs(raw.resetsAt),
+        ...(observedAt !== undefined ? { observedAt } : {}),
     };
+}
+
+export function isAccountLevelCodexRateLimit(
+    rateLimits: CodexAccountRateLimitsResponse['rateLimits'] | CodexUsageRateLimits | null | undefined,
+): boolean {
+    if (!rateLimits) return false;
+    const limitId = (rateLimits as { limitId?: string | null }).limitId;
+    return limitId == null || limitId === 'codex';
 }
 
 export function extractCodexWindowsFromRateLimits(
     rateLimits: CodexUsageRateLimits | CodexAccountRateLimitsResponse['rateLimits'] | null | undefined,
+    observedAt?: number,
 ): { planType: string | null; windows: AgentUsageWindow[] } {
-    if (!rateLimits) return { planType: null, windows: [] };
+    if (!isAccountLevelCodexRateLimit(rateLimits)) return { planType: null, windows: [] };
     const candidates: AgentUsageWindow[] = [];
-    const primary = classifyCodexWindow(rateLimits.primary as RawCodexWindow | null | undefined, 'primary');
-    const secondary = classifyCodexWindow(rateLimits.secondary as RawCodexWindow | null | undefined, 'secondary');
+    const primary = classifyCodexWindow(rateLimits!.primary as RawCodexWindow | null | undefined, 'primary', observedAt);
+    const secondary = classifyCodexWindow(rateLimits!.secondary as RawCodexWindow | null | undefined, 'secondary', observedAt);
     if (primary) candidates.push(primary);
     if (secondary && !candidates.some((item) => item.id === secondary.id)) {
         candidates.push(secondary);
     }
-    // Sort weekly before 5h or keep consistent ordering: weekly first, then 5h (matches Orca detail cards).
+    // Keep weekly before 5h for stable visual hierarchy.
     candidates.sort((a, b) => b.windowMinutes - a.windowMinutes);
     const planType = normalizePlanLabel((rateLimits as { planType?: string | null }).planType);
     return { planType, windows: candidates };
 }
 
+export function mergeCodexAccountWindowSnapshot(
+    existing: CodexAccountWindowSnapshot | undefined,
+    incoming: {
+        profileId: string;
+        planType?: string | null;
+        windows: AgentUsageWindow[];
+        observedAt: number;
+        allowWeeklyUpdate: boolean;
+        sourceMachineId?: string | null;
+    },
+): CodexAccountWindowSnapshot {
+    const byId = new Map<string, AgentUsageWindow>();
+    for (const win of existing?.windows ?? []) {
+        byId.set(win.id, win);
+    }
+
+    let weeklyObservedAt = existing?.weeklyObservedAt ?? null;
+    let sessionObservedAt = existing?.sessionObservedAt ?? null;
+    let changed = false;
+
+    for (const win of incoming.windows) {
+        const isWeekly = win.windowMinutes === WEEKLY_MINUTES || win.id === 'weekly';
+        const isSession = win.windowMinutes === FIVE_HOUR_MINUTES || win.id === '5h';
+        if (isWeekly && !incoming.allowWeeklyUpdate) {
+            continue;
+        }
+        const prevWin = byId.get(win.id);
+        const prevObs = prevWin?.observedAt
+            ?? (isWeekly ? weeklyObservedAt : isSession ? sessionObservedAt : existing?.updatedAt)
+            ?? 0;
+        const winObs = win.observedAt ?? incoming.observedAt;
+        if (!prevWin || winObs >= prevObs) {
+            byId.set(win.id, { ...win, observedAt: winObs });
+            if (isWeekly) weeklyObservedAt = Math.max(weeklyObservedAt ?? 0, winObs);
+            if (isSession) sessionObservedAt = Math.max(sessionObservedAt ?? 0, winObs);
+            changed = true;
+        }
+    }
+
+    const mergedWindows = [...byId.values()].sort((a, b) => b.windowMinutes - a.windowMinutes);
+    const updatedAt = Math.max(
+        existing?.updatedAt ?? 0,
+        changed ? incoming.observedAt : 0,
+        weeklyObservedAt ?? 0,
+        sessionObservedAt ?? 0,
+    );
+
+    return {
+        profileId: incoming.profileId,
+        planType: (changed && incoming.planType) ? incoming.planType : (existing?.planType ?? incoming.planType ?? null),
+        updatedAt: updatedAt || incoming.observedAt,
+        weeklyObservedAt,
+        sessionObservedAt,
+        sourceMachineId: changed
+            ? (incoming.sourceMachineId ?? existing?.sourceMachineId ?? null)
+            : (existing?.sourceMachineId ?? incoming.sourceMachineId ?? null),
+        windows: mergedWindows,
+    };
+}
+
 export function buildCodexAccountWindowsFromUsage(
     codexAccountUsage: Array<{ profileId: string; usage: CodexUsageSnapshot }> | undefined,
     previous?: Record<string, CodexAccountWindowSnapshot>,
+    machineId?: string,
 ): Record<string, CodexAccountWindowSnapshot> {
     const merged: Record<string, CodexAccountWindowSnapshot> = { ...(previous ?? {}) };
     if (!codexAccountUsage) return merged;
@@ -91,18 +167,16 @@ export function buildCodexAccountWindowsFromUsage(
             : entry.usage.scannedAt;
         if (!Number.isFinite(observedMs)) continue;
 
-        const existing = merged[entry.profileId];
-        if (existing && existing.updatedAt >= observedMs && existing.windows.length > 0) {
-            continue;
-        }
-        const extracted = extractCodexWindowsFromRateLimits(rateLimits);
+        const extracted = extractCodexWindowsFromRateLimits(rateLimits, observedMs);
         if (extracted.windows.length === 0) continue;
-        merged[entry.profileId] = {
+        merged[entry.profileId] = mergeCodexAccountWindowSnapshot(merged[entry.profileId], {
             profileId: entry.profileId,
-            planType: extracted.planType ?? existing?.planType ?? null,
-            updatedAt: observedMs,
+            planType: extracted.planType,
             windows: extracted.windows,
-        };
+            observedAt: observedMs,
+            allowWeeklyUpdate: true,
+            sourceMachineId: machineId ?? null,
+        });
     }
 
     return merged;
@@ -125,9 +199,21 @@ async function probeLocalCodexRateLimits(env: NodeJS.ProcessEnv): Promise<CodexA
     }
 }
 
+async function isCodexCommandInstalled(env: NodeJS.ProcessEnv): Promise<boolean> {
+    if (env.HAPPY_CODEX_PATH?.trim()) {
+        try {
+            const resolved = resolveCodexExecutablePath(env);
+            return existsSync(resolved);
+        } catch {
+            return false;
+        }
+    }
+    return Boolean(await resolveExecutable('codex', env.PATH, [join(homedir(), '.local/bin/codex')]));
+}
+
 export interface CollectCodexProviderOptions {
-    codexUsage?: CodexUsageSnapshot | null;
-    codexAccountWindows?: Record<string, CodexAccountWindowSnapshot>;
+    /** Previous local Codex provider snapshot, preserved when not actively probing local auth. */
+    previous?: AgentUsageProviderSnapshot | null;
     probeLocal?: boolean;
     env?: NodeJS.ProcessEnv;
     now?: number;
@@ -136,6 +222,11 @@ export interface CollectCodexProviderOptions {
     hasLocalAuth?: () => boolean;
 }
 
+/**
+ * Collects quota strictly for the machine's local `~/.codex` login.
+ * Never reads aggregated heatmap `codexUsage` or managed `codexAccountWindows` here,
+ * keeping local login attribution completely separate from managed profiles.
+ */
 export async function collectCodexProviderUsage(
     options: CollectCodexProviderOptions = {},
 ): Promise<AgentUsageProviderSnapshot> {
@@ -145,93 +236,89 @@ export async function collectCodexProviderUsage(
 
     const installed = options.isInstalled
         ? await options.isInstalled()
-        : Boolean(await resolveExecutable('codex', env.PATH, [join(homedir(), '.local/bin/codex')]));
+        : await isCodexCommandInstalled(env);
     const hasLocalAuth = options.hasLocalAuth
         ? options.hasLocalAuth()
         : existsSync(join(codexHome, 'auth.json'));
-
-    if (options.probeLocal && installed && hasLocalAuth) {
-        try {
-            const response = await (options.probeLocalFn ?? probeLocalCodexRateLimits)(env);
-            const extracted = extractCodexWindowsFromRateLimits(response?.rateLimits);
-            if (extracted.windows.length > 0) {
-                return {
-                    provider: 'codex',
-                    status: 'ok',
-                    planType: extracted.planType,
-                    updatedAt: now,
-                    windows: extracted.windows,
-                    errorCode: null,
-                    errorMessage: null,
-                };
-            }
-        } catch {
-            // Fall back to latest local session or managed-account observation.
-        }
-    }
-
-    // Choose freshest observation between local codexUsage snapshot and managed account windows.
-    let bestWindows: AgentUsageWindow[] = [];
-    let bestPlan: string | null = null;
-    let bestUpdatedAt = 0;
-
-    if (options.codexUsage?.latestEvent?.rateLimits) {
-        const extracted = extractCodexWindowsFromRateLimits(options.codexUsage.latestEvent.rateLimits);
-        const observed = options.codexUsage.latestEvent.rateLimitsTimestamp
-            ? Date.parse(options.codexUsage.latestEvent.rateLimitsTimestamp)
-            : options.codexUsage.scannedAt;
-        if (extracted.windows.length > 0 && Number.isFinite(observed)) {
-            bestWindows = extracted.windows;
-            bestPlan = extracted.planType;
-            bestUpdatedAt = observed;
-        }
-    }
-
-    for (const accountSnapshot of Object.values(options.codexAccountWindows ?? {})) {
-        if (accountSnapshot.windows.length > 0 && accountSnapshot.updatedAt > bestUpdatedAt) {
-            bestWindows = accountSnapshot.windows;
-            bestPlan = accountSnapshot.planType ?? bestPlan;
-            bestUpdatedAt = accountSnapshot.updatedAt;
-        }
-    }
-
-    if (bestWindows.length > 0) {
-        return {
-            provider: 'codex',
-            status: 'ok',
-            planType: bestPlan,
-            updatedAt: bestUpdatedAt || now,
-            windows: bestWindows,
-            errorCode: null,
-            errorMessage: null,
-        };
-    }
 
     if (!installed) {
         return {
             provider: 'codex',
             status: 'unavailable',
+            source: 'local',
             updatedAt: now,
             windows: [],
             errorCode: 'not-installed',
         };
     }
 
-    if (!hasLocalAuth && Object.keys(options.codexAccountWindows ?? {}).length === 0) {
+    if (!hasLocalAuth) {
         return {
             provider: 'codex',
             status: 'unauthenticated',
+            source: 'local',
             updatedAt: now,
             windows: [],
             errorCode: 'not-signed-in',
         };
     }
 
+    if (options.probeLocal) {
+        try {
+            const response = await (options.probeLocalFn ?? probeLocalCodexRateLimits)(env);
+            const observedAt = options.now ?? Date.now();
+            const extracted = extractCodexWindowsFromRateLimits(response?.rateLimits, observedAt);
+            if (extracted.windows.length > 0) {
+                return {
+                    provider: 'codex',
+                    status: 'ok',
+                    source: 'local',
+                    planType: extracted.planType,
+                    updatedAt: observedAt,
+                    windows: extracted.windows,
+                    stale: false,
+                    errorCode: null,
+                    errorMessage: null,
+                };
+            }
+            return {
+                provider: 'codex',
+                status: 'unavailable',
+                source: 'local',
+                updatedAt: observedAt,
+                windows: [],
+                errorCode: 'empty-quota',
+            };
+        } catch {
+            if (options.previous && options.previous.status === 'ok' && options.previous.windows.length > 0) {
+                return {
+                    ...options.previous,
+                    stale: true,
+                    errorCode: 'probe-failed',
+                };
+            }
+            return {
+                provider: 'codex',
+                status: 'error',
+                source: 'local',
+                updatedAt: options.now ?? Date.now(),
+                windows: [],
+                errorCode: 'probe-failed',
+            };
+        }
+    }
+
+    // Background scan without probing local Codex: preserve existing local snapshot if present.
+    if (options.previous && options.previous.status === 'ok' && options.previous.windows.length > 0) {
+        return options.previous;
+    }
+
     return {
         provider: 'codex',
         status: 'unavailable',
+        source: 'local',
         updatedAt: now,
         windows: [],
-        errorCode: 'probe-failed',
+        errorCode: null,
     };
 }

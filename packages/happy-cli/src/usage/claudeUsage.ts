@@ -8,6 +8,7 @@ import { resolveExecutable } from '@/environment/processRunner';
 import {
     clampPercent,
     normalizePlanLabel,
+    type AgentUsageErrorCode,
     type AgentUsageProviderSnapshot,
     type AgentUsageWindow,
 } from './agentUsageTypes';
@@ -15,14 +16,25 @@ import {
 const execFileAsync = promisify(execFile);
 
 const CLAUDE_OAUTH_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
+const CLAUDE_USAGE_HOST = 'api.anthropic.com';
 const CLAUDE_USAGE_TIMEOUT_MS = 10_000;
-const KEYCHAIN_TIMEOUT_MS = 4_000;
+const KEYCHAIN_TIMEOUT_MS = 3_000;
 const FIVE_HOUR_MINUTES = 300;
 const WEEKLY_MINUTES = 10_080;
+const MIN_RETRY_AFTER_MS = 30_000;
+const MAX_RETRY_AFTER_MS = 3_600_000;
+const DEFAULT_RATE_LIMIT_BACKOFF_MS = 120_000;
 
 export interface ClaudeOAuthCredentials {
     accessToken: string | null;
     planType: string | null;
+    keychainLocked?: boolean;
+}
+
+interface ClaudeSettingsInfo {
+    proxyUrl: string | null;
+    noProxy: string | null;
+    usesApiKeyOrCustomGateway: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -31,6 +43,53 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function readString(value: unknown): string | null {
     return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+}
+
+function isCustomNonAnthropicBaseUrl(rawUrl: string | null): boolean {
+    if (!rawUrl) return false;
+    try {
+        const parsed = new URL(rawUrl);
+        return parsed.hostname.toLowerCase() !== CLAUDE_USAGE_HOST;
+    } catch {
+        return true;
+    }
+}
+
+export function shouldBypassProxyForHost(host: string, noProxyRaw: string | null): boolean {
+    if (!noProxyRaw) return false;
+    const normalizedHost = host.toLowerCase();
+    for (const rawEntry of noProxyRaw.split(',')) {
+        const entry = rawEntry.trim().toLowerCase();
+        if (!entry) continue;
+        if (entry === '*') return true;
+        const cleanEntry = entry.replace(/:\d+$/, '');
+        if (cleanEntry.startsWith('.')) {
+            if (normalizedHost === cleanEntry.slice(1) || normalizedHost.endsWith(cleanEntry)) {
+                return true;
+            }
+        } else if (normalizedHost === cleanEntry || normalizedHost.endsWith(`.${cleanEntry}`)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+export function parseRetryAfterMs(headerValue: string | null | undefined, now: number): number {
+    if (!headerValue) return DEFAULT_RATE_LIMIT_BACKOFF_MS;
+    const trimmed = headerValue.trim();
+    if (!trimmed) return DEFAULT_RATE_LIMIT_BACKOFF_MS;
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+        return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, Math.round(seconds * 1000)));
+    }
+    const parsedDate = Date.parse(trimmed);
+    if (Number.isFinite(parsedDate)) {
+        const delta = parsedDate - now;
+        if (delta > 0) {
+            return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, delta));
+        }
+    }
+    return DEFAULT_RATE_LIMIT_BACKOFF_MS;
 }
 
 export function formatClaudePlanType(subscriptionType: unknown, rateLimitTier: unknown): string | null {
@@ -63,6 +122,7 @@ function parseWindowInput(
     input: unknown,
     id: string,
     windowMinutes: number,
+    observedAt: number,
     label?: string,
 ): AgentUsageWindow | null {
     if (!isRecord(input)) return null;
@@ -90,29 +150,31 @@ function parseWindowInput(
         windowMinutes,
         usedPercent: clampPercent(rawPercent),
         resetsAt,
+        observedAt,
     };
 }
 
-export function parseClaudeOAuthUsageResponse(payload: unknown): AgentUsageWindow[] {
+export function parseClaudeOAuthUsageResponse(payload: unknown, observedAt = Date.now()): AgentUsageWindow[] {
     if (!isRecord(payload)) return [];
     const windows: AgentUsageWindow[] = [];
 
-    const fiveHour = parseWindowInput(payload.five_hour, '5h', FIVE_HOUR_MINUTES);
+    const fiveHour = parseWindowInput(payload.five_hour, '5h', FIVE_HOUR_MINUTES, observedAt);
     if (fiveHour) windows.push(fiveHour);
 
-    const sevenDay = parseWindowInput(payload.seven_day, 'weekly', WEEKLY_MINUTES);
+    const sevenDay = parseWindowInput(payload.seven_day, 'weekly', WEEKLY_MINUTES, observedAt);
     if (sevenDay) windows.push(sevenDay);
 
-    const sonnet = parseWindowInput(payload.seven_day_sonnet, 'sonnet-weekly', WEEKLY_MINUTES, 'Sonnet');
+    const sonnet = parseWindowInput(payload.seven_day_sonnet, 'sonnet-weekly', WEEKLY_MINUTES, observedAt, 'Sonnet');
     if (sonnet) windows.push(sonnet);
 
-    const opus = parseWindowInput(payload.seven_day_opus, 'opus-weekly', WEEKLY_MINUTES, 'Opus');
+    const opus = parseWindowInput(payload.seven_day_opus, 'opus-weekly', WEEKLY_MINUTES, observedAt, 'Opus');
     if (opus) windows.push(opus);
 
     const fable = parseWindowInput(
         payload.fable_weekly ?? payload.fable_seven_day ?? payload.seven_day_fable,
         'fable-weekly',
         WEEKLY_MINUTES,
+        observedAt,
         'Fable',
     );
     if (fable) windows.push(fable);
@@ -127,7 +189,7 @@ export function parseClaudeOAuthUsageResponse(payload: unknown): AgentUsageWindo
             if (!displayName) continue;
             const id = `${displayName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-weekly`;
             if (windows.some((existing) => existing.id === id)) continue;
-            const scoped = parseWindowInput(item, id, WEEKLY_MINUTES, displayName);
+            const scoped = parseWindowInput(item, id, WEEKLY_MINUTES, observedAt, displayName);
             if (scoped) windows.push(scoped);
         }
     }
@@ -135,42 +197,80 @@ export function parseClaudeOAuthUsageResponse(payload: unknown): AgentUsageWindo
     return windows;
 }
 
-async function readClaudeSettingsProxy(configDir: string): Promise<string | null> {
+async function readClaudeSettingsInfo(configDir: string): Promise<ClaudeSettingsInfo> {
     try {
         const raw = await readFile(join(configDir, 'settings.json'), 'utf8');
         const parsed: unknown = JSON.parse(raw);
-        if (!isRecord(parsed) || !isRecord(parsed.env)) return null;
-        return readString(parsed.env.HTTPS_PROXY)
-            ?? readString(parsed.env.https_proxy)
-            ?? readString(parsed.env.HTTP_PROXY)
-            ?? readString(parsed.env.http_proxy)
-            ?? readString(parsed.env.ALL_PROXY)
-            ?? readString(parsed.env.all_proxy);
+        if (!isRecord(parsed) || !isRecord(parsed.env)) {
+            return { proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false };
+        }
+        const envMap = parsed.env;
+        const usesApiKeyOrCustomGateway = Boolean(
+            readString(envMap.ANTHROPIC_API_KEY)
+            || readString(envMap.ANTHROPIC_AUTH_TOKEN)
+            || isCustomNonAnthropicBaseUrl(readString(envMap.ANTHROPIC_BASE_URL)),
+        );
+        const proxyUrl = readString(envMap.HTTPS_PROXY)
+            ?? readString(envMap.https_proxy)
+            ?? readString(envMap.HTTP_PROXY)
+            ?? readString(envMap.http_proxy)
+            ?? readString(envMap.ALL_PROXY)
+            ?? readString(envMap.all_proxy);
+        const noProxy = readString(envMap.NO_PROXY) ?? readString(envMap.no_proxy);
+        return { proxyUrl, noProxy, usesApiKeyOrCustomGateway };
     } catch {
-        return null;
+        return { proxyUrl: null, noProxy: null, usesApiKeyOrCustomGateway: false };
     }
 }
 
-async function readLocalClaudeCredentials(configDir: string): Promise<ClaudeOAuthCredentials | null> {
+async function isMacKeychainUnlocked(): Promise<boolean> {
     try {
-        const fileRaw = await readFile(join(configDir, '.credentials.json'), 'utf8');
+        await execFileAsync('security', ['show-keychain-info'], {
+            timeout: 2_000,
+            windowsHide: true,
+        });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+async function readLocalClaudeCredentials(options: {
+    configDir: string;
+    isCustomConfigDir: boolean;
+    allowKeychain: boolean;
+}): Promise<ClaudeOAuthCredentials | null> {
+    try {
+        const fileRaw = await readFile(join(options.configDir, '.credentials.json'), 'utf8');
         const parsed = parseClaudeCredentialsJson(fileRaw);
         if (parsed?.accessToken) return parsed;
     } catch {
-        // Fall through to macOS Keychain when present.
+        // Credentials file absent; fall through only if eligible for non-blocking keychain read.
     }
 
-    if (platform() === 'darwin') {
-        try {
-            const { stdout } = await execFileAsync(
-                'security',
-                ['find-generic-password', '-s', 'Claude Code-credentials', '-w'],
-                { timeout: KEYCHAIN_TIMEOUT_MS, windowsHide: true },
-            );
-            const parsed = parseClaudeCredentialsJson(stdout.trim());
-            if (parsed?.accessToken) return parsed;
-        } catch {
-            // Keychain locked or no entry saved.
+    // Never read the default macOS Keychain login for a custom CLAUDE_CONFIG_DIR,
+    // and never touch macOS Keychain during unattended background polling.
+    if (options.isCustomConfigDir || !options.allowKeychain || platform() !== 'darwin') {
+        return null;
+    }
+
+    const unlocked = await isMacKeychainUnlocked();
+    if (!unlocked) {
+        return { accessToken: null, planType: null, keychainLocked: true };
+    }
+
+    try {
+        const { stdout } = await execFileAsync(
+            'security',
+            ['find-generic-password', '-s', 'Claude Code-credentials', '-w'],
+            { timeout: KEYCHAIN_TIMEOUT_MS, windowsHide: true },
+        );
+        const parsed = parseClaudeCredentialsJson(stdout.trim());
+        if (parsed?.accessToken) return parsed;
+    } catch (error) {
+        const message = error instanceof Error ? error.message.toLowerCase() : '';
+        if (message.includes('interaction is not allowed') || message.includes('user canceled') || message.includes('denied')) {
+            return { accessToken: null, planType: null, keychainLocked: true };
         }
     }
 
@@ -181,15 +281,23 @@ export interface CollectClaudeUsageOptions {
     configDir?: string;
     env?: NodeJS.ProcessEnv;
     now?: number;
+    previous?: AgentUsageProviderSnapshot | null;
+    /** Only allow macOS Keychain reads on explicit interactive refresh, never in unattended heartbeats. */
+    allowKeychain?: boolean;
+    readSettings?: (configDir: string) => Promise<ClaudeSettingsInfo>;
     readCredentials?: () => Promise<ClaudeOAuthCredentials | null>;
-    fetchUsage?: (token: string, proxyUrl: string | null) => Promise<{ status: number; body: unknown }>;
+    fetchUsage?: (token: string, proxyUrl: string | null) => Promise<{
+        status: number;
+        body: unknown;
+        retryAfter?: string | null;
+    }>;
     isInstalled?: () => Promise<boolean>;
 }
 
 async function defaultFetchUsage(
     token: string,
     proxyUrl: string | null,
-): Promise<{ status: number; body: unknown }> {
+): Promise<{ status: number; body: unknown; retryAfter?: string | null }> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), CLAUDE_USAGE_TIMEOUT_MS);
     const dispatcher = proxyUrl && /^https?:\/\//i.test(proxyUrl)
@@ -207,7 +315,11 @@ async function defaultFetchUsage(
             ...(dispatcher ? { dispatcher } : {}),
         });
         const body: unknown = await response.json().catch(() => null);
-        return { status: response.status, body };
+        return {
+            status: response.status,
+            body,
+            retryAfter: response.headers.get('retry-after'),
+        };
     } finally {
         clearTimeout(timeout);
         if (dispatcher) {
@@ -216,121 +328,223 @@ async function defaultFetchUsage(
     }
 }
 
+function preserveStaleOnTransientError(params: {
+    previous: AgentUsageProviderSnapshot | null | undefined;
+    planType: string | null;
+    now: number;
+    errorCode: AgentUsageErrorCode;
+    retryAt?: number | null;
+}): AgentUsageProviderSnapshot {
+    const { previous, planType, now, errorCode, retryAt } = params;
+    const canPreserve = previous
+        && previous.status === 'ok'
+        && previous.windows.length > 0
+        && (!planType || !previous.planType || previous.planType === planType);
+    if (canPreserve) {
+        return {
+            ...previous,
+            stale: true,
+            errorCode,
+            ...(retryAt !== undefined ? { retryAt } : {}),
+        };
+    }
+    return {
+        provider: 'claude',
+        status: 'error',
+        source: 'oauth',
+        planType,
+        updatedAt: now,
+        windows: [],
+        errorCode,
+        ...(retryAt !== undefined ? { retryAt } : {}),
+    };
+}
+
 export async function collectClaudeUsage(
     options: CollectClaudeUsageOptions = {},
 ): Promise<AgentUsageProviderSnapshot> {
     const now = options.now ?? Date.now();
     const env = options.env ?? process.env;
-    const configDir = options.configDir ?? readString(env.CLAUDE_CONFIG_DIR) ?? join(homedir(), '.claude');
+    const previous = options.previous;
+
+    const pollingFlag = readString(env.HAPPY_CLAUDE_USAGE_POLLING)?.toLowerCase();
+    if (pollingFlag === '0' || pollingFlag === 'false') {
+        return {
+            provider: 'claude',
+            status: 'unavailable',
+            source: 'oauth',
+            updatedAt: now,
+            windows: [],
+            errorCode: 'probe-failed',
+        };
+    }
+
+    const customConfigDir = readString(env.CLAUDE_CONFIG_DIR);
+    const configDir = options.configDir ?? customConfigDir ?? join(homedir(), '.claude');
+    const isCustomConfigDir = Boolean(customConfigDir && !options.configDir);
 
     const installed = options.isInstalled
         ? await options.isInstalled()
         : Boolean(await resolveExecutable('claude', env.PATH, [join(homedir(), '.local/bin/claude')]));
 
+    // Check API-key / custom non-Anthropic gateway FIRST before inspecting leftover OAuth or Keychain.
+    const settingsInfo = options.readSettings
+        ? await options.readSettings(configDir)
+        : await readClaudeSettingsInfo(configDir);
+    const envUsesApiKeyOrGateway = Boolean(
+        readString(env.ANTHROPIC_API_KEY)
+        || readString(env.ANTHROPIC_AUTH_TOKEN)
+        || isCustomNonAnthropicBaseUrl(readString(env.ANTHROPIC_BASE_URL)),
+    );
+    if (envUsesApiKeyOrGateway || settingsInfo.usesApiKeyOrCustomGateway) {
+        return {
+            provider: 'claude',
+            status: 'unavailable',
+            source: 'oauth',
+            updatedAt: now,
+            windows: [],
+            errorCode: 'api-key-mode',
+        };
+    }
+
+    // Honor server-dictated Retry-After cooldown before making another OAuth request.
+    if (previous?.retryAt && now < previous.retryAt) {
+        return preserveStaleOnTransientError({
+            previous,
+            planType: previous.planType ?? null,
+            now,
+            errorCode: 'rate-limited',
+            retryAt: previous.retryAt,
+        });
+    }
+
     const credentials = options.readCredentials
         ? await options.readCredentials()
-        : await readLocalClaudeCredentials(configDir);
+        : await readLocalClaudeCredentials({
+            configDir,
+            isCustomConfigDir,
+            allowKeychain: options.allowKeychain === true,
+        });
+
+    if (credentials?.keychainLocked) {
+        return {
+            provider: 'claude',
+            status: 'unavailable',
+            source: 'oauth',
+            updatedAt: now,
+            windows: [],
+            errorCode: 'keychain-locked',
+        };
+    }
 
     if (!credentials?.accessToken) {
         if (!installed) {
             return {
                 provider: 'claude',
                 status: 'unavailable',
+                source: 'oauth',
                 updatedAt: now,
                 windows: [],
                 errorCode: 'not-installed',
             };
         }
-        if (readString(env.ANTHROPIC_API_KEY) || readString(env.ANTHROPIC_AUTH_TOKEN)) {
-            return {
-                provider: 'claude',
-                status: 'unavailable',
-                updatedAt: now,
-                windows: [],
-                errorCode: 'api-key-mode',
-            };
-        }
         return {
             provider: 'claude',
             status: 'unauthenticated',
+            source: 'oauth',
             updatedAt: now,
             windows: [],
             errorCode: 'not-signed-in',
         };
     }
 
-    const proxyUrl = (await readClaudeSettingsProxy(configDir))
+    const noProxy = settingsInfo.noProxy ?? readString(env.NO_PROXY) ?? readString(env.no_proxy);
+    const rawProxyUrl = settingsInfo.proxyUrl
         ?? readString(env.HTTPS_PROXY)
         ?? readString(env.https_proxy)
         ?? readString(env.HTTP_PROXY)
         ?? readString(env.http_proxy)
         ?? readString(env.ALL_PROXY)
         ?? readString(env.all_proxy);
+    const proxyUrl = shouldBypassProxyForHost(CLAUDE_USAGE_HOST, noProxy) ? null : rawProxyUrl;
 
     try {
         const fetchUsage = options.fetchUsage ?? defaultFetchUsage;
-        const { status, body } = await fetchUsage(credentials.accessToken, proxyUrl);
-        if (status === 401 || status === 403) {
+        const { status, body, retryAfter } = await fetchUsage(credentials.accessToken, proxyUrl);
+        const observedAt = options.now ?? Date.now();
+        if (status === 401) {
             return {
                 provider: 'claude',
                 status: 'unauthenticated',
+                source: 'oauth',
                 planType: credentials.planType,
-                updatedAt: now,
+                updatedAt: observedAt,
                 windows: [],
                 errorCode: 'not-signed-in',
             };
         }
-        if (status === 429) {
+        if (status === 403) {
             return {
                 provider: 'claude',
                 status: 'error',
+                source: 'oauth',
                 planType: credentials.planType,
-                updatedAt: now,
+                updatedAt: observedAt,
                 windows: [],
-                errorCode: 'rate-limited',
+                errorCode: 'forbidden',
             };
+        }
+        if (status === 429) {
+            const retryAt = observedAt + parseRetryAfterMs(retryAfter, observedAt);
+            return preserveStaleOnTransientError({
+                previous,
+                planType: credentials.planType,
+                now: observedAt,
+                errorCode: 'rate-limited',
+                retryAt,
+            });
         }
         if (status < 200 || status >= 300) {
-            return {
-                provider: 'claude',
-                status: 'error',
+            return preserveStaleOnTransientError({
+                previous,
                 planType: credentials.planType,
-                updatedAt: now,
-                windows: [],
+                now: observedAt,
                 errorCode: 'probe-failed',
-            };
+            });
         }
 
-        const windows = parseClaudeOAuthUsageResponse(body);
+        const windows = parseClaudeOAuthUsageResponse(body, observedAt);
         if (windows.length === 0) {
             return {
                 provider: 'claude',
                 status: 'unavailable',
+                source: 'oauth',
                 planType: credentials.planType,
-                updatedAt: now,
+                updatedAt: observedAt,
                 windows: [],
-                errorCode: 'probe-failed',
+                errorCode: 'empty-quota',
             };
         }
 
         return {
             provider: 'claude',
             status: 'ok',
+            source: 'oauth',
             planType: credentials.planType,
-            updatedAt: now,
+            updatedAt: observedAt,
             windows,
+            stale: false,
+            retryAt: null,
             errorCode: null,
             errorMessage: null,
         };
     } catch (error) {
         const isAbort = error instanceof Error && error.name === 'AbortError';
-        return {
-            provider: 'claude',
-            status: 'error',
+        return preserveStaleOnTransientError({
+            previous,
             planType: credentials.planType,
-            updatedAt: now,
-            windows: [],
+            now: options.now ?? Date.now(),
             errorCode: isAbort ? 'timeout' : 'network',
-        };
+        });
     }
 }

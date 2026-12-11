@@ -6,8 +6,9 @@ import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { Text } from '@/components/StyledText';
 import { Typography } from '@/constants/Typography';
 import { t } from '@/text';
-import { useAgentUsage } from '@/hooks/useAgentUsage';
+import { useAgentUsage, type AgentUsageController } from '@/hooks/useAgentUsage';
 import {
+    formatProviderStatusLabel,
     getDisplayPercent,
     getHealthTone,
     type AgentUsageProviderId,
@@ -15,36 +16,192 @@ import {
 import { AgentProviderIcon } from './AgentProviderIcon';
 import { AgentUsageRosterView } from './AgentUsageRosterView';
 import { getUsageToneColor } from './UsageProgressBar';
-import type { SidebarUsageStripProps } from './SidebarUsageStrip';
+import type {
+    SidebarUsageProviderProps,
+    SidebarUsageStripProps,
+    UsagePopoverCloseReason,
+} from './SidebarUsageStrip';
 
 const POPOVER_WIDTH = 368;
 const POPOVER_GUTTER = 12;
+const PREFERRED_MIN_VISIBLE_HEIGHT = 180;
 
-type PopoverPosition = {
+export type PopoverPosition = {
     left: number;
     bottom: number;
+    width: number;
     maxHeight: number;
 };
 
-function computePopoverPosition(
+type SharedSidebarUsageContextValue = {
+    controller: AgentUsageController;
+    selectedProvider: AgentUsageProviderId | null;
+    setSelectedProvider: React.Dispatch<React.SetStateAction<AgentUsageProviderId | null>>;
+};
+
+const SidebarUsageContext = React.createContext<SharedSidebarUsageContextValue | null>(null);
+
+function SidebarUsageProviderActive({
+    popoverOpen,
+    children,
+}: {
+    popoverOpen?: boolean;
+    children: React.ReactNode;
+}) {
+    const controller = useAgentUsage();
+    const [selectedProvider, setSelectedProvider] = React.useState<AgentUsageProviderId | null>(null);
+    const prevOpenRef = React.useRef(Boolean(popoverOpen));
+
+    React.useEffect(() => {
+        const wasOpen = prevOpenRef.current;
+        prevOpenRef.current = Boolean(popoverOpen);
+        if (wasOpen && !popoverOpen) {
+            setSelectedProvider(null);
+        }
+    }, [popoverOpen]);
+
+    const value = React.useMemo<SharedSidebarUsageContextValue>(
+        () => ({
+            controller,
+            selectedProvider,
+            setSelectedProvider,
+        }),
+        [controller, selectedProvider],
+    );
+
+    return (
+        <SidebarUsageContext.Provider value={value}>
+            {children}
+        </SidebarUsageContext.Provider>
+    );
+}
+
+/**
+ * Keeps a single stable multi-agent usage controller across collapsed icon-rail and expanded
+ * sidebar strip transitions so toggling the sidebar neither refetches accounts nor drops drill-down state.
+ */
+export function SidebarUsageProvider({
+    enabled = true,
+    popoverOpen = false,
+    children,
+}: SidebarUsageProviderProps) {
+    if (!enabled) {
+        return <>{children}</>;
+    }
+    return (
+        <SidebarUsageProviderActive popoverOpen={popoverOpen}>
+            {children}
+        </SidebarUsageProviderActive>
+    );
+}
+
+export function computePopoverPosition(
     anchorRect: { left: number; right: number; top: number; bottom: number; width: number },
     viewport: { width: number; height: number },
     railMode: boolean,
 ): PopoverPosition {
-    const width = Math.min(POPOVER_WIDTH, Math.max(260, viewport.width - POPOVER_GUTTER * 2));
+    const availableWidth = Math.max(0, viewport.width - POPOVER_GUTTER * 2);
+    const width = Math.min(POPOVER_WIDTH, availableWidth);
     const preferredLeft = railMode ? anchorRect.right + 8 : anchorRect.left;
-    const left = Math.max(
-        POPOVER_GUTTER,
-        Math.min(preferredLeft, viewport.width - width - POPOVER_GUTTER),
-    );
-    const bottom = railMode
+    const maxLeft = Math.max(POPOVER_GUTTER, viewport.width - width - POPOVER_GUTTER);
+    const left = Math.max(POPOVER_GUTTER, Math.min(preferredLeft, maxLeft));
+
+    const availableHeight = Math.max(0, viewport.height - POPOVER_GUTTER * 2);
+    const rawBottom = railMode
         ? Math.max(POPOVER_GUTTER, viewport.height - anchorRect.bottom)
         : Math.max(POPOVER_GUTTER, viewport.height - anchorRect.top + 8);
-    const maxHeight = Math.max(220, viewport.height - bottom - POPOVER_GUTTER);
-    return { left, bottom, maxHeight };
+    const reserveHeight = Math.min(PREFERRED_MIN_VISIBLE_HEIGHT, availableHeight);
+    const maxBottom = Math.max(POPOVER_GUTTER, viewport.height - POPOVER_GUTTER - reserveHeight);
+    const bottom = Math.min(rawBottom, maxBottom);
+    const maxHeight = Math.max(0, Math.min(availableHeight, viewport.height - bottom - POPOVER_GUTTER));
+
+    return { left, bottom, width, maxHeight };
 }
 
-export const SidebarUsageStrip = React.memo(function SidebarUsageStrip({
+/**
+ * Ensures Escape only targets the usage popover when it is the top-most dismissible surface
+ * and no modal dialog (Settings, UsageDialog, CommandPalette, etc.) is mounted above it.
+ */
+export function isEventOwnedByUsagePopover(
+    popoverNode: unknown,
+    triggerNode: unknown,
+    target: EventTarget | null,
+    doc: Document | undefined = typeof document === 'undefined' ? undefined : document,
+): boolean {
+    if (!doc) return true;
+    const popover = popoverNode as Element | null;
+    const trigger = triggerNode as Element | null;
+
+    if (typeof doc.querySelectorAll === 'function') {
+        const followingBit = typeof Node !== 'undefined' ? Node.DOCUMENT_POSITION_FOLLOWING : 4;
+        const overlays = doc.querySelectorAll(
+            '[aria-modal="true"], [data-testid="desktop-modal-root"], [role="dialog"]',
+        );
+        for (const overlay of Array.from(overlays)) {
+            if (popover && (overlay === popover || popover.contains(overlay) || overlay.contains(popover))) {
+                continue;
+            }
+            const isModalSurface = overlay.getAttribute('aria-modal') === 'true'
+                || overlay.getAttribute('data-testid') === 'desktop-modal-root';
+            if (isModalSurface) {
+                return false;
+            }
+            if (
+                popover
+                && typeof popover.compareDocumentPosition === 'function'
+                && (popover.compareDocumentPosition(overlay) & followingBit) !== 0
+            ) {
+                return false;
+            }
+        }
+    }
+
+    if (
+        typeof Node !== 'undefined'
+        && target instanceof Node
+        && target !== doc.body
+        && target !== doc.documentElement
+    ) {
+        const inPopover = Boolean(popover?.contains?.(target));
+        const inTrigger = Boolean(trigger?.contains?.(target));
+        if (!inPopover && !inTrigger) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+function getViewportSize(): { width: number; height: number } {
+    if (typeof window === 'undefined') {
+        return { width: 1280, height: 800 };
+    }
+    const visual = window.visualViewport;
+    if (visual && visual.width > 0 && visual.height > 0) {
+        return {
+            width: Math.min(window.innerWidth, visual.width),
+            height: Math.min(window.innerHeight, visual.height),
+        };
+    }
+    return {
+        width: window.innerWidth,
+        height: window.innerHeight,
+    };
+}
+
+function getMachineDisplayName(machine: AgentUsageController['selectedMachine']): string | null {
+    if (!machine) return null;
+    return machine.metadata?.displayName || machine.metadata?.host || machine.id;
+}
+
+type SidebarUsageStripInnerProps = SidebarUsageStripProps & {
+    controller: AgentUsageController;
+    selectedProvider: AgentUsageProviderId | null;
+    setSelectedProvider: React.Dispatch<React.SetStateAction<AgentUsageProviderId | null>>;
+    managedByProvider: boolean;
+};
+
+const SidebarUsageStripInner = React.memo(function SidebarUsageStripInner({
     open,
     onOpenChange,
     onOpenUsageDialog,
@@ -53,95 +210,208 @@ export const SidebarUsageStrip = React.memo(function SidebarUsageStrip({
     restoreFocusOnClose = true,
     triggerRef: externalTriggerRef,
     popoverRef: externalPopoverRef,
-}: SidebarUsageStripProps) {
+    controller,
+    selectedProvider,
+    setSelectedProvider,
+    managedByProvider,
+}: SidebarUsageStripInnerProps) {
     const { theme } = useUnistyles();
-    const controller = useAgentUsage();
     const internalTriggerRef = React.useRef<any>(null);
     const triggerRef = externalTriggerRef ?? internalTriggerRef;
     const internalPopoverRef = React.useRef<any>(null);
     const popoverRef = externalPopoverRef ?? internalPopoverRef;
     const firstFocusableRef = React.useRef<any>(null);
     const wasOpenRef = React.useRef(false);
-    const [selectedProvider, setSelectedProvider] = React.useState<AgentUsageProviderId | null>(null);
+    const localCloseReasonRef = React.useRef<UsagePopoverCloseReason>('trigger');
+    const swallowEscapeRepeatRef = React.useRef(false);
+    const swallowEscapeKeyUpRef = React.useRef(false);
+    const pendingCloseKeyUpRef = React.useRef<((event: KeyboardEvent) => void) | null>(null);
+
+    const clearPendingCloseKeyUp = React.useCallback(() => {
+        if (pendingCloseKeyUpRef.current && typeof window !== 'undefined') {
+            window.removeEventListener('keyup', pendingCloseKeyUpRef.current, true);
+            pendingCloseKeyUpRef.current = null;
+        }
+    }, []);
+
+    React.useEffect(() => () => {
+        clearPendingCloseKeyUp();
+    }, [clearPendingCloseKeyUp]);
     const [hovered, setHovered] = React.useState(false);
     const [focused, setFocused] = React.useState(false);
     const [refreshHovered, setRefreshHovered] = React.useState(false);
-    const [position, setPosition] = React.useState<PopoverPosition>({
+    const [position, setPosition] = React.useState<PopoverPosition>(() => ({
         left: POPOVER_GUTTER,
         bottom: 52,
-        maxHeight: 540,
-    });
+        width: Math.min(POPOVER_WIDTH, Math.max(0, getViewportSize().width - POPOVER_GUTTER * 2)),
+        maxHeight: Math.max(0, getViewportSize().height - 64),
+    }));
 
     const machineOffline = !controller.selectedMachine || controller.selectedMachine.active === false;
 
-    // Reset drill-down when popover closes, and manage keyboard focus cleanly.
+    // Reset drill-down when standalone popover closes, and coordinate keyboard focus cleanly
+    // without stealing focus from modals (UsageDialog / Settings) or outside-click targets.
     React.useEffect(() => {
         const wasOpen = wasOpenRef.current;
         wasOpenRef.current = open;
-        if (!open) {
+        if (open) {
+            clearPendingCloseKeyUp();
+            localCloseReasonRef.current = 'trigger';
+            swallowEscapeRepeatRef.current = false;
+            swallowEscapeKeyUpRef.current = false;
+        } else if (!managedByProvider) {
             setSelectedProvider(null);
         }
+        const closeReason = localCloseReasonRef.current;
+        const shouldRestoreFocus = !open
+            && wasOpen
+            && restoreFocusOnClose
+            && (closeReason === 'escape' || closeReason === 'trigger');
+
         const timeout = setTimeout(() => {
             if (open) {
-                firstFocusableRef.current?.focus?.();
-            } else if (wasOpen && restoreFocusOnClose) {
-                triggerRef.current?.focus?.();
+                const popoverNode = popoverRef.current as Element | null;
+                const active = typeof document !== 'undefined' ? document.activeElement : null;
+                if (!popoverNode || !active || !popoverNode.contains(active)) {
+                    firstFocusableRef.current?.focus?.();
+                }
+            } else if (shouldRestoreFocus) {
+                const modalOpen = typeof document !== 'undefined'
+                    && Boolean(document.querySelector('[aria-modal="true"], [data-testid="desktop-modal-root"]'));
+                const triggerNode = triggerRef.current as (HTMLElement & { isConnected?: boolean }) | null;
+                if (!modalOpen && triggerNode && triggerNode.isConnected !== false) {
+                    triggerNode.focus?.();
+                }
             }
         }, 0);
         return () => clearTimeout(timeout);
-    }, [open, restoreFocusOnClose, triggerRef]);
+    }, [managedByProvider, open, popoverRef, restoreFocusOnClose, setSelectedProvider, triggerRef]);
 
-    // Measure trigger anchor for portal positioning; stay responsive to resizes.
+    // Measure trigger anchor for portal positioning; respond to viewport, zoom, scroll, and sidebar transitions.
     const updatePosition = React.useCallback(() => {
         if (typeof window === 'undefined') return;
         const node = triggerRef.current as HTMLElement | null;
         if (!node || typeof node.getBoundingClientRect !== 'function') return;
         const rect = node.getBoundingClientRect();
-        setPosition(
-            computePopoverPosition(
-                rect,
-                { width: window.innerWidth, height: window.innerHeight },
-                railMode,
-            ),
-        );
+        setPosition(computePopoverPosition(rect, getViewportSize(), railMode));
     }, [railMode, triggerRef]);
 
     React.useLayoutEffect(() => {
         if (!open) return;
         updatePosition();
         if (typeof window === 'undefined') return;
+        const rafId = typeof window.requestAnimationFrame === 'function'
+            ? window.requestAnimationFrame(updatePosition)
+            : null;
         window.addEventListener('resize', updatePosition);
         window.addEventListener('scroll', updatePosition, true);
+        window.addEventListener('transitionend', updatePosition, true);
+        const visualViewport = window.visualViewport;
+        visualViewport?.addEventListener('resize', updatePosition);
+        visualViewport?.addEventListener('scroll', updatePosition);
+
         let observer: ResizeObserver | undefined;
         const node = triggerRef.current as HTMLElement | null;
-        if (node && typeof ResizeObserver !== 'undefined') {
+        if (typeof ResizeObserver !== 'undefined') {
             observer = new ResizeObserver(updatePosition);
-            observer.observe(node);
+            if (node) {
+                observer.observe(node);
+                if (node.parentElement) {
+                    observer.observe(node.parentElement);
+                }
+            }
+            if (typeof document !== 'undefined' && document.documentElement) {
+                observer.observe(document.documentElement);
+            }
         }
         return () => {
+            if (rafId !== null && typeof window.cancelAnimationFrame === 'function') {
+                window.cancelAnimationFrame(rafId);
+            }
             window.removeEventListener('resize', updatePosition);
             window.removeEventListener('scroll', updatePosition, true);
+            window.removeEventListener('transitionend', updatePosition, true);
+            visualViewport?.removeEventListener('resize', updatePosition);
+            visualViewport?.removeEventListener('scroll', updatePosition);
             observer?.disconnect();
         };
-    }, [open, triggerRef, updatePosition]);
+    }, [open, railMode, triggerRef, updatePosition]);
 
-    // Escape: first step backs out of provider detail; second step closes popover.
+    // Dismiss when focus moves into an embedded iframe (whose pointer events do not bubble to parent document).
+    React.useEffect(() => {
+        if (!open || typeof window === 'undefined' || typeof document === 'undefined') return;
+        const handleWindowBlur = () => {
+            const active = document.activeElement;
+            if (!active || active.tagName !== 'IFRAME') return;
+            const popoverNode = popoverRef.current as Element | null;
+            if (popoverNode?.contains?.(active)) return;
+            localCloseReasonRef.current = 'outside';
+            onOpenChange(false, 'outside');
+        };
+        window.addEventListener('blur', handleWindowBlur);
+        return () => window.removeEventListener('blur', handleWindowBlur);
+    }, [onOpenChange, open, popoverRef]);
+
+    // Top-layer Escape: ignores IME composition, key-repeat, and events belonging to higher modals.
+    // First Escape backs out of provider detail; second fresh Escape closes the popover.
     React.useEffect(() => {
         if (!open || typeof window === 'undefined') return;
         const handleKeyDown = (event: KeyboardEvent) => {
-            if (event.key !== 'Escape') return;
+            if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) {
+                return;
+            }
+            if (!isEventOwnedByUsagePopover(popoverRef.current, triggerRef.current, event.target)) {
+                return;
+            }
+            if (event.repeat) {
+                if (swallowEscapeRepeatRef.current) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    event.stopImmediatePropagation();
+                }
+                return;
+            }
             event.preventDefault();
             event.stopPropagation();
             event.stopImmediatePropagation();
+            swallowEscapeKeyUpRef.current = true;
             if (selectedProvider !== null) {
+                swallowEscapeRepeatRef.current = true;
                 setSelectedProvider(null);
                 return;
             }
-            onOpenChange(false);
+            // Swallow the matching keyup even after this effect unmounts on close.
+            clearPendingCloseKeyUp();
+            const onCloseKeyUp = (keyUpEvent: KeyboardEvent) => {
+                if (keyUpEvent.key !== 'Escape') return;
+                keyUpEvent.preventDefault();
+                keyUpEvent.stopPropagation();
+                keyUpEvent.stopImmediatePropagation();
+                clearPendingCloseKeyUp();
+            };
+            pendingCloseKeyUpRef.current = onCloseKeyUp;
+            window.addEventListener('keyup', onCloseKeyUp, true);
+            localCloseReasonRef.current = 'escape';
+            onOpenChange(false, 'escape');
+        };
+        const handleKeyUp = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape') return;
+            if (!swallowEscapeKeyUpRef.current && !swallowEscapeRepeatRef.current) return;
+            swallowEscapeKeyUpRef.current = false;
+            swallowEscapeRepeatRef.current = false;
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
         };
         window.addEventListener('keydown', handleKeyDown, true);
-        return () => window.removeEventListener('keydown', handleKeyDown, true);
-    }, [onOpenChange, open, selectedProvider]);
+        window.addEventListener('keyup', handleKeyUp, true);
+        return () => {
+            window.removeEventListener('keydown', handleKeyDown, true);
+            window.removeEventListener('keyup', handleKeyUp, true);
+            swallowEscapeRepeatRef.current = false;
+            swallowEscapeKeyUpRef.current = false;
+        };
+    }, [clearPendingCloseKeyUp, onOpenChange, open, popoverRef, selectedProvider, setSelectedProvider, triggerRef]);
 
     const highestUsed = React.useMemo(() => {
         let max = 0;
@@ -154,13 +424,44 @@ export const SidebarUsageStrip = React.memo(function SidebarUsageStrip({
     }, [controller.providers]);
     const highestTone = getHealthTone(highestUsed);
 
+    const stripAccessibilityLabel = React.useMemo(() => {
+        const modeLabel = controller.percentageDisplay === 'used'
+            ? t('usage.usedLabel')
+            : t('usage.remainingLabel');
+        const deviceLabel = getMachineDisplayName(controller.selectedMachine);
+        const providerSummaries = controller.providers.map((provider) => {
+            if (provider.tightestWindow) {
+                const pct = getDisplayPercent(provider.tightestWindow.usedPercent, controller.percentageDisplay);
+                return `${provider.displayName} ${pct}%`;
+            }
+            return `${provider.displayName} ${formatProviderStatusLabel(provider)}`;
+        });
+        return [
+            t('usage.openUsagePopover'),
+            deviceLabel,
+            modeLabel,
+            providerSummaries.join(' · '),
+        ].filter(Boolean).join(' · ');
+    }, [controller.percentageDisplay, controller.providers, controller.selectedMachine]);
+
+    const handleTriggerPress = React.useCallback(() => {
+        if (open) {
+            localCloseReasonRef.current = 'trigger';
+            onOpenChange(false, 'trigger');
+            return;
+        }
+        onOpenChange(true, 'trigger');
+    }, [onOpenChange, open]);
+
     const handleOpenHistory = React.useCallback(() => {
-        onOpenChange(false);
+        localCloseReasonRef.current = 'handoff';
+        onOpenChange(false, 'handoff');
         onOpenUsageDialog({ initialTab: 'history' });
     }, [onOpenChange, onOpenUsageDialog]);
 
     const handleManageAccounts = React.useCallback(() => {
-        onOpenChange(false);
+        localCloseReasonRef.current = 'handoff';
+        onOpenChange(false, 'handoff');
         onManageAccounts();
     }, [onManageAccounts, onOpenChange]);
 
@@ -169,13 +470,14 @@ export const SidebarUsageStrip = React.memo(function SidebarUsageStrip({
             <div
                 ref={popoverRef}
                 role="dialog"
+                aria-modal="false"
                 aria-label={t('usage.title')}
                 data-testid="sidebar-usage-popover"
                 style={{
                     position: 'fixed',
                     left: position.left,
                     bottom: position.bottom,
-                    width: Math.min(POPOVER_WIDTH, Math.max(260, (typeof window !== 'undefined' ? window.innerWidth : 1280) - POPOVER_GUTTER * 2)),
+                    width: position.width,
                     maxHeight: position.maxHeight,
                     overflowY: 'auto',
                     zIndex: 1000,
@@ -202,7 +504,7 @@ export const SidebarUsageStrip = React.memo(function SidebarUsageStrip({
             <View style={styles.railFooter} testID="sidebar-usage-rail-footer">
                 <Pressable
                     ref={triggerRef}
-                    accessibilityLabel={t('usage.openUsagePopover')}
+                    accessibilityLabel={stripAccessibilityLabel}
                     accessibilityRole="button"
                     accessibilityState={{ expanded: open }}
                     aria-expanded={open}
@@ -211,7 +513,7 @@ export const SidebarUsageStrip = React.memo(function SidebarUsageStrip({
                     onFocus={() => setFocused(true)}
                     onHoverIn={() => setHovered(true)}
                     onHoverOut={() => setHovered(false)}
-                    onPress={() => onOpenChange(!open)}
+                    onPress={handleTriggerPress}
                     style={({ pressed }) => [
                         styles.railTrigger,
                         open && styles.surfaceSelected,
@@ -219,7 +521,7 @@ export const SidebarUsageStrip = React.memo(function SidebarUsageStrip({
                         focused && styles.focusedOutline,
                     ]}
                     testID="sidebar-usage-rail-trigger"
-                    {...({ title: t('usage.title') } as any)}
+                    {...({ title: stripAccessibilityLabel } as any)}
                 >
                     <Ionicons
                         name="speedometer-outline"
@@ -244,7 +546,7 @@ export const SidebarUsageStrip = React.memo(function SidebarUsageStrip({
         <View style={styles.stripContainer} testID="sidebar-usage-strip">
             <Pressable
                 ref={triggerRef}
-                accessibilityLabel={t('usage.openUsagePopover')}
+                accessibilityLabel={stripAccessibilityLabel}
                 accessibilityRole="button"
                 accessibilityState={{ expanded: open }}
                 aria-expanded={open}
@@ -253,7 +555,7 @@ export const SidebarUsageStrip = React.memo(function SidebarUsageStrip({
                 onFocus={() => setFocused(true)}
                 onHoverIn={() => setHovered(true)}
                 onHoverOut={() => setHovered(false)}
-                onPress={() => onOpenChange(!open)}
+                onPress={handleTriggerPress}
                 style={({ pressed }) => [
                     styles.stripButton,
                     open && styles.surfaceSelected,
@@ -331,6 +633,36 @@ export const SidebarUsageStrip = React.memo(function SidebarUsageStrip({
             {popoverPortal}
         </View>
     );
+});
+
+function StandaloneSidebarUsageStrip(props: SidebarUsageStripProps) {
+    const controller = useAgentUsage();
+    const [selectedProvider, setSelectedProvider] = React.useState<AgentUsageProviderId | null>(null);
+    return (
+        <SidebarUsageStripInner
+            {...props}
+            controller={controller}
+            selectedProvider={selectedProvider}
+            setSelectedProvider={setSelectedProvider}
+            managedByProvider={false}
+        />
+    );
+}
+
+export const SidebarUsageStrip = React.memo(function SidebarUsageStrip(props: SidebarUsageStripProps) {
+    const shared = React.useContext(SidebarUsageContext);
+    if (shared) {
+        return (
+            <SidebarUsageStripInner
+                {...props}
+                controller={shared.controller}
+                selectedProvider={shared.selectedProvider}
+                setSelectedProvider={shared.setSelectedProvider}
+                managedByProvider
+            />
+        );
+    }
+    return <StandaloneSidebarUsageStrip {...props} />;
 });
 
 const styles = StyleSheet.create((theme) => ({

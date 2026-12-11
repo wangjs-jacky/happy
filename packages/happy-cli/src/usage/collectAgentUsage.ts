@@ -13,14 +13,64 @@ import {
     buildCodexAccountWindowsFromUsage,
     collectCodexProviderUsage,
     extractCodexWindowsFromRateLimits,
+    mergeCodexAccountWindowSnapshot,
 } from './codexAgentUsage';
+
+export interface AgentUsagePatch {
+    scannedAt: number;
+    providers?: Partial<Record<AgentUsageProviderId, AgentUsageProviderSnapshot>>;
+    codexAccountWindows?: Record<string, CodexAccountWindowSnapshot>;
+}
+
+/**
+ * Merges a partial usage patch into the latest daemon snapshot without losing
+ * concurrent writes from other providers or Codex managed-account probes.
+ */
+export function mergeAgentUsageSnapshots(
+    base: AgentUsageSnapshot | null | undefined,
+    patch: AgentUsagePatch,
+): AgentUsageSnapshot {
+    const providers: AgentUsageSnapshot['providers'] = { ...(base?.providers ?? {}) };
+    for (const providerId of ALL_AGENT_USAGE_PROVIDERS) {
+        const incoming = patch.providers?.[providerId];
+        if (!incoming) continue;
+        const existing = providers[providerId];
+        if (!existing || incoming.updatedAt >= existing.updatedAt) {
+            providers[providerId] = incoming;
+        }
+    }
+
+    const codexAccountWindows: Record<string, CodexAccountWindowSnapshot> = {
+        ...(base?.codexAccountWindows ?? {}),
+    };
+    for (const [profileId, incoming] of Object.entries(patch.codexAccountWindows ?? {})) {
+        const existing = codexAccountWindows[profileId];
+        codexAccountWindows[profileId] = mergeCodexAccountWindowSnapshot(existing, {
+            profileId,
+            planType: incoming.planType,
+            windows: incoming.windows,
+            observedAt: incoming.updatedAt,
+            allowWeeklyUpdate: true,
+            sourceMachineId: incoming.sourceMachineId,
+        });
+    }
+
+    return {
+        version: 1,
+        scannedAt: Math.max(base?.scannedAt ?? 0, patch.scannedAt),
+        providers,
+        ...(Object.keys(codexAccountWindows).length > 0 ? { codexAccountWindows } : {}),
+    };
+}
 
 export interface CollectAgentUsageOptions {
     previous?: AgentUsageSnapshot | null;
     providers?: readonly AgentUsageProviderId[];
-    codexUsage?: CodexUsageSnapshot | null;
     codexAccountUsage?: Array<{ profileId: string; usage: CodexUsageSnapshot }>;
     probeLocalCodex?: boolean;
+    /** Only allow macOS Keychain lookup on explicit user-triggered refresh. */
+    allowClaudeKeychain?: boolean;
+    machineId?: string;
     now?: number;
     collectors?: {
         codex?: () => Promise<AgentUsageProviderSnapshot>;
@@ -29,44 +79,44 @@ export interface CollectAgentUsageOptions {
     };
 }
 
-export async function collectAgentUsageSnapshot(
+export async function collectAgentUsagePatch(
     options: CollectAgentUsageOptions = {},
-): Promise<AgentUsageSnapshot> {
+): Promise<AgentUsagePatch> {
     const now = options.now ?? Date.now();
     const targetProviders = options.providers?.length
         ? [...new Set(options.providers)]
         : [...ALL_AGENT_USAGE_PROVIDERS];
-    const codexAccountWindows = buildCodexAccountWindowsFromUsage(
-        options.codexAccountUsage,
-        options.previous?.codexAccountWindows,
-    );
+    const codexAccountWindows = options.codexAccountUsage
+        ? buildCodexAccountWindowsFromUsage(options.codexAccountUsage, undefined, options.machineId)
+        : undefined;
 
-    const nextProviders: AgentUsageSnapshot['providers'] = {
-        ...(options.previous?.providers ?? {}),
-    };
+    const patchProviders: Partial<Record<AgentUsageProviderId, AgentUsageProviderSnapshot>> = {};
 
     await Promise.all(targetProviders.map(async (provider) => {
         try {
             if (provider === 'codex') {
-                nextProviders.codex = options.collectors?.codex
+                patchProviders.codex = options.collectors?.codex
                     ? await options.collectors.codex()
                     : await collectCodexProviderUsage({
-                        codexUsage: options.codexUsage,
-                        codexAccountWindows,
+                        previous: options.previous?.providers.codex,
                         probeLocal: options.probeLocalCodex,
                         now,
                     });
             } else if (provider === 'antigravity') {
-                nextProviders.antigravity = options.collectors?.antigravity
+                patchProviders.antigravity = options.collectors?.antigravity
                     ? await options.collectors.antigravity()
                     : await collectAntigravityUsage({ now });
             } else if (provider === 'claude') {
-                nextProviders.claude = options.collectors?.claude
+                patchProviders.claude = options.collectors?.claude
                     ? await options.collectors.claude()
-                    : await collectClaudeUsage({ now });
+                    : await collectClaudeUsage({
+                        previous: options.previous?.providers.claude,
+                        allowKeychain: options.allowClaudeKeychain === true,
+                        now,
+                    });
             }
         } catch {
-            nextProviders[provider] = {
+            patchProviders[provider] = {
                 provider,
                 status: 'error',
                 updatedAt: now,
@@ -77,51 +127,60 @@ export async function collectAgentUsageSnapshot(
     }));
 
     return {
-        version: 1,
-        scannedAt: now,
-        providers: nextProviders,
-        ...(Object.keys(codexAccountWindows).length > 0 ? { codexAccountWindows } : {}),
+        scannedAt: Math.max(now, ...Object.values(patchProviders).map((item) => item?.updatedAt ?? now)),
+        providers: patchProviders,
+        ...(codexAccountWindows && Object.keys(codexAccountWindows).length > 0 ? { codexAccountWindows } : {}),
     };
 }
 
+export async function collectAgentUsageSnapshot(
+    options: CollectAgentUsageOptions = {},
+): Promise<AgentUsageSnapshot> {
+    const patch = await collectAgentUsagePatch(options);
+    return mergeAgentUsageSnapshots(options.previous, patch);
+}
+
+/**
+ * Merges a managed Codex account probe observation into `codexAccountWindows[profileId]`.
+ * - Preserves the exact `observedAt` captured when the probe read limits.
+ * - When the server rejected the weekly quota (`accepted === false`), NEVER overwrites
+ *   the weekly window; only merges a newer 5h window.
+ * - Never writes managed profile readings into unattributed `providers.codex`.
+ */
 export function mergeCodexProbeIntoAgentUsage(
     previous: AgentUsageSnapshot | null | undefined,
-    profileId: string,
-    response: CodexAccountRateLimitsResponse,
-    now = Date.now(),
+    params: {
+        profileId: string;
+        limits: CodexAccountRateLimitsResponse;
+        observedAt: number;
+        accepted: boolean;
+        machineId?: string;
+    },
 ): AgentUsageSnapshot {
-    const extracted = extractCodexWindowsFromRateLimits(response?.rateLimits);
+    const extracted = extractCodexWindowsFromRateLimits(params.limits?.rateLimits, params.observedAt);
+    if (extracted.windows.length === 0) {
+        return previous ?? { version: 1, scannedAt: params.observedAt, providers: {} };
+    }
+
     const codexAccountWindows: Record<string, CodexAccountWindowSnapshot> = {
         ...(previous?.codexAccountWindows ?? {}),
     };
-    if (extracted.windows.length > 0) {
-        codexAccountWindows[profileId] = {
-            profileId,
-            planType: extracted.planType ?? codexAccountWindows[profileId]?.planType ?? null,
-            updatedAt: now,
-            windows: extracted.windows,
-        };
+    const mergedEntry = mergeCodexAccountWindowSnapshot(codexAccountWindows[params.profileId], {
+        profileId: params.profileId,
+        planType: extracted.planType,
+        windows: extracted.windows,
+        observedAt: params.observedAt,
+        allowWeeklyUpdate: params.accepted,
+        sourceMachineId: params.machineId ?? null,
+    });
+    if (mergedEntry.windows.length > 0) {
+        codexAccountWindows[params.profileId] = mergedEntry;
     }
-
-    const nextCodexProvider: AgentUsageProviderSnapshot | undefined = extracted.windows.length > 0
-        ? {
-            provider: 'codex',
-            status: 'ok',
-            planType: extracted.planType ?? previous?.providers.codex?.planType ?? null,
-            updatedAt: now,
-            windows: extracted.windows,
-            errorCode: null,
-            errorMessage: null,
-        }
-        : previous?.providers.codex;
 
     return {
         version: 1,
-        scannedAt: now,
-        providers: {
-            ...(previous?.providers ?? {}),
-            ...(nextCodexProvider ? { codex: nextCodexProvider } : {}),
-        },
+        scannedAt: Math.max(previous?.scannedAt ?? 0, params.observedAt),
+        providers: { ...(previous?.providers ?? {}) },
         ...(Object.keys(codexAccountWindows).length > 0 ? { codexAccountWindows } : {}),
     };
 }

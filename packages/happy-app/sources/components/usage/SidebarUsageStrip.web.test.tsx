@@ -17,7 +17,14 @@ const mocks = vi.hoisted(() => ({
     setRosterMode: vi.fn(),
     triggerFocus: vi.fn(),
     firstActionFocus: vi.fn(),
+    backButtonFocus: vi.fn(),
+    rowAgyFocus: vi.fn(),
+    useAgentUsageCalls: 0,
     keydownListeners: [] as Array<(event: any) => void>,
+    keyupListeners: [] as Array<(event: any) => void>,
+    blurListeners: [] as Array<() => void>,
+    overlaysInDom: [] as Array<{ getAttribute: (name: string) => string | null; contains: () => boolean }>,
+    activeElement: null as any,
     percentageDisplay: 'used' as 'used' | 'remaining',
     rosterMode: 'compact' as 'detailed' | 'compact',
 }));
@@ -29,9 +36,18 @@ vi.mock('react-native', async () => {
     const ReactModule = await import('react');
     const Pressable = ReactModule.forwardRef<any, any>((props, ref) => {
         ReactModule.useImperativeHandle(ref, () => ({
-            focus: props.testID === 'sidebar-usage-strip-trigger' || props.testID === 'sidebar-usage-rail-trigger'
-                ? mocks.triggerFocus
-                : mocks.firstActionFocus,
+            isConnected: true,
+            focus: () => {
+                if (props.testID === 'sidebar-usage-strip-trigger' || props.testID === 'sidebar-usage-rail-trigger') {
+                    mocks.triggerFocus();
+                } else if (props.testID === 'agent-usage-detail-back') {
+                    mocks.backButtonFocus();
+                } else if (props.testID === 'agent-usage-row-antigravity') {
+                    mocks.rowAgyFocus();
+                } else {
+                    mocks.firstActionFocus();
+                }
+            },
             getBoundingClientRect: () => ({ left: 10, right: 270, top: 820, bottom: 860, width: 260 }),
         }), [props.testID]);
         return ReactModule.createElement('Pressable', props, props.children);
@@ -66,74 +82,90 @@ vi.mock('@/text', () => ({
     ),
 }));
 vi.mock('@/hooks/useAgentUsage', () => ({
-    useAgentUsage: () => ({
-        machines: [{ id: 'mac-1', active: true, metadata: { displayName: 'Mac mini' } }],
-        selectedMachine: { id: 'mac-1', active: true, metadata: { displayName: 'Mac mini' } },
-        selectedMachineId: 'mac-1',
-        setSelectedMachineId: vi.fn(),
-        providers: [
-            {
-                provider: 'codex',
-                displayName: 'Codex',
-                status: 'ok',
-                planType: 'Pro',
-                accountLabel: 'Codex · Pro',
-                updatedAt: Date.parse('2026-12-11T09:59:00.000Z'),
-                windows: [
-                    { id: 'weekly', windowMinutes: 10080, usedPercent: 56, resetsAt: Date.parse('2026-12-17T09:00:00.000Z') },
-                    { id: '5h', windowMinutes: 300, usedPercent: 12, resetsAt: Date.parse('2026-12-11T14:00:00.000Z') },
-                ],
-                tightestWindow: { id: 'weekly', windowMinutes: 10080, usedPercent: 56, resetsAt: Date.parse('2026-12-17T09:00:00.000Z') },
-                errorCode: null,
-                awaitingInitialRead: false,
-                codexAccounts: [],
-            },
-            {
-                provider: 'antigravity',
-                displayName: 'Antigravity',
-                status: 'ok',
-                planType: null,
-                accountLabel: null,
-                updatedAt: Date.parse('2026-12-11T09:59:00.000Z'),
-                windows: [
-                    { id: 'gemini-weekly', group: 'Gemini', label: 'Gemini', windowMinutes: 10080, usedPercent: 18, resetsAt: Date.parse('2026-12-16T17:00:00.000Z') },
-                    { id: 'gemini-5h', group: 'Gemini', label: 'Gemini', windowMinutes: 300, usedPercent: 3, resetsAt: Date.parse('2026-12-11T14:48:00.000Z') },
-                ],
-                tightestWindow: { id: 'gemini-weekly', group: 'Gemini', label: 'Gemini', windowMinutes: 10080, usedPercent: 18, resetsAt: Date.parse('2026-12-16T17:00:00.000Z') },
-                errorCode: null,
-                awaitingInitialRead: false,
-            },
-            {
-                provider: 'claude',
-                displayName: 'Claude',
-                status: 'unauthenticated',
-                planType: null,
-                accountLabel: null,
-                updatedAt: Date.parse('2026-12-11T09:59:00.000Z'),
-                windows: [],
-                tightestWindow: null,
-                errorCode: 'not-signed-in',
-                awaitingInitialRead: false,
-            },
-        ],
-        codexAccounts: { profiles: [], bindings: [], loading: false, busy: false, error: null },
-        activeCodexProfileId: null,
-        setSelectedCodexProfileId: vi.fn(),
-        percentageDisplay: mocks.percentageDisplay,
-        togglePercentageDisplay: mocks.togglePercentageDisplay,
-        rosterMode: mocks.rosterMode,
-        setRosterMode: mocks.setRosterMode,
-        isRefreshingAll: false,
-        isProviderRefreshing: () => false,
-        isCodexProfileRefreshing: () => false,
-        refreshAll: mocks.refreshAll,
-        refreshProvider: mocks.refreshProvider,
-        refreshCodexProfile: mocks.refreshCodexProfile,
-        now: Date.parse('2026-12-11T10:00:00.000Z'),
-    }),
+    useAgentUsage: () => {
+        const mountedRef = React.useRef(false);
+        if (!mountedRef.current) {
+            mountedRef.current = true;
+            mocks.useAgentUsageCalls++;
+        }
+        return {
+            machines: [{ id: 'mac-1', active: true, metadata: { displayName: 'Mac mini' } }],
+            selectedMachine: { id: 'mac-1', active: true, metadata: { displayName: 'Mac mini' } },
+            selectedMachineId: 'mac-1',
+            setSelectedMachineId: vi.fn(),
+            providers: [
+                {
+                    provider: 'codex',
+                    displayName: 'Codex',
+                    status: 'ok',
+                    planType: 'Pro',
+                    accountLabel: 'Codex · Pro',
+                    updatedAt: Date.parse('2026-12-11T09:59:00.000Z'),
+                    windows: [
+                        { id: 'weekly', windowMinutes: 10080, usedPercent: 56, resetsAt: Date.parse('2026-12-17T09:00:00.000Z') },
+                        { id: '5h', windowMinutes: 300, usedPercent: 12, resetsAt: Date.parse('2026-12-11T14:00:00.000Z') },
+                    ],
+                    tightestWindow: { id: 'weekly', windowMinutes: 10080, usedPercent: 56, resetsAt: Date.parse('2026-12-17T09:00:00.000Z') },
+                    errorCode: null,
+                    awaitingInitialRead: false,
+                    refreshTarget: { kind: 'machine-provider', provider: 'codex', machineId: 'mac-1' },
+                    codexAccounts: [],
+                },
+                {
+                    provider: 'antigravity',
+                    displayName: 'Antigravity',
+                    status: 'ok',
+                    planType: null,
+                    accountLabel: null,
+                    updatedAt: Date.parse('2026-12-11T09:59:00.000Z'),
+                    windows: [
+                        { id: 'gemini-weekly', group: 'Gemini', label: 'Gemini', windowMinutes: 10080, usedPercent: 18, resetsAt: Date.parse('2026-12-16T17:00:00.000Z') },
+                        { id: 'gemini-5h', group: 'Gemini', label: 'Gemini', windowMinutes: 300, usedPercent: 3, resetsAt: Date.parse('2026-12-11T14:48:00.000Z') },
+                    ],
+                    tightestWindow: { id: 'gemini-weekly', group: 'Gemini', label: 'Gemini', windowMinutes: 10080, usedPercent: 18, resetsAt: Date.parse('2026-12-16T17:00:00.000Z') },
+                    errorCode: null,
+                    awaitingInitialRead: false,
+                    refreshTarget: { kind: 'machine-provider', provider: 'antigravity', machineId: 'mac-1' },
+                },
+                {
+                    provider: 'claude',
+                    displayName: 'Claude',
+                    status: 'unauthenticated',
+                    planType: null,
+                    accountLabel: null,
+                    updatedAt: Date.parse('2026-12-11T09:59:00.000Z'),
+                    windows: [],
+                    tightestWindow: null,
+                    errorCode: 'not-signed-in',
+                    awaitingInitialRead: false,
+                    refreshTarget: { kind: 'machine-provider', provider: 'claude', machineId: 'mac-1' },
+                },
+            ],
+            codexAccounts: { profiles: [], bindings: [], loading: false, busy: false, error: null },
+            activeCodexProfileId: null,
+            setSelectedCodexProfileId: vi.fn(),
+            percentageDisplay: mocks.percentageDisplay,
+            togglePercentageDisplay: mocks.togglePercentageDisplay,
+            rosterMode: mocks.rosterMode,
+            setRosterMode: mocks.setRosterMode,
+            isRefreshingAll: false,
+            isProviderRefreshing: () => false,
+            isCodexProfileRefreshing: () => false,
+            canRefreshProvider: () => true,
+            getProviderRefreshError: () => null,
+            refreshAll: mocks.refreshAll,
+            refreshProvider: mocks.refreshProvider,
+            refreshCodexProfile: mocks.refreshCodexProfile,
+            now: Date.parse('2026-12-11T10:00:00.000Z'),
+        };
+    },
 }));
 
-import { SidebarUsageStrip } from './SidebarUsageStrip.web';
+import {
+    SidebarUsageProvider,
+    SidebarUsageStrip,
+    computePopoverPosition,
+} from './SidebarUsageStrip.web';
 
 function textValue(node: { props: { children?: unknown } }): string {
     const children = node.props.children;
@@ -152,23 +184,43 @@ describe('SidebarUsageStrip.web', () => {
     beforeEach(() => {
         vi.useFakeTimers();
         vi.clearAllMocks();
+        mocks.useAgentUsageCalls = 0;
         mocks.keydownListeners = [];
+        mocks.keyupListeners = [];
+        mocks.blurListeners = [];
+        mocks.overlaysInDom = [];
+        mocks.activeElement = null;
         mocks.percentageDisplay = 'used';
         mocks.rosterMode = 'compact';
         (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
         (globalThis as any).window = {
             innerWidth: 1280,
             innerHeight: 900,
-            addEventListener: (event: string, listener: (e: any) => void) => {
+            addEventListener: (event: string, listener: any) => {
                 if (event === 'keydown') mocks.keydownListeners.push(listener);
+                if (event === 'keyup') mocks.keyupListeners.push(listener);
+                if (event === 'blur') mocks.blurListeners.push(listener);
             },
-            removeEventListener: (event: string, listener: (e: any) => void) => {
-                if (event === 'keydown') {
-                    mocks.keydownListeners = mocks.keydownListeners.filter((item) => item !== listener);
-                }
+            removeEventListener: (event: string, listener: any) => {
+                if (event === 'keydown') mocks.keydownListeners = mocks.keydownListeners.filter((item) => item !== listener);
+                if (event === 'keyup') mocks.keyupListeners = mocks.keyupListeners.filter((item) => item !== listener);
+                if (event === 'blur') mocks.blurListeners = mocks.blurListeners.filter((item) => item !== listener);
             },
         };
-        (globalThis as any).document = { body: {} };
+        (globalThis as any).document = {
+            body: {},
+            documentElement: {},
+            get activeElement() {
+                return mocks.activeElement;
+            },
+            querySelectorAll: () => mocks.overlaysInDom,
+            querySelector: (selector: string) => {
+                if (selector.includes('aria-modal')) {
+                    return mocks.overlaysInDom.find((o) => o.getAttribute('aria-modal') === 'true' || o.getAttribute('data-testid') === 'desktop-modal-root') ?? null;
+                }
+                return null;
+            },
+        };
         consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation((...values: unknown[]) => {
             if (values[0] === 'react-test-renderer is deprecated. See https://react.dev/warnings/react-test-renderer') return;
             originalConsoleError(...values);
@@ -182,7 +234,26 @@ describe('SidebarUsageStrip.web', () => {
         vi.useRealTimers();
     });
 
-    it('renders compact provider chips and refreshes without toggling the popover', () => {
+    it('clamps popover geometry strictly within narrow and short viewports', () => {
+        const narrow = computePopoverPosition(
+            { left: 10, right: 230, top: 556, bottom: 596, width: 220 },
+            { width: 240, height: 600 },
+            false,
+        );
+        expect(narrow.width).toBe(216);
+        expect(narrow.left).toBe(12);
+        expect(narrow.left + narrow.width).toBeLessThanOrEqual(240 - 12);
+
+        const shortViewport = computePopoverPosition(
+            { left: 56, right: 320, top: 156, bottom: 196, width: 264 },
+            { width: 800, height: 200 },
+            false,
+        );
+        expect(shortViewport.bottom).toBeGreaterThanOrEqual(12);
+        expect(shortViewport.bottom + shortViewport.maxHeight).toBeLessThanOrEqual(200 - 12);
+    });
+
+    it('renders compact provider chips with rich accessible summary and refreshes without toggling the popover', () => {
         let renderer: any;
         act(() => {
             renderer = TestRenderer.create(
@@ -200,6 +271,15 @@ describe('SidebarUsageStrip.web', () => {
         expect(texts).toContain('56%');
         expect(texts).toContain('18%');
 
+        const trigger = renderer.root.findByProps({ testID: 'sidebar-usage-strip-trigger' });
+        expect(trigger.props.accessibilityLabel).toContain('Mac mini');
+        expect(trigger.props.accessibilityLabel).toContain('Codex 56%');
+        expect(trigger.props.accessibilityLabel).toContain('Antigravity 18%');
+        expect(trigger.props.accessibilityLabel).toContain('Claude usage.notSignedIn');
+        expect(trigger.props.style({ pressed: true })).toContainEqual(
+            expect.objectContaining({ backgroundColor: appThemes.ginghamDark.colors.surfacePressed }),
+        );
+
         const stopPropagation = vi.fn();
         act(() => {
             renderer.root.findByProps({ testID: 'sidebar-usage-strip-refresh' }).props.onPress({ stopPropagation });
@@ -208,16 +288,10 @@ describe('SidebarUsageStrip.web', () => {
         expect(mocks.refreshAll).toHaveBeenCalledOnce();
         expect(mocks.onOpenChange).not.toHaveBeenCalled();
 
-        // Uses ginghamDark semantic hover/pressed surface tokens.
-        const trigger = renderer.root.findByProps({ testID: 'sidebar-usage-strip-trigger' });
-        expect(trigger.props.style({ pressed: true })).toContainEqual(
-            expect.objectContaining({ backgroundColor: appThemes.ginghamDark.colors.surfacePressed }),
-        );
-
         act(() => renderer.unmount());
     });
 
-    it('supports inline provider drill-down and two-step Escape before closing and restoring focus', () => {
+    it('manages drill-down focus, ignores repeated/IME/modal-occluded Escape, and restores focus on second fresh Escape', () => {
         let renderer: any;
         act(() => {
             renderer = TestRenderer.create(
@@ -232,28 +306,60 @@ describe('SidebarUsageStrip.web', () => {
         act(() => vi.runOnlyPendingTimers());
         expect(mocks.firstActionFocus).toHaveBeenCalledOnce();
 
-        // Drill into Antigravity detail inside popover
+        // Drill into Antigravity detail inside popover -> focuses detail back button.
         act(() => {
             renderer.root.findByProps({ testID: 'agent-usage-row-antigravity' }).props.onPress();
         });
+        act(() => vi.runOnlyPendingTimers());
+        expect(renderer.root.findByProps({ testID: 'agent-usage-detail-antigravity' })).toBeTruthy();
+        expect(mocks.backButtonFocus).toHaveBeenCalledOnce();
+
+        // IME composing Escape is ignored completely.
+        const imeEscape = { key: 'Escape', isComposing: true, preventDefault: vi.fn(), stopPropagation: vi.fn(), stopImmediatePropagation: vi.fn() };
+        act(() => {
+            mocks.keydownListeners.forEach((listener) => listener(imeEscape));
+        });
+        expect(imeEscape.preventDefault).not.toHaveBeenCalled();
         expect(renderer.root.findByProps({ testID: 'agent-usage-detail-antigravity' })).toBeTruthy();
 
-        // First Escape returns to roster overview without closing popover
-        const escapeEvent1 = { key: 'Escape', preventDefault: vi.fn(), stopPropagation: vi.fn(), stopImmediatePropagation: vi.fn() };
+        // Escape while a higher modal (e.g. DesktopSettingsModal) is open is ignored completely.
+        mocks.overlaysInDom = [{ getAttribute: (name) => (name === 'aria-modal' ? 'true' : null), contains: () => false }];
+        const occludedEscape = { key: 'Escape', preventDefault: vi.fn(), stopPropagation: vi.fn(), stopImmediatePropagation: vi.fn() };
+        act(() => {
+            mocks.keydownListeners.forEach((listener) => listener(occludedEscape));
+        });
+        expect(occludedEscape.preventDefault).not.toHaveBeenCalled();
+        expect(mocks.onOpenChange).not.toHaveBeenCalled();
+        mocks.overlaysInDom = [];
+
+        // First fresh Escape returns to roster overview and restores focus to the originating provider row.
+        const escapeEvent1 = { key: 'Escape', repeat: false, preventDefault: vi.fn(), stopPropagation: vi.fn(), stopImmediatePropagation: vi.fn() };
         act(() => {
             mocks.keydownListeners.forEach((listener) => listener(escapeEvent1));
         });
+        act(() => vi.runOnlyPendingTimers());
         expect(mocks.onOpenChange).not.toHaveBeenCalled();
         expect(renderer.root.findByProps({ testID: 'agent-usage-roster' })).toBeTruthy();
+        expect(mocks.rowAgyFocus).toHaveBeenCalledOnce();
 
-        // Second Escape closes popover
-        const escapeEvent2 = { key: 'Escape', preventDefault: vi.fn(), stopPropagation: vi.fn(), stopImmediatePropagation: vi.fn() };
+        // Held-down Escape key repeat MUST NOT immediately close the popover!
+        const repeatEscape = { key: 'Escape', repeat: true, preventDefault: vi.fn(), stopPropagation: vi.fn(), stopImmediatePropagation: vi.fn() };
+        act(() => {
+            mocks.keydownListeners.forEach((listener) => listener(repeatEscape));
+        });
+        expect(mocks.onOpenChange).not.toHaveBeenCalled();
+
+        // Release Escape keyup, then press second fresh Escape -> closes popover with reason 'escape'.
+        act(() => {
+            mocks.keyupListeners.forEach((listener) => listener({ key: 'Escape', preventDefault: vi.fn(), stopPropagation: vi.fn(), stopImmediatePropagation: vi.fn() }));
+        });
+        const escapeEvent2 = { key: 'Escape', repeat: false, preventDefault: vi.fn(), stopPropagation: vi.fn(), stopImmediatePropagation: vi.fn() };
         act(() => {
             mocks.keydownListeners.forEach((listener) => listener(escapeEvent2));
         });
-        expect(mocks.onOpenChange).toHaveBeenCalledWith(false);
+        expect(mocks.onOpenChange).toHaveBeenCalledWith(false, 'escape');
 
-        // Rerender closed and verify focus restores to trigger
+        // Rerender closed and verify focus restores to trigger.
         act(() => {
             renderer.update(
                 <SidebarUsageStrip
@@ -270,7 +376,7 @@ describe('SidebarUsageStrip.web', () => {
         act(() => renderer.unmount());
     });
 
-    it('opens history dialog and account management from popover footer links', () => {
+    it('hands off focus to UsageDialog without stealing it back to the sidebar trigger', () => {
         let renderer: any;
         act(() => {
             renderer = TestRenderer.create(
@@ -286,23 +392,13 @@ describe('SidebarUsageStrip.web', () => {
         act(() => {
             renderer.root.findByProps({ testID: 'agent-usage-open-history' }).props.onPress();
         });
-        expect(mocks.onOpenChange).toHaveBeenCalledWith(false);
+        expect(mocks.onOpenChange).toHaveBeenCalledWith(false, 'handoff');
         expect(mocks.onOpenUsageDialog).toHaveBeenCalledWith({ initialTab: 'history' });
 
+        // Close popover after handoff: trigger MUST NOT steal focus from UsageDialog!
         act(() => {
-            renderer.root.findByProps({ testID: 'agent-usage-manage-accounts' }).props.onPress();
-        });
-        expect(mocks.onManageAccounts).toHaveBeenCalledOnce();
-
-        act(() => renderer.unmount());
-    });
-
-    it('renders compact icon trigger in collapsed railMode', () => {
-        let renderer: any;
-        act(() => {
-            renderer = TestRenderer.create(
+            renderer.update(
                 <SidebarUsageStrip
-                    railMode
                     open={false}
                     onOpenChange={mocks.onOpenChange}
                     onOpenUsageDialog={mocks.onOpenUsageDialog}
@@ -310,10 +406,87 @@ describe('SidebarUsageStrip.web', () => {
                 />,
             );
         });
+        act(() => vi.runOnlyPendingTimers());
+        expect(mocks.triggerFocus).not.toHaveBeenCalled();
 
-        const trigger = renderer.root.findByProps({ testID: 'sidebar-usage-rail-trigger' });
-        act(() => trigger.props.onPress());
-        expect(mocks.onOpenChange).toHaveBeenCalledWith(true);
+        act(() => renderer.unmount());
+    });
+
+    it('dismisses on iframe window blur without stealing focus back to trigger', () => {
+        let renderer: any;
+        act(() => {
+            renderer = TestRenderer.create(
+                <SidebarUsageStrip
+                    open
+                    onOpenChange={mocks.onOpenChange}
+                    onOpenUsageDialog={mocks.onOpenUsageDialog}
+                    onManageAccounts={mocks.onManageAccounts}
+                />,
+            );
+        });
+
+        mocks.activeElement = { tagName: 'IFRAME' };
+        act(() => {
+            mocks.blurListeners.forEach((listener) => listener());
+        });
+        expect(mocks.onOpenChange).toHaveBeenCalledWith(false, 'outside');
+
+        act(() => {
+            renderer.update(
+                <SidebarUsageStrip
+                    open={false}
+                    onOpenChange={mocks.onOpenChange}
+                    onOpenUsageDialog={mocks.onOpenUsageDialog}
+                    onManageAccounts={mocks.onManageAccounts}
+                />,
+            );
+        });
+        act(() => vi.runOnlyPendingTimers());
+        expect(mocks.triggerFocus).not.toHaveBeenCalled();
+
+        act(() => renderer.unmount());
+    });
+
+    it('shares a single stable controller and drill-down state across collapsed rail and expanded strip transitions', () => {
+        let renderer: any;
+        const renderTree = (railMode: boolean, open: boolean) => (
+            <SidebarUsageProvider enabled popoverOpen={open}>
+                <SidebarUsageStrip
+                    railMode={railMode}
+                    open={open}
+                    onOpenChange={mocks.onOpenChange}
+                    onOpenUsageDialog={mocks.onOpenUsageDialog}
+                    onManageAccounts={mocks.onManageAccounts}
+                />
+            </SidebarUsageProvider>
+        );
+
+        act(() => {
+            renderer = TestRenderer.create(renderTree(true, true));
+        });
+        expect(mocks.useAgentUsageCalls).toBe(1);
+
+        // Drill into Antigravity while collapsed in railMode.
+        act(() => {
+            renderer.root.findByProps({ testID: 'agent-usage-row-antigravity' }).props.onPress();
+        });
+        expect(renderer.root.findByProps({ testID: 'agent-usage-detail-antigravity' })).toBeTruthy();
+
+        // Expand sidebar (railMode=false): controller MUST NOT remount and drill-down stays preserved!
+        act(() => {
+            renderer.update(renderTree(false, true));
+        });
+        expect(mocks.useAgentUsageCalls).toBe(1);
+        expect(renderer.root.findByProps({ testID: 'agent-usage-detail-antigravity' })).toBeTruthy();
+
+        // Toggle rail trigger when closed.
+        act(() => {
+            renderer.update(renderTree(true, false));
+        });
+        act(() => {
+            renderer.root.findByProps({ testID: 'sidebar-usage-rail-trigger' }).props.onPress();
+        });
+        expect(mocks.onOpenChange).toHaveBeenCalledWith(true, 'trigger');
 
         act(() => renderer.unmount());
     });

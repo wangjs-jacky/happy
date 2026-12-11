@@ -19,6 +19,7 @@ import {
     type CodexAccountUsageEntry,
     type UnifiedProviderUsage,
     type UsagePercentageDisplay,
+    type UsageRefreshErrorKind,
 } from './agentUsageModel';
 import { AgentProviderIcon } from './AgentProviderIcon';
 import { getUsageToneColor, UsageProgressBar } from './UsageProgressBar';
@@ -82,6 +83,12 @@ const InteractiveButton = React.forwardRef<any, {
         </Pressable>
     );
 });
+
+function formatRefreshErrorText(kind: UsageRefreshErrorKind): string {
+    if (kind === 'unsupported-daemon') return t('usage.daemonUnsupported');
+    if (kind === 'offline') return t('usage.offlineMachine');
+    return t('usage.refreshFailed');
+}
 
 function WindowRow({
     window,
@@ -177,10 +184,7 @@ function RefreshIconButton({
         <InteractiveButton
             accessibilityLabel={label}
             disabled={disabled || refreshing}
-            onPress={(event) => {
-                event?.stopPropagation?.();
-                onPress();
-            }}
+            onPress={onPress}
             style={styles.iconButton}
             testID={testID}
         >
@@ -193,25 +197,30 @@ function RefreshIconButton({
     );
 }
 
-function ProviderRosterRow({
-    provider,
-    display,
-    mode,
-    now,
-    refreshing,
-    machineOffline,
-    onRefresh,
-    onSelect,
-}: {
+/**
+ * Renders the drill-down row and its refresh action as sibling controls (no nested <button>).
+ */
+const ProviderRosterRow = React.forwardRef<any, {
     provider: UnifiedProviderUsage;
     display: UsagePercentageDisplay;
     mode: 'detailed' | 'compact';
     now: number;
     refreshing: boolean;
-    machineOffline: boolean;
+    canRefresh: boolean;
+    refreshError: UsageRefreshErrorKind | null;
     onRefresh: () => void;
     onSelect: () => void;
-}) {
+}>(function ProviderRosterRow({
+    provider,
+    display,
+    mode,
+    now,
+    refreshing,
+    canRefresh,
+    refreshError,
+    onRefresh,
+    onSelect,
+}, ref) {
     const { theme } = useUnistyles();
     const tightest = provider.tightestWindow;
     const hasLive = tightest !== null;
@@ -223,94 +232,125 @@ function ProviderRosterRow({
     const showGroupHint = hasLive && Boolean(tightest.group) && provider.windows.some((w) => w.group && w.group !== tightest.group);
 
     return (
-        <InteractiveButton
-            accessibilityLabel={`${provider.displayName}${provider.planType ? ` ${provider.planType}` : ''}`}
-            onPress={onSelect}
-            style={styles.rosterRow}
-            testID={`agent-usage-row-${provider.provider}`}
-        >
-            <View style={styles.rosterRowTop}>
-                <View style={styles.rosterIdentity}>
-                    <AgentProviderIcon provider={provider.provider} size={24} />
-                    <Text style={styles.providerName} numberOfLines={1}>
-                        {provider.displayName}
-                        {provider.planType ? (
-                            <Text style={styles.providerPlan}>{` · ${provider.planType}`}</Text>
-                        ) : null}
-                    </Text>
+        <View style={styles.rosterRowOuter}>
+            <View style={styles.rosterRowHeaderLine}>
+                <InteractiveButton
+                    ref={ref}
+                    accessibilityLabel={`${provider.displayName}${provider.planType ? ` ${provider.planType}` : ''}${hasLive ? ` ${displayPercent}%` : ` ${statusLabel}`}`}
+                    onPress={onSelect}
+                    style={styles.rosterRowButton}
+                    testID={`agent-usage-row-${provider.provider}`}
+                >
+                    <View style={styles.rosterRowTop}>
+                        <View style={styles.rosterIdentity}>
+                            <AgentProviderIcon provider={provider.provider} size={24} />
+                            <View style={styles.providerNameWrap}>
+                                <Text style={styles.providerName} numberOfLines={1}>
+                                    {provider.displayName}
+                                    {provider.planType ? (
+                                        <Text style={styles.providerPlan}>{` · ${provider.planType}`}</Text>
+                                    ) : null}
+                                </Text>
+                                {provider.provider === 'codex' && provider.accountLabel ? (
+                                    <Text style={styles.providerAccountCaption} numberOfLines={1}>
+                                        {provider.accountLabel}
+                                    </Text>
+                                ) : null}
+                            </View>
+                        </View>
+
+                        {hasLive && mode === 'compact' ? (
+                            <View style={styles.rosterCompactMetrics}>
+                                {countdown ? (
+                                    <Text style={styles.compactMetaText} numberOfLines={1}>
+                                        {countdown}
+                                    </Text>
+                                ) : null}
+                                {showGroupHint ? (
+                                    <Text style={styles.compactMetaText} numberOfLines={1}>
+                                        {tightest.group}
+                                    </Text>
+                                ) : null}
+                                <UsageProgressBar
+                                    displayPercent={displayPercent!}
+                                    usedPercent={tightest.usedPercent}
+                                    compact
+                                />
+                                <Text style={[styles.compactPercent, { color: toneColor }]}>
+                                    {`${displayPercent}%`}
+                                </Text>
+                                <Ionicons name="chevron-forward" size={14} color={theme.colors.textSecondary} />
+                            </View>
+                        ) : hasLive && mode === 'detailed' ? (
+                            <View style={styles.rosterCompactMetrics}>
+                                {countdown ? (
+                                    <Text style={styles.compactMetaText} numberOfLines={1}>
+                                        {t('usage.resetsIn', { duration: countdown })}
+                                    </Text>
+                                ) : null}
+                                <Ionicons name="chevron-forward" size={14} color={theme.colors.textSecondary} />
+                            </View>
+                        ) : (
+                            <View style={styles.rosterStatusWrap}>
+                                <Text style={styles.statusText} numberOfLines={1}>
+                                    {statusLabel}
+                                </Text>
+                                {provider.status === 'unauthenticated' ? (
+                                    <View style={styles.signInBadge}>
+                                        <Text style={styles.signInBadgeText}>{t('usage.signInHint')}</Text>
+                                    </View>
+                                ) : (
+                                    <Ionicons name="chevron-forward" size={14} color={theme.colors.textSecondary} />
+                                )}
+                            </View>
+                        )}
+                    </View>
+
+                    {hasLive && mode === 'detailed' ? (
+                        <View style={styles.detailedWindows}>
+                            {provider.windows.map((window) => (
+                                <WindowRow
+                                    key={window.id}
+                                    window={window}
+                                    display={display}
+                                    now={now}
+                                    compact
+                                />
+                            ))}
+                        </View>
+                    ) : null}
+                </InteractiveButton>
+
+                <View style={styles.rosterRefreshSlot}>
                     <RefreshIconButton
                         label={t('usage.refreshProvider', { name: provider.displayName })}
                         refreshing={refreshing}
-                        disabled={machineOffline}
+                        disabled={!canRefresh}
                         onPress={onRefresh}
                         size={14}
                         testID={`agent-usage-refresh-${provider.provider}`}
                     />
                 </View>
-
-                {hasLive && mode === 'compact' ? (
-                    <View style={styles.rosterCompactMetrics}>
-                        {countdown ? (
-                            <Text style={styles.compactMetaText} numberOfLines={1}>
-                                {countdown}
-                            </Text>
-                        ) : null}
-                        {showGroupHint ? (
-                            <Text style={styles.compactMetaText} numberOfLines={1}>
-                                {tightest.group}
-                            </Text>
-                        ) : null}
-                        <UsageProgressBar
-                            displayPercent={displayPercent!}
-                            usedPercent={tightest.usedPercent}
-                            compact
-                        />
-                        <Text style={[styles.compactPercent, { color: toneColor }]}>
-                            {`${displayPercent}%`}
-                        </Text>
-                        <Ionicons name="chevron-forward" size={14} color={theme.colors.textSecondary} />
-                    </View>
-                ) : hasLive && mode === 'detailed' ? (
-                    <View style={styles.rosterCompactMetrics}>
-                        {countdown ? (
-                            <Text style={styles.compactMetaText} numberOfLines={1}>
-                                {t('usage.resetsIn', { duration: countdown })}
-                            </Text>
-                        ) : null}
-                        <Ionicons name="chevron-forward" size={14} color={theme.colors.textSecondary} />
-                    </View>
-                ) : (
-                    <View style={styles.rosterStatusWrap}>
-                        <Text style={styles.statusText} numberOfLines={1}>
-                            {statusLabel}
-                        </Text>
-                        {provider.status === 'unauthenticated' ? (
-                            <View style={styles.signInBadge}>
-                                <Text style={styles.signInBadgeText}>{t('usage.signInHint')}</Text>
-                            </View>
-                        ) : (
-                            <Ionicons name="chevron-forward" size={14} color={theme.colors.textSecondary} />
-                        )}
-                    </View>
-                )}
             </View>
 
-            {hasLive && mode === 'detailed' ? (
-                <View style={styles.detailedWindows}>
-                    {provider.windows.map((window) => (
-                        <WindowRow
-                            key={window.id}
-                            window={window}
-                            display={display}
-                            now={now}
-                            compact
-                        />
-                    ))}
+            {refreshError ? (
+                <View style={styles.inlineFeedbackRow} testID={`agent-usage-error-${provider.provider}`}>
+                    <Ionicons name="alert-circle-outline" size={13} color={theme.colors.status.error} />
+                    <Text style={styles.inlineErrorText} numberOfLines={2}>
+                        {formatRefreshErrorText(refreshError)}
+                    </Text>
+                </View>
+            ) : provider.stale && hasLive ? (
+                <View style={styles.inlineFeedbackRow}>
+                    <Ionicons name="time-outline" size={12} color={theme.colors.box.warning.text} />
+                    <Text style={styles.inlineStaleText} numberOfLines={1}>
+                        {provider.errorCode === 'rate-limited' ? t('usage.rateLimited') : t('usage.staleHint')}
+                    </Text>
                 </View>
             ) : null}
-        </InteractiveButton>
+        </View>
     );
-}
+});
 
 function CodexDetailBody({
     controller,
@@ -319,7 +359,6 @@ function CodexDetailBody({
     controller: AgentUsageController;
     provider: UnifiedProviderUsage;
 }) {
-    const { theme } = useUnistyles();
     const accounts = provider.codexAccounts ?? [];
     const activeEntry: CodexAccountUsageEntry | undefined = accounts.find(
         (entry) => entry.profile.id === controller.activeCodexProfileId,
@@ -354,14 +393,16 @@ function CodexDetailBody({
         );
     }
 
-    const otherAccounts = accounts.filter((entry) => entry.profile.id !== activeEntry?.profile.id);
-
     return (
         <View style={styles.codexDetailStack}>
             <ScrollView horizontal showsHorizontalScrollIndicator={false}>
                 <View style={styles.accountChipsRow} accessibilityRole="tablist">
                     {accounts.map((entry) => {
                         const selected = entry.profile.id === activeEntry?.profile.id;
+                        const tightest = getTightestWindow(entry.windows, controller.now);
+                        const pct = tightest
+                            ? `${getDisplayPercent(tightest.usedPercent, controller.percentageDisplay)}%`
+                            : null;
                         return (
                             <InteractiveButton
                                 key={entry.profile.id}
@@ -372,15 +413,20 @@ function CodexDetailBody({
                                 style={styles.accountChip}
                                 testID={`codex-usage-scope-${entry.profile.id}`}
                             >
-                                <Text
-                                    style={[
-                                        styles.accountChipText,
-                                        selected && styles.accountChipTextActive,
-                                    ]}
-                                    numberOfLines={1}
-                                >
-                                    {entry.profile.displayName}
-                                </Text>
+                                <View style={styles.accountChipInner}>
+                                    <Text
+                                        style={[
+                                            styles.accountChipText,
+                                            selected && styles.accountChipTextActive,
+                                        ]}
+                                        numberOfLines={1}
+                                    >
+                                        {entry.profile.displayName}
+                                    </Text>
+                                    {pct ? (
+                                        <Text style={styles.accountChipPercent}>{pct}</Text>
+                                    ) : null}
+                                </View>
                             </InteractiveButton>
                         );
                     })}
@@ -405,23 +451,16 @@ function CodexDetailBody({
                                 {activeEntry.boundMachineNames.length > 0
                                     ? t('usage.boundTo', { machine: activeEntry.boundMachineNames.join(', ') })
                                     : t('usage.unboundAccount')}
+                                {activeEntry.sourceMachineName
+                                    ? ` · ${t('usage.sourceDevice', { machine: activeEntry.sourceMachineName })}`
+                                    : ''}
                             </Text>
                         </View>
-                        <View style={styles.detailCardActions}>
-                            {activeEntry.refreshableMachineId ? (
-                                <RefreshIconButton
-                                    label={t('codexAccounts.refreshQuota')}
-                                    refreshing={controller.isCodexProfileRefreshing(activeEntry.profile.id)}
-                                    onPress={() => { void controller.refreshCodexProfile(activeEntry.profile.id); }}
-                                    testID={`codex-usage-refresh-profile-${activeEntry.profile.id}`}
-                                />
-                            ) : null}
-                            <DisplayModeToggle
-                                display={controller.percentageDisplay}
-                                onToggle={controller.togglePercentageDisplay}
-                                testID="agent-usage-detail-display-toggle"
-                            />
-                        </View>
+                        <DisplayModeToggle
+                            display={controller.percentageDisplay}
+                            onToggle={controller.togglePercentageDisplay}
+                            testID="agent-usage-detail-display-toggle"
+                        />
                     </View>
 
                     {activeEntry.windows.length > 0 ? (
@@ -448,46 +487,6 @@ function CodexDetailBody({
                     ) : null}
                 </View>
             ) : null}
-
-            {otherAccounts.length > 0 ? (
-                <View style={styles.otherAccountsCard}>
-                    <Text style={styles.otherAccountsTitle}>{t('usage.allCodexAccounts')}</Text>
-                    {otherAccounts.map((entry) => {
-                        const tightest = getTightestWindow(entry.windows, controller.now);
-                        const displayPct = tightest ? getDisplayPercent(tightest.usedPercent, controller.percentageDisplay) : null;
-                        const tone = tightest ? getHealthTone(tightest.usedPercent) : 'healthy';
-                        const pctColor = tone === 'healthy' ? theme.colors.text : getUsageToneColor(tone, theme.colors);
-                        return (
-                            <InteractiveButton
-                                key={entry.profile.id}
-                                onPress={() => controller.setSelectedCodexProfileId(entry.profile.id)}
-                                style={styles.otherAccountRow}
-                                testID={`codex-usage-other-${entry.profile.id}`}
-                            >
-                                <Text style={styles.otherAccountName} numberOfLines={1}>
-                                    {entry.profile.displayName}
-                                </Text>
-                                <View style={styles.rosterCompactMetrics}>
-                                    {tightest ? (
-                                        <>
-                                            <UsageProgressBar
-                                                displayPercent={displayPct!}
-                                                usedPercent={tightest.usedPercent}
-                                                compact
-                                            />
-                                            <Text style={[styles.compactPercent, { color: pctColor }]}>
-                                                {`${displayPct}%`}
-                                            </Text>
-                                        </>
-                                    ) : (
-                                        <Text style={styles.statusText}>{t('codexAccounts.quotaUnknown')}</Text>
-                                    )}
-                                </View>
-                            </InteractiveButton>
-                        );
-                    })}
-                </View>
-            ) : null}
         </View>
     );
 }
@@ -507,9 +506,34 @@ export const AgentUsageRosterView = React.memo(function AgentUsageRosterView({
         ? controller.providers.find((item) => item.provider === selectedProvider) ?? null
         : null;
 
+    const backButtonRef = React.useRef<any>(null);
+    const rowRefs = React.useRef<Partial<Record<AgentUsageProviderId, any>>>({});
+    const lastDrilledProviderRef = React.useRef<AgentUsageProviderId | null>(null);
+    const previousProviderRef = React.useRef<AgentUsageProviderId | null>(selectedProvider);
+
+    // Move focus cleanly to the back button on drill-down, and back to the originating row on return.
+    React.useEffect(() => {
+        const previous = previousProviderRef.current;
+        previousProviderRef.current = selectedProvider;
+        if (Platform.OS !== 'web') return;
+        if (selectedProvider !== null && previous !== selectedProvider) {
+            lastDrilledProviderRef.current = selectedProvider;
+            const timer = setTimeout(() => backButtonRef.current?.focus?.(), 0);
+            return () => clearTimeout(timer);
+        }
+        if (selectedProvider === null && previous !== null) {
+            const targetId = lastDrilledProviderRef.current ?? previous;
+            const timer = setTimeout(() => rowRefs.current[targetId]?.focus?.(), 0);
+            return () => clearTimeout(timer);
+        }
+    }, [selectedProvider]);
+
     if (activeProvider) {
         const updatedCaption = formatRelativeUpdatedAt(activeProvider.updatedAt, controller.now);
         const refreshing = controller.isProviderRefreshing(activeProvider.provider);
+        const canRefresh = controller.canRefreshProvider(activeProvider.provider);
+        const refreshError = controller.getProviderRefreshError(activeProvider.provider);
+
         return (
             <View
                 style={[styles.root, variant === 'popover' ? styles.rootPopover : styles.rootPanel]}
@@ -518,7 +542,12 @@ export const AgentUsageRosterView = React.memo(function AgentUsageRosterView({
                 <View style={styles.header}>
                     <View style={styles.headerLeft}>
                         <InteractiveButton
-                            ref={firstFocusableRef}
+                            ref={(node: any) => {
+                                backButtonRef.current = node;
+                                if (firstFocusableRef && 'current' in firstFocusableRef) {
+                                    (firstFocusableRef as React.MutableRefObject<any>).current = node;
+                                }
+                            }}
                             accessibilityLabel={t('common.back')}
                             onPress={() => onSelectProvider(null)}
                             style={styles.backButton}
@@ -541,12 +570,19 @@ export const AgentUsageRosterView = React.memo(function AgentUsageRosterView({
                         <RefreshIconButton
                             label={t('usage.refreshProvider', { name: activeProvider.displayName })}
                             refreshing={refreshing}
-                            disabled={machineOffline}
+                            disabled={!canRefresh}
                             onPress={() => { void controller.refreshProvider(activeProvider.provider); }}
                             testID="agent-usage-detail-refresh"
                         />
                     </View>
                 </View>
+
+                {refreshError ? (
+                    <View style={styles.detailErrorBanner} testID="agent-usage-detail-error">
+                        <Ionicons name="alert-circle-outline" size={14} color={theme.colors.status.error} />
+                        <Text style={styles.inlineErrorText}>{formatRefreshErrorText(refreshError)}</Text>
+                    </View>
+                ) : null}
 
                 <View style={styles.detailContent}>
                     {activeProvider.provider === 'codex' ? (
@@ -557,9 +593,7 @@ export const AgentUsageRosterView = React.memo(function AgentUsageRosterView({
                                 <Text style={styles.detailSubcaption}>
                                     {machineOffline
                                         ? t('usage.offlineMachine')
-                                        : controller.selectedMachine?.metadata?.displayName
-                                            || controller.selectedMachine?.metadata?.host
-                                            || ''}
+                                        : activeProvider.sourceMachineName ?? ''}
                                 </Text>
                                 <DisplayModeToggle
                                     display={controller.percentageDisplay}
@@ -583,6 +617,13 @@ export const AgentUsageRosterView = React.memo(function AgentUsageRosterView({
                                     {formatProviderStatusLabel(activeProvider)}
                                 </Text>
                             )}
+                            {activeProvider.stale && activeProvider.windows.length > 0 ? (
+                                <Text style={styles.staleNotice}>
+                                    {activeProvider.errorCode === 'rate-limited'
+                                        ? t('usage.rateLimited')
+                                        : t('usage.staleHint')}
+                                </Text>
+                            ) : null}
                         </View>
                     )}
                 </View>
@@ -722,12 +763,14 @@ export const AgentUsageRosterView = React.memo(function AgentUsageRosterView({
                 {controller.providers.map((provider) => (
                     <ProviderRosterRow
                         key={provider.provider}
+                        ref={(node: any) => { rowRefs.current[provider.provider] = node; }}
                         provider={provider}
                         display={controller.percentageDisplay}
                         mode={controller.rosterMode}
                         now={controller.now}
                         refreshing={controller.isProviderRefreshing(provider.provider)}
-                        machineOffline={machineOffline}
+                        canRefresh={controller.canRefreshProvider(provider.provider)}
+                        refreshError={controller.getProviderRefreshError(provider.provider)}
                         onRefresh={() => { void controller.refreshProvider(provider.provider); }}
                         onSelect={() => onSelectProvider(provider.provider)}
                     />
@@ -925,10 +968,26 @@ const styles = StyleSheet.create((theme) => ({
         borderTopColor: theme.colors.divider,
         paddingVertical: 4,
     },
-    rosterRow: {
-        paddingHorizontal: 14,
+    rosterRowOuter: {
+        paddingHorizontal: 6,
+    },
+    rosterRowHeaderLine: {
+        flexDirection: 'row',
+        alignItems: 'flex-start',
+        gap: 2,
+    },
+    rosterRowButton: {
+        flex: 1,
+        minWidth: 0,
+        paddingHorizontal: 8,
         paddingVertical: 10,
+        borderRadius: 8,
         gap: 8,
+    },
+    rosterRefreshSlot: {
+        paddingTop: 9,
+        paddingRight: 4,
+        flexShrink: 0,
     },
     rosterRowTop: {
         flexDirection: 'row',
@@ -944,6 +1003,10 @@ const styles = StyleSheet.create((theme) => ({
         flex: 1,
         minWidth: 0,
     },
+    providerNameWrap: {
+        flex: 1,
+        minWidth: 0,
+    },
     providerName: {
         color: theme.colors.text,
         fontSize: 14,
@@ -953,6 +1016,11 @@ const styles = StyleSheet.create((theme) => ({
     providerPlan: {
         color: theme.colors.textSecondary,
         fontSize: 13,
+        ...Typography.default(),
+    },
+    providerAccountCaption: {
+        color: theme.colors.textSecondary,
+        fontSize: 11,
         ...Typography.default(),
     },
     rosterCompactMetrics: {
@@ -978,7 +1046,7 @@ const styles = StyleSheet.create((theme) => ({
         alignItems: 'center',
         gap: 6,
         flexShrink: 1,
-        maxWidth: '52%',
+        maxWidth: '54%',
     },
     statusText: {
         color: theme.colors.textSecondary,
@@ -1002,6 +1070,33 @@ const styles = StyleSheet.create((theme) => ({
     detailedWindows: {
         paddingLeft: 32,
         gap: 8,
+    },
+    inlineFeedbackRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 6,
+        paddingLeft: 40,
+        paddingRight: 12,
+        paddingBottom: 6,
+    },
+    detailErrorBanner: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 6,
+        paddingHorizontal: 14,
+        paddingBottom: 8,
+    },
+    inlineErrorText: {
+        color: theme.colors.status.error,
+        fontSize: 12,
+        flex: 1,
+        ...Typography.default(),
+    },
+    inlineStaleText: {
+        color: theme.colors.box.warning.text,
+        fontSize: 11,
+        flex: 1,
+        ...Typography.default(),
     },
     windowItem: {
         gap: 6,
@@ -1073,12 +1168,6 @@ const styles = StyleSheet.create((theme) => ({
         justifyContent: 'space-between',
         gap: 8,
     },
-    detailCardActions: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 4,
-        flexShrink: 0,
-    },
     detailSubcaption: {
         color: theme.colors.textSecondary,
         fontSize: 12,
@@ -1114,14 +1203,25 @@ const styles = StyleSheet.create((theme) => ({
         paddingHorizontal: 12,
         paddingVertical: 6,
     },
+    accountChipInner: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 6,
+    },
     accountChipText: {
         color: theme.colors.textSecondary,
         fontSize: 12,
-        maxWidth: 160,
+        maxWidth: 140,
         ...Typography.default('semiBold'),
     },
     accountChipTextActive: {
         color: theme.colors.text,
+    },
+    accountChipPercent: {
+        color: theme.colors.textSecondary,
+        fontSize: 11,
+        fontVariant: ['tabular-nums'],
+        ...Typography.default('semiBold'),
     },
     codexAccountMeta: {
         flex: 1,
@@ -1151,35 +1251,6 @@ const styles = StyleSheet.create((theme) => ({
         color: theme.colors.textSecondary,
         fontSize: 11,
         ...Typography.default('semiBold'),
-    },
-    otherAccountsCard: {
-        backgroundColor: theme.colors.surfaceHigh,
-        borderColor: theme.colors.divider,
-        borderWidth: StyleSheet.hairlineWidth,
-        borderRadius: 12,
-        paddingVertical: 6,
-    },
-    otherAccountsTitle: {
-        color: theme.colors.textSecondary,
-        fontSize: 11,
-        paddingHorizontal: 12,
-        paddingVertical: 4,
-        ...Typography.default('semiBold'),
-    },
-    otherAccountRow: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: 8,
-        paddingHorizontal: 12,
-        paddingVertical: 8,
-    },
-    otherAccountName: {
-        color: theme.colors.text,
-        fontSize: 13,
-        flex: 1,
-        minWidth: 0,
-        ...Typography.default(),
     },
     footerLinks: {
         borderTopWidth: StyleSheet.hairlineWidth,

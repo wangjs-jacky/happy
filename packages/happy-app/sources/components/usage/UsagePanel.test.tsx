@@ -3,6 +3,7 @@ import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { UsagePanel, type UsagePanelTab } from './UsagePanel';
 import { appThemes } from '@/themePacks';
+import { calculateTotals as realCalculateTotals } from '@/sync/usageAggregation';
 
 // react-test-renderer does not publish TypeScript declarations with the package.
 // @ts-expect-error The test only needs the small create/unmount surface typed below.
@@ -10,7 +11,6 @@ import TestRenderer from 'react-test-renderer';
 
 const mocks = vi.hoisted(() => ({
     scrollToEnd: vi.fn(),
-    calculateTotals: vi.fn(),
     credentials: { token: 'test' } as { token: string } | null,
     currentMachineId: null as string | null,
     currentCodexProfileId: null as string | null,
@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
     percentageDisplay: 'used' as 'used' | 'remaining',
     rosterMode: 'compact' as 'detailed' | 'compact',
     codexRefresh: vi.fn(),
+    codexLoading: false,
     codexBindings: [] as Array<{ machineId: string; profileId: string | null; version: number }>,
     codexProfiles: [] as Array<{
         id: string;
@@ -44,6 +45,7 @@ const mocks = vi.hoisted(() => ({
         id?: string;
         metadata?: { host?: string; displayName?: string; cliAvailability?: Record<string, boolean> };
     }>,
+    requestCodexQuotaGrant: vi.fn(),
 }));
 
 vi.mock('react-native', () => {
@@ -124,10 +126,20 @@ vi.mock('@/sync/storage', () => ({
         }];
     },
 }));
-vi.mock('@/sync/apiUsage', () => ({
-    getUsageForPeriod: mocks.getUsageForPeriod,
-    calculateTotals: mocks.calculateTotals,
-}));
+vi.mock('@/sync/apiUsage', async () => {
+    const aggregation = await vi.importActual<typeof import('@/sync/usageAggregation')>('@/sync/usageAggregation');
+    return {
+        ...aggregation,
+        getUsageForPeriod: mocks.getUsageForPeriod,
+    };
+});
+vi.mock('@/sync/apiCodexAccounts', async () => {
+    const actual = await vi.importActual<typeof import('@/sync/apiCodexAccounts')>('@/sync/apiCodexAccounts');
+    return {
+        ...actual,
+        requestCodexQuotaGrant: mocks.requestCodexQuotaGrant,
+    };
+});
 vi.mock('@/sync/apiSocket', () => ({
     apiSocket: { machineRPC: mocks.machineRPC },
 }));
@@ -136,7 +148,7 @@ vi.mock('@/hooks/useCodexAccounts', () => ({
         profiles: mocks.codexProfiles,
         bindings: mocks.codexBindings,
         migration: 'none',
-        loading: false,
+        loading: mocks.codexLoading,
         busy: false,
         error: null,
         refresh: mocks.codexRefresh,
@@ -159,13 +171,6 @@ vi.mock('@/text', () => ({
         return values ? `${key}:${JSON.stringify(values)}` : key;
     },
 }));
-
-const emptyTotals = {
-    totalTokens: 0,
-    totalCost: 0,
-    tokensByModel: {},
-    costByModel: {},
-};
 
 async function renderUsagePanel(props?: { sessionId?: string; initialTab?: UsagePanelTab; initialProvider?: 'codex' | 'antigravity' | 'claude' | null }) {
     let renderer: any;
@@ -214,15 +219,16 @@ describe('UsagePanel', () => {
         mocks.machines = [];
         mocks.codexProfiles = [];
         mocks.codexBindings = [];
+        mocks.codexLoading = false;
         mocks.percentageDisplay = 'used';
         mocks.rosterMode = 'compact';
         mocks.getUsageForPeriod.mockReset();
-        mocks.calculateTotals.mockReset();
         mocks.machineRPC.mockReset();
         mocks.codexRefresh.mockReset();
+        mocks.requestCodexQuotaGrant.mockReset();
         mocks.machineRPC.mockResolvedValue({ type: 'success' });
         mocks.codexRefresh.mockResolvedValue(true);
-        mocks.calculateTotals.mockReturnValue(emptyTotals);
+        mocks.requestCodexQuotaGrant.mockResolvedValue({ grant: 'g'.repeat(43) });
         (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
         consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation((...values: unknown[]) => {
             if (values[0] === 'react-test-renderer is deprecated. See https://react.dev/warnings/react-test-renderer') return;
@@ -235,7 +241,7 @@ describe('UsagePanel', () => {
         consoleErrorSpy.mockRestore();
     });
 
-    it('renders the unified multi-agent roster on overview and toggles used/remaining display', async () => {
+    it('renders the unified multi-agent roster on overview, toggles used/remaining, uses sibling refresh buttons, and lazy-loads history', async () => {
         vi.useFakeTimers({ toFake: ['Date'] });
         vi.setSystemTime(new Date('2026-12-11T10:00:00.000Z'));
         mocks.getUsageForPeriod.mockResolvedValue({ usage: [] });
@@ -280,6 +286,14 @@ describe('UsagePanel', () => {
 
         const renderer = await renderUsagePanel();
         expect(renderer.root.findByProps({ testID: 'agent-usage-roster' })).toBeTruthy();
+        // Lazy-loading: Overview tab must NOT fetch API usage history or refresh-codex-usage.
+        expect(mocks.getUsageForPeriod).not.toHaveBeenCalled();
+        expect(mocks.machineRPC).not.toHaveBeenCalled();
+
+        // Provider drill-down row and its inline refresh button must be SIBLINGS (no nested <button>).
+        const agyRow = findPressableByTestID(renderer, 'agent-usage-row-antigravity');
+        expect(agyRow.findAllByType('Pressable')).toHaveLength(1); // only itself, never nesting refresh button
+        expect(findPressableByTestID(renderer, 'agent-usage-refresh-antigravity')).toBeTruthy();
 
         let texts = renderer.root.findAllByType('Text').map(textValue);
         expect(texts).toContain('56%');
@@ -300,6 +314,137 @@ describe('UsagePanel', () => {
         // Navigate back to roster
         act(() => findPressableByTestID(renderer, 'agent-usage-detail-back').props.onPress());
         expect(renderer.root.findByProps({ testID: 'agent-usage-roster' })).toBeTruthy();
+
+        act(() => renderer.unmount());
+    });
+
+    it('keeps machine, displayed Codex account, and refresh target aligned when switching machines A → B', async () => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date('2026-12-11T10:00:00.000Z'));
+        const profileA = {
+            id: '00000000-0000-4000-8000-00000000000a',
+            displayName: 'Codex · A',
+            status: 'available' as const,
+            credentialVersion: 1,
+            createdAt: '2026-12-01T00:00:00.000Z',
+            updatedAt: '2026-12-11T00:00:00.000Z',
+            lastValidatedAt: '2026-12-11T00:00:00.000Z',
+            quota: { state: 'current' as const, remainingPercent: 80, weeklyResetsAt: '2026-12-17T09:00:00.000Z', observedAt: '2026-12-11T09:50:00.000Z' },
+        };
+        const profileB = {
+            id: '00000000-0000-4000-8000-00000000000b',
+            displayName: 'Codex · B',
+            status: 'available' as const,
+            credentialVersion: 1,
+            createdAt: '2026-12-01T00:00:00.000Z',
+            updatedAt: '2026-12-11T00:00:00.000Z',
+            lastValidatedAt: '2026-12-11T00:00:00.000Z',
+            quota: { state: 'current' as const, remainingPercent: 35, weeklyResetsAt: '2026-12-17T09:00:00.000Z', observedAt: '2026-12-11T09:50:00.000Z' },
+        };
+        mocks.codexProfiles = [profileA, profileB];
+        mocks.codexBindings = [
+            { machineId: 'machine-a', profileId: profileA.id, version: 1 },
+            { machineId: 'machine-b', profileId: profileB.id, version: 1 },
+        ];
+        mocks.currentMachineId = 'machine-a';
+        mocks.currentCodexProfileId = profileA.id;
+        mocks.machines = [
+            { id: 'machine-a', active: true, metadata: { displayName: 'Mac A' }, daemonState: null },
+            { id: 'machine-b', active: true, metadata: { displayName: 'Mac B' }, daemonState: null },
+        ];
+
+        const renderer = await renderUsagePanel();
+        // Starts on Machine A showing Codex · A (20% used).
+        expect(renderer.root.findAllByType('Text').map(textValue)).toContain('20%');
+
+        // Switch device to Machine B -> MUST switch displayed account to Codex · B (65% used), NOT stay on A's session profile!
+        act(() => findPressableByTestID(renderer, 'agent-usage-machine-machine-b').props.onPress());
+        expect(renderer.root.findAllByType('Text').map(textValue)).toContain('65%');
+
+        // Refreshing Codex on Machine B triggers ONLY the managed refresh for profile B on machine-b (no local Codex probe).
+        mocks.machineRPC.mockClear();
+        mocks.codexRefresh.mockClear();
+        await act(async () => {
+            findPressableByTestID(renderer, 'agent-usage-refresh-codex').props.onPress();
+            await Promise.resolve();
+        });
+        expect(mocks.codexRefresh).toHaveBeenCalledExactlyOnceWith(profileB.id, 'machine-b');
+        expect(mocks.machineRPC).not.toHaveBeenCalledWith(
+            'machine-b',
+            'refresh-agent-usage',
+            expect.anything(),
+            expect.anything(),
+        );
+
+        act(() => renderer.unmount());
+    });
+
+    it('surfaces explicit inline error feedback when daemon lacks refresh-agent-usage RPC', async () => {
+        mocks.machines = [{
+            id: 'legacy-mac',
+            active: true,
+            metadata: { displayName: 'Legacy Mac' },
+            daemonState: {
+                agentUsage: {
+                    version: 1,
+                    scannedAt: Date.now(),
+                    providers: {
+                        antigravity: {
+                            provider: 'antigravity',
+                            status: 'ok',
+                            updatedAt: Date.now(),
+                            windows: [{ id: 'gemini-weekly', group: 'Gemini', windowMinutes: 10080, usedPercent: 18, resetsAt: Date.now() + 3600_000 }],
+                        },
+                    },
+                },
+            },
+        }];
+        mocks.machineRPC.mockRejectedValue(new Error('Method not found: refresh-agent-usage'));
+
+        const renderer = await renderUsagePanel();
+        await act(async () => {
+            findPressableByTestID(renderer, 'agent-usage-refresh-antigravity').props.onPress();
+            await Promise.resolve();
+        });
+
+        const texts = renderer.root.findAllByType('Text').map(textValue);
+        expect(texts).toContain('usage.daemonUnsupported');
+
+        act(() => renderer.unmount());
+    });
+
+    it('does not double-count real CLI usage-report totals and keeps period selector visible when 7d history is empty', async () => {
+        const realUsagePoint = [{
+            timestamp: 1733904000,
+            tokens: { total: 100, input: 70, output: 20, cache_creation: 5, cache_read: 5 },
+            cost: { total: 0.05, input: 0.03, output: 0.02 },
+            reportCount: 1,
+        }];
+        expect(realCalculateTotals(realUsagePoint).totalTokens).toBe(100);
+
+        mocks.getUsageForPeriod.mockImplementation((_creds: unknown, period: string) => {
+            if (period === '7days') return Promise.resolve({ usage: [] });
+            return Promise.resolve({ usage: realUsagePoint });
+        });
+
+        const renderer = await renderUsagePanel({ initialTab: 'history' });
+
+        // Even though 7days is empty, the period selector MUST remain visible so the user can switch to 30days!
+        expect(renderer.root.findByProps({ testID: 'usage-period-selector' })).toBeTruthy();
+        expect(renderer.root.findAllByType('Text').map(textValue)).toContain('usage.noData');
+
+        // Switch to 30days -> displays exact non-doubled total (100, NOT 200) and $0.0500 (NOT $0.1000).
+        await act(async () => {
+            findPressableByTestID(renderer, 'usage-period-30days').props.onPress();
+            await Promise.resolve();
+        });
+        const texts = renderer.root.findAllByType('Text').map(textValue);
+        expect(texts).toContain('100');
+        expect(texts).not.toContain('200');
+        expect(texts).toContain('$0.0500');
+        expect(texts).not.toContain('$0.1000');
+        // Breakdown fields ('total', 'input', 'output') MUST NOT be shown as models in UsageBar.
+        expect(renderer.root.findAllByType('UsageBar')).toHaveLength(0);
 
         act(() => renderer.unmount());
     });
@@ -347,7 +492,10 @@ describe('UsagePanel', () => {
         expect(renderer.root.findAllByType('Text').map(textValue)).toContain('77%');
 
         // Switch to History & Stats tab — local machine heatmap remains 300 tokens regardless of chosen profile.
-        act(() => renderer.root.findByProps({ testID: 'usage-panel-tab-history' }).props.onPress());
+        await act(async () => {
+            renderer.root.findByProps({ testID: 'usage-panel-tab-history' }).props.onPress();
+            await Promise.resolve();
+        });
         expect(renderer.root.findByProps({ testID: 'codex-usage-day-2026-09-14' }).props.accessibilityLabel).toContain('"tokens":"300"');
 
         act(() => renderer.unmount());
@@ -468,17 +616,11 @@ describe('UsagePanel', () => {
     it('uses selected-tab semantics for API token and cost charts in history tab', async () => {
         const usage = [{
             timestamp: 1,
-            tokens: { 'test-model': 12 },
-            cost: { 'test-model': 0.01 },
+            tokens: { 'claude-sonnet-4': 12 },
+            cost: { 'claude-sonnet-4': 0.01 },
             reportCount: 1,
         }];
         mocks.getUsageForPeriod.mockResolvedValue({ usage });
-        mocks.calculateTotals.mockReturnValue({
-            totalTokens: 12,
-            totalCost: 0.01,
-            tokensByModel: { 'test-model': 12 },
-            costByModel: { 'test-model': 0.01 },
-        });
         const renderer = await renderUsagePanel({ initialTab: 'history' });
 
         const metricTabs = renderer.root.findAllByType('Pressable')

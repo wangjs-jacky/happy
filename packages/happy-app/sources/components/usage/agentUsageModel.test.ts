@@ -1,11 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
     buildUnifiedProviders,
+    collectAllCodexAccountWindows,
     formatCountdownDuration,
+    formatProviderStatusLabel,
     formatRelativeUpdatedAt,
     getDisplayPercent,
     getHealthTone,
     getTightestWindow,
+    mergeAgentUsageSnapshots,
     parseAgentUsageSnapshot,
 } from './agentUsageModel';
 import type { CodexAccountProfile } from '@/sync/apiCodexAccounts';
@@ -68,13 +71,15 @@ describe('agentUsageModel', () => {
                         provider: 'antigravity',
                         status: 'ok',
                         updatedAt: NOW,
+                        stale: true,
                         windows: [
-                            { id: 'gemini-weekly', group: 'Gemini', windowMinutes: 10080, usedPercent: 19, resetsAt: NOW + 3600_000 },
+                            { id: 'gemini-weekly', group: 'Gemini', windowMinutes: 10080, usedPercent: 19, resetsAt: NOW + 3600_000, observedAt: NOW },
                         ],
                     },
                 },
             },
         });
+        expect(parsed?.providers.antigravity?.stale).toBe(true);
         expect(parsed?.providers.antigravity?.windows).toHaveLength(1);
         expect(parsed?.providers.antigravity?.windows[0].usedPercent).toBe(19);
     });
@@ -118,9 +123,11 @@ describe('agentUsageModel', () => {
                         profileId: profile.id,
                         planType: 'Pro',
                         updatedAt: NOW - 120_000,
+                        weeklyObservedAt: NOW - 120_000,
+                        sessionObservedAt: NOW - 120_000,
                         windows: [
-                            { id: '5h', windowMinutes: 300, usedPercent: 25, resetsAt: NOW + 3 * 3600_000 },
-                            { id: 'weekly', windowMinutes: 10080, usedPercent: 50, resetsAt: Date.parse('2026-12-17T09:00:00.000Z') },
+                            { id: '5h', windowMinutes: 300, usedPercent: 25, resetsAt: NOW + 3 * 3600_000, observedAt: NOW - 120_000 },
+                            { id: 'weekly', windowMinutes: 10080, usedPercent: 50, resetsAt: Date.parse('2026-12-17T09:00:00.000Z'), observedAt: NOW - 120_000 },
                         ],
                     },
                 },
@@ -137,16 +144,204 @@ describe('agentUsageModel', () => {
             now: NOW,
         });
 
-        // Sorted tightest-first: Claude (85%) > Codex (56% from newer server observation) > Antigravity (18%)
+        // Sorted tightest-first: Claude (85%) > Codex (56% from authoritative server observation) > Antigravity (18%)
         expect(providers.map((p) => p.provider)).toEqual(['claude', 'codex', 'antigravity']);
         const codex = providers[1];
         expect(codex.planType).toBe('Pro');
         expect(codex.windows).toHaveLength(2);
         expect(codex.windows[0]).toMatchObject({ id: 'weekly', usedPercent: 56 });
         expect(codex.windows[1]).toMatchObject({ id: '5h', usedPercent: 25 });
+        expect(codex.refreshTarget).toEqual({ kind: 'managed-codex', profileId: profile.id, machineId: machine.id });
     });
 
-    it('drops expired windows from tightest selection and computes display percent and health tones', () => {
+    it('aggregates managed Codex 5h windows across machines and labels the source device', () => {
+        const profileA = makeCodexProfile({
+            id: '00000000-0000-4000-8000-00000000000a',
+            displayName: 'Codex · A',
+            quota: {
+                state: 'current',
+                remainingPercent: 80,
+                weeklyResetsAt: '2026-12-17T09:00:00.000Z',
+                observedAt: '2026-12-11T09:55:00.000Z',
+            },
+        });
+        const profileB = makeCodexProfile({
+            id: '00000000-0000-4000-8000-00000000000b',
+            displayName: 'Codex · B',
+            quota: {
+                state: 'current',
+                remainingPercent: 60,
+                weeklyResetsAt: '2026-12-17T09:00:00.000Z',
+                observedAt: '2026-12-11T09:58:00.000Z',
+            },
+        });
+        const machineA = makeMachine({
+            id: 'machine-a',
+            metadata: { displayName: 'MacBook A', host: 'mac-a' } as any,
+            daemonState: {
+                agentUsage: {
+                    version: 1,
+                    scannedAt: NOW,
+                    providers: {},
+                },
+            },
+        });
+        const machineB = makeMachine({
+            id: 'machine-b',
+            metadata: { displayName: 'Studio B', host: 'studio-b' } as any,
+            daemonState: {
+                agentUsage: {
+                    version: 1,
+                    scannedAt: NOW,
+                    providers: {},
+                    codexAccountWindows: {
+                        [profileB.id]: {
+                            profileId: profileB.id,
+                            planType: 'Pro',
+                            updatedAt: NOW - 30_000,
+                            sessionObservedAt: NOW - 30_000,
+                            sourceMachineId: 'machine-b',
+                            windows: [
+                                { id: '5h', windowMinutes: 300, usedPercent: 33, resetsAt: NOW + 2 * 3600_000, observedAt: NOW - 30_000 },
+                            ],
+                        },
+                    },
+                },
+            },
+        });
+
+        const allAccountWindows = collectAllCodexAccountWindows([machineA, machineB]);
+        expect(allAccountWindows[profileB.id]?.sourceMachineId).toBe('machine-b');
+
+        // Viewing machine A, manually selecting profile B (which is bound on machine B):
+        // 5h window from machine B still appears, sourceMachineName is Studio B, and refreshTarget points to machine B!
+        const providers = buildUnifiedProviders({
+            machine: machineA,
+            machines: [machineA, machineB],
+            snapshot: parseAgentUsageSnapshot(machineA.daemonState),
+            allCodexAccountWindows: allAccountWindows,
+            codexProfiles: [profileA, profileB],
+            codexBindings: [
+                { machineId: 'machine-a', profileId: profileA.id, version: 1 },
+                { machineId: 'machine-b', profileId: profileB.id, version: 1 },
+            ],
+            activeCodexProfileId: profileB.id,
+            now: NOW,
+        });
+
+        const codex = providers.find((p) => p.provider === 'codex')!;
+        expect(codex.accountLabel).toBe('Codex · B');
+        expect(codex.sourceMachineName).toBe('Studio B');
+        expect(codex.refreshTarget).toEqual({ kind: 'managed-codex', profileId: profileB.id, machineId: 'machine-b' });
+        expect(codex.windows).toEqual([
+            expect.objectContaining({ id: 'weekly', usedPercent: 40 }),
+            expect.objectContaining({ id: '5h', usedPercent: 33 }),
+        ]);
+    });
+
+    it('guards against local Codex fallback while managed accounts are still loading', () => {
+        const machine = makeMachine();
+        const snapshot = parseAgentUsageSnapshot({
+            agentUsage: {
+                version: 1,
+                scannedAt: NOW,
+                providers: {
+                    codex: {
+                        provider: 'codex',
+                        status: 'ok',
+                        source: 'local',
+                        planType: 'Plus',
+                        updatedAt: NOW,
+                        windows: [{ id: 'weekly', windowMinutes: 10080, usedPercent: 72, resetsAt: NOW + 3600_000 }],
+                    },
+                },
+            },
+        });
+
+        const loadingProviders = buildUnifiedProviders({
+            machine,
+            machines: [machine],
+            snapshot,
+            codexProfiles: [],
+            codexBindings: [],
+            codexAccountsLoading: true,
+            activeCodexProfileId: null,
+            now: NOW,
+        });
+        const loadingCodex = loadingProviders.find((p) => p.provider === 'codex')!;
+        expect(loadingCodex.awaitingInitialRead).toBe(true);
+        expect(loadingCodex.windows).toEqual([]);
+
+        // Once loaded with zero managed accounts, local Codex login renders cleanly.
+        const loadedProviders = buildUnifiedProviders({
+            machine,
+            machines: [machine],
+            snapshot,
+            codexProfiles: [],
+            codexBindings: [],
+            codexAccountsLoading: false,
+            activeCodexProfileId: null,
+            now: NOW,
+        });
+        const loadedCodex = loadedProviders.find((p) => p.provider === 'codex')!;
+        expect(loadedCodex.status).toBe('ok');
+        expect(loadedCodex.windows[0]?.usedPercent).toBe(72);
+        expect(loadedCodex.refreshTarget).toEqual({ kind: 'machine-provider', provider: 'codex', machineId: machine.id });
+    });
+
+    it('merges daemon and RPC snapshots granularly by provider and account timestamps without regressing newer updates', () => {
+        const daemonSnap = parseAgentUsageSnapshot({
+            agentUsage: {
+                version: 1,
+                scannedAt: 2000,
+                providers: {
+                    claude: {
+                        provider: 'claude',
+                        status: 'ok',
+                        updatedAt: 1000,
+                        windows: [{ id: '5h', windowMinutes: 300, usedPercent: 10, resetsAt: NOW + 3600_000 }],
+                    },
+                },
+                codexAccountWindows: {
+                    p1: {
+                        profileId: 'p1',
+                        updatedAt: 2500,
+                        sessionObservedAt: 2500,
+                        windows: [{ id: '5h', windowMinutes: 300, usedPercent: 22, resetsAt: NOW + 3600_000, observedAt: 2500 }],
+                    },
+                },
+            },
+        });
+        const rpcSnap = parseAgentUsageSnapshot({
+            agentUsage: {
+                version: 1,
+                scannedAt: 2000,
+                providers: {
+                    claude: {
+                        provider: 'claude',
+                        status: 'ok',
+                        updatedAt: 2000,
+                        windows: [{ id: '5h', windowMinutes: 300, usedPercent: 15, resetsAt: NOW + 3600_000 }],
+                    },
+                },
+                codexAccountWindows: {
+                    p1: {
+                        profileId: 'p1',
+                        updatedAt: 1500,
+                        sessionObservedAt: 1500,
+                        windows: [{ id: '5h', windowMinutes: 300, usedPercent: 5, resetsAt: NOW + 3600_000, observedAt: 1500 }],
+                    },
+                },
+            },
+        });
+
+        const merged = mergeAgentUsageSnapshots(daemonSnap, rpcSnap)!;
+        // Keeps newer Claude from RPC (t=2000) AND newer Codex account window from daemon (t=2500)!
+        expect(merged.providers.claude?.windows[0]?.usedPercent).toBe(15);
+        expect(merged.codexAccountWindows?.p1?.windows[0]?.usedPercent).toBe(22);
+    });
+
+    it('drops expired windows from tightest selection and computes display percent, health tones, and new error labels', () => {
         const tightest = getTightestWindow([
             { id: 'expired', windowMinutes: 300, usedPercent: 99, resetsAt: NOW - 1000 },
             { id: 'active', windowMinutes: 10080, usedPercent: 40, resetsAt: NOW + 60_000 },
@@ -158,6 +353,40 @@ describe('agentUsageModel', () => {
         expect(getHealthTone(79)).toBe('healthy');
         expect(getHealthTone(80)).toBe('warning');
         expect(getHealthTone(95)).toBe('critical');
+
+        expect(formatProviderStatusLabel({
+            provider: 'claude',
+            displayName: 'Claude',
+            status: 'error',
+            planType: null,
+            accountLabel: null,
+            sourceMachineName: null,
+            updatedAt: NOW,
+            windows: [],
+            tightestWindow: null,
+            errorCode: 'forbidden',
+            stale: false,
+            retryAt: null,
+            awaitingInitialRead: false,
+            refreshTarget: { kind: 'machine-provider', provider: 'claude', machineId: 'm1' },
+        })).toBe('usage.forbidden');
+
+        expect(formatProviderStatusLabel({
+            provider: 'claude',
+            displayName: 'Claude',
+            status: 'unauthenticated',
+            planType: null,
+            accountLabel: null,
+            sourceMachineName: null,
+            updatedAt: NOW,
+            windows: [],
+            tightestWindow: null,
+            errorCode: 'keychain-locked',
+            stale: false,
+            retryAt: null,
+            awaitingInitialRead: false,
+            refreshTarget: { kind: 'machine-provider', provider: 'claude', machineId: 'm1' },
+        })).toBe('usage.keychainLocked');
     });
 
     it('formats countdowns and relative updated captions cleanly', () => {

@@ -7,12 +7,17 @@ export type AgentUsageStatus = 'ok' | 'unauthenticated' | 'unavailable' | 'error
 export type UsagePercentageDisplay = 'used' | 'remaining';
 export type UsageRosterMode = 'detailed' | 'compact';
 export type UsageHealthTone = 'healthy' | 'warning' | 'critical';
+export type UsageRefreshErrorKind = 'unsupported-daemon' | 'offline' | 'failed';
 
 export type AgentUsageErrorCode =
     | 'not-installed'
     | 'not-signed-in'
     | 'api-key-mode'
     | 'rate-limited'
+    | 'forbidden'
+    | 'keychain-locked'
+    | 'proxy-error'
+    | 'empty-quota'
     | 'unsupported-version'
     | 'network'
     | 'probe-failed'
@@ -25,15 +30,19 @@ export interface AgentUsageWindow {
     windowMinutes: number;
     usedPercent: number;
     resetsAt: number | null;
+    observedAt?: number;
 }
 
 export interface AgentUsageProviderSnapshot {
     provider: AgentUsageProviderId;
     status: AgentUsageStatus;
+    source?: 'local' | 'managed-profile' | 'cli' | 'oauth';
     planType?: string | null;
     updatedAt: number;
     windows: AgentUsageWindow[];
     accountLabel?: string | null;
+    stale?: boolean;
+    retryAt?: number | null;
     errorCode?: AgentUsageErrorCode | null;
     errorMessage?: string | null;
 }
@@ -42,6 +51,9 @@ export interface CodexAccountWindowSnapshot {
     profileId: string;
     planType?: string | null;
     updatedAt: number;
+    weeklyObservedAt?: number | null;
+    sessionObservedAt?: number | null;
+    sourceMachineId?: string | null;
     windows: AgentUsageWindow[];
 }
 
@@ -59,6 +71,7 @@ export interface CodexAccountUsageEntry {
     updatedAt: number | null;
     boundMachineNames: string[];
     refreshableMachineId: string | null;
+    sourceMachineName: string | null;
     quotaStale: boolean;
     quotaReset: boolean;
 }
@@ -69,12 +82,19 @@ export interface UnifiedProviderUsage {
     status: AgentUsageStatus;
     planType: string | null;
     accountLabel: string | null;
+    sourceMachineName: string | null;
     updatedAt: number | null;
     windows: AgentUsageWindow[];
     tightestWindow: AgentUsageWindow | null;
     errorCode: AgentUsageErrorCode | null;
+    stale: boolean;
+    retryAt: number | null;
     /** True when the provider CLI is installed on the machine but no reading has arrived yet. */
     awaitingInitialRead: boolean;
+    /** Exact target that clicking refresh on this provider row will probe. */
+    refreshTarget:
+        | { kind: 'managed-codex'; profileId: string; machineId: string | null }
+        | { kind: 'machine-provider'; provider: AgentUsageProviderId; machineId: string | null };
     codexAccounts?: CodexAccountUsageEntry[];
 }
 
@@ -95,6 +115,13 @@ function clampPercent(value: number): number {
     return Math.min(100, Math.max(0, Math.round(value)));
 }
 
+function getMachineLabel(machine: Machine | undefined, fallbackId?: string | null): string | null {
+    if (machine) {
+        return machine.metadata?.displayName || machine.metadata?.host || machine.id;
+    }
+    return fallbackId || null;
+}
+
 function parseWindow(raw: unknown): AgentUsageWindow | null {
     if (!isRecord(raw)) return null;
     if (typeof raw.id !== 'string' || !raw.id) return null;
@@ -105,6 +132,9 @@ function parseWindow(raw: unknown): AgentUsageWindow | null {
     const resetsAt = typeof raw.resetsAt === 'number' && Number.isFinite(raw.resetsAt) && raw.resetsAt > 0
         ? raw.resetsAt
         : null;
+    const observedAt = typeof raw.observedAt === 'number' && Number.isFinite(raw.observedAt) && raw.observedAt > 0
+        ? raw.observedAt
+        : undefined;
     return {
         id: raw.id,
         ...(typeof raw.label === 'string' && raw.label ? { label: raw.label } : {}),
@@ -112,6 +142,7 @@ function parseWindow(raw: unknown): AgentUsageWindow | null {
         windowMinutes,
         usedPercent: clampPercent(raw.usedPercent),
         resetsAt,
+        ...(observedAt !== undefined ? { observedAt } : {}),
     };
 }
 
@@ -125,13 +156,19 @@ function parseProviderSnapshot(raw: unknown): AgentUsageProviderSnapshot | null 
     const windows = Array.isArray(raw.windows)
         ? raw.windows.map(parseWindow).filter((item): item is AgentUsageWindow => item !== null)
         : [];
+    const retryAt = typeof raw.retryAt === 'number' && Number.isFinite(raw.retryAt) ? raw.retryAt : null;
     return {
         provider: raw.provider,
         status: raw.status,
+        ...(raw.source === 'local' || raw.source === 'managed-profile' || raw.source === 'cli' || raw.source === 'oauth'
+            ? { source: raw.source }
+            : {}),
         planType: typeof raw.planType === 'string' && raw.planType ? raw.planType : null,
         updatedAt,
         windows,
         accountLabel: typeof raw.accountLabel === 'string' && raw.accountLabel ? raw.accountLabel : null,
+        stale: raw.stale === true,
+        retryAt,
         errorCode: typeof raw.errorCode === 'string' ? raw.errorCode as AgentUsageErrorCode : null,
         errorMessage: typeof raw.errorMessage === 'string' ? raw.errorMessage : null,
     };
@@ -160,6 +197,9 @@ export function parseAgentUsageSnapshot(daemonState: unknown): AgentUsageSnapsho
                 profileId,
                 planType: typeof entry.planType === 'string' && entry.planType ? entry.planType : null,
                 updatedAt: entry.updatedAt,
+                weeklyObservedAt: typeof entry.weeklyObservedAt === 'number' ? entry.weeklyObservedAt : null,
+                sessionObservedAt: typeof entry.sessionObservedAt === 'number' ? entry.sessionObservedAt : null,
+                sourceMachineId: typeof entry.sourceMachineId === 'string' ? entry.sourceMachineId : null,
                 windows,
             };
         }
@@ -174,6 +214,118 @@ export function parseAgentUsageSnapshot(daemonState: unknown): AgentUsageSnapsho
         providers,
         ...(codexAccountWindows ? { codexAccountWindows } : {}),
     };
+}
+
+function mergeCodexWindowRecord(
+    a: CodexAccountWindowSnapshot | undefined,
+    b: CodexAccountWindowSnapshot | undefined,
+): CodexAccountWindowSnapshot | undefined {
+    if (!a) return b;
+    if (!b) return a;
+    const byId = new Map<string, { win: AgentUsageWindow; obs: number; sourceMachineId: string | null }>();
+    const addEntry = (entry: CodexAccountWindowSnapshot) => {
+        for (const win of entry.windows) {
+            const isWeekly = win.windowMinutes === 10_080 || win.id === 'weekly';
+            const isSession = win.windowMinutes === 300 || win.id === '5h';
+            const obs = win.observedAt
+                ?? (isWeekly ? entry.weeklyObservedAt : isSession ? entry.sessionObservedAt : null)
+                ?? entry.updatedAt;
+            const existing = byId.get(win.id);
+            if (!existing || obs > existing.obs) {
+                byId.set(win.id, {
+                    win: { ...win, observedAt: obs },
+                    obs,
+                    sourceMachineId: entry.sourceMachineId ?? null,
+                });
+            }
+        }
+    };
+    addEntry(a);
+    addEntry(b);
+    const mergedWindows = [...byId.values()]
+        .map((item) => item.win)
+        .sort((x, y) => y.windowMinutes - x.windowMinutes);
+    const weeklyItem = byId.get('weekly');
+    const sessionItem = byId.get('5h');
+    const fresher = b.updatedAt > a.updatedAt ? b : a;
+    return {
+        profileId: fresher.profileId,
+        planType: fresher.planType ?? a.planType ?? b.planType ?? null,
+        updatedAt: Math.max(a.updatedAt, b.updatedAt),
+        weeklyObservedAt: weeklyItem?.obs ?? fresher.weeklyObservedAt ?? null,
+        sessionObservedAt: sessionItem?.obs ?? fresher.sessionObservedAt ?? null,
+        sourceMachineId: sessionItem?.sourceMachineId ?? weeklyItem?.sourceMachineId ?? fresher.sourceMachineId ?? null,
+        windows: mergedWindows,
+    };
+}
+
+/**
+ * Granularly merges daemon-pushed and RPC-returned usage snapshots per provider and per window
+ * so a slightly older RPC response can never overwrite a newer push or account probe.
+ */
+export function mergeAgentUsageSnapshots(
+    first: AgentUsageSnapshot | null | undefined,
+    second: AgentUsageSnapshot | null | undefined,
+): AgentUsageSnapshot | null {
+    if (!first) return second ?? null;
+    if (!second) return first;
+
+    const providers: AgentUsageSnapshot['providers'] = { ...first.providers };
+    for (const id of PROVIDER_ORDER) {
+        const a = first.providers[id];
+        const b = second.providers[id];
+        if (!b) continue;
+        if (!a || b.updatedAt > a.updatedAt) {
+            providers[id] = b;
+        }
+    }
+
+    const allProfileIds = new Set([
+        ...Object.keys(first.codexAccountWindows ?? {}),
+        ...Object.keys(second.codexAccountWindows ?? {}),
+    ]);
+    const codexAccountWindows: Record<string, CodexAccountWindowSnapshot> = {};
+    for (const profileId of allProfileIds) {
+        const merged = mergeCodexWindowRecord(
+            first.codexAccountWindows?.[profileId],
+            second.codexAccountWindows?.[profileId],
+        );
+        if (merged) codexAccountWindows[profileId] = merged;
+    }
+
+    return {
+        version: 1,
+        scannedAt: Math.max(first.scannedAt, second.scannedAt),
+        providers,
+        ...(Object.keys(codexAccountWindows).length > 0 ? { codexAccountWindows } : {}),
+    };
+}
+
+/**
+ * Aggregates managed Codex account 5h/weekly observations across all machines so refreshing
+ * an account bound to Machine B shows its 5h window even while viewing Machine A.
+ */
+export function collectAllCodexAccountWindows(
+    machines: readonly Machine[],
+    liveSnapshotsByMachine: Record<string, AgentUsageSnapshot> = {},
+): Record<string, CodexAccountWindowSnapshot> {
+    const merged: Record<string, CodexAccountWindowSnapshot> = {};
+    for (const machine of machines) {
+        const snap = mergeAgentUsageSnapshots(
+            parseAgentUsageSnapshot(machine.daemonState),
+            liveSnapshotsByMachine[machine.id],
+        );
+        if (!snap?.codexAccountWindows) continue;
+        for (const [profileId, entry] of Object.entries(snap.codexAccountWindows)) {
+            const withMachine: CodexAccountWindowSnapshot = {
+                ...entry,
+                sourceMachineId: entry.sourceMachineId ?? machine.id,
+            };
+            const next = mergeCodexWindowRecord(merged[profileId], withMachine);
+            if (next) merged[profileId] = next;
+        }
+    }
+    return merged;
 }
 
 export function isWindowExpired(window: AgentUsageWindow, now: number): boolean {
@@ -266,10 +418,18 @@ export function formatProviderStatusLabel(provider: UnifiedProviderUsage): strin
             return t('usage.apiKeyMode');
         case 'rate-limited':
             return t('usage.rateLimited');
+        case 'forbidden':
+            return t('usage.forbidden');
+        case 'keychain-locked':
+            return t('usage.keychainLocked');
+        case 'proxy-error':
+        case 'network':
+            return t('usage.proxyError');
+        case 'empty-quota':
+            return t('usage.emptyQuota');
         case 'unsupported-version':
             return t('usage.unsupportedVersion');
         case 'timeout':
-        case 'network':
         case 'probe-failed':
             return t('usage.unavailable');
         default:
@@ -284,9 +444,10 @@ export function buildCodexAccountEntries(params: {
     bindings: readonly CodexMachineBinding[];
     machines: readonly Machine[];
     codexAccountWindows?: Record<string, CodexAccountWindowSnapshot>;
+    preferredMachineId?: string | null;
     now: number;
 }): CodexAccountUsageEntry[] {
-    const { profiles, bindings, machines, codexAccountWindows, now } = params;
+    const { profiles, bindings, machines, codexAccountWindows, preferredMachineId, now } = params;
     const machineMap = new Map(machines.map((machine) => [machine.id, machine]));
 
     return profiles.map((profile) => {
@@ -299,30 +460,33 @@ export function buildCodexAccountEntries(params: {
             || (serverObservedAt !== null && Number.isFinite(serverObservedAt) && now - serverObservedAt > 86_400_000);
 
         const windows: AgentUsageWindow[] = [];
-        // Start with active daemon windows (which contain both 5h + weekly when observed).
-        const daemonWindows = daemonEntry ? getActiveWindows(daemonEntry.windows, now) : [];
-        for (const win of daemonWindows) {
-            windows.push(win);
+        // Keep active non-weekly (e.g. 5h) windows from daemon observations.
+        const daemonActiveWindows = daemonEntry ? getActiveWindows(daemonEntry.windows, now) : [];
+        let daemonWeekly: AgentUsageWindow | undefined;
+        for (const win of daemonActiveWindows) {
+            if (win.windowMinutes === 10_080 || win.id === 'weekly') {
+                daemonWeekly = win;
+            } else {
+                windows.push(win);
+            }
         }
 
-        // Merge authoritative server weekly quota when newer or missing in daemon snapshot.
+        // Server weekly quota is strictly authoritative across devices so a rejected or stale
+        // daemon reading can never roll back an accepted server weekly quota.
         const serverHasWeekly = !serverReset
             && typeof profile.quota.remainingPercent === 'number'
             && Number.isFinite(profile.quota.remainingPercent);
         if (serverHasWeekly) {
-            const serverWeeklyWindow: AgentUsageWindow = {
+            const serverObs = serverObservedAt !== null && Number.isFinite(serverObservedAt) ? serverObservedAt : 0;
+            windows.unshift({
                 id: 'weekly',
                 windowMinutes: 10_080,
                 usedPercent: clampPercent(100 - profile.quota.remainingPercent!),
                 resetsAt: serverResetsAt !== null && Number.isFinite(serverResetsAt) ? serverResetsAt : null,
-            };
-            const existingWeeklyIdx = windows.findIndex((win) => win.windowMinutes === 10_080 || win.id === 'weekly');
-            const daemonUpdated = daemonEntry?.updatedAt ?? 0;
-            if (existingWeeklyIdx === -1) {
-                windows.unshift(serverWeeklyWindow);
-            } else if (serverObservedAt !== null && serverObservedAt >= daemonUpdated) {
-                windows[existingWeeklyIdx] = serverWeeklyWindow;
-            }
+                ...(serverObs > 0 ? { observedAt: serverObs } : {}),
+            });
+        } else if (daemonWeekly && !serverReset) {
+            windows.unshift(daemonWeekly);
         }
 
         // Keep weekly before 5h for stable visual hierarchy.
@@ -333,12 +497,21 @@ export function buildCodexAccountEntries(params: {
         let refreshableMachineId: string | null = null;
         for (const binding of matchingBindings) {
             const machine = machineMap.get(binding.machineId);
-            const label = machine?.metadata?.displayName || machine?.metadata?.host || binding.machineId;
+            const label = getMachineLabel(machine, binding.machineId) ?? binding.machineId;
             boundMachineNames.push(label);
-            if (!refreshableMachineId && machine?.active !== false && machine) {
-                refreshableMachineId = machine.id;
+            if (machine && machine.active !== false) {
+                if (binding.machineId === preferredMachineId) {
+                    refreshableMachineId = machine.id;
+                } else if (!refreshableMachineId) {
+                    refreshableMachineId = machine.id;
+                }
             }
         }
+
+        const sourceMachine = daemonEntry?.sourceMachineId
+            ? machineMap.get(daemonEntry.sourceMachineId)
+            : undefined;
+        const sourceMachineName = getMachineLabel(sourceMachine, daemonEntry?.sourceMachineId);
 
         const updatedCandidates = [
             daemonEntry?.updatedAt ?? null,
@@ -353,6 +526,7 @@ export function buildCodexAccountEntries(params: {
             updatedAt,
             boundMachineNames,
             refreshableMachineId,
+            sourceMachineName,
             quotaStale: serverStale && (!daemonEntry || now - daemonEntry.updatedAt > 86_400_000),
             quotaReset: serverReset && windows.length === 0,
         };
@@ -363,28 +537,42 @@ export function buildUnifiedProviders(params: {
     machine?: Machine;
     machines: readonly Machine[];
     snapshot: AgentUsageSnapshot | null;
+    allCodexAccountWindows?: Record<string, CodexAccountWindowSnapshot>;
     codexProfiles: readonly CodexAccountProfile[];
     codexBindings: readonly CodexMachineBinding[];
+    codexAccountsLoading?: boolean;
     activeCodexProfileId?: string | null;
     now: number;
 }): UnifiedProviderUsage[] {
-    const { machine, machines, snapshot, codexProfiles, codexBindings, activeCodexProfileId, now } = params;
+    const {
+        machine,
+        machines,
+        snapshot,
+        allCodexAccountWindows,
+        codexProfiles,
+        codexBindings,
+        codexAccountsLoading = false,
+        activeCodexProfileId,
+        now,
+    } = params;
     const cliAvailability = machine?.metadata?.cliAvailability;
+    const machineLabel = getMachineLabel(machine, machine?.id);
 
     const codexEntries = buildCodexAccountEntries({
         profiles: codexProfiles,
         bindings: codexBindings,
         machines,
-        codexAccountWindows: snapshot?.codexAccountWindows,
+        codexAccountWindows: allCodexAccountWindows ?? snapshot?.codexAccountWindows,
+        preferredMachineId: machine?.id ?? null,
         now,
     });
 
     const rows: UnifiedProviderUsage[] = [];
 
-    // 1. Codex provider row
+    // 1. Codex provider row — strictly bind displayed account and refresh target.
     const activeCodexEntry = codexEntries.find((entry) => entry.profile.id === activeCodexProfileId)
         ?? codexEntries[0];
-    const daemonCodex = snapshot?.providers.codex;
+    const localCodex = snapshot?.providers.codex;
 
     if (activeCodexEntry) {
         const windows = activeCodexEntry.windows;
@@ -397,9 +585,10 @@ export function buildUnifiedProviders(params: {
                 : activeCodexEntry.profile.status !== 'available'
                     ? 'unauthenticated'
                     : 'unavailable',
-            planType: activeCodexEntry.planType ?? daemonCodex?.planType ?? null,
+            planType: activeCodexEntry.planType,
             accountLabel: activeCodexEntry.profile.displayName,
-            updatedAt: activeCodexEntry.updatedAt ?? daemonCodex?.updatedAt ?? null,
+            sourceMachineName: activeCodexEntry.sourceMachineName,
+            updatedAt: activeCodexEntry.updatedAt,
             windows,
             tightestWindow: tightest,
             errorCode: windows.length > 0
@@ -407,22 +596,52 @@ export function buildUnifiedProviders(params: {
                 : activeCodexEntry.profile.status !== 'available'
                     ? 'not-signed-in'
                     : null,
+            stale: activeCodexEntry.quotaStale,
+            retryAt: null,
             awaitingInitialRead: windows.length === 0 && activeCodexEntry.profile.status === 'available',
+            refreshTarget: {
+                kind: 'managed-codex',
+                profileId: activeCodexEntry.profile.id,
+                machineId: activeCodexEntry.refreshableMachineId,
+            },
             codexAccounts: codexEntries,
         });
-    } else if (daemonCodex) {
-        const activeWindows = getActiveWindows(daemonCodex.windows, now);
+    } else if (codexAccountsLoading) {
+        // Do not fall back to local machine Codex while managed accounts are still loading.
         rows.push({
             provider: 'codex',
             displayName: PROVIDER_DISPLAY_NAMES.codex,
-            status: daemonCodex.status === 'ok' && activeWindows.length === 0 ? 'unavailable' : daemonCodex.status,
-            planType: daemonCodex.planType ?? null,
-            accountLabel: daemonCodex.accountLabel ?? null,
-            updatedAt: daemonCodex.updatedAt,
+            status: 'unavailable',
+            planType: null,
+            accountLabel: null,
+            sourceMachineName: machineLabel,
+            updatedAt: null,
+            windows: [],
+            tightestWindow: null,
+            errorCode: null,
+            stale: false,
+            retryAt: null,
+            awaitingInitialRead: true,
+            refreshTarget: { kind: 'machine-provider', provider: 'codex', machineId: null },
+            codexAccounts: [],
+        });
+    } else if (localCodex && localCodex.source !== 'managed-profile') {
+        const activeWindows = getActiveWindows(localCodex.windows, now);
+        rows.push({
+            provider: 'codex',
+            displayName: PROVIDER_DISPLAY_NAMES.codex,
+            status: localCodex.status === 'ok' && activeWindows.length === 0 ? 'unavailable' : localCodex.status,
+            planType: localCodex.planType ?? null,
+            accountLabel: localCodex.accountLabel ?? null,
+            sourceMachineName: machineLabel,
+            updatedAt: localCodex.updatedAt,
             windows: activeWindows,
             tightestWindow: getTightestWindow(activeWindows, now),
-            errorCode: daemonCodex.errorCode ?? null,
-            awaitingInitialRead: false,
+            errorCode: localCodex.errorCode ?? null,
+            stale: localCodex.stale === true,
+            retryAt: localCodex.retryAt ?? null,
+            awaitingInitialRead: localCodex.status === 'unavailable' && localCodex.errorCode === null,
+            refreshTarget: { kind: 'machine-provider', provider: 'codex', machineId: machine?.id ?? null },
             codexAccounts: [],
         });
     } else {
@@ -433,16 +652,20 @@ export function buildUnifiedProviders(params: {
             status: 'unavailable',
             planType: null,
             accountLabel: null,
+            sourceMachineName: machineLabel,
             updatedAt: null,
             windows: [],
             tightestWindow: null,
             errorCode: installed ? null : 'not-installed',
-            awaitingInitialRead: installed,
+            stale: false,
+            retryAt: null,
+            awaitingInitialRead: installed && Boolean(machine),
+            refreshTarget: { kind: 'machine-provider', provider: 'codex', machineId: machine?.id ?? null },
             codexAccounts: [],
         });
     }
 
-    // 2. Antigravity & 3. Claude provider rows
+    // 2. Antigravity & 3. Claude provider rows (strictly scoped to selectedMachine).
     for (const providerId of ['antigravity', 'claude'] as const) {
         const providerSnap = snapshot?.providers[providerId];
         const installedFlag = providerId === 'antigravity'
@@ -457,11 +680,15 @@ export function buildUnifiedProviders(params: {
                 status: providerSnap.status === 'ok' && activeWindows.length === 0 ? 'unavailable' : providerSnap.status,
                 planType: providerSnap.planType ?? null,
                 accountLabel: providerSnap.accountLabel ?? null,
+                sourceMachineName: machineLabel,
                 updatedAt: providerSnap.updatedAt,
                 windows: activeWindows,
                 tightestWindow: getTightestWindow(activeWindows, now),
                 errorCode: providerSnap.errorCode ?? null,
+                stale: providerSnap.stale === true,
+                retryAt: providerSnap.retryAt ?? null,
                 awaitingInitialRead: false,
+                refreshTarget: { kind: 'machine-provider', provider: providerId, machineId: machine?.id ?? null },
             });
         } else if (installedFlag !== false) {
             rows.push({
@@ -470,11 +697,15 @@ export function buildUnifiedProviders(params: {
                 status: 'unavailable',
                 planType: null,
                 accountLabel: null,
+                sourceMachineName: machineLabel,
                 updatedAt: null,
                 windows: [],
                 tightestWindow: null,
                 errorCode: null,
+                stale: false,
+                retryAt: null,
                 awaitingInitialRead: Boolean(machine),
+                refreshTarget: { kind: 'machine-provider', provider: providerId, machineId: machine?.id ?? null },
             });
         } else {
             rows.push({
@@ -483,11 +714,15 @@ export function buildUnifiedProviders(params: {
                 status: 'unavailable',
                 planType: null,
                 accountLabel: null,
+                sourceMachineName: machineLabel,
                 updatedAt: null,
                 windows: [],
                 tightestWindow: null,
                 errorCode: 'not-installed',
+                stale: false,
+                retryAt: null,
                 awaitingInitialRead: false,
+                refreshTarget: { kind: 'machine-provider', provider: providerId, machineId: machine?.id ?? null },
             });
         }
     }

@@ -2,7 +2,7 @@ import React from 'react';
 import { View, ScrollView, Pressable } from 'react-native';
 import { Text } from '@/components/StyledText';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
-import { UsageDataPoint } from '@/sync/apiUsage';
+import { getUsageBucketTotal, type UsageDataPoint } from '@/sync/usageAggregation';
 import { t } from '@/text';
 
 interface UsageChartProps {
@@ -81,14 +81,14 @@ export const UsageChart: React.FC<UsageChartProps> = ({
         );
     }
 
-    const getValueForDataPoint = (point: UsageDataPoint): number => {
-        if (metric === 'tokens') {
-            return Object.values(point.tokens).reduce((sum, val) => sum + (val || 0), 0);
-        }
-        return Object.values(point.cost).reduce((sum, val) => sum + (val || 0), 0);
-    };
+    const getValueForDataPoint = (point: UsageDataPoint): number => (
+        metric === 'tokens'
+            ? getUsageBucketTotal(point.tokens)
+            : getUsageBucketTotal(point.cost)
+    );
 
-    const maxValue = Math.max(...data.map(getValueForDataPoint), 1);
+    const rawMaxValue = Math.max(...data.map(getValueForDataPoint), 0);
+    const maxValue = rawMaxValue > 0 ? rawMaxValue : 1;
     // Reserve space for the top value label and bottom rotated date axis so max bars never clip.
     const plotHeight = Math.max(48, height - VALUE_LABEL_SPACE - BOTTOM_LABEL_SPACE);
 

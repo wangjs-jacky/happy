@@ -183,4 +183,50 @@ describe('quota probe credential preservation', () => {
     await retryPendingCodexProbeCredentials(api, 'machine'); expect(uploads).toBe(0);
     expect(await stat(launch.home)).toBeDefined(); await finishCodexQuotaProbe(launch);
   });
+
+  it('finalizes and cleans probe credentials before invoking onLimitsObserved, even if observer hangs', async () => {
+    let observedPayload: { profileId: string; observedAt: number; accepted: boolean } | null = null;
+    let pendingAtCallbackTime: string[] = ['uninitialized'];
+    let observerStarted!: () => void;
+    const observerStartedPromise = new Promise<void>((resolve) => {
+      observerStarted = resolve;
+    });
+    const reset = Math.floor(Date.now() / 1000) + 86400;
+    const result = await withCodexQuotaProbe(
+      {
+        ...api,
+        reportCodexAccountQuotaProbe: async () => ({ accepted: false }),
+      },
+      'machine',
+      'g'.repeat(43),
+      async (env) => {
+        await writeProbeOutput(env);
+        return {
+          rateLimits: {
+            limitId: 'codex',
+            primary: { usedPercent: 25, windowDurationMins: 10080, resetsAt: reset },
+            secondary: { usedPercent: 10, windowDurationMins: 300, resetsAt: reset },
+          },
+        };
+      },
+      async (event) => {
+        pendingAtCallbackTime = await pendingHomes();
+        observedPayload = { profileId: event.profileId, observedAt: event.observedAt, accepted: event.accepted };
+        observerStarted();
+        // Simulate a hung daemon state ACK: withCodexQuotaProbe MUST already have resolved and cleaned up!
+        await new Promise(() => {});
+      },
+    );
+
+    expect(result).toEqual({ type: 'success', accepted: false });
+    await observerStartedPromise;
+    // Temporary credential directory was already finalized and removed BEFORE onLimitsObserved ran.
+    expect(pendingAtCallbackTime).toEqual([]);
+    expect(await pendingHomes()).toEqual([]);
+    expect(observedPayload).toEqual({
+      profileId: 'profile',
+      observedAt: expect.any(Number),
+      accepted: false,
+    });
+  });
 });
