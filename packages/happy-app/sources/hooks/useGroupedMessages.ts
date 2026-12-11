@@ -8,6 +8,7 @@ import { getSkillNamesFromTool } from '@/utils/conversationActivity';
 import { isGeneratedImageFileInput } from '@/hooks/generatedImagesModel';
 import type { Session } from '@/sync/storageTypes';
 import { readAgentRoleResult } from '@/components/tools/views/agentRoleResult';
+import { isTodoChecklistTool } from '@/utils/todoChecklist';
 
 // Display item types for the grouped message list
 export type TextItem = {
@@ -99,6 +100,7 @@ export function groupMessagesForDisplay(
 ): DisplayItem[] {
     const currentTurnActive = options.currentTurnActive ?? false;
     messages = filterSupersededUserMessages(messages);
+    messages = coalesceTurnTodoChecklists(messages);
     const turnOf = getTurnAssignments(messages);
     messages = settleInactiveToolMessagesForDisplay(messages, turnOf, currentTurnActive);
 
@@ -173,7 +175,7 @@ export function groupMessagesForDisplay(
 
     const visibleForToolGrouping = (msg: Message, index: number): boolean => {
         if (hiddenWorkIndexes.has(index)) return false;
-        if (isInvisibleMessage(msg) || isInlineToolResult(msg)) return false;
+        if (isInvisibleMessage(msg) || isInlineToolResult(msg) || isTodoChecklistMessage(msg)) return false;
         return msg.kind === 'tool-call';
     };
 
@@ -423,7 +425,7 @@ export function groupToolCallsForDisplay(
     const showRunning = options.showRunning ?? true;
     const toolRuns = collectToolRuns(messages, (msg) => {
         if (msg.kind !== 'tool-call') return false;
-        if (isInvisibleMessage(msg) || isInlineToolResult(msg)) return false;
+        if (isInvisibleMessage(msg) || isInlineToolResult(msg) || isTodoChecklistMessage(msg)) return false;
         return true;
     });
 
@@ -713,6 +715,69 @@ function isInvisibleMessage(msg: Message): boolean {
 /** Delivered files and verified role-save receipts stay reachable in the transcript. */
 function isInlineToolResult(msg: Message): boolean {
     return msg.kind === 'tool-call' && (msg.tool.name === 'file' || readAgentRoleResult(msg.tool) !== null);
+}
+
+function isTodoChecklistMessage(msg: Message): boolean {
+    return msg.kind === 'tool-call' && isTodoChecklistTool(msg.tool);
+}
+
+/**
+ * Antigravity `update_steps` and Claude `TodoWrite` emit a full step snapshot on
+ * each progress update. Coalesce snapshots within the same assistant turn onto the
+ * earliest checklist entry in that turn so the checklist updates smoothly in place
+ * with a stable key instead of repeating cards across the timeline.
+ */
+function coalesceTurnTodoChecklists(messages: Message[]): Message[] {
+    const turnOf = getTurnAssignments(messages);
+    const indexesByTurn = new Map<number, number[]>();
+
+    for (let i = 0; i < messages.length; i++) {
+        if (!isTodoChecklistMessage(messages[i])) continue;
+        const turn = turnOf[i];
+        const list = indexesByTurn.get(turn);
+        if (list) list.push(i);
+        else indexesByTurn.set(turn, [i]);
+    }
+
+    const latestByAnchor = new Map<number, Message>();
+    const supersededIndexes = new Set<number>();
+    for (const indexes of indexesByTurn.values()) {
+        if (indexes.length < 2) continue;
+        // messages is newest-first: smallest index is latest snapshot, largest is anchor.
+        const newestIdx = indexes[0];
+        const anchorIdx = indexes[indexes.length - 1];
+        latestByAnchor.set(anchorIdx, messages[newestIdx]);
+        for (let k = 0; k < indexes.length - 1; k++) {
+            supersededIndexes.add(indexes[k]);
+        }
+    }
+
+    if (supersededIndexes.size === 0) {
+        return messages;
+    }
+
+    const result: Message[] = [];
+    for (let i = 0; i < messages.length; i++) {
+        if (supersededIndexes.has(i)) continue;
+        const latest = latestByAnchor.get(i);
+        const current = messages[i];
+        if (latest && latest.kind === 'tool-call' && current.kind === 'tool-call') {
+            result.push({
+                ...current,
+                tool: {
+                    ...current.tool,
+                    input: latest.tool.input,
+                    result: latest.tool.result,
+                    state: latest.tool.state,
+                    completedAt: latest.tool.completedAt,
+                },
+            });
+            continue;
+        }
+        result.push(current);
+    }
+
+    return result;
 }
 
 function isImageAttachment(msg: Message): boolean {

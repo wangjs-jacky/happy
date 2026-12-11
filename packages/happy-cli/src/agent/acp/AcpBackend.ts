@@ -111,6 +111,7 @@ import {
   handlePlanUpdate,
   handleThinkingUpdate,
 } from './sessionUpdateHandlers';
+import { createAntigravityUpdateStepsTracker } from './acpPlan';
 
 /**
  * Extended RequestPermissionRequest with additional fields that may be present
@@ -451,6 +452,8 @@ export class AcpBackend implements AgentBackend {
 
   /** Transport handler for agent-specific behavior */
   private readonly transport: TransportHandler;
+  /** Intercepts Antigravity `update_steps` tool calls into standard ACP plan events */
+  private readonly antigravityUpdateSteps = createAntigravityUpdateStepsTracker();
 
   constructor(private options: AcpBackendOptions) {
     this.transport = options.transportHandler ?? new DefaultTransport(options.agentName);
@@ -1001,6 +1004,23 @@ export class AcpBackend implements AgentBackend {
 
     const ctx = this.createHandlerContext();
 
+    if (
+      this.options.agentName === 'antigravity' &&
+      (sessionUpdateType === 'tool_call' || sessionUpdateType === 'tool_call_update')
+    ) {
+      const intercepted = this.antigravityUpdateSteps.intercept(
+        notification.sessionId,
+        update as Record<string, unknown>,
+      );
+      if (intercepted.action === 'drop') {
+        return;
+      }
+      if (intercepted.action === 'plan') {
+        handlePlanUpdate({ sessionUpdate: 'plan', entries: intercepted.entries }, ctx);
+        return;
+      }
+    }
+
     // Dispatch to appropriate handler based on update type
     if (sessionUpdateType === 'agent_message_chunk') {
       handleAgentMessageChunk(update as SessionUpdate, ctx);
@@ -1022,6 +1042,11 @@ export class AcpBackend implements AgentBackend {
 
     if (sessionUpdateType === 'tool_call') {
       handleToolCall(update as SessionUpdate, ctx);
+      return;
+    }
+
+    if (sessionUpdateType === 'plan') {
+      handlePlanUpdate(update as SessionUpdate, ctx);
       return;
     }
 
@@ -1073,6 +1098,7 @@ export class AcpBackend implements AgentBackend {
       'tool_call_update',
       'agent_thought_chunk',
       'tool_call',
+      'plan',
       'available_commands_update',
       'config_option_update',
       'config_options_update',
@@ -1417,6 +1443,7 @@ export class AcpBackend implements AgentBackend {
     this.acpSessionId = null;
     this.activeToolCalls.clear();
     this.toolCallStates.clear();
+    this.antigravityUpdateSteps.clear();
     // Clear all tool call timeouts
     for (const timeout of this.toolCallTimeouts.values()) {
       clearTimeout(timeout);

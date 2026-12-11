@@ -1154,3 +1154,82 @@ describe('native asynchronous question visibility', () => {
         }
     });
 });
+
+describe('TodoWrite task checklist coalescing and grouping', () => {
+    function todoMessage(
+        id: string,
+        createdAt: number,
+        todos: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed' }>,
+        options: { state?: ToolCallMessage['tool']['state']; pendingPermission?: boolean } = {},
+    ): ToolCallMessage {
+        const msg = toolMessage(id, createdAt, { name: 'TodoWrite', ...options });
+        msg.tool.input = { todos };
+        msg.tool.result = { oldTodos: [], newTodos: todos };
+        return msg;
+    }
+
+    it.each([true, false])('coalesces multiple checklist updates within one turn onto the earliest anchor (groupToolCalls=%s)', (enabled) => {
+        const first = todoMessage('todo-1', 10, [
+            { content: 'Step 1', status: 'in_progress' },
+            { content: 'Step 2', status: 'pending' },
+        ]);
+        const cmd = toolMessage('bash-1', 20);
+        const second = todoMessage('todo-2', 30, [
+            { content: 'Step 1', status: 'completed' },
+            { content: 'Step 2', status: 'in_progress' },
+        ]);
+        const user: Message = { kind: 'user-text', id: 'user-1', localId: null, createdAt: 5, text: 'Run steps' };
+
+        // Newest-first message order, active turn
+        const items = groupMessagesForDisplay([second, cmd, first, user], enabled, { currentTurnActive: true });
+
+        const checklistItems = items.filter(
+            (item) => item.type === 'message' && item.message.kind === 'tool-call' && item.message.tool.name === 'TodoWrite',
+        );
+        expect(checklistItems).toHaveLength(1);
+        expect(checklistItems[0]).toMatchObject({
+            type: 'message',
+            id: 'todo-1',
+            message: {
+                id: 'todo-1',
+                createdAt: 10,
+                tool: {
+                    name: 'TodoWrite',
+                    result: {
+                        newTodos: [
+                            { content: 'Step 1', status: 'completed' },
+                            { content: 'Step 2', status: 'in_progress' },
+                        ],
+                    },
+                },
+            },
+        });
+        expect(items.some((item) => item.id === 'todo-2')).toBe(false);
+    });
+
+    it('keeps checklists from separate turns independent and prevents folding into tool-groups', () => {
+        const turn1Todo = todoMessage('turn1-todo', 10, [{ content: 'Turn 1', status: 'completed' }]);
+        const turn1User: Message = { kind: 'user-text', id: 'user-1', localId: null, createdAt: 5, text: 'First' };
+        const turn2Before = toolMessage('bash-before', 25);
+        const turn2Todo = todoMessage('turn2-todo', 30, [{ content: 'Turn 2', status: 'in_progress' }]);
+        const turn2After = toolMessage('bash-after', 35);
+        const turn2User: Message = { kind: 'user-text', id: 'user-2', localId: null, createdAt: 20, text: 'Second' };
+
+        const items = groupMessagesForDisplay(
+            [turn2After, turn2Todo, turn2Before, turn2User, turn1Todo, turn1User],
+            true,
+            { currentTurnActive: true },
+        );
+
+        expect(items.filter((item) => item.type === 'message' && item.message.kind === 'tool-call' && item.message.tool.name === 'TodoWrite').map((item) => item.id)).toEqual([
+            'turn2-todo',
+            'turn1-todo',
+        ]);
+        const nested = groupToolCallsForDisplay([turn2After, turn2Todo, turn2Before], true, { groupSingleToolCalls: true });
+        expect(nested.map((item) => [item.type, item.id])).toEqual([
+            ['tool-group', 'group-bash-after'],
+            ['message', 'turn2-todo'],
+            ['tool-group', 'group-bash-before'],
+        ]);
+    });
+});
