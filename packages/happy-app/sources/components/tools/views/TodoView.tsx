@@ -136,19 +136,17 @@ export const TodoView = React.memo<ToolViewProps>(({ tool }) => {
                         const iconColor = getStepIconColor(todo.status);
 
                         let textStyle: object | object[] = [styles.stepText, styles.pendingText];
-                        let statusTextStyle: object | object[] = [styles.stepStatusLabel, styles.statusMutedLabel];
+                        let statusTextStyle: object | object[] = styles.stepStatusLabel;
                         if (todo.status === 'completed') {
                             textStyle = [styles.stepText, styles.completedText];
-                            statusTextStyle = [styles.stepStatusLabel, styles.statusCompletedLabel];
                         } else if (todo.status === 'skipped') {
                             textStyle = [styles.stepText, styles.skippedText];
-                            statusTextStyle = [styles.stepStatusLabel, styles.statusMutedLabel];
                         } else if (todo.status === 'in_progress') {
                             textStyle = [styles.stepText, styles.inProgressText];
-                            statusTextStyle = [styles.stepStatusLabel, styles.statusInProgressLabel];
+                            statusTextStyle = [styles.stepStatusLabel, styles.statusEmphasizedLabel];
                         } else if (todo.status === 'failed') {
                             textStyle = [styles.stepText, styles.failedText];
-                            statusTextStyle = [styles.stepStatusLabel, styles.statusFailedLabel];
+                            statusTextStyle = [styles.stepStatusLabel, styles.statusEmphasizedLabel];
                         }
 
                         return (
@@ -269,37 +267,28 @@ const styles = StyleSheet.create((theme) => ({
         ...Typography.default('semiBold'),
     },
     pendingText: {
-        color: theme.colors.textSecondary,
+        color: theme.colors.text,
     },
     completedText: {
-        color: theme.colors.textSecondary,
+        color: theme.colors.text,
         textDecorationLine: 'line-through',
     },
     skippedText: {
-        color: theme.colors.textSecondary,
+        color: theme.colors.text,
         fontStyle: 'italic',
     },
     failedText: {
-        color: theme.colors.textDestructive,
+        color: theme.colors.text,
+        ...Typography.default('semiBold'),
     },
     stepStatusLabel: {
         flexShrink: 0,
         fontSize: 12,
         lineHeight: 19,
+        color: theme.colors.text,
         ...Typography.default(),
     },
-    statusCompletedLabel: {
-        color: theme.colors.success,
-    },
-    statusInProgressLabel: {
-        color: theme.colors.textLink,
+    statusEmphasizedLabel: {
         ...Typography.default('semiBold'),
-    },
-    statusFailedLabel: {
-        color: theme.colors.textDestructive,
-        ...Typography.default('semiBold'),
-    },
-    statusMutedLabel: {
-        color: theme.colors.textSecondary,
     },
 }));

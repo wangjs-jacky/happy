@@ -1160,11 +1160,14 @@ describe('TodoWrite task checklist coalescing and grouping', () => {
         id: string,
         createdAt: number,
         todos: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed' }>,
-        options: { state?: ToolCallMessage['tool']['state']; pendingPermission?: boolean } = {},
+        options: { state?: ToolCallMessage['tool']['state']; pendingPermission?: boolean; completedAt?: number } = {},
     ): ToolCallMessage {
         const msg = toolMessage(id, createdAt, { name: 'TodoWrite', ...options });
         msg.tool.input = { todos };
         msg.tool.result = { oldTodos: [], newTodos: todos };
+        if (options.completedAt !== undefined) {
+            msg.tool.completedAt = options.completedAt;
+        }
         return msg;
     }
 
@@ -1281,5 +1284,36 @@ describe('TodoWrite task checklist coalescing and grouping', () => {
                 },
             },
         });
+    });
+
+    it.each([true, false])('chooses the winning snapshot by completedAt when overlapping TodoWrite calls finish out of order (groupToolCalls=%s)', (enabled) => {
+        // earlierStarted finishes AFTER laterStarted
+        const earlierStarted = todoMessage('todo-1', 10, [{ content: 'Latest finished', status: 'completed' }], { completedAt: 50 });
+        const laterStarted = todoMessage('todo-2', 20, [{ content: 'Earlier finished', status: 'in_progress' }], { completedAt: 30 });
+        const user: Message = { kind: 'user-text', id: 'user-1', localId: null, createdAt: 5, text: 'Run' };
+
+        const items = groupMessagesForDisplay([laterStarted, earlierStarted, user], enabled, { currentTurnActive: true });
+        const todoItems = items.filter(
+            (item) => item.type === 'message' && item.message.kind === 'tool-call' && item.message.tool.name === 'TodoWrite',
+        );
+        expect(todoItems).toHaveLength(1);
+        expect(todoItems[0]).toMatchObject({
+            id: 'todo-1',
+            message: {
+                tool: {
+                    completedAt: 50,
+                    result: { newTodos: [{ content: 'Latest finished', status: 'completed' }] },
+                },
+            },
+        });
+
+        // An earlier-completed clear must not hide a later-completed non-empty checklist
+        const earlyClear = todoMessage('todo-clear', 20, [], { completedAt: 30 });
+        const itemsAfterEarlyClear = groupMessagesForDisplay([earlyClear, earlierStarted, user], enabled, { currentTurnActive: true });
+        const surviving = itemsAfterEarlyClear.filter(
+            (item) => item.type === 'message' && item.message.kind === 'tool-call' && item.message.tool.name === 'TodoWrite',
+        );
+        expect(surviving).toHaveLength(1);
+        expect(surviving[0]).toMatchObject({ id: 'todo-1' });
     });
 });

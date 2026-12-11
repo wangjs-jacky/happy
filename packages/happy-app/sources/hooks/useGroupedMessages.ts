@@ -729,14 +729,23 @@ function isExplicitTodoClearMessage(msg: Message): boolean {
     return msg.kind === 'tool-call' && isExplicitTodoClearTool(msg.tool);
 }
 
+function getCompletedTodoTimestamp(msg: Message): number {
+    if (msg.kind === 'tool-call') {
+        return msg.tool.completedAt ?? msg.createdAt;
+    }
+    return msg.createdAt;
+}
+
 /**
  * Antigravity `update_steps` and Claude `TodoWrite` emit a full step snapshot on
  * each progress update. Coalesce completed snapshots within the same assistant turn
  * onto the earliest completed checklist entry in that turn so the checklist updates
  * smoothly in place with a stable key instead of repeating cards across the timeline.
  * Unfinished running previews stay separate so an interrupted call never replaces a
- * committed snapshot. If the latest completed snapshot in the turn is an explicit
- * empty clear (`[]`), drop the cleared plan entries from that turn cleanly.
+ * committed snapshot. The winning snapshot is chosen by `completedAt` (matching the
+ * reducer's result-time ordering when calls overlap). If the latest completed
+ * snapshot in the turn is an explicit empty clear (`[]`), drop the cleared plan
+ * entries from that turn cleanly.
  */
 function coalesceTurnTodoChecklists(messages: Message[]): Message[] {
     const turnOf = getTurnAssignments(messages);
@@ -753,9 +762,19 @@ function coalesceTurnTodoChecklists(messages: Message[]): Message[] {
     const latestByAnchor = new Map<number, Message>();
     const droppedIndexes = new Set<number>();
     for (const indexes of indexesByTurn.values()) {
-        // messages is newest-first: smallest index is latest snapshot, largest is anchor.
-        const newestIdx = indexes[0];
-        if (isExplicitTodoClearMessage(messages[newestIdx])) {
+        // messages is newest-first by createdAt: largest index is oldest display anchor.
+        // Pick the winning snapshot by completion time (tie-breaking toward newer createdAt).
+        let winnerIdx = indexes[0];
+        let winnerTime = getCompletedTodoTimestamp(messages[winnerIdx]);
+        for (let k = 1; k < indexes.length; k++) {
+            const idx = indexes[k];
+            const time = getCompletedTodoTimestamp(messages[idx]);
+            if (time > winnerTime) {
+                winnerIdx = idx;
+                winnerTime = time;
+            }
+        }
+        if (isExplicitTodoClearMessage(messages[winnerIdx])) {
             for (const index of indexes) {
                 droppedIndexes.add(index);
             }
@@ -763,9 +782,13 @@ function coalesceTurnTodoChecklists(messages: Message[]): Message[] {
         }
         if (indexes.length < 2) continue;
         const anchorIdx = indexes[indexes.length - 1];
-        latestByAnchor.set(anchorIdx, messages[newestIdx]);
-        for (let k = 0; k < indexes.length - 1; k++) {
-            droppedIndexes.add(indexes[k]);
+        if (winnerIdx !== anchorIdx) {
+            latestByAnchor.set(anchorIdx, messages[winnerIdx]);
+        }
+        for (const idx of indexes) {
+            if (idx !== anchorIdx) {
+                droppedIndexes.add(idx);
+            }
         }
     }
 

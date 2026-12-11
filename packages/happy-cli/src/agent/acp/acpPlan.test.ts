@@ -190,6 +190,43 @@ describe('createAntigravityUpdateStepsTracker', () => {
     ).toEqual({ action: 'drop', toolCallId: 'call_cancelled', lifecycle: 'terminal' });
   });
 
+  it('retains partial rawOutput/content diagnostic details across updates until a bare failed terminal frame', () => {
+    const tracker = createAntigravityUpdateStepsTracker();
+
+    expect(
+      tracker.intercept('sess-1', {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_partial_fail',
+        title: 'Run update_steps',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { steps: [{ title: 'Step 1', status: 'in_progress' }] },
+      }),
+    ).toEqual({ action: 'drop', toolCallId: 'call_partial_fail', lifecycle: 'started' });
+
+    expect(
+      tracker.intercept('sess-1', {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_partial_fail',
+        status: 'in_progress',
+        content: [{ type: 'content', content: { type: 'text', text: 'Checklist schema rejected by host' } }],
+      }),
+    ).toEqual({ action: 'drop', toolCallId: 'call_partial_fail', lifecycle: 'none' });
+
+    expect(
+      tracker.intercept('sess-1', {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_partial_fail',
+        status: 'failed',
+      }),
+    ).toEqual({
+      action: 'error',
+      toolCallId: 'call_partial_fail',
+      errorDetail: 'Checklist schema rejected by host',
+      lifecycle: 'terminal',
+    });
+  });
+
   it('abandons pending calls so late completions from an ended prompt are dropped', () => {
     const tracker = createAntigravityUpdateStepsTracker();
 

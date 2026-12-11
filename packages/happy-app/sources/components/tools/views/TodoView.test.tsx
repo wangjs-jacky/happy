@@ -164,6 +164,10 @@ describe('TodoView task checklist', () => {
             expect(row.props.role).toBe('listitem');
             const statusText = renderer.root.findByProps({ testID: `todo-checklist-step-status-${expected.index}` });
             expect(statusText.props.children).toBe(expected.statusText);
+            const statusFlatStyle = Array.isArray(statusText.props.style)
+                ? Object.assign({}, ...statusText.props.style)
+                : statusText.props.style;
+            expect(statusFlatStyle.color).toBe(theme.colors.text);
             const icon = row.findByType('Ionicons');
             expect(icon.props.name).toBe(expected.icon);
             expect(icon.props.color).toBe(expected.color);
@@ -173,9 +177,34 @@ describe('TodoView task checklist', () => {
         // Completed and skipped steps have distinct text treatments as well as distinct visible labels
         const completedContentText = renderer.root.findByProps({ testID: 'todo-checklist-step-0' }).findAllByType('Text')[0];
         const skippedContentText = renderer.root.findByProps({ testID: 'todo-checklist-step-3' }).findAllByType('Text')[0];
-        expect(completedContentText.props.style).toContainEqual(expect.objectContaining({ textDecorationLine: 'line-through' }));
-        expect(skippedContentText.props.style).toContainEqual(expect.objectContaining({ fontStyle: 'italic' }));
+        expect(completedContentText.props.style).toContainEqual(expect.objectContaining({ textDecorationLine: 'line-through', color: theme.colors.text }));
+        expect(skippedContentText.props.style).toContainEqual(expect.objectContaining({ fontStyle: 'italic', color: theme.colors.text }));
         expect(skippedContentText.props.style).not.toContainEqual(expect.objectContaining({ textDecorationLine: 'line-through' }));
+    });
+
+    it('uses high-contrast primary foreground text for all status labels in caramelLight', () => {
+        mocks.theme = mocks.themes.caramelLight;
+        const theme = mocks.themes.caramelLight;
+        const tool = makeTodoTool([
+            { content: 'Done task', status: 'completed' },
+            { content: 'Active task', status: 'in_progress' },
+            { content: 'Queued task', status: 'pending' },
+            { content: 'Skipped task', status: 'skipped' },
+            { content: 'Broken task', status: 'failed' },
+        ]);
+
+        let renderer!: TestRenderer.ReactTestRenderer;
+        act(() => {
+            renderer = TestRenderer.create(<TodoView tool={tool} metadata={null} messages={[]} />);
+        });
+
+        for (let i = 0; i < 5; i++) {
+            const statusText = renderer.root.findByProps({ testID: `todo-checklist-step-status-${i}` });
+            const statusFlatStyle = Array.isArray(statusText.props.style)
+                ? Object.assign({}, ...statusText.props.style)
+                : statusText.props.style;
+            expect(statusFlatStyle.color).toBe(theme.colors.text);
+        }
     });
 
     it('exposes combined VoiceOver accessibilityLabel while keeping visible status text on native iOS rows', () => {

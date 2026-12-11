@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { ClientSideConnection, ndJsonStream } from '@agentclientprotocol/sdk';
 import type { AgentMessage } from '../core';
-import { AcpBackend, normalizeAcpPermissionRequest } from './AcpBackend';
+import { AcpBackend, normalizeAcpPermissionRequest, normalizeIncomingAcpMessage } from './AcpBackend';
 
 describe('normalizeAcpPermissionRequest', () => {
   it('reads standard ACP toolCallId and rawInput fields', () => {
@@ -368,6 +369,192 @@ describe('AcpBackend plan and Antigravity update_steps handling', () => {
         payload: { entries: [] },
       },
     ]);
+    await backend.dispose();
+  });
+
+  it('normalizes Antigravity name/args and cancelled status across real ACP SDK ClientSideConnection validation', async () => {
+    const backend = new AcpBackend({
+      agentName: 'antigravity',
+      cwd: '/tmp',
+      command: 'agy',
+      args: ['acp'],
+    });
+    const emitted: AgentMessage[] = [];
+    backend.onMessage((msg) => emitted.push(msg));
+
+    const handleUpdate = (backend as unknown as { handleSessionUpdate: (params: unknown) => void }).handleSessionUpdate.bind(backend);
+    const encoder = new TextEncoder();
+    let enqueueRaw!: (line: string) => void;
+    let closeRaw!: () => void;
+    const rawReadable = new ReadableStream<Uint8Array>({
+      start(controller) {
+        enqueueRaw = (line) => controller.enqueue(encoder.encode(`${line}\n`));
+        closeRaw = () => controller.close();
+      },
+    });
+    const writable = new WritableStream<Uint8Array>();
+    const stream = ndJsonStream(writable, rawReadable);
+    stream.readable = stream.readable.pipeThrough(new TransformStream({
+      transform(message, controller) {
+        controller.enqueue(normalizeIncomingAcpMessage(message));
+      },
+    }));
+
+    const connection = new ClientSideConnection(
+      () => ({
+        sessionUpdate: async (params) => {
+          handleUpdate(params);
+        },
+        requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+      }),
+      stream,
+    );
+
+    // 1) Name/args-only update_steps (no title, no rawInput) survives SDK Zod validation
+    enqueueRaw(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-sdk',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_args_only',
+          name: 'update_steps',
+          kind: 'other',
+          status: 'in_progress',
+          args: { steps: [{ title: 'SDK step', status: 'in_progress' }] },
+        },
+      },
+    }));
+    enqueueRaw(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-sdk',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'call_args_only',
+          status: 'completed',
+        },
+      },
+    }));
+
+    // 2) status: 'cancelled' survives zToolCallStatus validation and cancels tracked update_steps cleanly
+    enqueueRaw(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-sdk',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_cancel_sdk',
+          title: 'Run update_steps',
+          kind: 'other',
+          status: 'in_progress',
+          rawInput: { steps: [{ title: 'Should cancel', status: 'pending' }] },
+        },
+      },
+    }));
+    enqueueRaw(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-sdk',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'call_cancel_sdk',
+          status: 'cancelled',
+        },
+      },
+    }));
+
+    // 3) Generic tool status: 'cancelled' also survives SDK validation
+    enqueueRaw(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-sdk',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_generic_cancel',
+          title: 'Run command',
+          kind: 'execute',
+          status: 'in_progress',
+        },
+      },
+    }));
+    enqueueRaw(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-sdk',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'call_generic_cancel',
+          status: 'cancelled',
+        },
+      },
+    }));
+
+    closeRaw();
+    await connection.closed;
+
+    expect(emitted.filter((m) => m.type === 'event' && m.name === 'plan')).toEqual([
+      {
+        type: 'event',
+        name: 'plan',
+        payload: { entries: [{ content: 'SDK step', status: 'in_progress' }] },
+      },
+    ]);
+    expect(emitted.some((m) => m.type === 'tool-call' && m.callId === 'call_cancel_sdk')).toBe(false);
+    expect(emitted).toContainEqual(expect.objectContaining({
+      type: 'tool-result',
+      callId: 'call_generic_cancel',
+      status: 'cancelled',
+    }));
+    await backend.dispose();
+  });
+
+  it('publishes completed update_steps immediately while keeping an active prompt busy until nativePrompt resolves', async () => {
+    const backend = new AcpBackend({
+      agentName: 'antigravity',
+      cwd: '/tmp',
+      command: 'agy',
+      args: ['acp'],
+    });
+    const emitted: AgentMessage[] = [];
+    backend.onMessage((msg) => emitted.push(msg));
+
+    const handleUpdate = (backend as unknown as { handleSessionUpdate: (params: unknown) => void }).handleSessionUpdate.bind(backend);
+    let resolvePrompt!: (value: { stopReason: string }) => void;
+    (backend as unknown as { acpSessionId: string }).acpSessionId = 'sess-agy';
+    (backend as unknown as { connection: { prompt: () => Promise<{ stopReason: string }> } }).connection = {
+      prompt: () => new Promise((resolve) => {
+        resolvePrompt = resolve;
+      }),
+    };
+
+    const promptPromise = backend.sendPrompt('sess-agy', 'Plan and work');
+    // One-shot completed update_steps while prompt is still executing
+    handleUpdate({
+      sessionId: 'sess-agy',
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_oneshot',
+        title: 'Run update_steps',
+        kind: 'other',
+        status: 'completed',
+        rawInput: { steps: [{ title: 'Investigate', status: 'in_progress' }] },
+      },
+    });
+
+    // Checklist publishes immediately, but NO premature idle is emitted while prompt is active
+    expect(emitted.filter((m) => m.type === 'event' && m.name === 'plan')).toHaveLength(1);
+    expect(emitted.some((m) => m.type === 'status' && m.status === 'idle')).toBe(false);
+
+    resolvePrompt({ stopReason: 'end_turn' });
+    await promptPromise;
+    expect(emitted.filter((m) => m.type === 'status' && m.status === 'idle')).toHaveLength(1);
     await backend.dispose();
   });
 });

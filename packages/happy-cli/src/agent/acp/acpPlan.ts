@@ -108,6 +108,9 @@ export function normalizeAcpPlanEntries(input: unknown): AcpPlanTodo[] | null {
   return todos.length > 0 ? todos : null;
 }
 
+export const ACP_UPDATE_TOOL_NAME_META = 'paws.acpUpdateToolName';
+export const ACP_UPDATE_CANCELLED_META = 'paws.acpUpdateCancelled';
+
 export type AntigravityUpdateStepsLifecycle = 'started' | 'none' | 'terminal';
 
 export type AntigravityUpdateStepsInterceptResult =
@@ -120,8 +123,28 @@ const MAX_TRACKED_UPDATE_STEPS_CALLS = 512;
 const DEFAULT_UPDATE_STEPS_FAILURE_DETAIL = 'Failed to update task checklist';
 
 type TrackedCallState =
-  | { terminal: false; entries: AcpPlanTodo[] | null }
+  | {
+      terminal: false;
+      entries: AcpPlanTodo[] | null;
+      rawOutput?: unknown;
+      content?: unknown;
+      error?: unknown;
+    }
   | { terminal: true };
+
+function getUpdateMeta(update: Record<string, unknown>): Record<string, unknown> | undefined {
+  return update._meta && typeof update._meta === 'object' && !Array.isArray(update._meta)
+    ? (update._meta as Record<string, unknown>)
+    : undefined;
+}
+
+export function getNormalizedAcpToolUpdateStatus(update: Record<string, unknown>): string | undefined {
+  const meta = getUpdateMeta(update);
+  if (meta?.[ACP_UPDATE_CANCELLED_META] === true) {
+    return 'cancelled';
+  }
+  return typeof update.status === 'string' ? update.status : undefined;
+}
 
 function extractTextFromFailurePayload(value: unknown): string | undefined {
   if (typeof value === 'string') {
@@ -156,15 +179,19 @@ function extractTextFromFailurePayload(value: unknown): string | undefined {
   return undefined;
 }
 
-function extractUpdateStepsFailureDetail(update: Record<string, unknown>): string {
-  return extractTextFromFailurePayload(update.rawOutput)
-    ?? extractTextFromFailurePayload(update.content)
-    ?? extractTextFromFailurePayload(update.error)
+function extractUpdateStepsFailureDetail(state: { rawOutput?: unknown; content?: unknown; error?: unknown }): string {
+  return extractTextFromFailurePayload(state.rawOutput)
+    ?? extractTextFromFailurePayload(state.content)
+    ?? extractTextFromFailurePayload(state.error)
     ?? DEFAULT_UPDATE_STEPS_FAILURE_DETAIL;
 }
 
 function isAntigravityUpdateStepsUpdate(update: Record<string, unknown>): boolean {
-  const nameMatches = update.name === 'update_steps' || update.title === 'Run update_steps';
+  const meta = getUpdateMeta(update);
+  const name = typeof update.name === 'string'
+    ? update.name
+    : (typeof meta?.[ACP_UPDATE_TOOL_NAME_META] === 'string' ? meta[ACP_UPDATE_TOOL_NAME_META] : undefined);
+  const nameMatches = name === 'update_steps' || update.title === 'Run update_steps';
   if (!nameMatches) {
     return false;
   }
@@ -232,13 +259,18 @@ export function createAntigravityUpdateStepsTracker() {
         return { action: 'pass' };
       }
 
-      const status = typeof update.status === 'string' ? update.status : undefined;
+      if (Object.hasOwn(update, 'rawOutput')) state.rawOutput = update.rawOutput;
+      if (Object.hasOwn(update, 'content')) state.content = update.content;
+      if (Object.hasOwn(update, 'error')) state.error = update.error;
+
+      const status = getNormalizedAcpToolUpdateStatus(update);
       if (status === 'failed') {
+        const errorDetail = extractUpdateStepsFailureDetail(state);
         setTracked(key, { terminal: true });
         return {
           action: 'error',
           toolCallId,
-          errorDetail: extractUpdateStepsFailureDetail(update),
+          errorDetail,
           lifecycle: 'terminal',
         };
       }
