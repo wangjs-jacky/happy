@@ -1,0 +1,181 @@
+name: Release public-share server from merged main
+
+on:
+  push:
+    branches: [ops/share-server-release]
+
+concurrency:
+  group: public-share-server-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TARGET_SHA: 0ad9228f321b6db06a5083d6dfa912cbed493b23
+      DEPLOY_HOST: root@47.115.228.20
+      DEPLOY_PORT: '22'
+      REMOTE_ROOT: /root/happy-server
+    steps:
+      - name: Checkout release helper
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check out exact merged main revision
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          test "$(git rev-parse origin/main)" = "$TARGET_SHA"
+          git checkout --detach "$TARGET_SHA"
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+
+      - name: Guard and configure verified SSH access
+        run: |
+          set -euo pipefail
+          test -n "${{ secrets.PAWS_WEB_DEPLOY_SSH_PRIVATE_KEY }}" || { echo '::error::Missing PAWS_WEB_DEPLOY_SSH_PRIVATE_KEY secret.'; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${{ secrets.PAWS_WEB_DEPLOY_SSH_PRIVATE_KEY }}" > ~/.ssh/id_paws_server_deploy
+          chmod 600 ~/.ssh/id_paws_server_deploy
+          cat >> ~/.ssh/config <<'EOF'
+          Host 47.115.228.20
+            IdentityFile ~/.ssh/id_paws_server_deploy
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+          EOF
+          cat >> ~/.ssh/known_hosts <<'EOF'
+          47.115.228.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIVfo18lZ0KyBKfSB3phd1CnYAQSH7DAYwVJ49HQOwM+
+          47.115.228.20 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDDcZOQThFyWm+OCABirON7FmBZpTzNv7sSm4VVOpF+kaq4bkLH2wBsMJbpjxut+OZM9bPQZr6m75eU1gZGuYHEkrlU67P6PknEzJXGcE6++UP/iqmKoOZZ1HTWDxUrkn1uhpU40h34O2xxu6vZTyRS3qBPtysrdC1vfhw57kK1fznx5qA47WTMP1yyVQ+NfRPH69zkWFseuiuI5hhDVpy+nCSuVIWwB1yynR4i04iakGrmrRhfw5vgiPqVCW0LM52bxLokukCtNMPCRzD9Odu/gEVDeo10vix1sersYtaYY+kO1c1PXZt+N2wQVbwBzCj0xy58KBSSQuYwGN3SPS1yTudSZYHdpHTSYMZv6+wLqmkmHi0mKz/iJsOMc0g1RimGIiJv8w1Aw5pj3z8I59nK49w+9PrggrNfaU8eP8+lr8ATcH35Qd45SGt4djbd+X6yw06+bp/EU1YIEIJARA5w0jdlDFnohQN0WZS6w5UExu87GpylJm+3hQj+n6IjsM=
+          47.115.228.20 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmQUBstAnrOJApt7mRCo0vqiQKe9AG6IgWcwZ+X/RxBwVNPQnCPWjfR3GnxeZOsB5D/6XLIKQAyj/0/N79BlEU=
+          EOF
+
+      - name: Verify production server prerequisites
+        run: |
+          set -euo pipefail
+          ssh -p "$DEPLOY_PORT" "$DEPLOY_HOST" bash -s -- "$REMOTE_ROOT" <<'REMOTE_SCRIPT'
+          set -euo pipefail
+          remote_root="$1"
+          test "$remote_root" = '/root/happy-server'
+          test -f "$remote_root/docker-compose.yml"
+          test "$(docker inspect happy-server --format '{{.State.Status}}')" = 'running'
+          env_dump="$(docker inspect happy-server --format '{{range .Config.Env}}{{println .}}{{end}}')"
+          for required_name in S3_HOST S3_ACCESS_KEY S3_SECRET_KEY S3_BUCKET PEXELS_API_KEY; do
+            if grep -q "^${required_name}=." <<<"$env_dump"; then
+              echo "$required_name=present"
+            else
+              echo "::error::$required_name is missing from the production server container." >&2
+              exit 1
+            fi
+          done
+          docker exec happy-server node -e "fetch('https://api.pexels.com/v1/curated?per_page=1',{headers:{Authorization:process.env.PEXELS_API_KEY}}).then(r=>{console.log('PEXELS_STATUS='+r.status);process.exit(r.ok?0:1)}).catch(e=>{console.error(e.message);process.exit(1)})"
+          curl -fsS --max-time 10 http://127.0.0.1:3005/health >/dev/null
+          docker inspect happy-server --format 'CURRENT_IMAGE={{.Image}} STARTED={{.State.StartedAt}} RESTARTS={{.RestartCount}}'
+          REMOTE_SCRIPT
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build server runtime from merged main
+        run: |
+          set -euo pipefail
+          pnpm --filter @slopus/happy-wire run build
+          pnpm --filter happy-server-self-host run build:runtime
+          test -s packages/happy-server/dist/standalone.mjs
+          grep -q '/share/covers/random' packages/happy-server/dist/standalone.mjs
+          shasum -a 256 packages/happy-server/dist/standalone.mjs
+
+      - name: Upload merged server runtime
+        run: |
+          set -euo pipefail
+          remote_release="$REMOTE_ROOT/releases/$TARGET_SHA"
+          ssh -p "$DEPLOY_PORT" "$DEPLOY_HOST" "install -d -m 700 '$remote_release'"
+          scp -P "$DEPLOY_PORT" packages/happy-server/dist/standalone.mjs "$DEPLOY_HOST:$remote_release/standalone.mjs.next"
+          local_sha="$(shasum -a 256 packages/happy-server/dist/standalone.mjs | awk '{print $1}')"
+          remote_sha="$(ssh -p "$DEPLOY_PORT" "$DEPLOY_HOST" "sha256sum '$remote_release/standalone.mjs.next' | awk '{print \$1}'")"
+          test "$local_sha" = "$remote_sha"
+
+      - name: Build, activate, and verify server image
+        id: deploy
+        run: |
+          set -euo pipefail
+          ssh -p "$DEPLOY_PORT" "$DEPLOY_HOST" bash -s -- "$REMOTE_ROOT" "$TARGET_SHA" <<'REMOTE_SCRIPT'
+          set -euo pipefail
+          remote_root="$1"
+          target_sha="$2"
+          test "$remote_root" = '/root/happy-server'
+          test "$target_sha" = '0ad9228f321b6db06a5083d6dfa912cbed493b23'
+          short_sha="${target_sha:0:12}"
+          release_dir="$remote_root/releases/$target_sha"
+          backup_image="happy-server:amd64-before-$short_sha"
+          test -s "$release_dir/standalone.mjs.next"
+          mv -f -- "$release_dir/standalone.mjs.next" "$release_dir/standalone.mjs"
+          if ! docker image inspect "$backup_image" >/dev/null 2>&1; then
+            docker tag happy-server:amd64 "$backup_image"
+          fi
+          cd "$release_dir"
+          printf '%s\n' \
+            "FROM $backup_image" \
+            'COPY standalone.mjs /usr/local/lib/node_modules/happy-server-self-host/dist/standalone.mjs' \
+            | DOCKER_BUILDKIT=0 docker build --label "paws.release.commit=$target_sha" -t happy-server:amd64 -f - .
+          docker run --rm --entrypoint sh happy-server:amd64 -c "grep -q '/share/covers/random' /usr/local/lib/node_modules/happy-server-self-host/dist/standalone.mjs"
+          cd "$remote_root"
+          docker compose up -d --force-recreate happy-server
+          healthy=0
+          for attempt in $(seq 1 30); do
+            if curl -fsS --max-time 5 http://127.0.0.1:3005/health >/dev/null; then
+              healthy=1
+              break
+            fi
+            sleep 2
+          done
+          test "$healthy" = '1'
+          test "$(docker inspect happy-server --format '{{.State.Status}}')" = 'running'
+          test "$(docker inspect happy-server --format '{{.RestartCount}}')" = '0'
+          test "$(docker image inspect happy-server:amd64 --format '{{index .Config.Labels "paws.release.commit"}}')" = "$target_sha"
+          status="$(curl -sS --max-time 10 -o /tmp/random-cover-probe -w '%{http_code}' http://127.0.0.1:3005/v1/sessions/release-probe/share/covers/random)"
+          test "$status" = '401'
+          echo "SERVER_RELEASE=$target_sha"
+          echo "LOCAL_RANDOM_COVER_ROUTE=$status"
+          docker inspect happy-server --format 'ACTIVE_IMAGE={{.Image}} STARTED={{.State.StartedAt}} RESTARTS={{.RestartCount}}'
+          REMOTE_SCRIPT
+
+      - name: Roll back failed activation
+        if: ${{ failure() && steps.deploy.outcome == 'failure' }}
+        run: |
+          set -uo pipefail
+          ssh -p "$DEPLOY_PORT" "$DEPLOY_HOST" bash -s -- "$REMOTE_ROOT" "$TARGET_SHA" <<'REMOTE_SCRIPT'
+          set -euo pipefail
+          remote_root="$1"
+          target_sha="$2"
+          test "$remote_root" = '/root/happy-server'
+          backup_image="happy-server:amd64-before-${target_sha:0:12}"
+          docker image inspect "$backup_image" >/dev/null
+          docker tag "$backup_image" happy-server:amd64
+          cd "$remote_root"
+          docker compose up -d --force-recreate happy-server
+          for attempt in $(seq 1 30); do
+            curl -fsS --max-time 5 http://127.0.0.1:3005/health >/dev/null && exit 0
+            sleep 2
+          done
+          exit 1
+          REMOTE_SCRIPT
+
+      - name: Verify public production route
+        run: |
+          set -euo pipefail
+          status="$(curl -k -sS --max-time 15 -o /tmp/public-random-cover-probe -w '%{http_code}' 'https://47.115.228.20:8443/v1/sessions/release-probe/share/covers/random')"
+          test "$status" = '401'
+          echo "PUBLIC_RANDOM_COVER_ROUTE=$status"
