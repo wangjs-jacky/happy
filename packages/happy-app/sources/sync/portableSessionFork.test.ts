@@ -510,6 +510,7 @@ describe('independent portable session fork', () => {
                 machineId: 'machine',
                 path: '/project',
                 acpPermissionMode: 'bypassPermissions',
+                continuationOfSessionId: 'source',
                 sideChat: { version: 1, parentSessionId: 'source', launchRequestId: 'req-retry-1' },
             },
         };
@@ -551,6 +552,49 @@ describe('independent portable session fork', () => {
             launchRequestId: 'req-retry-1',
         });
         expect(rejected).toEqual({ ok: false, errorMessage: 'portable-fork-permission-policy-rejected' });
+
+        // V2R2-P1-9: Reject archived, preparing, missing-sideChat, missing-continuation, and retired targets
+        m.sessions.target.metadata.lifecycleState = 'archived';
+        expect(await reconcileSideChatTargetPermissionPolicy({
+            parentRootSessionId: 'source',
+            sourceSessionId: 'source',
+            targetSessionId: 'target',
+            targetAgent: 'antigravity',
+            targetPermissionMode: 'default',
+            launchRequestId: 'req-retry-1',
+        })).toEqual({ ok: false, errorMessage: 'portable-fork-target-unavailable' });
+
+        m.sessions.target.metadata.lifecycleState = 'active';
+        m.sessions.target.metadata.sideChat = { version: 1, parentSessionId: 'source', launchRequestId: 'req-retry-1', preparing: true };
+        expect(await reconcileSideChatTargetPermissionPolicy({
+            parentRootSessionId: 'source',
+            sourceSessionId: 'source',
+            targetSessionId: 'target',
+            targetAgent: 'antigravity',
+            targetPermissionMode: 'default',
+            launchRequestId: 'req-retry-1',
+        })).toEqual({ ok: false, errorMessage: 'portable-fork-target-not-ready' });
+
+        m.sessions.target.metadata.sideChat = undefined;
+        expect(await reconcileSideChatTargetPermissionPolicy({
+            parentRootSessionId: 'source',
+            sourceSessionId: 'source',
+            targetSessionId: 'target',
+            targetAgent: 'antigravity',
+            targetPermissionMode: 'default',
+            launchRequestId: 'req-retry-1',
+        })).toEqual({ ok: false, errorMessage: 'portable-fork-target-mismatch' });
+
+        m.sessions.target.metadata.sideChat = { version: 1, parentSessionId: 'source', launchRequestId: 'req-retry-1' };
+        m.sessions.target.metadata.continuationOfSessionId = undefined;
+        expect(await reconcileSideChatTargetPermissionPolicy({
+            parentRootSessionId: 'source',
+            sourceSessionId: 'source',
+            targetSessionId: 'target',
+            targetAgent: 'antigravity',
+            targetPermissionMode: 'default',
+            launchRequestId: 'req-retry-1',
+        })).toEqual({ ok: false, errorMessage: 'portable-fork-target-not-ready' });
     });
 });
 afterEach(() => {

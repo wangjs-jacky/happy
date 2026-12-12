@@ -202,10 +202,19 @@ export function createAnnotationDraftStore(deps: {
          * Concurrent sync edits/additions on either key are buffered and replayed cleanly
          * on top of the committed outcome so no annotation is lost or duplicated.
          */
-        transferAtomic(fromSessionId: string, toSessionId: string, ids: readonly string[]): Promise<readonly MessageAnnotation[]> {
+        transferAtomic(
+            fromSessionId: string,
+            toSessionId: string,
+            ids: readonly string[],
+            options?: { beforeWrite?: () => boolean },
+        ): Promise<readonly MessageAnnotation[]> {
             const run = async (): Promise<readonly MessageAnnotation[]> => {
                 if (!current()) throw new Error('Account changed; reload required');
                 if (!ids.length || fromSessionId === toSessionId) return EMPTY_ANNOTATIONS;
+                // Revalidate endpoints right before the actual serialized write so a
+                // parent/child execution switch or launch lock acquired while queued
+                // never writes to stale endpoints (V2R2-P1-4).
+                if (options?.beforeWrite && !options.beforeWrite()) return EMPTY_ANNOTATIONS;
                 const idSet = new Set(ids);
                 const fromItems = getSnapshot(fromSessionId);
                 const moving = fromItems.filter(a => idSet.has(a.id));
@@ -325,16 +334,30 @@ export function createAnnotationDraftStore(deps: {
 export type AnnotationPromptLabels = { intro: string; annotation: string; quote: string; comment: string; explain: string; additional: string; fileInstructions?: string; fileReview?: string };
 
 /** Formats ONLY the quoted annotation sections (without trailing user text) so quotes can be sent strictly after composer reference resolution. */
-export function formatAnnotationContextOnly(items: readonly MessageAnnotation[], labels: AnnotationPromptLabels, includeFileContext = true): string {
+export function formatAnnotationContextOnly(
+    items: readonly MessageAnnotation[],
+    labels: AnnotationPromptLabels,
+    includeFileContext = true,
+    numberById?: ReadonlyMap<string, number>,
+): string {
     if (!items.length) return '';
-    const sections = items.map((a, index) => `${labels.annotation} ${index + 1}${a.file ? (includeFileContext ? '\n[Workspace file annotation]\n' + JSON.stringify({ ...a.file, renderedStart: a.start, renderedEnd: a.end, ...(a.context ? { context: a.context } : {}) }) : '\n' + fileAnnotationLabel(a.file)) : ''}\n${labels.quote}\n${a.quote.split('\n').map(line => '> ' + line).join('\n')}\n\n${labels.comment}\n${a.comment.trim() || (a.file ? labels.fileReview ?? labels.explain : labels.explain)}`);
+    const sections = items.map((a, index) => {
+        const displayNumber = numberById?.get(a.id) ?? (index + 1);
+        return `${labels.annotation} ${displayNumber}${a.file ? (includeFileContext ? '\n[Workspace file annotation]\n' + JSON.stringify({ ...a.file, renderedStart: a.start, renderedEnd: a.end, ...(a.context ? { context: a.context } : {}) }) : '\n' + fileAnnotationLabel(a.file)) : ''}\n${labels.quote}\n${a.quote.split('\n').map(line => '> ' + line).join('\n')}\n\n${labels.comment}\n${a.comment.trim() || (a.file ? labels.fileReview ?? labels.explain : labels.explain)}`;
+    });
     return [labels.intro, includeFileContext && items.some(a => a.file) ? labels.fileInstructions : '', ...sections].filter(Boolean).join('\n\n');
 }
 
-export function formatAnnotatedMessage(text: string, items: readonly MessageAnnotation[], labels: AnnotationPromptLabels, includeFileContext = true): string {
+export function formatAnnotatedMessage(
+    text: string,
+    items: readonly MessageAnnotation[],
+    labels: AnnotationPromptLabels,
+    includeFileContext = true,
+    numberById?: ReadonlyMap<string, number>,
+): string {
     if (!items.length) return text;
     // Context precedes the free text so an attached /command is not accidentally
     // interpreted as a CLI command with the annotation payload as arguments.
-    const prefix = formatAnnotationContextOnly(items, labels, includeFileContext);
+    const prefix = formatAnnotationContextOnly(items, labels, includeFileContext, numberById);
     return [prefix, text.trim() ? `${labels.additional}\n${text}` : ''].filter(Boolean).join('\n\n');
 }

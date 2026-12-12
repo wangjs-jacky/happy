@@ -7,6 +7,7 @@ import {
     loadPersistedSideChatDrafts,
     savePersistedSideChatDrafts,
     type PersistedSideChatDraft,
+    type SideChatFirstTurnReceipt,
 } from './sideChatDraftPersistence';
 
 function resolveSideChatSessionTitle(session: Session): string {
@@ -47,6 +48,10 @@ export type SideChatDraftTab = {
     pendingTargetSessionId: string | null;
     pendingTargetAttached: boolean;
     firstTurnAccepted: boolean;
+    /** Immutable accepted-turn snapshot so post-acceptance edits/annotations survive recovery (V2R2-P1-2). */
+    acceptedFirstTurn?: SideChatFirstTurnReceipt;
+    /** Protocol version 2+ guarantees deterministic `sidechat-first-turn:<launchRequestId>` localId (V2R2-P1-8). */
+    firstTurnProtocolVersion?: number;
     spawnOutcomeUnknown: boolean;
     materializing: boolean;
     error: string | null;
@@ -121,6 +126,8 @@ type SideChatWorkspaceStoreState = {
             | 'pendingTargetSessionId'
             | 'pendingTargetAttached'
             | 'firstTurnAccepted'
+            | 'acceptedFirstTurn'
+            | 'firstTurnProtocolVersion'
             | 'spawnOutcomeUnknown'
             | 'materializing'
             | 'error'
@@ -171,6 +178,8 @@ function toPersistedDrafts(parentRootId: string, tabs: readonly SideChatTab[]): 
             pendingTargetSessionId: tab.pendingTargetSessionId,
             ...(tab.pendingTargetAttached ? { pendingTargetAttached: true } : {}),
             ...(tab.firstTurnAccepted ? { firstTurnAccepted: true } : {}),
+            ...(tab.acceptedFirstTurn ? { acceptedFirstTurn: tab.acceptedFirstTurn } : {}),
+            ...(tab.firstTurnProtocolVersion !== undefined ? { firstTurnProtocolVersion: tab.firstTurnProtocolVersion } : {}),
             ...(tab.spawnOutcomeUnknown ? { spawnOutcomeUnknown: true } : {}),
             createdAt: tab.createdAt,
         }));
@@ -194,6 +203,8 @@ function fromPersistedDraft(draft: PersistedSideChatDraft): SideChatDraftTab {
         pendingTargetSessionId: draft.pendingTargetSessionId,
         pendingTargetAttached: Boolean(draft.pendingTargetAttached),
         firstTurnAccepted: Boolean(draft.firstTurnAccepted),
+        acceptedFirstTurn: draft.acceptedFirstTurn,
+        firstTurnProtocolVersion: draft.firstTurnProtocolVersion,
         spawnOutcomeUnknown: Boolean(draft.spawnOutcomeUnknown),
         materializing: false,
         error: null,
@@ -415,6 +426,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             pendingTargetSessionId: null,
             pendingTargetAttached: false,
             firstTurnAccepted: false,
+            firstTurnProtocolVersion: 2,
             spawnOutcomeUnknown: false,
             materializing: false,
             error: null,
@@ -554,11 +566,15 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                             modelMode: _modelMode,
                             effortLevel: _effortLevel,
                             fastMode: _fastMode,
-                            expectedCodexAccountProfileId: _expectedCodexAccountProfileId,
+                            expectedCodexAccountProfileId: incomingProfile,
                             magpieModel: _magpieModel,
                             ...rest
                         } = patch;
-                        return rest;
+                        // Allow backfilling a missing pre-fix Codex profile from a verified worker
+                        // record, while never mutating an already captured binding (V2R2-P1-7).
+                        return tab.expectedCodexAccountProfileId === undefined && incomingProfile !== undefined
+                            ? { ...rest, expectedCodexAccountProfileId: incomingProfile }
+                            : rest;
                     })()
                     : patch;
                 if (Object.keys(safePatch).length === 0) return tab;
@@ -578,6 +594,8 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 || patch.pendingTargetSessionId !== undefined
                 || patch.pendingTargetAttached !== undefined
                 || patch.firstTurnAccepted !== undefined
+                || patch.acceptedFirstTurn !== undefined
+                || patch.firstTurnProtocolVersion !== undefined
                 || patch.spawnOutcomeUnknown !== undefined
                 || patch.title !== undefined
             ) {
@@ -607,6 +625,8 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                     pendingTargetSessionId: null,
                     pendingTargetAttached: false,
                     firstTurnAccepted: false,
+                    acceptedFirstTurn: undefined,
+                    firstTurnProtocolVersion: 2,
                     spawnOutcomeUnknown: false,
                     error: null,
                 };

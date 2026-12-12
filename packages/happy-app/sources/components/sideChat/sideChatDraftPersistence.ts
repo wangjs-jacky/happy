@@ -1,5 +1,10 @@
-import type { PersistedSideChatDraft } from './sideChatDraftPersistence.shared';
-export { isPersistedSideChatDraft, type PersistedSideChatDraft } from './sideChatDraftPersistence.shared';
+import type { PersistedSideChatDraft, SideChatFirstTurnReceipt } from './sideChatDraftPersistence.shared';
+export {
+    isPersistedSideChatDraft,
+    isSideChatFirstTurnReceipt,
+    type PersistedSideChatDraft,
+    type SideChatFirstTurnReceipt,
+} from './sideChatDraftPersistence.shared';
 
 // Native / Node stub: Side Chat split pane is PC Web only.
 export function loadPersistedSideChatDrafts(_parentRootId: string): PersistedSideChatDraft[] {
@@ -8,10 +13,14 @@ export function loadPersistedSideChatDrafts(_parentRootId: string): PersistedSid
 
 export function savePersistedSideChatDrafts(_parentRootId: string, _drafts: readonly PersistedSideChatDraft[]): void {}
 
-export async function flushPersistedSideChatDrafts(): Promise<void> {}
+export async function flushPersistedSideChatDrafts(_parentRootId?: string): Promise<void> {}
+
+export function getSideChatFirstTurnReceipt(_submissionId: string): SideChatFirstTurnReceipt | null {
+    return null;
+}
 
 export function hasSideChatFirstTurnReceipt(_submissionId: string): boolean {
     return false;
 }
 
-export async function recordSideChatFirstTurnReceipt(_submissionId: string): Promise<void> {}
+export async function recordSideChatFirstTurnReceipt(_receiptOrSubmissionId: SideChatFirstTurnReceipt | string): Promise<void> {}

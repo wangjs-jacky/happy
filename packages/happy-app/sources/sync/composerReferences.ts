@@ -2,6 +2,7 @@
 export type ComposerReference = { kind: 'session' | 'plugin' | 'site'; id: string; title: string; url?: string };
 const OPEN = '<paws-context>';
 const CLOSE = '</paws-context>';
+const LITERAL_DRAFT_PREFIX = '\u0000paws-literal-draft-v1:';
 const MAX_REFERENCES = 8;
 const BLOCK = /\n?<paws-context>([\s\S]*?)<\/paws-context>/g;
 export function validComposerReference(value: unknown): value is ComposerReference {
@@ -34,6 +35,69 @@ export function serializeComposerDraft(text: string, references: ComposerReferen
     if (!normalized.length) return text;
     const encoded = JSON.stringify({ version: 1, references: normalized }).replace(/</g, '\\u003c');
     return `${text}\n${OPEN}${encoded}${CLOSE}`;
+}
+/**
+ * Encodes a session composer draft durably so literal `<paws-context>` text,
+ * explicit literal-draft provenance, and user-selected structured reference chips
+ * survive autosave and full page reload without re-parsing literal markup (V2R2-P0-1).
+ * Ordinary drafts without literal provenance keep the existing plain/v1 format.
+ */
+export function encodePersistedComposerDraft(input: {
+    text: string;
+    references?: readonly ComposerReference[];
+    literal?: boolean;
+}): string {
+    const normalized = (input.references ?? [])
+        .map(r => ({ kind: r.kind, id: r.id, title: r.title.trim().slice(0, 500), ...(r.kind === 'site' ? { url: r.url } : {}) }))
+        .filter(validComposerReference)
+        .slice(0, MAX_REFERENCES);
+    const needsLiteralEnvelope = Boolean(
+        input.literal
+        || input.text.includes(OPEN)
+        || input.text.startsWith(LITERAL_DRAFT_PREFIX),
+    );
+    if (!needsLiteralEnvelope) {
+        return serializeComposerDraft(input.text, normalized);
+    }
+    if (!input.text && normalized.length === 0) return '';
+    return `${LITERAL_DRAFT_PREFIX}${JSON.stringify({
+        version: 2,
+        literal: true,
+        text: input.text,
+        references: normalized,
+    })}`;
+}
+/** Decodes a persisted session draft while preserving literal provenance and explicit selections (V2R2-P0-1). */
+export function decodePersistedComposerDraft(raw: string): {
+    text: string;
+    references: ComposerReference[];
+    literalDraft: boolean;
+} {
+    if (raw.startsWith(LITERAL_DRAFT_PREFIX)) {
+        try {
+            const parsed = JSON.parse(raw.slice(LITERAL_DRAFT_PREFIX.length));
+            if (
+                parsed
+                && parsed.version === 2
+                && parsed.literal === true
+                && typeof parsed.text === 'string'
+                && Array.isArray(parsed.references)
+                && parsed.references.length <= MAX_REFERENCES
+                && parsed.references.every(validComposerReference)
+            ) {
+                return {
+                    text: parsed.text,
+                    references: parsed.references,
+                    literalDraft: true,
+                };
+            }
+        } catch {
+            // Fall through as literal text without parsing `<paws-context>`.
+        }
+        return { text: raw, references: [], literalDraft: true };
+    }
+    const parsed = parseComposerDraft(raw);
+    return { text: parsed.text, references: parsed.references, literalDraft: false };
 }
 export function composerReferenceDisplay(text: string, references: ComposerReference[]): string {
     return [...references.map(r => `@${r.title}`), text].filter(Boolean).join('\n');

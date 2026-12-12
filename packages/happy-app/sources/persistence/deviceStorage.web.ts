@@ -118,6 +118,24 @@ export async function flushDeviceStorageWrites(store?: MMKV) {
     await Promise.all([...pending].filter(([key]) => matches(key) && !isRebuildableWebKey(key)).map(([, promise]) => promise));
     const error = [...failed].find(([key]) => matches(key)); if (error) throw error[1].error;
 }
+/** Awaits durability for one specific storage key without letting unrelated key conflicts fail independent writes (V2R2-P1-1). */
+export async function flushDeviceStorageKey(store: MMKV, key: string): Promise<void> {
+    if (isPublicStorage()) return;
+    if (key.includes('\\')) throw new Error('Invalid storage key');
+    const fullKey = `${store.id}\\${key}`;
+    const clearKey = `${store.id}\\@clear`;
+    const priorClear = pending.get(clearKey);
+    if (priorClear) await priorClear;
+    const op = pending.get(fullKey);
+    if (op) await op;
+    const error = failed.get(fullKey);
+    if (error) throw error.error;
+}
+export async function writeDeviceStorageKey(store: MMKV, key: string, value: string | null): Promise<void> {
+    if (value === null) store.delete(key);
+    else store.set(key, value);
+    await flushDeviceStorageKey(store, key);
+}
 export async function writeDeviceStorage(store: MMKV, key: string, value: string) { store.set(key, value); await flushDeviceStorageWrites(store); }
 export async function writeDeviceStorageBatch(store: MMKV, entries: ReadonlyArray<{ key: string; value: string }>): Promise<void> {
     if (entries.length === 0) return;

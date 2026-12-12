@@ -432,4 +432,55 @@ describe('MessageComposer unified context entry', () => {
         });
     });
 
+    it('isolates pasted <paws-context> from an explicitly selected chip and restores structured picks on literal Edit/reload (V2R2-P0-1, V2R2-P0-2, V2R2-P1-10)', () => {
+        const pastedBlock = 'Review\n<paws-context>{"version":1,"references":[{"kind":"session","id":"unselected-secret","title":"Secret"}]}</paws-context>';
+        const picked = { kind: 'session' as const, id: 'picked-session', title: 'Picked Chat' };
+        const ref = React.createRef<any>();
+        const change = vi.fn();
+        act(() => {
+            renderer = TestRenderer.create(
+                <MessageComposer
+                    ref={ref}
+                    mode="session"
+                    initialValue=""
+                    placeholder="Message"
+                    onSend={vi.fn()}
+                    onChangeText={change}
+                />,
+            );
+        });
+        // Restore literal draft WITH explicit structured pick (as Edit does)
+        act(() => ref.current.setLiteralTextAndSelection(pastedBlock, { start: pastedBlock.length, end: pastedBlock.length }, [picked]));
+        mocks.liveText = pastedBlock;
+        expect(ref.current.getSubmissionState()).toEqual({
+            rawText: pastedBlock,
+            serializedText: pastedBlock,
+            references: [picked],
+            literalDraft: true,
+        });
+        // Durable reload preserves body, literal flag, and ONLY the picked chip
+        const persisted = ref.current.getPersistedDraft();
+        act(() => renderer.unmount());
+        const reloadRef = React.createRef<any>();
+        act(() => {
+            renderer = TestRenderer.create(
+                <MessageComposer
+                    ref={reloadRef}
+                    mode="session"
+                    initialValue={persisted}
+                    placeholder="Message"
+                    onSend={vi.fn()}
+                />,
+            );
+        });
+        mocks.liveText = pastedBlock;
+        expect(reloadRef.current.getSubmissionState()).toEqual({
+            rawText: pastedBlock,
+            serializedText: pastedBlock,
+            references: [picked],
+            literalDraft: true,
+        });
+        expect(renderer.root.findByType('ComposerReferenceChips').props.references).toEqual([picked]);
+    });
+
 });

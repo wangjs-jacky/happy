@@ -22,8 +22,8 @@ import { FileReferencePill } from '@/components/fileWorkspace/FileReferencePill'
 import { AgentContentView } from '@/components/AgentContentView';
 import { MessageComposer, type MessageComposerHandle } from '@/components/MessageComposer';
 import { AnnotationComposer, useMessageAnnotations, prepareAnnotatedMessage, restoreAnnotatedMessage, transferMessageAnnotationsAtomic, getMessageAnnotationsSnapshot } from '@/components/annotations/MessageAnnotations';
-import { getTransferredAnnotations, recordTransferredAnnotations, rebindTransferredAnnotationsById, removeTransferredAnnotation, resolveMessageAnnotationNumbers } from '@/components/annotations/annotationTransferTracker';
-import type { ComposerReference } from '@/sync/composerReferences';
+import { getTransferredAnnotations, pinAnnotationDisplayNumbers, recordTransferredAnnotations, rebindTransferredAnnotationsById, removeTransferredAnnotation, resolveMessageAnnotationNumbers } from '@/components/annotations/annotationTransferTracker';
+import { decodePersistedComposerDraft, encodePersistedComposerDraft, type ComposerReference } from '@/sync/composerReferences';
 import { BringBackComposer, guardDirtyBringBackEditor, useBringBackSnippets, prepareBringBackMessage, restoreBringBackSnippets } from '@/components/sideChat/BringBackComposer';
 import { SideChatWorkspace } from '@/components/sideChat/SideChatWorkspace';
 import { MainChatAnnotationDropZone } from '@/components/sideChat/MainChatAnnotationDropZone';
@@ -816,8 +816,9 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         subagentInspector?.close({ restoreFocus: false });
         const composer = sessionComposerHandleRef.current;
         if (!composer) return;
-        const current = composer.getMessage();
-        composer.setMessage(current.trim() ? `${current}\n\n${text}` : text);
+        const sub = composer.getSubmission();
+        const nextText = sub.rawText.trim() ? `${sub.rawText}\n\n${text}` : text;
+        composer.setMessage(nextText, { literal: sub.literalDraft, references: sub.references });
     }, [sessionId, subagentInspector]);
 
     // Secondary pane acquires strictly ONE lease per focused mount (decoupled from retryGeneration)
@@ -1276,17 +1277,31 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                 }
                 const sourceSnapshot = getMessageAnnotationsSnapshot(verified.sourceKey);
                 const numberMap = verified.sourceKind === 'parent'
-                    ? resolveMessageAnnotationNumbers(sourceSnapshot, getTransferredAnnotations(sideChatRootId))
+                    ? resolveMessageAnnotationNumbers(sourceSnapshot, getTransferredAnnotations(sideChatRootId), sideChatRootId)
                     : null;
                 let moved;
+                let staleAtWrite = false;
                 try {
-                    moved = await transferMessageAnnotationsAtomic(verified.sourceKey, verified.destStorageKey, annotationIds);
+                    moved = await transferMessageAnnotationsAtomic(verified.sourceKey, verified.destStorageKey, annotationIds, {
+                        beforeWrite: () => {
+                            const atWrite = resolveFreshEndpoints();
+                            const valid = Boolean(
+                                atWrite
+                                && atWrite.sourceKey === verified.sourceKey
+                                && atWrite.destStorageKey === verified.destStorageKey,
+                            );
+                            if (!valid) staleAtWrite = true;
+                            return valid;
+                        },
+                    });
                 } catch {
                     Modal.alert(t('common.error'), t('sideChat.transferFailed'));
                     return false;
                 }
+                if (staleAtWrite) return 'retry';
                 if (moved.length > 0) {
                     if (verified.sourceKind === 'parent') {
+                        if (numberMap) pinAnnotationDisplayNumbers(sideChatRootId, numberMap);
                         recordTransferredAnnotations(
                             sideChatRootId,
                             moved.map(annotation => ({
@@ -1365,12 +1380,25 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                     return 'retry';
                 }
                 let returned;
+                let staleAtWrite = false;
                 try {
-                    returned = await transferMessageAnnotationsAtomic(verified.sourceKey, verified.parentExecId, annotationIds);
+                    returned = await transferMessageAnnotationsAtomic(verified.sourceKey, verified.parentExecId, annotationIds, {
+                        beforeWrite: () => {
+                            const atWrite = resolveFreshReturn();
+                            const valid = Boolean(
+                                atWrite
+                                && atWrite.sourceKey === verified.sourceKey
+                                && atWrite.parentExecId === verified.parentExecId,
+                            );
+                            if (!valid) staleAtWrite = true;
+                            return valid;
+                        },
+                    });
                 } catch {
                     Modal.alert(t('common.error'), t('sideChat.transferFailed'));
                     return false;
                 }
+                if (staleAtWrite) return 'retry';
                 for (const item of returned) {
                     removeTransferredAnnotation(sideChatRootId, item.id);
                 }
@@ -2162,24 +2190,34 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                     </DesktopPresenceTransition>
                 </View>
             </View>
-            {fileWorkspaceOpen && fileWorkspace && !sideChatMaximizedActive && <>
-                {!fileWorkspace.maximized && <FileWorkspaceResizeHandle width={desktopMainWidth || workspaceChatWidth} maximumWidth={workspaceChatMaximumWidth} />}
-                <FileWorkspace sessionId={sessionId} fileTreeExpanded={showDesktopRightPanel} onToggleFileTree={() => {
+            {fileWorkspaceOpen && fileWorkspace && <>
+                {!fileWorkspace.maximized && !sideChatMaximizedActive && <FileWorkspaceResizeHandle width={desktopMainWidth || workspaceChatWidth} maximumWidth={workspaceChatMaximumWidth} />}
+                <FileWorkspace hidden={sideChatMaximizedActive} sessionId={sessionId} fileTreeExpanded={showDesktopRightPanel} onToggleFileTree={() => {
                     subagentInspector?.close();
                     setDesktopPanelMode('files');
                     setSidebarMode('allFiles');
                     toggleLayoutRightSidebar();
                 }} />
             </>}
-            {desktopMotionWorkspace && directMotionProject && !sideChatMaximizedActive && <>
-                {!motionLayout.chatCollapsed && <FileWorkspaceResizeHandle width={workspaceChatWidth} maximumWidth={workspaceChatMaximumWidth} onWidthChange={setMotionChatWidth} />}
-                <View testID="desktop-motion-workbench-panel" style={[workspaceStyles.desktopMotionWorkspace, desktopPaneSurface && { backgroundColor: desktopPaneSurface }]}>
+            {desktopMotionWorkspace && directMotionProject && <>
+                {!motionLayout.chatCollapsed && !sideChatMaximizedActive && <FileWorkspaceResizeHandle width={workspaceChatWidth} maximumWidth={workspaceChatMaximumWidth} onWidthChange={setMotionChatWidth} />}
+                <View
+                    testID="desktop-motion-workbench-panel"
+                    pointerEvents={sideChatMaximizedActive ? 'none' : 'auto'}
+                    aria-hidden={sideChatMaximizedActive || undefined}
+                    {...(Platform.OS === 'web' && sideChatMaximizedActive ? { inert: true } as any : {})}
+                    style={[
+                        workspaceStyles.desktopMotionWorkspace,
+                        desktopPaneSurface && { backgroundColor: desktopPaneSurface },
+                        sideChatMaximizedActive && { display: 'none' },
+                    ]}
+                >
                     <View style={workspaceStyles.motionWorkspaceHeader}>
                         <Text style={{ flex: 1, fontSize: 13, color: theme.colors.text }}>{t('motionWorkbench.title')}</Text>
                         <WorkspaceButton testID="desktop-motion-toggle-chat" label={t(motionLayout.chatCollapsed ? 'fileWorkspace.restore' : 'fileWorkspace.maximize')}
                             icon={motionLayout.chatCollapsed ? 'contract-outline' : 'expand-outline'} onPress={() => setMotionChatCollapsed(!motionLayout.chatCollapsed)} />
                     </View>
-                    <MotionWorkbench ref={directMotionRef} sessionId={sessionId} projectPath={directMotionProject.projectPath} visible
+                    <MotionWorkbench ref={directMotionRef} sessionId={sessionId} projectPath={directMotionProject.projectPath} visible={!sideChatMaximizedActive}
                         onClose={async () => { if (await closeDirectMotionProject()) setRightDrawerOpen(false); }} />
                 </View>
             </>}
@@ -2294,18 +2332,12 @@ function isCodexSessionFlavor(flavor: string | null | undefined): boolean {
     return flavor === 'codex' || flavor === 'openai' || flavor === 'gpt';
 }
 
-// Account-scoped tracker preserving literal-draft provenance across tab switches and remounts
-// when a user edits a recovered literal turn containing `<paws-context>` markup (V2R1-P0-1).
-const literalDraftSessionFlags = new Set<string>();
-function literalDraftFlagKey(sessionId: string): string {
-    return `${getActiveAccountKey() ?? 'default'}:${sessionId}`;
-}
-
 // Imperative handle exposed by ChatComposer so SessionViewLoaded can read /
 // clear the message text without subscribing to it (which would re-render
 // the whole loaded screen on every keystroke).
 type ChatComposerHandle = {
     getMessage: () => string;
+    getPersistedDraft: () => string;
     getSubmission: () => {
         rawText: string;
         serializedText: string;
@@ -2314,7 +2346,7 @@ type ChatComposerHandle = {
     };
     flushDraft: () => void;
     clearMessage: () => void;
-    setMessage: (text: string, options?: { literal?: boolean }) => void;
+    setMessage: (text: string, options?: { literal?: boolean; references?: readonly ComposerReference[] }) => void;
 };
 
 type ChatComposerProps = Omit<
@@ -2335,45 +2367,53 @@ type ChatComposerProps = Omit<
 const ChatComposer = React.memo(function ChatComposer(props: ChatComposerProps) {
     const { sessionId, composerHandleRef, predictionSource, ...rest } = props;
     const relayDraft = React.useContext(ReplyRelayDraftContext);
-    // Synchronously hydrate the textarea with any saved draft so the user sees
-    // their work-in-progress on session open without an extra round-trip.
-    const initialDraft = React.useMemo(() => {
+    // Synchronously hydrate the textarea with any saved draft (including durable
+    // version-2 literal draft provenance + explicit structured references) so full
+    // reloads preserve literal text and picked chips intact (V2R2-P0-1).
+    const initialRawDraft = React.useMemo(() => {
         return relayDraft?.getText() ?? storage.getState().sessions[sessionId]?.draft ?? '';
     }, [sessionId, relayDraft]);
-    const initialLiteralDraft = React.useMemo(
-        () => literalDraftSessionFlags.has(literalDraftFlagKey(sessionId)),
-        [sessionId],
+    const decodedInitialDraft = React.useMemo(
+        () => decodePersistedComposerDraft(initialRawDraft),
+        [initialRawDraft],
     );
     React.useEffect(() => {
         // The new execution session owns a persisted copy even without another keystroke.
-        if (relayDraft?.getText() !== undefined) storage.getState().updateSessionDraft(sessionId, initialDraft || null);
-    }, [sessionId, relayDraft, initialDraft]);
+        if (relayDraft?.getText() !== undefined) storage.getState().updateSessionDraft(sessionId, initialRawDraft || null);
+    }, [sessionId, relayDraft, initialRawDraft]);
     const inputHandleRef = React.useRef<MessageComposerHandle>(null);
-    const [message, setMessage] = React.useState(initialDraft);
-    const getLiveText = React.useCallback(() => inputHandleRef.current?.getText() ?? initialDraft, [initialDraft]);
+    const [message, setMessage] = React.useState(initialRawDraft);
+    const getLiveText = React.useCallback(
+        () => inputHandleRef.current?.getSubmissionState?.().rawText ?? decodedInitialDraft.text,
+        [decodedInitialDraft.text],
+    );
     const prediction = useComposerPrediction(sessionId, predictionSource, getLiveText);
 
-    const applyDraft = React.useCallback((text: string) => {
-        relayDraft?.setText(text);
-        if (literalDraftSessionFlags.has(literalDraftFlagKey(sessionId)) && inputHandleRef.current?.setLiteralTextAndSelection) {
-            inputHandleRef.current.setLiteralTextAndSelection(text, { start: text.length, end: text.length });
+    const applyDraft = React.useCallback((rawSaved: string) => {
+        relayDraft?.setText(rawSaved);
+        const decoded = decodePersistedComposerDraft(rawSaved);
+        if (decoded.literalDraft && inputHandleRef.current?.setLiteralTextAndSelection) {
+            inputHandleRef.current.setLiteralTextAndSelection(
+                decoded.text,
+                { start: decoded.text.length, end: decoded.text.length },
+                decoded.references,
+            );
         } else {
-            inputHandleRef.current?.setTextAndSelection(text, { start: text.length, end: text.length });
+            inputHandleRef.current?.setTextAndSelection(rawSaved, { start: rawSaved.length, end: rawSaved.length });
         }
-        setMessage(text);
-    }, [relayDraft, sessionId]);
+        setMessage(rawSaved);
+    }, [relayDraft]);
 
     const { clearDraft, updateDraft, flushDraft } = useDraft(sessionId, message, applyDraft);
 
-    const handleChangeText = React.useCallback((text: string) => {
-        if (!text) literalDraftSessionFlags.delete(literalDraftFlagKey(sessionId));
-        prediction.onTextChange(text);
-        relayDraft?.setText(text);
-        updateDraft(text);
+    const handleChangeText = React.useCallback((encodedDraft: string) => {
+        prediction.onTextChange(inputHandleRef.current?.getSubmissionState?.().rawText ?? encodedDraft);
+        relayDraft?.setText(encodedDraft);
+        updateDraft(encodedDraft);
         // Transition keeps the textarea responsive even when the draft
         // autosave / re-render takes longer than a frame.
-        React.startTransition(() => setMessage(text));
-    }, [updateDraft, prediction.onTextChange, relayDraft, sessionId]);
+        React.startTransition(() => setMessage(encodedDraft));
+    }, [updateDraft, prediction.onTextChange, relayDraft]);
 
     const handleCallbacksRef = React.useRef({ clearDraft, updateDraft, flushDraft, relayDraft, sessionId });
     handleCallbacksRef.current = { clearDraft, updateDraft, flushDraft, relayDraft, sessionId };
@@ -2383,43 +2423,45 @@ const ChatComposer = React.memo(function ChatComposer(props: ChatComposerProps) 
     // (`composerHandleRef.current === composer`) stay true during queue edits.
     React.useImperativeHandle(composerHandleRef, () => ({
         getMessage: () => inputHandleRef.current?.getText() ?? '',
+        getPersistedDraft: () => inputHandleRef.current?.getPersistedDraft?.() ?? inputHandleRef.current?.getText() ?? '',
         getSubmission: () => {
             const state = inputHandleRef.current?.getSubmissionState?.();
-            if (state) {
-                return {
-                    ...state,
-                    literalDraft: state.literalDraft || literalDraftSessionFlags.has(literalDraftFlagKey(handleCallbacksRef.current.sessionId)),
-                };
-            }
+            if (state) return state;
             const rawText = inputHandleRef.current?.getText() ?? '';
             return {
                 rawText,
                 serializedText: rawText,
                 references: [],
-                literalDraft: literalDraftSessionFlags.has(literalDraftFlagKey(handleCallbacksRef.current.sessionId)),
+                literalDraft: false,
             };
         },
-        flushDraft: () => handleCallbacksRef.current.flushDraft(inputHandleRef.current?.getText()),
+        flushDraft: () => handleCallbacksRef.current.flushDraft(
+            inputHandleRef.current?.getPersistedDraft?.() ?? inputHandleRef.current?.getText(),
+        ),
         clearMessage: () => {
-            literalDraftSessionFlags.delete(literalDraftFlagKey(handleCallbacksRef.current.sessionId));
             handleCallbacksRef.current.relayDraft?.setText('');
             inputHandleRef.current?.setTextAndSelection('', { start: 0, end: 0 });
             setMessage('');
             handleCallbacksRef.current.clearDraft();
         },
-        setMessage: (text: string, options?: { literal?: boolean }) => {
-            const flagKey = literalDraftFlagKey(handleCallbacksRef.current.sessionId);
-            if (options?.literal) literalDraftSessionFlags.add(flagKey);
-            else literalDraftSessionFlags.delete(flagKey);
-            handleCallbacksRef.current.relayDraft?.setText(text);
-            handleCallbacksRef.current.updateDraft(text);
+        setMessage: (text: string, options?: { literal?: boolean; references?: readonly ComposerReference[] }) => {
+            const references = options?.references ? [...options.references] : [];
+            const encoded = options?.literal || references.length > 0
+                ? encodePersistedComposerDraft({ text, references, literal: Boolean(options?.literal) })
+                : text;
+            handleCallbacksRef.current.relayDraft?.setText(encoded);
+            handleCallbacksRef.current.updateDraft(encoded);
             if (options?.literal && inputHandleRef.current?.setLiteralTextAndSelection) {
-                inputHandleRef.current.setLiteralTextAndSelection(text, { start: text.length, end: text.length });
+                inputHandleRef.current.setLiteralTextAndSelection(
+                    text,
+                    { start: text.length, end: text.length },
+                    references,
+                );
             } else {
-                inputHandleRef.current?.setTextAndSelection(text, { start: text.length, end: text.length });
+                inputHandleRef.current?.setTextAndSelection(encoded, { start: encoded.length, end: encoded.length });
             }
             inputHandleRef.current?.focus();
-            setMessage(text);
+            setMessage(encoded);
         },
     }), []);
 
@@ -2428,8 +2470,9 @@ const ChatComposer = React.memo(function ChatComposer(props: ChatComposerProps) 
             {...rest}
             ref={inputHandleRef}
             sessionId={sessionId}
-            initialValue={initialDraft}
-            initialLiteralDraft={initialLiteralDraft}
+            initialValue={decodedInitialDraft.text}
+            initialLiteralDraft={decodedInitialDraft.literalDraft}
+            initialReferences={decodedInitialDraft.references}
             onChangeText={handleChangeText}
             predictionText={prediction.text}
             onPredictionInputActivity={prediction.onInputActivity}
@@ -2559,7 +2602,7 @@ function SessionViewLoaded({
     const resumeCommandBlock = getResumeCommandBlock(session);
     const permissionSelector = useSessionTaskPermission(session, !isDisconnected && paneActive);
     const getCurrentDraft = React.useCallback(
-        () => composerHandleRef.current?.getMessage() ?? '',
+        () => composerHandleRef.current?.getPersistedDraft() ?? composerHandleRef.current?.getMessage() ?? '',
         [composerHandleRef],
     );
     const workingDirectory = useSessionWorkingDirectory(session, getCurrentDraft);
@@ -2645,11 +2688,11 @@ function SessionViewLoaded({
     };
 
     const agentComposer = useSessionAgentComposer({
-        session, base: modeSelector,
+        session, base: modeSelector, paneActive,
         preserveReplyDraft: () => {
             const composer = composerHandleRef.current;
             composer?.flushDraft();
-            relayDraft.store?.begin(composer?.getMessage() ?? '', selectedImagesRef.current);
+            relayDraft.store?.begin(composer?.getPersistedDraft() ?? composer?.getMessage() ?? '', selectedImagesRef.current);
         },
         replyMessage: isLoaded && isAtLatest && !hasMoreNewer && !newerError && !isDisconnected && !isSyncingResults
             && ['idle', 'completed'].includes(sessionStatus.state) && !session.thinking
@@ -2666,12 +2709,17 @@ function SessionViewLoaded({
             const submittedRecovery = editingRecovery.current;
             const composerSubmission = composer?.getSubmission();
             const originalComposerMessage = composer?.getMessage() ?? '';
+            const originalPersistedDraft = composer?.getPersistedDraft() ?? originalComposerMessage;
             const liveMessage = composerSubmission ? composerSubmission.serializedText : originalComposerMessage;
             const literalDraft = Boolean(composerSubmission?.literalDraft);
             const composerReferences = literalDraft && composerSubmission?.references.length
                 ? composerSubmission.references
                 : undefined;
-            const annotated = prepareAnnotatedMessage(sessionId, liveMessage);
+            const currentAnnotations = getMessageAnnotationsSnapshot(sessionId);
+            const annotationNumberMap = !secondaryPane
+                ? resolveMessageAnnotationNumbers(currentAnnotations, getTransferredAnnotations(sideChatRootId), sideChatRootId)
+                : undefined;
+            const annotated = prepareAnnotatedMessage(sessionId, liveMessage, annotationNumberMap);
             // Keep quoted annotations AND bring-back snippets strictly out of composer
             // reference parsing so quoted <paws-context> references are never resolved
             // as private conversation excerpts (R1-P0-4, R2-P0-4, V2R1-P0-1).
@@ -2709,8 +2757,8 @@ function SessionViewLoaded({
                         }
                     }
                     if (fileMessage.fileReference && !fileMessage.fileReference.motion) fileWorkspace?.setReference(current => current === submittedReference ? null : current);
-                    if (composerHandleRef.current === composer) {
-                        if (composer?.getMessage() === originalComposerMessage) composer.clearMessage();
+                    if (composer && composerHandleRef.current === composer) {
+                        if ((composer.getPersistedDraft() ?? composer.getMessage()) === originalPersistedDraft) composer.clearMessage();
                         for (const attachment of submittedImages) removeImage(attachment.id);
                     }
                     setFollowLatestRequest(value => value + 1);
@@ -2779,6 +2827,7 @@ function SessionViewLoaded({
         const submittedRecovery = editingRecovery.current;
         const composerSubmission = composer?.getSubmission();
         const originalComposerMessage = composer?.getMessage() ?? '';
+        const originalPersistedDraft = composer?.getPersistedDraft() ?? originalComposerMessage;
         const liveMessage = composerSubmission ? composerSubmission.serializedText : originalComposerMessage;
         const literalDraft = Boolean(composerSubmission?.literalDraft);
         const composerReferences = literalDraft && composerSubmission?.references.length
@@ -2787,7 +2836,7 @@ function SessionViewLoaded({
         const submittedReference = fileWorkspace?.reference;
         const preCheckAnnotations = getMessageAnnotationsSnapshot(sessionId);
         const preCheckBringBack = prepareBringBackMessage(sideChatRootId, '');
-        if (preCheckAnnotations.length > 0 || liveMessage.trim() || preCheckBringBack.snippets.length > 0 || selectedImages.length > 0) {
+        if (preCheckAnnotations.length > 0 || liveMessage.trim() || (composerReferences?.length ?? 0) > 0 || preCheckBringBack.snippets.length > 0 || selectedImages.length > 0) {
             const attachments = selectedImages.length > 0 ? selectedImages : undefined;
             sendInFlight.current = true;
             // Serialize live-session annotation Send with Return/Move transfers on `sessionId`
@@ -2797,7 +2846,11 @@ function SessionViewLoaded({
                 try {
                     if (!accountRuntimeCurrent() || getActiveAccountKey() !== account || sync.getCredentials() !== credentials
                         || composerHandleRef.current !== composer) return;
-                    const annotated = prepareAnnotatedMessage(sessionId, liveMessage);
+                    const liveAnnotations = getMessageAnnotationsSnapshot(sessionId);
+                    const annotationNumberMap = !secondaryPane
+                        ? resolveMessageAnnotationNumbers(liveAnnotations, getTransferredAnnotations(sideChatRootId), sideChatRootId)
+                        : undefined;
+                    const annotated = prepareAnnotatedMessage(sessionId, liveMessage, annotationNumberMap);
                     // Keep quoted annotations AND bring-back snippets strictly out of composer
                     // reference parsing so quoted <paws-context> tags are never resolved as private
                     // conversations (R1-P0-4, R2-P0-4, V2R1-P0-1).
@@ -2808,7 +2861,7 @@ function SessionViewLoaded({
                     const literalAnnotationPrefix = annotated.annotations.length > 0
                         ? (annotated.contextPrefix || undefined)
                         : undefined;
-                    if (!(annotated.annotations.length > 0 || userBody.trim() || broughtBack.snippets.length > 0 || (attachments?.length ?? 0) > 0)) {
+                    if (!(annotated.annotations.length > 0 || userBody.trim() || (composerReferences?.length ?? 0) > 0 || broughtBack.snippets.length > 0 || (attachments?.length ?? 0) > 0)) {
                         return;
                     }
                     // CLI slash commands are handled between turns, rather
@@ -2835,25 +2888,27 @@ function SessionViewLoaded({
                         Modal.alert(t('common.error'), error instanceof StagedAttachmentSaveError ? t('messageQueue.attachmentsSaveFailed') : t('common.retry'));
                         return;
                     }
-                    if (!accountRuntimeCurrent() || getActiveAccountKey() !== account || sync.getCredentials() !== credentials
-                        || composerHandleRef.current !== composer) return;
-                    if (fileMessage.fileReference && !fileMessage.fileReference.motion) fileWorkspace?.setReference(current => current === submittedReference ? null : current);
+                    // Queue acceptance has already committed durably. Retire accepted store
+                    // revisions inside the lock even if this tab/composer unmounted while
+                    // staging awaited, so Return cannot resurrect submitted items (V2R2-P1-3).
+                    if (!accountRuntimeCurrent() || getActiveAccountKey() !== account || sync.getCredentials() !== credentials) return;
                     let cleanupFailed = false;
                     try { annotated.commit(); } catch { cleanupFailed = true; }
                     try {
                         if (broughtBack.commitDurable) await broughtBack.commitDurable();
                         else broughtBack.commit();
                     } catch { cleanupFailed = true; }
-                    if (Platform.OS === 'web') setFollowLatestRequest(value => value + 1);
-                    if (composerHandleRef.current === composer) {
-                        if (composer?.getMessage() === originalComposerMessage) composer.clearMessage();
+                    if (composer && composerHandleRef.current === composer) {
+                        if (fileMessage.fileReference && !fileMessage.fileReference.motion) fileWorkspace?.setReference(current => current === submittedReference ? null : current);
+                        if (Platform.OS === 'web') setFollowLatestRequest(value => value + 1);
+                        if ((composer.getPersistedDraft() ?? composer.getMessage()) === originalPersistedDraft) composer.clearMessage();
                         for (const attachment of attachments ?? []) removeImage(attachment.id);
                     }
                     if (cleanupFailed) Modal.alert(t('messageAnnotations.submitted'), t('messageAnnotations.cleanupError'));
                 } finally { sendInFlight.current = false; }
             });
         }
-    }, [composerHandleRef, sessionId, sideChatRootId, selectedImages, removeImage, fileWorkspace]);
+    }, [composerHandleRef, secondaryPane, sessionId, sideChatRootId, selectedImages, removeImage, fileWorkspace]);
     // Keep ordinary submissions staged on every turn, including after Send now.
     // Only the explicit queue-row action inserts guidance into the active turn.
     const handleSend = React.useCallback(() => submitComposer('queue'), [submitComposer]);
@@ -2981,8 +3036,13 @@ function SessionViewLoaded({
     const appendEmptyStateDraft = React.useCallback((text: string) => {
         const composer = composerHandleRef.current;
         if (!composer) return;
-        const current = composer.getMessage();
-        if (!current.includes(text)) composer.setMessage(current.trim() ? `${current}\n\n${text}` : text);
+        const sub = composer.getSubmission();
+        if (!sub.rawText.includes(text)) {
+            composer.setMessage(
+                sub.rawText.trim() ? `${sub.rawText}\n\n${text}` : text,
+                { literal: sub.literalDraft, references: sub.references },
+            );
+        }
     }, [composerHandleRef]);
     const placeholder = !hasTranscript ? (
         <>
@@ -3074,7 +3134,11 @@ function SessionViewLoaded({
             usageData={usageData}
             alwaysShowContextSize={alwaysShowContextSize}
             zenMode={zenMode}
-            compact={secondaryPane && desktopMainWidth > 0 && desktopMainWidth < 420}
+            compact={
+                secondaryPane
+                    ? (desktopMainWidth > 0 ? desktopMainWidth < 420 : true)
+                    : (Platform.OS === 'web' && isTablet && desktopMainWidth > 0 ? desktopMainWidth < 420 : undefined)
+            }
             permissionSelector={discussing ? undefined : agentComposer?.permissionSelector ?? permissionSelector}
             modeSelector={agentComposer?.modeSelector ?? modeSelector}
             directorySelector={directorySelector}
@@ -3145,7 +3209,12 @@ function SessionViewLoaded({
                     }}
                     onRemove={id => { void Promise.resolve().then(async () => { await messageStagingQueue.remove(id); }).catch(() => Modal.alert(t('common.error'), t('common.retry'))); }}
                     onEdit={message => { void (async () => {
-                        if (composerHandleRef.current?.getMessage().trim() || selectedImages.length) {
+                        const isComposerOccupied = (handle: ChatComposerHandle | null | undefined) => {
+                            if (!handle) return false;
+                            const sub = handle.getSubmission();
+                            return Boolean(sub.rawText.trim() || sub.references.length > 0 || selectedImagesRef.current.length > 0);
+                        };
+                        if (isComposerOccupied(composerHandleRef.current)) {
                             Modal.alert(t('messageQueue.title'), t('messageQueue.occupied'));
                             return;
                         }
@@ -3163,7 +3232,7 @@ function SessionViewLoaded({
                             if (!await Modal.confirm(t('messageQueue.title'), warning)) return;
                             // The user may have typed while the confirmation was open.
                             if (!currentEditor()) return;
-                            if (composer.getMessage().trim() || selectedImagesRef.current.length) {
+                            if (isComposerOccupied(composer)) {
                                 Modal.alert(t('messageQueue.title'), t('messageQueue.occupied'));
                                 return;
                             }
@@ -3172,7 +3241,7 @@ function SessionViewLoaded({
                             // No deletion or asynchronous persistence between the
                             // final editor check and copying the original values.
                             if (!currentEditor()) return;
-                            if (composer.getMessage().trim() || selectedImagesRef.current.length) {
+                            if (isComposerOccupied(composer)) {
                                 Modal.alert(t('messageQueue.title'), t('messageQueue.occupied'));
                                 return;
                             }
@@ -3189,7 +3258,10 @@ function SessionViewLoaded({
                                 recovery.message.literalDraft
                                 || (recovery.message.text === '' && recovery.message.literalAnnotationPrefix && recovery.message.draftText?.includes('<paws-context')),
                             );
-                            composer.setMessage(recovery.message.draftText ?? recovery.message.text, { literal: recoveryIsLiteral });
+                            composer.setMessage(recovery.message.draftText ?? recovery.message.text, {
+                                literal: recoveryIsLiteral,
+                                references: recovery.message.composerReferences,
+                            });
                             if (recovery.message.fileReference) fileWorkspace?.setReference(recovery.message.fileReference);
                             const valid = availableStagedAttachments(recovery.message);
                             if (valid.length) addImages(valid);
@@ -3201,7 +3273,7 @@ function SessionViewLoaded({
                         // composer becomes occupied while take awaits, preserve a durable backup
                         // so a taken message is never permanently lost (R2-P1-10, R3-P0-2).
                         if (!currentEditor()) return;
-                        if (composer.getMessage().trim() || selectedImagesRef.current.length) {
+                        if (isComposerOccupied(composer)) {
                             Modal.alert(t('messageQueue.title'), t('messageQueue.occupied'));
                             return;
                         }
@@ -3231,7 +3303,7 @@ function SessionViewLoaded({
                             await preserveTakenBackup();
                             return;
                         }
-                        if (composer.getMessage().trim() || selectedImagesRef.current.length) {
+                        if (isComposerOccupied(composer)) {
                             await preserveTakenBackup();
                             Modal.alert(t('messageQueue.title'), t('messageQueue.occupied'));
                             return;
@@ -3248,7 +3320,10 @@ function SessionViewLoaded({
                             recovered.literalDraft
                             || (recovered.text === '' && recovered.literalAnnotationPrefix && recovered.draftText?.includes('<paws-context')),
                         );
-                        composer.setMessage(recovered.draftText ?? recovered.text, { literal: recoveredIsLiteral });
+                        composer.setMessage(recovered.draftText ?? recovered.text, {
+                            literal: recoveredIsLiteral,
+                            references: recovered.composerReferences,
+                        });
                         if (recovered.fileReference) fileWorkspace?.setReference(recovered.fileReference);
                         const valid = availableStagedAttachments(recovered);
                         if (valid?.length) addImages(valid);

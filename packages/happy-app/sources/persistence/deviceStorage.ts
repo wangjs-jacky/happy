@@ -2,6 +2,12 @@ import { MMKV } from 'react-native-mmkv';
 export { MMKV };
 /** Native MMKV commits synchronously. Web overrides this completion boundary. */
 export function flushDeviceStorageWrites(_store?: MMKV): Promise<void> { return Promise.resolve(); }
+export function flushDeviceStorageKey(_store: MMKV, _key: string): Promise<void> { return Promise.resolve(); }
+export function writeDeviceStorageKey(store: MMKV, key: string, value: string | null): Promise<void> {
+    if (value === null) store.delete(key);
+    else store.set(key, value);
+    return Promise.resolve();
+}
 export function writeDeviceStorage(store: MMKV, key: string, value: string): Promise<void> {
     store.set(key, value); return flushDeviceStorageWrites(store);
 }

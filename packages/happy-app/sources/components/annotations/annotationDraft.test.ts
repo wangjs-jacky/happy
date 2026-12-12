@@ -313,3 +313,75 @@ it('saves a new file comment atomically and leaves no blank annotation if the wr
     expect(item.comment).toBe('Typed comment');
     expect(good.getSnapshot('s')[0].comment).toBe('Typed comment');
 });
+
+describe('side-chat atomic transfer revalidation and stable annotation numbering (V2R2-P1-4, V2R2-P2-3)', () => {
+    it('aborts transferAtomic without mutating either key when beforeWrite revalidation rejects at write time (V2R2-P1-4)', async () => {
+        const disk = new Map<string, string>();
+        let id = 0;
+        let batchCalls = 0;
+        const store = createAnnotationDraftStore({
+            read: key => disk.get(key),
+            write: (key, value) => { disk.set(key, value); },
+            writeBatch: async (entries) => {
+                batchCalls += 1;
+                for (const entry of entries) disk.set(entry.sessionId, entry.value);
+            },
+            newId: () => `ann-${++id}`,
+        });
+        const a1 = store.add('draft-1', selection, 'keep safe');
+        const moved = await store.transferAtomic('draft-1', 'retired-parent-exec', [a1.id], {
+            beforeWrite: () => false,
+        });
+        expect(moved).toEqual([]);
+        expect(batchCalls).toBe(0);
+        expect(store.getSnapshot('draft-1').map(item => item.id)).toEqual([a1.id]);
+        expect(store.getSnapshot('retired-parent-exec')).toEqual([]);
+    });
+
+    it('keeps #2 labeled Annotation 2 after moving #1 out and retains #1/#2 after returning #1 (V2R2-P2-3)', async () => {
+        const tracker = await import('./annotationTransferTracker');
+        const { createAnnotationReview } = await import('./annotationMessage');
+        tracker.resetTransferredAnnotationsForTest();
+        const store = fixture().create();
+        const a1 = store.add('parent', { ...selection, messageId: 'm1' }, 'first');
+        const a2 = store.add('parent', { ...selection, messageId: 'm2' }, 'second');
+
+        const beforeMap = tracker.resolveMessageAnnotationNumbers(store.getSnapshot('parent'), [], 'parent');
+        expect(beforeMap.get(a1.id)).toBe(1);
+        expect(beforeMap.get(a2.id)).toBe(2);
+
+        // Move #1 to Side Chat -> #2 stays #2 in both UI and outbound prompt/review
+        tracker.pinAnnotationDisplayNumbers('parent', beforeMap);
+        store.transfer('parent', 'side-draft', [a1.id]);
+        tracker.recordTransferredAnnotations('parent', [{
+            annotation: a1,
+            number: 1,
+            targetKey: 'side-draft',
+            targetTitle: 'Side',
+            tabId: 'tab-1',
+        }]);
+        const afterMoveMap = tracker.resolveMessageAnnotationNumbers(
+            store.getSnapshot('parent'),
+            tracker.getTransferredAnnotations('parent'),
+            'parent',
+        );
+        expect(afterMoveMap.get(a2.id)).toBe(2);
+        const labels = { intro: 'Intro', annotation: 'Annotation', quote: 'Quote', comment: 'Comment', explain: 'Explain', additional: 'Additional' };
+        const outbound = formatAnnotatedMessage('Please explain #2', store.getSnapshot('parent'), labels, true, afterMoveMap);
+        expect(outbound).toContain('Annotation 2\nQuote');
+        expect(outbound).not.toContain('Annotation 1\nQuote');
+        const review = createAnnotationReview('Please explain #2', store.getSnapshot('parent'), labels, afterMoveMap);
+        expect(review?.items[0].number).toBe(2);
+
+        // Returning #1 appends it after #2 in storage, yet sticky numbers keep #1 as 1 and #2 as 2
+        store.transfer('side-draft', 'parent', [a1.id]);
+        tracker.removeTransferredAnnotation('parent', a1.id);
+        const afterReturnMap = tracker.resolveMessageAnnotationNumbers(
+            store.getSnapshot('parent'),
+            tracker.getTransferredAnnotations('parent'),
+            'parent',
+        );
+        expect(afterReturnMap.get(a1.id)).toBe(1);
+        expect(afterReturnMap.get(a2.id)).toBe(2);
+    });
+});

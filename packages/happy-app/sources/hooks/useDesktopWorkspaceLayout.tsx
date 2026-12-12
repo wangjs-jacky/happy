@@ -45,7 +45,10 @@ function writeStoredWideRightWidth(width: number): void {
 
 type ResizeSession = {
     clampedOppositeWidth?: number;
+    initialLiveLeftWidth: number;
+    initialLiveRightWidth: number;
     mainMinWidth: number;
+    moved: boolean;
     oppositePanelVisible: boolean;
     oppositePanelWidth: number;
     rightMaxWidth?: number;
@@ -245,10 +248,28 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
         if (!session) return;
         resizeSessionRef.current = null;
         setResizingSide(null);
+        // Zero-motion click/release must restore the pre-press requested widths and
+        // never persist a compressed opposite width without an actual drag (V2R2-P2-1).
+        if (!session.moved) {
+            if (liveLeftWidthRef.current !== session.initialLiveLeftWidth) {
+                liveLeftWidthRef.current = session.initialLiveLeftWidth;
+                setLiveLeftWidth(session.initialLiveLeftWidth);
+            }
+            if (session.wideRightPanel) {
+                if (liveWideRightWidthRef.current !== session.initialLiveRightWidth) {
+                    liveWideRightWidthRef.current = session.initialLiveRightWidth;
+                    setLiveWideRightWidth(session.initialLiveRightWidth);
+                }
+            } else if (liveRightWidthRef.current !== session.initialLiveRightWidth) {
+                liveRightWidthRef.current = session.initialLiveRightWidth;
+                setLiveRightWidth(session.initialLiveRightWidth);
+            }
+            return;
+        }
         if (session.side === 'left') {
             setStoredLeftWidth(liveLeftWidthRef.current);
             if (session.clampedOppositeWidth !== undefined) {
-                if (wideRightPanel) writeStoredWideRightWidth(session.clampedOppositeWidth);
+                if (session.wideRightPanel) writeStoredWideRightWidth(session.clampedOppositeWidth);
                 else setStoredRightWidth(session.clampedOppositeWidth);
             }
         } else if (session.wideRightPanel) {
@@ -262,7 +283,7 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
                 setStoredLeftWidth(session.clampedOppositeWidth);
             }
         }
-    }, [setStoredLeftWidth, setStoredRightWidth, wideRightPanel]);
+    }, [setStoredLeftWidth, setStoredRightWidth]);
 
     const toggleLeftSidebar = React.useCallback(() => {
         if (!enabled) return;
@@ -307,17 +328,30 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
         if (!enabled || !sideVisible || resizeSessionRef.current) return;
         const oppositePanelVisible = side === 'left' ? leftReservesRightSpace : leftOccupiesSpace;
         const oppositePanelWidth = side === 'left' ? panelWidths.right : panelWidths.left;
-        // When a constrained viewport has compressed the opposite panel below its
-        // requested width, lock the opposite request to its actual displayed width so
-        // dragging the active divider never triggers sudden reapportionment jumps (V2R1-P2-4).
+        const startWidth = side === 'left' ? leftExpandedWidth : panelWidths.right;
+        const initialLiveLeftWidth = liveLeftWidthRef.current;
+        const initialLiveRightWidth = wideRightPanel ? liveWideRightWidthRef.current : liveRightWidthRef.current;
+        // Freeze BOTH the active panel and any compressed opposite panel to their actual
+        // displayed widths together on pointerdown so pressing the divider never shifts
+        // the layout before pointer motion, while a zero-motion release restores originals (V2R1-P2-4, V2R2-P2-1).
         let clampedOppositeWidth: number | undefined;
-        if (side === 'right' && oppositePanelVisible && oppositePanelWidth < liveLeftWidthRef.current) {
-            clampedOppositeWidth = oppositePanelWidth;
-            liveLeftWidthRef.current = oppositePanelWidth;
-            setLiveLeftWidth(oppositePanelWidth);
-        } else if (side === 'left' && oppositePanelVisible) {
-            const currentOppositeRequested = wideRightPanel ? liveWideRightWidthRef.current : liveRightWidthRef.current;
-            if (oppositePanelWidth < currentOppositeRequested) {
+        if (side === 'right') {
+            if (oppositePanelVisible && oppositePanelWidth < initialLiveLeftWidth) {
+                clampedOppositeWidth = oppositePanelWidth;
+                liveLeftWidthRef.current = oppositePanelWidth;
+                setLiveLeftWidth(oppositePanelWidth);
+            }
+            if (startWidth < initialLiveRightWidth) {
+                if (wideRightPanel) {
+                    liveWideRightWidthRef.current = startWidth;
+                    setLiveWideRightWidth(startWidth);
+                } else {
+                    liveRightWidthRef.current = startWidth;
+                    setLiveRightWidth(startWidth);
+                }
+            }
+        } else {
+            if (oppositePanelVisible && oppositePanelWidth < initialLiveRightWidth) {
                 clampedOppositeWidth = oppositePanelWidth;
                 if (wideRightPanel) {
                     liveWideRightWidthRef.current = oppositePanelWidth;
@@ -327,17 +361,24 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
                     setLiveRightWidth(oppositePanelWidth);
                 }
             }
+            if (startWidth < initialLiveLeftWidth) {
+                liveLeftWidthRef.current = startWidth;
+                setLiveLeftWidth(startWidth);
+            }
         }
         resizeSessionRef.current = {
             clampedOppositeWidth,
+            initialLiveLeftWidth,
+            initialLiveRightWidth,
             mainMinWidth: effectiveMainMinWidth,
+            moved: false,
             oppositePanelVisible,
             oppositePanelWidth,
             rightMaxWidth: side === 'right' ? rightMaxWidth : undefined,
             side,
             startPointerX: pointerX,
-            startWidth: side === 'left' ? leftExpandedWidth : panelWidths.right,
-            wideRightPanel: side === 'right' && wideRightPanel,
+            startWidth,
+            wideRightPanel,
             windowWidth: layoutWindowWidth,
         };
         setResizingSide(side);
@@ -347,6 +388,8 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
         const session = resizeSessionRef.current;
         if (!session) return;
         const pointerDelta = pointerX - session.startPointerX;
+        if (pointerDelta === 0 && !session.moved) return;
+        session.moved = true;
         const desiredWidth = session.startWidth + (session.side === 'left' ? pointerDelta : -pointerDelta);
         const nextWidth = getDesktopPanelResizeWidth({
             desiredWidth,

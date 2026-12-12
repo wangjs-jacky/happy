@@ -177,7 +177,7 @@ export function configureSpawnedSession(sessionId: string, args: Pick<SpawnSessi
 
 /** Empty AGY sessions have no first message to apply their launch permission. */
 async function configureEmptyAntigravitySession(sessionId: string, args: SpawnSessionArgs, isCurrent: () => boolean): Promise<void> {
-    if (args.agent !== 'antigravity' || args.continueInCurrentConversation || args.prompt || args.images?.length || args.literalAnnotationPrefix || args.bringBackSnippets?.length) return;
+    if (args.agent !== 'antigravity' || args.continueInCurrentConversation || args.prompt || args.images?.length || args.literalAnnotationPrefix || args.bringBackSnippets?.length || args.composerReferences?.length) return;
     assertAccountRuntime();
     if (!isCurrent()) throw new Error('Antigravity launch is no longer current');
     const worker = storage.getState().sessions[sessionId]?.metadata;
@@ -478,7 +478,7 @@ export function createSessionSpawner(options: SessionSpawnerOptions = {}) {
                 }
             }
             const attachments = pending.args.images?.length ? pending.args.images : undefined;
-            if (pending.args.prompt || attachments || pending.args.literalAnnotationPrefix || pending.args.bringBackSnippets?.length) {
+            if (pending.args.prompt || attachments || pending.args.literalAnnotationPrefix || pending.args.bringBackSnippets?.length || pending.args.composerReferences?.length) {
                 try {
                     if (pending.handoff?.context) await pending.handoff.context.verifyCurrent?.();
                     if (!mountedRef.current || pendingHydration.current !== pending) {

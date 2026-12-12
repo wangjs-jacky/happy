@@ -97,3 +97,25 @@ it('drains older queued writes before clearAll purgePrefix and orders post-clear
     expect(store.getString('fresh-after-clear')).toBe('must-survive');
     expect(store.getAllKeys()).toEqual(['fresh-after-clear']);
 });
+
+it('isolates key-scoped flushes and per-submission writes from unrelated failed keys in the same account store (V2R2-P1-1)', async () => {
+    const store = new module.MMKV({ id: 'isolated-key-store' });
+    const original = IDBObjectStore.prototype.put;
+    vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function(this: IDBObjectStore, ...args: Parameters<IDBObjectStore['put']>) {
+        const request = original.apply(this, args);
+        const recKey = String((args[0] as { key?: string })?.key ?? '');
+        if (this.name === 'records' && recKey.endsWith('\\unrelated-conflict-key')) {
+            request.addEventListener('success', () => request.transaction?.abort());
+        }
+        return request;
+    });
+    store.set('unrelated-conflict-key', 'bad');
+    await expect(module.flushDeviceStorageKey(store, 'unrelated-conflict-key')).rejects.toBeDefined();
+
+    // Independent per-parent draft and per-submission receipt keys succeed cleanly despite unrelated key failure
+    await module.writeDeviceStorageKey(store, 'side-chat-drafts-v1:parent-a', '[]');
+    await module.writeDeviceStorageKey(store, 'side-chat-first-turn-receipt-v2:req-a', '{"version":2}');
+    await module.writeDeviceStorageKey(store, 'side-chat-first-turn-receipt-v2:req-b', '{"version":2}');
+    expect(store.getString('side-chat-first-turn-receipt-v2:req-a')).toBe('{"version":2}');
+    expect(store.getString('side-chat-first-turn-receipt-v2:req-b')).toBe('{"version":2}');
+});

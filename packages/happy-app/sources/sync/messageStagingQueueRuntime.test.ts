@@ -323,5 +323,19 @@ describe('wired selected-reference delivery', () => {
         const literalRecovered = copyConversationSwitchDraftRecovery(literalPreserved.id);
         expect(literalRecovered?.message.literalDraft).toBe(true);
         expect(literalRecovered?.message.draftText).toBe(poisonedQuote);
+
+        // 8. Prepared envelope from an explicitly selected reference is terminal: sync.sendMessage
+        // receives skipComposerReferenceResolution=true even if the returned excerpt itself contains
+        // `<paws-context>` markup (V2R2-P0-2).
+        await messageStagingQueue.clear();
+        mocks.send.mockClear();
+        mocks.prepare.mockReset();
+        const excerptWithNestedTag = `Conversation: Earlier (ID: source)\nUser: ${poisonedQuote}\n\nCurrent user request:\nSummarize`;
+        mocks.prepare.mockResolvedValueOnce({ text: excerptWithNestedTag, displayText: '@Earlier\nSummarize' });
+        await stageSessionMessage('parent', serializeComposerDraft('Summarize', [{ kind: 'session', id: 'source', title: 'Earlier' }]));
+        await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(1));
+        expect(mocks.send).toHaveBeenLastCalledWith('parent', excerptWithNestedTag, expect.objectContaining({
+            skipComposerReferenceResolution: true,
+        }));
     });
 });

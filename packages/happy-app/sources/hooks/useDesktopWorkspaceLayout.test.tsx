@@ -217,4 +217,39 @@ describe('desktop workspace sidebar integration', () => {
         const visibleRightCard = layout.rightWidth - 10;
         expect(Math.abs(mainWidth - visibleRightCard)).toBeLessThanOrEqual(1);
     });
+
+    it('does not shift compressed panels on pointerdown before motion or persist on zero-motion release (V2R2-P2-1)', () => {
+        act(() => renderer.unmount());
+        const store = new Map<string, string>([['paws.desktopWideRightPanelWidth', '680']]);
+        const prevWindow = (globalThis as any).window;
+        (globalThis as any).window = {
+            localStorage: {
+                getItem: (k: string) => store.get(k) ?? null,
+                setItem: (k: string, v: string) => { store.set(k, v); },
+            },
+        };
+        try {
+            storage.width = 1100;
+            storage.values.desktopLeftSidebarCollapsed = false;
+            storage.values.desktopLeftSidebarWidth = 360;
+            mount();
+            act(() => layout.setWideRightPanel(true));
+            expect(layout.leftWidth).toBe(282);
+            expect(layout.rightWidth).toBe(398);
+
+            // pointerdown without moving must NOT shift 282/398 -> 261/419
+            act(() => layout.beginPanelResize('right', 700));
+            expect(layout.leftWidth).toBe(282);
+            expect(layout.rightWidth).toBe(398);
+
+            // Zero-motion pointerup restores requested widths and persists NOTHING
+            act(() => layout.endPanelResize());
+            expect(storage.values.desktopLeftSidebarWidth).toBe(360);
+            expect(store.get('paws.desktopWideRightPanelWidth')).toBe('680');
+            expect(layout.leftWidth).toBe(282);
+            expect(layout.rightWidth).toBe(398);
+        } finally {
+            (globalThis as any).window = prevWindow;
+        }
+    });
 });

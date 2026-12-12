@@ -17,7 +17,7 @@ export type AnnotationComposerProps = {
 export function AnnotatableMessage({ children }: AnnotationSourceProps) { return <>{children}</>; }
 export function AnnotationComposer(_props: AnnotationComposerProps) { return null; }
 export function useMessageAnnotations(_sessionId: string) { return EMPTY_ANNOTATIONS; }
-export function prepareAnnotatedMessage(_sessionId: string, text: string) { return { text, contextPrefix: '', userText: text, displayText: text, annotations: EMPTY_ANNOTATIONS, annotationReview: undefined as AnnotationReview | undefined, commit: () => {} }; }
+export function prepareAnnotatedMessage(_sessionId: string, text: string, _numberById?: ReadonlyMap<string, number>) { return { text, contextPrefix: '', userText: text, displayText: text, annotations: EMPTY_ANNOTATIONS, annotationReview: undefined as AnnotationReview | undefined, commit: () => {} }; }
 
 export function restoreAnnotatedMessage(_sessionId: string, _annotations: readonly MessageAnnotation[]) {}
 
@@ -25,11 +25,11 @@ export function transferMessageAnnotations(_fromSessionId: string, _toSessionId:
     return EMPTY_ANNOTATIONS;
 }
 
-export async function transferMessageAnnotationsAtomic(_fromSessionId: string, _toSessionId: string, _ids: readonly string[]): Promise<readonly MessageAnnotation[]> {
+export async function transferMessageAnnotationsAtomic(_fromSessionId: string, _toSessionId: string, _ids: readonly string[], _options?: { beforeWrite?: () => boolean }): Promise<readonly MessageAnnotation[]> {
     return EMPTY_ANNOTATIONS;
 }
 
-export function formatAnnotatedMessageFromSnapshot(_sessionId: string, text: string, _snapshot: readonly MessageAnnotation[]) {
+export function formatAnnotatedMessageFromSnapshot(_sessionId: string, text: string, _snapshot: readonly MessageAnnotation[], _numberById?: ReadonlyMap<string, number>) {
     return { text, contextPrefix: '', userText: text, displayText: text, annotations: EMPTY_ANNOTATIONS, annotationReview: undefined as AnnotationReview | undefined, commit: () => {} };
 }
 

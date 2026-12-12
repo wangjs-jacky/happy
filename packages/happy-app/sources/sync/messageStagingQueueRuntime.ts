@@ -124,8 +124,11 @@ export const messageStagingQueue = createMessageStagingQueue({
             source: 'chat', attachments: message.attachments, modeMeta: message.modeMeta,
             deferSending: true,
             ...(message.id.startsWith('sidechat-first-turn:') ? { localId: message.id } : {}),
-            ...(message.literalDraft ? { skipComposerReferenceResolution: true } : {}),
-            ...(message.literalDraft && message.composerReferences?.length && !message.preparedText
+            // `messageStagingQueue` always runs `prepare()` before `send()`: mark all staged
+            // envelopes terminal for composer reference resolution so neither prepared conversation
+            // excerpts nor literal/legacy payloads are ever re-parsed by `sync.sendMessage` (V2R2-P0-2).
+            skipComposerReferenceResolution: true,
+            ...(message.literalDraft && message.composerReferences?.length && message.preparedText === undefined
                 ? { explicitComposerReferences: message.composerReferences }
                 : {}),
             ...(message.annotationReview ? { annotationReview: message.annotationReview } : {}),

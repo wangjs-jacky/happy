@@ -83,7 +83,9 @@ export function useSessionAgentComposer(args: SessionAgentComposerArgs): Session
         effortSelection: { agent: selected, defaultValue: resolveAgentDefaultConfig(defaults, selected).effortLevel },
     } : undefined);
     const online = Boolean(machine && isMachineOnline(machine));
-    liveRelayDestination.current = { available, online, accountProfile, baseOnline: base.online };
+    const paneActive = args.paneActive ?? true;
+    const effectiveOnline = online && paneActive;
+    liveRelayDestination.current = { available, online: effectiveOnline, accountProfile, baseOnline: base.online };
     const runningMagpie = current === 'codex' && !session.metadata?.codexAccountProfileId && session.metadata?.codexMagpieConnection === true;
     const discoverMagpie = selected === 'codex' && online && !runningMagpie && !!machine?.metadata?.magpieModelCatalog
         && !session.metadata?.application && available.some(agent => agent.key === 'codex');
@@ -140,7 +142,7 @@ export function useSessionAgentComposer(args: SessionAgentComposerArgs): Session
         }).catch(error => Modal.alert(t('common.error'), error instanceof Error ? error.message : t('common.retry')));
     };
     const update = (change: Choice) => {
-        if (busy || attemptRef.current) return;
+        if (!paneActive || busy || attemptRef.current) return;
         setDraft(previous => ({ scope, agent: selected, magpie: useMagpie, choices: { ...(previous.scope === scope ? previous.choices : {}),
             [selected]: { ...choice, ...(previous.scope === scope ? previous.choices[selected] : undefined), ...change } } }));
         persistPendingChoice(change);
@@ -197,7 +199,7 @@ export function useSessionAgentComposer(args: SessionAgentComposerArgs): Session
             try { const prepared = relay ? { prompt: replyRelayInstruction(relay.reply), displayText: t('session.replyRelayPrompt'), draftText: t('session.replyRelayPrompt') } : args.readSubmission(); submission = prepared instanceof Promise ? await prepared : prepared; }
             catch (error) { Modal.alert(t('common.error'), error instanceof Error ? error.message : String(error)); return false; }
             const attachments = submission.images ?? [];
-            if (continueInCurrentConversation && !submission.prompt.trim() && !attachments.length && !submission.literalAnnotationPrefix && !submission.bringBackSnippets?.length) return false;
+            if (continueInCurrentConversation && !submission.prompt.trim() && !attachments.length && !submission.literalAnnotationPrefix && !submission.bringBackSnippets?.length && !submission.composerReferences?.length) return false;
             const supportsAttachments = supportsAgentAttachments(target, attachments);
             if (attachments.length && !supportsAttachments) {
                 Modal.alert(t('imageUpload.notSupportedTitle'), t('imageUpload.notSupportedMessage'));
@@ -276,7 +278,7 @@ export function useSessionAgentComposer(args: SessionAgentComposerArgs): Session
     if (!directory || !machineId || !agents.some(a => a.key === current) || session.metadata?.application) return undefined;
     const selectAgent = (key: string) => {
         const target = destinations.find(agent => agent.key === key);
-        if (activeJob || busy || attemptRef.current || !target || (key === selected && !useMagpie)) return;
+        if (!paneActive || activeJob || busy || attemptRef.current || !target || (key === selected && !useMagpie)) return;
         setDraft(previous => {
             const choices = previous.scope === scope ? { ...previous.choices } : {};
             if (previous.magpie) delete choices.codex;
@@ -305,7 +307,7 @@ export function useSessionAgentComposer(args: SessionAgentComposerArgs): Session
         : pending ? stagedModel : base.model;
     const refreshCurrent = pending ? (selected === 'claude' ? claude.refresh : selected === 'antigravity' ? antigravity.refresh : undefined) : base.onRefreshModels;
     const onModelChange = (key: string) => {
-        if (busy || attemptRef.current || !options.some(model => model.key === key)) return;
+        if (!paneActive || busy || attemptRef.current || !options.some(model => model.key === key)) return;
         if (key.startsWith('magpie::')) {
             const modelId = key.slice('magpie::'.length);
             if (!magpieModels.some(model => model.key === modelId)) return;
@@ -355,12 +357,12 @@ export function useSessionAgentComposer(args: SessionAgentComposerArgs): Session
             },
         } : undefined,
         permissionSelector: pending ? {
-            online: online && !busy, supported: resolveTaskPermissionAgent(selected) !== null,
+            online: effectiveOnline && !busy, supported: resolveTaskPermissionAgent(selected) !== null,
             supportsAutomatic: supportsTaskPermissionLevel(selected, 'automatic'), currentMode: selection.permissionMode,
             level: getTaskPermissionLevelForAgentMode(selected, selection.permissionMode), unavailableReason: null,
             onLevelChange: async level => {
                 const mode = getAgentPermissionModeForTaskLevel(selected, level);
-                if (!mode || busy || attemptRef.current || !online) return false;
+                if (!mode || busy || attemptRef.current || !effectiveOnline) return false;
                 if (level === 'full-access' && getTaskPermissionLevelForAgentMode(selected, selection.permissionMode) !== 'full-access'
                     && !await Modal.confirm(t('agentInput.taskPermission.riskTitle'), t('agentInput.taskPermission.riskMessage'),
                         { cancelText: t('common.cancel'), confirmText: t('agentInput.taskPermission.riskConfirm'), destructive: true })) return false;
@@ -371,7 +373,7 @@ export function useSessionAgentComposer(args: SessionAgentComposerArgs): Session
         } : undefined,
         modeSelector: {
             ...(pending ? {
-                online, unifiedCodex: selected === 'codex', refreshScope: `${scope}:${selected}`,
+                online: effectiveOnline, unifiedCodex: selected === 'codex', refreshScope: `${scope}:${selected}`,
                 modelsLoading: selected === 'antigravity' && antigravity.loading,
                 modelsError: selected === 'antigravity' && antigravity.error,
                 selectionUnavailable: antigravityUnavailable,
@@ -382,7 +384,7 @@ export function useSessionAgentComposer(args: SessionAgentComposerArgs): Session
                 onFastModeChange: enabled => update({ fastMode: enabled }),
             } : base),
             ownerScope: scope,
-            online: online && (pending || base.online) && !busy,
+            online: effectiveOnline && (pending || base.online) && !busy,
             model: displayedModel,
             modelOptions: options,
             onRefreshModels: discoverMagpie || refreshCurrent ? async () => {

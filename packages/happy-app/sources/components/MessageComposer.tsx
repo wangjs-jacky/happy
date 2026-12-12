@@ -20,7 +20,7 @@ import { StatusDot } from './StatusDot';
 import { useActiveWord } from './autocomplete/useActiveWord';
 import { useActiveSuggestions } from './autocomplete/useActiveSuggestions';
 import { AgentInputAutocomplete } from './AgentInputAutocomplete';
-import { parseComposerDraft, serializeComposerDraft, type ComposerReference } from '@/sync/composerReferences';
+import { decodePersistedComposerDraft, encodePersistedComposerDraft, serializeComposerDraft, type ComposerReference } from '@/sync/composerReferences';
 import type { ContextItem } from './autocomplete/contextItems';
 import { ComposerReferenceChips } from './ComposerReferenceChips';
 import { ComposerContextHost } from './ComposerContextHost';
@@ -153,6 +153,8 @@ interface MessageComposerProps {
     editable?: boolean;
     /** Seed initialValue literally without parsing `<paws-context>` blocks (V2R1-P0-1, V2R1-P2-3). */
     initialLiteralDraft?: boolean;
+    /** Explicit structured references accompanying an `initialLiteralDraft` reload (V2R2-P0-1). */
+    initialReferences?: readonly ComposerReference[];
     /** Force compact action-row layout based on measured pane width rather than window width (V2R1-P2-8). */
     compact?: boolean;
     /** Cap textarea auto-grow height in short split panes so the action row stays reachable (V2R1-P2-8). */
@@ -162,7 +164,12 @@ interface MessageComposerProps {
 }
 
 export interface MessageComposerHandle extends MultiTextInputHandle {
-    setLiteralTextAndSelection?: (text: string, selection: { start: number; end: number }) => void;
+    setLiteralTextAndSelection?: (
+        text: string,
+        selection: { start: number; end: number },
+        references?: readonly ComposerReference[],
+    ) => void;
+    getPersistedDraft?: () => string;
     getSubmissionState?: () => {
         rawText: string;
         serializedText: string;
@@ -565,8 +572,6 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
     const { width: screenWidth } = useWindowDimensions();
     const isEditable = props.editable ?? true;
     const effectiveCompact = props.compact ?? (screenWidth < 600);
-    const literalOnlyRef = React.useRef(Boolean(props.disableContextPicker || props.initialLiteralDraft));
-    if (props.disableContextPicker) literalOnlyRef.current = true;
     const disableContextPickerRef = React.useRef(Boolean(props.disableContextPicker));
     disableContextPickerRef.current = Boolean(props.disableContextPicker);
     const [hoveredAction, setHoveredAction] = React.useState<'attach' | 'send' | 'new-session' | null>(null);
@@ -584,15 +589,25 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
     // `hasText` drives only the send-button appearance/enabled state. It's
     // updated via startTransition from the keystroke handler so a busy reducer
     // never blocks the next character from landing in the textarea.
-    const initialDraft = React.useRef(
-        (props.disableContextPicker || props.initialLiteralDraft)
-            ? { text: props.initialValue, references: [] as ComposerReference[] }
-            : parseComposerDraft(props.initialValue),
-    ).current;
+    const initialDraft = React.useRef((() => {
+        if (props.disableContextPicker) {
+            return { text: props.initialValue, references: [] as ComposerReference[], literalDraft: true };
+        }
+        if (props.initialLiteralDraft) {
+            return {
+                text: props.initialValue,
+                references: [...(props.initialReferences ?? [])],
+                literalDraft: true,
+            };
+        }
+        return decodePersistedComposerDraft(props.initialValue);
+    })()).current;
+    const literalOnlyRef = React.useRef(Boolean(props.disableContextPicker || initialDraft.literalDraft));
+    if (props.disableContextPicker) literalOnlyRef.current = true;
     const [references, setReferences] = React.useState<ComposerReference[]>(initialDraft.references);
     const referencesRef = React.useRef(references);
     referencesRef.current = references;
-    const [hasText, setHasText] = React.useState(() => props.initialValue.trim().length > 0);
+    const [hasText, setHasText] = React.useState(() => initialDraft.text.trim().length > 0 || initialDraft.references.length > 0);
     const hasImages = (props.selectedImages?.length ?? 0) > 0;
     const hasPayload = hasText || hasImages || !!props.hasContext;
     const primaryAction = resolveComposerPrimaryAction({
@@ -632,44 +647,66 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
     React.useImperativeHandle(ref, () => ({
         getText: () => {
             const raw = inputRef.current?.getText() ?? '';
-            if (disableContextPickerRef.current) return raw;
+            if (disableContextPickerRef.current || literalOnlyRef.current) return raw;
             return serializeComposerDraft(raw, referencesRef.current);
+        },
+        getPersistedDraft: () => {
+            const raw = inputRef.current?.getText() ?? '';
+            if (disableContextPickerRef.current) return raw;
+            return encodePersistedComposerDraft({
+                text: raw,
+                references: referencesRef.current,
+                literal: literalOnlyRef.current,
+            });
         },
         setTextAndSelection: (text, selection) => {
             if (disableContextPickerRef.current) {
                 literalOnlyRef.current = true;
                 referencesRef.current = [];
                 setReferences([]);
-                inputRef.current?.setTextAndSelection(text, {
+                const clamped = {
                     start: Math.min(selection.start, text.length),
                     end: Math.min(selection.end, text.length),
-                });
+                };
+                setInputState({ text, selection: clamped });
+                setHasText(text.trim().length > 0);
+                inputRef.current?.setTextAndSelection(text, clamped);
                 return;
             }
-            literalOnlyRef.current = false;
-            const parsed = parseComposerDraft(text);
-            referencesRef.current = parsed.references;
-            setReferences(parsed.references);
-            inputRef.current?.setTextAndSelection(parsed.text, {
-                start: Math.min(selection.start, parsed.text.length), end: Math.min(selection.end, parsed.text.length),
-            });
+            const decoded = decodePersistedComposerDraft(text);
+            literalOnlyRef.current = decoded.literalDraft;
+            referencesRef.current = decoded.references;
+            setReferences(decoded.references);
+            const clamped = {
+                start: Math.min(selection.start, decoded.text.length),
+                end: Math.min(selection.end, decoded.text.length),
+            };
+            setInputState({ text: decoded.text, selection: clamped });
+            setHasText(decoded.text.trim().length > 0 || decoded.references.length > 0);
+            inputRef.current?.setTextAndSelection(decoded.text, clamped);
         },
-        setLiteralTextAndSelection: (text, selection) => {
+        setLiteralTextAndSelection: (text, selection, nextReferences) => {
             literalOnlyRef.current = true;
-            referencesRef.current = [];
-            setReferences([]);
-            inputRef.current?.setTextAndSelection(text, {
+            const restoredRefs = disableContextPickerRef.current ? [] : [...(nextReferences ?? [])];
+            referencesRef.current = restoredRefs;
+            setReferences(restoredRefs);
+            const clamped = {
                 start: Math.min(selection.start, text.length),
                 end: Math.min(selection.end, text.length),
-            });
+            };
+            setInputState({ text, selection: clamped });
+            setHasText(text.trim().length > 0 || restoredRefs.length > 0);
+            inputRef.current?.setTextAndSelection(text, clamped);
         },
         getSubmissionState: () => {
             const rawText = inputRef.current?.getText() ?? '';
             const refs = disableContextPickerRef.current ? [] : [...referencesRef.current];
+            // Never parse pasted `<paws-context>` blocks out of rawText even when the user
+            // also picked an explicit chip via `@`/`+`: resolve ONLY structured selections (V2R2-P0-2).
             const literalDraft = Boolean(
                 disableContextPickerRef.current
                 || literalOnlyRef.current
-                || (refs.length === 0 && rawText.includes('<paws-context')),
+                || rawText.includes('<paws-context'),
             );
             return {
                 rawText,
@@ -710,8 +747,12 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
 
         // Only a visible composer may own a document-wide drag. A retained
         // home composer otherwise receives the same drop as the session composer.
-        const isVisible = () => composerElement.isConnected && composerElement.getClientRects().length > 0 && !composerElement.closest('[inert], [aria-hidden="true"]');
-        const PANE_SELECTOR = '[data-testid="sidechat-workspace"], [data-testid="desktop-workspace-main"]';
+        const isElementVisible = (el: Element) => el.isConnected && el.getClientRects().length > 0 && !el.closest('[inert], [aria-hidden="true"]');
+        const isVisible = () => isElementVisible(composerElement);
+        // Include the entire right-panel frame/header so drops on right-panel chrome
+        // (outside sidechat-workspace) are owned by that frame and never stolen by Main (V2R2-P1-5).
+        const PANE_SELECTOR = '[data-testid="sidechat-workspace"], [data-testid="desktop-right-panel"], [data-testid="desktop-right-panel-motion"], [data-testid="desktop-workspace-main"]';
+        const RIGHT_FRAME_SELECTOR = '[data-testid="desktop-right-panel"], [data-testid="desktop-right-panel-motion"]';
         const ownsFileDropTarget = (e: DragEvent): boolean => {
             const composerPane = composerElement.closest(PANE_SELECTOR);
             let targetElement = e.target instanceof Element ? e.target : null;
@@ -724,12 +765,19 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
             const targetPane = targetElement?.closest(PANE_SELECTOR) ?? null;
             if (targetPane) {
                 // When split panes are visible, ONLY the composer inside the hovered pane
-                // owns the drop — preventing parent drops from stealing drops over a side draft
-                // or a live side chat (V2R1-P1-7).
+                // owns the drop — preventing parent drops from stealing drops over a side draft,
+                // a live side chat, or outer right-panel chrome (V2R1-P1-7, V2R2-P1-5).
                 return composerPane === targetPane;
             }
             if (composerPane?.getAttribute('data-testid') === 'sidechat-workspace') {
                 return false;
+            }
+            if (composerPane?.getAttribute('data-testid') === 'desktop-workspace-main') {
+                // Reject unowned split drops (e.g. outer gap/header/sidebar chrome) whenever a
+                // split right panel is open so Main never silently steals files (V2R2-P1-5).
+                const hasVisibleRightPanel = Array.from(document.querySelectorAll(RIGHT_FRAME_SELECTOR))
+                    .some(el => isElementVisible(el));
+                if (hasVisibleRightPanel) return false;
             }
             return true;
         };
@@ -864,7 +912,13 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
             setHasText(text.trim().length > 0 || referencesRef.current.length > 0);
         });
         onChangeTextProp?.(
-            disableContextPickerRef.current || literalOnlyRef.current ? text : serializeComposerDraft(text, referencesRef.current),
+            disableContextPickerRef.current
+                ? text
+                : encodePersistedComposerDraft({
+                    text,
+                    references: referencesRef.current,
+                    literal: literalOnlyRef.current,
+                }),
         );
     }, [onChangeTextProp]);
 
@@ -931,19 +985,40 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
         const cursor = start + inserted.length;
         setContextFromButton(false);
         setDismissedContext(`${result}\u0000${cursor}:${cursor}`);
+        setHasText(result.trim().length > 0 || referencesRef.current.length > 0);
         input.setTextAndSelection(result, { start: cursor, end: cursor });
+        if (item.reference && result === liveText) {
+            onChangeTextProp?.(
+                disableContextPickerRef.current
+                    ? result
+                    : encodePersistedComposerDraft({
+                        text: result,
+                        references: referencesRef.current,
+                        literal: literalOnlyRef.current,
+                    }),
+            );
+        }
         input.focus();
         hapticsLight();
-    }, [inputState.selection, contextIdentity, props.onManageDelegationRoles, contextFromButton, canAssociateMotionProject, fileWorkspace?.requestMotionAssociation]);
+    }, [inputState.selection, contextIdentity, onChangeTextProp, props.onManageDelegationRoles, contextFromButton, canAssociateMotionProject, fileWorkspace?.requestMotionAssociation]);
 
     const removeReference = React.useCallback((reference: ComposerReference) => {
         if (!isEditable) return;
         referencesRef.current = referencesRef.current.filter(r => r.kind !== reference.kind || r.id !== reference.id);
         setReferences(referencesRef.current);
         const text = inputRef.current?.getText() ?? '';
+        if (!disableContextPickerRef.current && text === '' && referencesRef.current.length === 0) {
+            literalOnlyRef.current = false;
+        }
         setHasText(!!text.trim() || referencesRef.current.length > 0);
         onChangeTextProp?.(
-            disableContextPickerRef.current || literalOnlyRef.current ? text : serializeComposerDraft(text, referencesRef.current),
+            disableContextPickerRef.current
+                ? text
+                : encodePersistedComposerDraft({
+                    text,
+                    references: referencesRef.current,
+                    literal: literalOnlyRef.current,
+                }),
         );
     }, [isEditable, onChangeTextProp]);
 

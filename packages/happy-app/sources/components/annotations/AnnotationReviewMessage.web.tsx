@@ -27,7 +27,7 @@ export function AnnotationReviewMessage({ review }: AnnotationReviewMessageProps
                 '--review-background': c.surface, '--review-hover': c.surfacePressed,
                 '--review-selected': c.surfaceSelected, '--review-focus': c.textLink,
             } as React.CSSProperties}>
-                <summary title={`${t('messageAnnotations.selectedText')} ${index + 1}`} style={{
+                <summary title={`${t('messageAnnotations.selectedText')} ${item.number ?? (index + 1)}`} style={{
                     display: 'flex', alignItems: 'flex-start', gap: 8, padding: '7px 10px',
                     borderRadius: 8, color: c.textSecondary,
                     borderInlineStart: `2px solid ${c.divider}`, fontSize: 14, lineHeight: 1.55,

@@ -1,13 +1,23 @@
-import { MMKV, flushDeviceStorageWrites, writeDeviceStorage } from '@/persistence/deviceStorage';
+import {
+    MMKV,
+    flushDeviceStorageKey,
+    flushDeviceStorageWrites,
+    writeDeviceStorageKey,
+} from '@/persistence/deviceStorage';
 import { accountRuntimeCurrent, accountStorageId } from '@/auth/accountRuntime';
-import { isPersistedSideChatDraft, type PersistedSideChatDraft } from './sideChatDraftPersistence.shared';
+import {
+    isPersistedSideChatDraft,
+    isSideChatFirstTurnReceipt,
+    type PersistedSideChatDraft,
+    type SideChatFirstTurnReceipt,
+} from './sideChatDraftPersistence.shared';
 
-export type { PersistedSideChatDraft };
-export { isPersistedSideChatDraft };
+export type { PersistedSideChatDraft, SideChatFirstTurnReceipt };
+export { isPersistedSideChatDraft, isSideChatFirstTurnReceipt };
 
 const KEY_PREFIX = 'side-chat-drafts-v1:';
-const FIRST_TURN_RECEIPTS_KEY = 'side-chat-first-turn-receipts-v1';
-const MAX_FIRST_TURN_RECEIPTS = 256;
+const LEGACY_FIRST_TURN_RECEIPTS_KEY = 'side-chat-first-turn-receipts-v1';
+const FIRST_TURN_RECEIPT_KEY_PREFIX = 'side-chat-first-turn-receipt-v2:';
 const storageById = new Map<string, MMKV>();
 
 function getDraftStorage(): MMKV {
@@ -48,17 +58,23 @@ export function savePersistedSideChatDrafts(parentRootId: string, drafts: readon
 }
 
 /**
- * Awaits IndexedDB durability for all pending draft persistence writes in the active
- * account namespace before launching network side effects such as spawning a worker (V2R1-P1-8).
+ * Awaits IndexedDB durability for the exact parent's launch-draft record before
+ * launching network side effects so unrelated keys in other tabs can never break
+ * an independent launch (V2R1-P1-8, V2R2-P1-1).
  */
-export async function flushPersistedSideChatDrafts(): Promise<void> {
+export async function flushPersistedSideChatDrafts(parentRootId?: string): Promise<void> {
     if (!accountRuntimeCurrent()) throw new Error('Account runtime unavailable');
-    await flushDeviceStorageWrites(getDraftStorage());
+    const store = getDraftStorage();
+    if (parentRootId) {
+        await flushDeviceStorageKey(store, `${KEY_PREFIX}${parentRootId}`);
+        return;
+    }
+    await flushDeviceStorageWrites(store);
 }
 
-function readFirstTurnReceipts(store: MMKV): string[] {
+function readLegacyFirstTurnReceipts(store: MMKV): string[] {
     try {
-        const raw = store.getString(FIRST_TURN_RECEIPTS_KEY);
+        const raw = store.getString(LEGACY_FIRST_TURN_RECEIPTS_KEY);
         if (!raw) return [];
         const parsed = JSON.parse(raw);
         return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string' && id.length > 0) : [];
@@ -67,25 +83,51 @@ function readFirstTurnReceipts(store: MMKV): string[] {
     }
 }
 
-/** Checks whether a specific deterministic first-turn submission ID has a durable acceptance receipt (V2R1-P1-9). */
+/** Reads the immutable per-submission first-turn receipt if present (V2R2-P1-1, V2R2-P1-2). */
+export function getSideChatFirstTurnReceipt(submissionId: string): SideChatFirstTurnReceipt | null {
+    if (!accountRuntimeCurrent() || !submissionId) return null;
+    try {
+        const raw = getDraftStorage().getString(`${FIRST_TURN_RECEIPT_KEY_PREFIX}${submissionId}`);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        return isSideChatFirstTurnReceipt(parsed) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+/** Checks whether a specific deterministic first-turn submission ID has a durable acceptance receipt (V2R1-P1-9, V2R2-P1-1). */
 export function hasSideChatFirstTurnReceipt(submissionId: string): boolean {
     if (!accountRuntimeCurrent() || !submissionId) return false;
     try {
-        return readFirstTurnReceipts(getDraftStorage()).includes(submissionId);
+        const store = getDraftStorage();
+        if (store.getString(`${FIRST_TURN_RECEIPT_KEY_PREFIX}${submissionId}`)) return true;
+        return readLegacyFirstTurnReceipts(store).includes(submissionId);
     } catch {
         return false;
     }
 }
 
-/** Durably persists an account-scoped first-turn acceptance receipt for exact reconciliation (V2R1-P1-9). */
-export async function recordSideChatFirstTurnReceipt(submissionId: string): Promise<void> {
-    if (!accountRuntimeCurrent() || !submissionId) throw new Error('Account runtime unavailable');
+/**
+ * Durably persists an isolated per-submission receipt key so concurrent tabs
+ * launching side chats for different parents never conflict on a shared array (V2R2-P1-1, V2R2-P1-2).
+ */
+export async function recordSideChatFirstTurnReceipt(
+    receiptOrSubmissionId: SideChatFirstTurnReceipt | string,
+): Promise<void> {
+    if (!accountRuntimeCurrent()) throw new Error('Account runtime unavailable');
+    const receipt: SideChatFirstTurnReceipt = typeof receiptOrSubmissionId === 'string'
+        ? {
+            version: 2,
+            submissionId: receiptOrSubmissionId,
+            targetSessionId: 'unknown',
+            submittedText: '',
+            submittedAnnotations: [],
+            acceptedAt: Date.now(),
+        }
+        : receiptOrSubmissionId;
+    if (!receipt.submissionId) throw new Error('Invalid submission ID');
     const store = getDraftStorage();
-    const existing = readFirstTurnReceipts(store);
-    if (existing.includes(submissionId)) {
-        await flushDeviceStorageWrites(store);
-        return;
-    }
-    const next = [...existing, submissionId].slice(-MAX_FIRST_TURN_RECEIPTS);
-    await writeDeviceStorage(store, FIRST_TURN_RECEIPTS_KEY, JSON.stringify(next));
+    const key = `${FIRST_TURN_RECEIPT_KEY_PREFIX}${receipt.submissionId}`;
+    await writeDeviceStorageKey(store, key, JSON.stringify(receipt));
 }

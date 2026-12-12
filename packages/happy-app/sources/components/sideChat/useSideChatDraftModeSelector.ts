@@ -80,6 +80,7 @@ export function useSideChatDraftModeSelector({
     retryCodexAccounts: (() => Promise<boolean | void>) | undefined;
     effectiveModelMode: string | null;
     effectiveEffortLevel: string | null;
+    effectiveFastMode: boolean;
     machineOnline: boolean;
 } {
     const machineId = parentSession.metadata?.machineId ?? null;
@@ -259,13 +260,16 @@ export function useSideChatDraftModeSelector({
     }, [effortLevel, effortOptions, selection.effortLevel]);
 
     const effectiveModelMode = useMagpie
-        ? (magpieModel ?? null)
+        ? (magpieModel && magpieModel !== 'default' ? magpieModel : null)
         : (effectiveModelKey && effectiveModelKey !== 'default' ? effectiveModelKey : null);
+    // Freeze ONLY validated selector output matching the displayed controls (never a stale
+    // `'default'` or unsupported effort slug, and never `fastMode: true` when shown off) (V2R2-P2-2).
     const effectiveEffortLevel = displayedEffort && displayedEffort.key !== 'default'
         ? displayedEffort.key
-        : (effortLevel && effortLevel !== 'default' ? effortLevel : null);
+        : null;
 
     const supportsFast = supportsCodexFast(modelMetadata, effectiveModelKey);
+    const effectiveFastMode = Boolean(fastMode && supportsFast);
     const needsLiveCodexProfile = agent === 'codex'
         && !useMagpie
         && expectedCodexAccountProfileId === undefined;
@@ -338,6 +342,35 @@ export function useSideChatDraftModeSelector({
         });
     }, [accountProfile, active, agent, effortLevel, launchLocked, magpieModel, modelMode, onChange, useMagpie]);
 
+    const defaultResetModel = React.useMemo(
+        () => (agent === 'codex'
+            ? options.find(option => /^(?:codex::)?gpt[-_ ]?6\.1[-_ ]sol$/i.test(option.key))
+            : undefined),
+        [agent, options],
+    );
+    const defaultResetEffort = React.useMemo(
+        () => (defaultResetModel
+            ? getEffortLevelsForModel('codex', defaultResetModel.key, modelMetadata).find(option => option.key === 'medium')
+            : undefined),
+        [defaultResetModel, modelMetadata],
+    );
+    // Atomic single-patch reset so resetting Codex model + effort + fastMode never suffers
+    // stale-closure clobbering across separate callbacks (V2R2-P2-8).
+    const handleReset = React.useMemo(() => {
+        if (agent !== 'codex' || !defaultResetModel || !defaultResetEffort) return undefined;
+        return () => {
+            if (!active || launchLocked) return;
+            onChange({
+                agent: 'codex',
+                modelMode: defaultResetModel.key,
+                effortLevel: defaultResetEffort.key,
+                fastMode: false,
+                magpieModel: null,
+                expectedCodexAccountProfileId: accountProfile,
+            });
+        };
+    }, [accountProfile, active, agent, defaultResetEffort, defaultResetModel, launchLocked, onChange]);
+
     const refreshCurrent = agent === 'claude' ? claude.refresh : agent === 'antigravity' ? antigravity.refresh : undefined;
     const onRefreshModels = React.useMemo(() => {
         if (!discoverMagpie && !refreshCurrent) return undefined;
@@ -358,8 +391,9 @@ export function useSideChatDraftModeSelector({
         modelsError: (agent === 'antigravity' && antigravity.error) || (agent === 'claude' && claude.error),
         effort: displayedEffort,
         effortOptions,
-        fastMode: fastMode && supportsFast,
+        fastMode: effectiveFastMode,
         supportsFast,
+        onReset: handleReset,
         onModelChange: handleModelChange,
         onEffortChange: handleEffortChange,
         onFastModeChange: handleFastModeChange,
@@ -382,11 +416,12 @@ export function useSideChatDraftModeSelector({
         displayedEffort,
         displayedModel,
         draftId,
+        effectiveFastMode,
         effortOptions,
-        fastMode,
         handleEffortChange,
         handleFastModeChange,
         handleModelChange,
+        handleReset,
         handleSelectAgent,
         launchLocked,
         onRefreshModels,
@@ -405,6 +440,7 @@ export function useSideChatDraftModeSelector({
         retryCodexAccounts: accounts.reload,
         effectiveModelMode,
         effectiveEffortLevel,
+        effectiveFastMode,
         machineOnline: online,
     };
 }

@@ -1,5 +1,7 @@
 import { assertAccountRuntime, getRuntimeAccountSelection } from '@/auth/accountRuntime';
 import { isMachineOnline } from '@/utils/machineUtils';
+import { isSessionArchived } from '@/utils/sessionLifecycle';
+import { resolveConversationSessionId } from './conversationSession';
 import { storage } from './storage';
 import type { Metadata, Session } from './storageTypes';
 import { sync } from './sync';
@@ -80,6 +82,7 @@ export async function listPortableForkPoints(sessionId: string): Promise<{ id: s
 }
 
 function validateExistingTargetWorker(args: {
+    sessions?: Record<string, Session>;
     targetSession: Session | undefined;
     targetAgent: PortableForkAgent;
     machineId: string;
@@ -87,9 +90,18 @@ function validateExistingTargetWorker(args: {
     expectedCodexAccountProfileId?: string | null;
     magpieModel?: string | null;
     sideChat?: ForkOptions['sideChat'];
+    /** Require a ready, committed, non-preparing side-chat child with exact parent/request proof (V2R2-P1-9). */
+    requireReadySideChat?: boolean;
 }): void {
-    const meta = args.targetSession?.metadata;
-    if (!meta) throw new Error('portable-fork-target-mismatch');
+    const target = args.targetSession;
+    const meta = target?.metadata;
+    if (!target || !meta) throw new Error('portable-fork-target-mismatch');
+    if (isSessionArchived(target) || meta.conversationDeletePlan) {
+        throw new Error('portable-fork-target-unavailable');
+    }
+    if (args.sessions && resolveConversationSessionId(args.sessions, target.id) !== target.id) {
+        throw new Error('portable-fork-target-retired');
+    }
     const actualAgent = resolvePortableForkAgent(meta.flavor);
     if (actualAgent !== args.targetAgent) throw new Error('portable-fork-target-mismatch');
     if (meta.machineId !== args.machineId || meta.path !== args.directory) {
@@ -105,6 +117,24 @@ function validateExistingTargetWorker(args: {
                 throw new Error('portable-fork-target-mismatch');
             }
         }
+    }
+    if (args.requireReadySideChat) {
+        if (!args.sideChat || !meta.sideChat || meta.sideChat.version !== 1) {
+            throw new Error('portable-fork-target-mismatch');
+        }
+        if (meta.sideChat.preparing === true) {
+            throw new Error('portable-fork-target-not-ready');
+        }
+        if (meta.sideChat.parentSessionId !== args.sideChat.parentSessionId) {
+            throw new Error('portable-fork-target-mismatch');
+        }
+        if (!args.sideChat.launchRequestId || meta.sideChat.launchRequestId !== args.sideChat.launchRequestId) {
+            throw new Error('portable-fork-target-mismatch');
+        }
+        if (!meta.continuationOfSessionId && !meta.portableContext) {
+            throw new Error('portable-fork-target-not-ready');
+        }
+        return;
     }
     if (args.sideChat && meta.sideChat) {
         if (meta.sideChat.parentSessionId !== args.sideChat.parentSessionId) {
@@ -342,8 +372,10 @@ export async function forkPortableSession(source: PortableForkSource, options: F
             errorMessage: 'session-hydration-failed', sessionId: targetId };
         assertAccountRuntime();
         if (options.existingTargetSessionId || options.sideChat?.launchRequestId) {
+            const currentSessions = storage.getState().sessions;
             validateExistingTargetWorker({
-                targetSession: storage.getState().sessions[targetId],
+                sessions: currentSessions,
+                targetSession: currentSessions[targetId],
                 targetAgent,
                 machineId: source.machineId,
                 directory: targetDirectory,
@@ -398,6 +430,7 @@ export async function reconcileSideChatTargetPermissionPolicy(args: {
         }
         const targetSession = state.sessions[args.targetSessionId];
         validateExistingTargetWorker({
+            sessions: state.sessions,
             targetSession,
             targetAgent: args.targetAgent,
             machineId: sourceMeta.machineId,
@@ -409,6 +442,7 @@ export async function reconcileSideChatTargetPermissionPolicy(args: {
                 parentSessionId: args.parentRootSessionId,
                 ...(args.launchRequestId ? { launchRequestId: args.launchRequestId } : {}),
             },
+            requireReadySideChat: true,
         });
         const effectiveSourcePermission = resolveEffectiveSourcePermissionMode(
             sourceSession,

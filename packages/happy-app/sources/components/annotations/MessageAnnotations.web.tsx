@@ -351,12 +351,11 @@ export function AnnotationComposer({
     const sideChatHost = useSideChatHost();
     const sideChatMessage = useSideChatMessageContext();
     const isParentComposer = sideChatHost?.parentSessionId === sessionId;
-    const parentTransferred = useTransferredAnnotations(
-        isParentComposer ? (sideChatHost.parentRootSessionId ?? sessionId) : undefined,
-    );
+    const parentOwnerId = isParentComposer ? (sideChatHost.parentRootSessionId ?? sessionId) : undefined;
+    const parentTransferred = useTransferredAnnotations(parentOwnerId);
     const numberMap = React.useMemo(
-        () => resolveMessageAnnotationNumbers(items, isParentComposer ? parentTransferred : []),
-        [isParentComposer, items, parentTransferred],
+        () => resolveMessageAnnotationNumbers(items, isParentComposer ? parentTransferred : [], parentOwnerId),
+        [isParentComposer, items, parentOwnerId, parentTransferred],
     );
     const getDisplayNumber = React.useCallback(
         (id: string, fallbackIndex: number) => numberMap.get(id) ?? (fallbackIndex + 1),
@@ -610,8 +609,8 @@ function AnnotationSource({ sessionId, messageId, file, children }: Omit<Annotat
         [allTransferred, file, messageId],
     );
     const messageNumberMap = React.useMemo(
-        () => (file ? null : resolveMessageAnnotationNumbers(items, isParentSource ? allTransferred : [])),
-        [allTransferred, file, isParentSource, items],
+        () => (file ? null : resolveMessageAnnotationNumbers(items, isParentSource ? allTransferred : [], isParentSource ? transferOwnerId : undefined)),
+        [allTransferred, file, isParentSource, items, transferOwnerId],
     );
     const fileItems = React.useMemo(() => (file ? items.filter(a => Boolean(a.file)) : []), [file, items]);
     const isReturnToMain = !file && !isParentSource && Boolean(sideChatMessage?.onReturnAnnotationsToParent);
@@ -873,28 +872,42 @@ export function restoreAnnotatedMessage(sessionId: string, annotations: readonly
 export function transferMessageAnnotations(fromSessionId: string, toSessionId: string, ids: readonly string[]): readonly MessageAnnotation[] {
     return annotationDraftStore.transfer(fromSessionId, toSessionId, ids);
 }
-export function transferMessageAnnotationsAtomic(fromSessionId: string, toSessionId: string, ids: readonly string[]): Promise<readonly MessageAnnotation[]> {
-    return annotationDraftStore.transferAtomic(fromSessionId, toSessionId, ids);
+export function transferMessageAnnotationsAtomic(
+    fromSessionId: string,
+    toSessionId: string,
+    ids: readonly string[],
+    options?: { beforeWrite?: () => boolean },
+): Promise<readonly MessageAnnotation[]> {
+    return annotationDraftStore.transferAtomic(fromSessionId, toSessionId, ids, options);
 }
 export function getMessageAnnotationsSnapshot(sessionId: string): readonly MessageAnnotation[] {
     return annotationDraftStore.getSnapshot(sessionId);
 }
-export function formatAnnotatedMessageFromSnapshot(sessionId: string, text: string, snapshot: readonly MessageAnnotation[]) {
+export function formatAnnotatedMessageFromSnapshot(
+    sessionId: string,
+    text: string,
+    snapshot: readonly MessageAnnotation[],
+    numberById?: ReadonlyMap<string, number>,
+) {
     const labels = { intro: t('messageAnnotations.promptIntro'), annotation: t('messageAnnotations.annotation'), quote: t('messageAnnotations.selectedText'), comment: t('messageAnnotations.yourComment'), explain: t('messageAnnotations.explain'), additional: t('messageAnnotations.additional'), fileInstructions: t('messageAnnotations.fileInstructions'), fileReview: t('messageAnnotations.fileReview') };
-    const contextPrefix = formatAnnotationContextOnly(snapshot, labels);
+    const contextPrefix = formatAnnotationContextOnly(snapshot, labels, true, numberById);
     const userText = snapshot.length > 0
         ? (text.trim() ? `${labels.additional}\n${text}` : '')
         : text;
     return {
-        text: formatAnnotatedMessage(text, snapshot, labels),
+        text: formatAnnotatedMessage(text, snapshot, labels, true, numberById),
         contextPrefix,
         userText,
-        displayText: formatAnnotatedMessage(text, snapshot, labels, false),
+        displayText: formatAnnotatedMessage(text, snapshot, labels, false, numberById),
         annotations: snapshot,
-        annotationReview: createAnnotationReview(text, snapshot, labels),
+        annotationReview: createAnnotationReview(text, snapshot, labels, numberById),
         commit: () => annotationDraftStore.clearSubmitted(sessionId, snapshot),
     };
 }
-export function prepareAnnotatedMessage(sessionId: string, text: string) {
-    return formatAnnotatedMessageFromSnapshot(sessionId, text, annotationDraftStore.getSnapshot(sessionId));
+export function prepareAnnotatedMessage(
+    sessionId: string,
+    text: string,
+    numberById?: ReadonlyMap<string, number>,
+) {
+    return formatAnnotatedMessageFromSnapshot(sessionId, text, annotationDraftStore.getSnapshot(sessionId), numberById);
 }
