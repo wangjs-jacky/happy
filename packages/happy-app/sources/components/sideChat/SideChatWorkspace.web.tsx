@@ -2,7 +2,7 @@ import * as React from 'react';
 import { createPortal } from 'react-dom';
 import { useUnistyles } from 'react-native-unistyles';
 import { t } from '@/text';
-import { storage, useAllSessions, useMachine, useSetting } from '@/sync/storage';
+import { storage, useAllSessions, useLocalSetting, useMachine, useSetting } from '@/sync/storage';
 import { sync } from '@/sync/sync';
 import type { Metadata, Session } from '@/sync/storageTypes';
 import type { AgentTextMessage, Message } from '@/sync/typesMessage';
@@ -19,7 +19,7 @@ import {
     promoteSideChatSession,
     resolvePortableForkAgent,
 } from '@/sync/sideChatSession';
-import { stageSessionMessage } from '@/sync/messageStagingQueueRuntime';
+import { messageStagingQueue, stageSessionMessage } from '@/sync/messageStagingQueueRuntime';
 import { runDraftExclusive } from './sideChatDraftLocks';
 import { getSessionName } from '@/utils/sessionUtils';
 import { enabledCodingAgents } from '@/utils/codingAgentSelection';
@@ -724,9 +724,9 @@ function SideChatDraftView({
     const [liveCodexProfile, setLiveCodexProfile] = React.useState<string | null | undefined>(undefined);
     const dropRef = React.useRef<HTMLDivElement>(null);
     const composingRef = React.useRef(false);
-    const inFlightRef = React.useRef(false);
+    const sendQueuedRef = React.useRef(false);
     const materializingRef = React.useRef(tab.materializing);
-    materializingRef.current = tab.materializing || inFlightRef.current;
+    materializingRef.current = tab.materializing;
 
     const draftAnnotations = useMessageAnnotations(tab.draftKey);
     const updateDraft = useSideChatWorkspaceStore(state => state.updateDraft);
@@ -736,10 +736,18 @@ function SideChatDraftView({
     const onTransferRef = React.useRef(onTransferAnnotationsToTarget);
     onTransferRef.current = onTransferAnnotationsToTarget;
 
-    const sourceEffectivePermission = React.useMemo(() => {
-        const state = storage.getState();
-        return resolveEffectiveSourcePermissionMode(parentSession, state.settings, state.localSettings);
-    }, [parentSession]);
+    // Subscribe reactively to parent discussion mode and global permission overrides
+    // so toggling read-only discussion mode immediately surfaces required policy choices (R3-P2-2).
+    const discussionModes = useLocalSetting('sessionDiscussionModes');
+    const agentDefaultOverrides = useSetting('agentDefaultOverrides');
+    const sourceEffectivePermission = React.useMemo(
+        () => resolveEffectiveSourcePermissionMode(
+            parentSession,
+            { agentDefaultOverrides },
+            { sessionDiscussionModes: discussionModes },
+        ),
+        [agentDefaultOverrides, discussionModes, parentSession],
+    );
     const needsPermissionPolicy = isRestrictivePermissionMode(sourceEffectivePermission)
         && tab.agent !== 'codex'
         && tab.agent !== 'claude'
@@ -792,153 +800,201 @@ function SideChatDraftView({
         && (tab.draftText.trim().length > 0 || draftAnnotations.length > 0);
 
     const handleSendDraft = async () => {
-        if (!canSend || inFlightRef.current) return;
-        // Synchronously acquire per-draft send guard, then serialize behind any
-        // already-in-flight drop/return on this draftKey before snapshotting inputs (R2-P1-2).
-        inFlightRef.current = true;
-        materializingRef.current = true;
+        if (!canSend || sendQueuedRef.current) return;
+        // Guard duplicate Send clicks before the lock, but do NOT mark `materializingRef`
+        // until Send actually acquires `runDraftExclusive` so any already-queued Return or
+        // Drop ahead of Send completes cleanly instead of being silently cancelled (R3-P1-5).
+        sendQueuedRef.current = true;
         try {
             await runDraftExclusive(tab.draftKey, async () => {
-                const ws = useSideChatWorkspaceStore.getState().workspaces[parentRootSessionId];
-                const liveTab = ws?.tabs.find(
-                    (entry): entry is SideChatDraftTab => entry.id === tab.id && entry.kind === 'sidechat-draft',
-                );
-                if (!liveTab) return;
-
-                const frozenText = liveTab.draftText;
-                const frozenAnnotations = [...annotationDraftStore.getSnapshot(liveTab.draftKey)];
-                if (frozenText.trim().length === 0 && frozenAnnotations.length === 0) return;
-
-                const frozenAgent = liveTab.agent;
-                const frozenModelMode = liveTab.modelMode;
-                const frozenEffortLevel = liveTab.effortLevel;
-                const frozenFastMode = liveTab.fastMode;
-                const frozenMagpieModel = liveTab.magpieModel ?? null;
-                const frozenExpectedCodexProfile = frozenAgent === 'codex'
-                    ? (frozenMagpieModel ? null : (liveTab.expectedCodexAccountProfileId !== undefined ? liveTab.expectedCodexAccountProfileId : liveCodexProfile))
-                    : undefined;
-                const frozenPermissionMode = liveTab.targetPermissionMode;
-                const frozenLaunchRequestId = liveTab.launchRequestId;
-                let existingTargetId = liveTab.pendingTargetSessionId ?? undefined;
-                let newSessionId = existingTargetId ?? '';
-
-                updateDraft(parentRootSessionId, liveTab.id, { materializing: true, error: null });
-
-                if (!liveTab.pendingTargetAttached || !existingTargetId) {
-                    // If a prior spawn had an unknown network outcome, refresh sessions first to reconcile by launchRequestId.
-                    if (!existingTargetId && liveTab.spawnOutcomeUnknown) {
-                        try {
-                            await sync.refreshSessions?.();
-                        } catch {
-                            // Continue check against latest store snapshot
-                        }
-                        const liveLinked = listSessionSideChats(
-                            storage.getState().sessions,
-                            parentRootSessionId,
-                            parentConversationSessionIds,
-                        );
-                        const matched = liveLinked.find(s => s.metadata?.sideChat?.launchRequestId === frozenLaunchRequestId);
-                        if (matched) {
-                            existingTargetId = matched.id;
-                            updateDraft(parentRootSessionId, liveTab.id, {
-                                pendingTargetSessionId: matched.id,
-                                spawnOutcomeUnknown: false,
-                            });
-                        }
-                    }
-
-                    const spawned = await materializeSideChatSession({
-                        parentRootSessionId,
-                        sourceSessionId: parentExecutionSessionId,
-                        targetAgent: frozenAgent,
-                        targetModelMode: frozenModelMode,
-                        targetEffortLevel: frozenEffortLevel,
-                        targetFastMode: frozenFastMode,
-                        targetPermissionMode: frozenPermissionMode,
-                        expectedCodexAccountProfileId: frozenExpectedCodexProfile,
-                        magpieModel: frozenMagpieModel,
-                        launchRequestId: frozenLaunchRequestId,
-                        existingTargetSessionId: existingTargetId,
-                    });
-                    if (spawned.type !== 'success') {
-                        const isPermissionError = spawned.type === 'error'
-                            && spawned.errorMessage === 'portable-fork-permission-policy-required';
-                        const detail = isPermissionError
-                            ? t('sideChat.permissionPolicyRequired')
-                            : spawned.type === 'error'
-                                ? (describeSpawnSessionError(spawned, t('sideChat.startFailed')) || spawned.errorMessage)
-                                : t('sideChat.startFailed');
-                        const spawnedSessionId = spawned.type === 'error' && 'sessionId' in spawned && typeof spawned.sessionId === 'string'
-                            ? spawned.sessionId
-                            : null;
-                        const outcomeUnknown = spawned.type === 'error' && 'outcomeUnknown' in spawned && spawned.outcomeUnknown === true;
-                        updateDraft(parentRootSessionId, liveTab.id, {
-                            materializing: false,
-                            error: detail || t('sideChat.startFailed'),
-                            ...(spawnedSessionId ? { pendingTargetSessionId: spawnedSessionId, spawnOutcomeUnknown: false } : {}),
-                            ...(outcomeUnknown ? { spawnOutcomeUnknown: true } : {}),
-                        });
-                        return;
-                    }
-                    newSessionId = spawned.sessionId;
-                    updateDraft(parentRootSessionId, liveTab.id, {
-                        pendingTargetSessionId: newSessionId,
-                        pendingTargetAttached: true,
-                        spawnOutcomeUnknown: false,
-                    });
-                }
-
-                const snippetSeed = frozenText.trim() || frozenAnnotations[0]?.comment || frozenAnnotations[0]?.quote || t('sideChat.tabTitle');
-                const derivedTitle = snippetSeed.replace(/\s+/g, ' ').slice(0, 32);
-                const annotated = formatAnnotatedMessageFromSnapshot(liveTab.draftKey, frozenText, frozenAnnotations);
-
-                // SideChatDraftView has no composer reference picker: send quoted annotations
-                // (and any literal `<paws-context>` pasted text) via literalAnnotationPrefix so
-                // private conversation references can never be resolved from quotes (R2-P0-4).
-                const stageHasLiteralQuotes = annotated.annotations.length > 0 || frozenText.includes('<paws-context');
+                materializingRef.current = true;
                 try {
-                    await stageSessionMessage(
-                        newSessionId,
-                        stageHasLiteralQuotes ? '' : frozenText,
-                        undefined,
-                        'queue',
-                        annotated.annotations.length > 0
-                            ? {
-                                draftText: frozenText,
-                                displayText: annotated.displayText,
-                                annotations: annotated.annotations,
-                                annotationReview: annotated.annotationReview,
-                                literalAnnotationPrefix: annotated.text,
-                            }
-                            : stageHasLiteralQuotes
-                                ? {
-                                    draftText: frozenText,
-                                    displayText: frozenText,
-                                    literalAnnotationPrefix: frozenText,
-                                }
-                                : undefined,
+                    const ws = useSideChatWorkspaceStore.getState().workspaces[parentRootSessionId];
+                    const liveTab = ws?.tabs.find(
+                        (entry): entry is SideChatDraftTab => entry.id === tab.id && entry.kind === 'sidechat-draft',
                     );
-                } catch {
-                    // Never retire/promote the draft if staging fails (R2-P1-3): keep pendingTargetSessionId,
-                    // pendingTargetAttached=true, draftText, and draftKey annotations intact for an idempotent retry.
+                    if (!liveTab) return;
+
+                    const frozenText = liveTab.draftText;
+                    const frozenAnnotations = [...annotationDraftStore.getSnapshot(liveTab.draftKey)];
+                    if (frozenText.trim().length === 0 && frozenAnnotations.length === 0 && !liveTab.firstTurnAccepted) return;
+
+                    const frozenAgent = liveTab.agent;
+                    const frozenModelMode = liveTab.modelMode;
+                    const frozenEffortLevel = liveTab.effortLevel;
+                    const frozenFastMode = liveTab.fastMode;
+                    const frozenMagpieModel = liveTab.magpieModel ?? null;
+                    const frozenExpectedCodexProfile = frozenAgent === 'codex'
+                        ? (frozenMagpieModel ? null : (liveTab.expectedCodexAccountProfileId !== undefined ? liveTab.expectedCodexAccountProfileId : liveCodexProfile))
+                        : undefined;
+                    const frozenPermissionMode = liveTab.targetPermissionMode;
+                    const frozenLaunchRequestId = liveTab.launchRequestId;
+                    const firstTurnSubmissionId = `sidechat-first-turn:${frozenLaunchRequestId}`;
+                    let existingTargetId = liveTab.pendingTargetSessionId ?? undefined;
+                    let newSessionId = existingTargetId ?? '';
+
+                    // Durably persist `spawnOutcomeUnknown: true` BEFORE calling spawn so reloading
+                    // mid-launch keeps the picker locked and prevents launchRequestId config mismatch (R3-P1-3).
                     updateDraft(parentRootSessionId, liveTab.id, {
-                        materializing: false,
-                        pendingTargetSessionId: newSessionId,
-                        pendingTargetAttached: true,
-                        error: t('common.retry'),
+                        materializing: true,
+                        ...(!liveTab.pendingTargetAttached ? { spawnOutcomeUnknown: true } : {}),
+                        error: null,
                     });
-                    return;
-                }
 
-                // Cleanup runs strictly AFTER queue acceptance; a cleanup failure must never restore already-accepted work!
-                try {
-                    annotated.commit();
-                } catch {
-                    // Submitted revisions are already retired in memory by clearSubmitted; do not re-restore.
-                }
+                    if (!liveTab.pendingTargetAttached || !existingTargetId) {
+                        // If a prior spawn had an unknown network outcome, refresh sessions first and
+                        // include preparing children when reconciling by launchRequestId (R3-P0-4, R3-P1-3).
+                        if (!existingTargetId && liveTab.spawnOutcomeUnknown) {
+                            try {
+                                await sync.refreshSessions?.();
+                            } catch {
+                                // Continue check against latest store snapshot
+                            }
+                            const liveLinked = listSessionSideChats(
+                                storage.getState().sessions,
+                                parentRootSessionId,
+                                parentConversationSessionIds,
+                                { includePreparing: true },
+                            );
+                            const matched = liveLinked.find(s => s.metadata?.sideChat?.launchRequestId === frozenLaunchRequestId);
+                            if (matched) {
+                                existingTargetId = matched.id;
+                                updateDraft(parentRootSessionId, liveTab.id, {
+                                    pendingTargetSessionId: matched.id,
+                                    spawnOutcomeUnknown: false,
+                                });
+                            }
+                        }
 
-                const nextTabId = promoteDraftToSession(parentRootSessionId, liveTab.id, newSessionId, derivedTitle, frozenAgent);
-                rebindTransferredTarget(parentRootSessionId, liveTab.draftKey, newSessionId, nextTabId, newSessionId, derivedTitle);
+                        const spawned = await materializeSideChatSession({
+                            parentRootSessionId,
+                            sourceSessionId: parentExecutionSessionId,
+                            targetAgent: frozenAgent,
+                            targetModelMode: frozenModelMode,
+                            targetEffortLevel: frozenEffortLevel,
+                            targetFastMode: frozenFastMode,
+                            targetPermissionMode: frozenPermissionMode,
+                            expectedCodexAccountProfileId: frozenExpectedCodexProfile,
+                            magpieModel: frozenMagpieModel,
+                            launchRequestId: frozenLaunchRequestId,
+                            existingTargetSessionId: existingTargetId,
+                        });
+                        if (spawned.type !== 'success') {
+                            const rawError = spawned.type === 'error' ? spawned.errorMessage : undefined;
+                            const isPermissionError = rawError === 'portable-fork-permission-policy-required';
+                            const isPreSpawnError = isPermissionError
+                                || rawError === 'portable-fork-machine-offline'
+                                || rawError === 'portable-fork-source-changed'
+                                || rawError === 'portable-fork-invalid-boundary';
+                            const detail = isPermissionError
+                                ? t('sideChat.permissionPolicyRequired')
+                                : spawned.type === 'error'
+                                    ? (describeSpawnSessionError(spawned, t('sideChat.startFailed')) || spawned.errorMessage)
+                                    : t('sideChat.startFailed');
+                            const spawnedSessionId = spawned.type === 'error' && 'sessionId' in spawned && typeof spawned.sessionId === 'string'
+                                ? spawned.sessionId
+                                : null;
+                            const outcomeUnknown = spawned.type === 'error' && 'outcomeUnknown' in spawned && spawned.outcomeUnknown === true;
+                            updateDraft(parentRootSessionId, liveTab.id, {
+                                materializing: false,
+                                error: detail || t('sideChat.startFailed'),
+                                ...(spawnedSessionId
+                                    ? { pendingTargetSessionId: spawnedSessionId, spawnOutcomeUnknown: false }
+                                    : isPreSpawnError && !liveTab.pendingTargetSessionId && !liveTab.spawnOutcomeUnknown
+                                        ? { spawnOutcomeUnknown: false }
+                                        : outcomeUnknown
+                                            ? { spawnOutcomeUnknown: true }
+                                            : {}),
+                            });
+                            return;
+                        }
+                        newSessionId = spawned.sessionId;
+                        updateDraft(parentRootSessionId, liveTab.id, {
+                            pendingTargetSessionId: newSessionId,
+                            pendingTargetAttached: true,
+                            spawnOutcomeUnknown: false,
+                        });
+                    }
+
+                    const snippetSeed = frozenText.trim() || frozenAnnotations[0]?.comment || frozenAnnotations[0]?.quote || t('sideChat.tabTitle');
+                    const derivedTitle = snippetSeed.replace(/\s+/g, ' ').slice(0, 32);
+                    const annotated = formatAnnotatedMessageFromSnapshot(liveTab.draftKey, frozenText, frozenAnnotations);
+
+                    // Prevent duplicate first turns after reload or second-tab retries:
+                    // check persisted acceptance, deterministic staging queue ID, pending outbox,
+                    // and existing target transcript before calling stageSessionMessage (R3-P1-4).
+                    let alreadyAccepted = liveTab.firstTurnAccepted
+                        || Boolean(messageStagingQueue?.getSnapshot?.().messages.some(m => m.id === firstTurnSubmissionId))
+                        || Boolean(sync.hasPendingOutboxMessagesForSession?.(newSessionId));
+                    if (!alreadyAccepted && liveTab.pendingTargetAttached && existingTargetId) {
+                        try {
+                            await sync.ensureMessagesLoaded?.(newSessionId);
+                        } catch {
+                            // Proceed to check cached messages if load fails.
+                        }
+                        const existingMessages = storage.getState().sessionMessages?.[newSessionId]?.messages ?? [];
+                        if (existingMessages.some(m => m.kind === 'user-text')) {
+                            alreadyAccepted = true;
+                        }
+                    }
+
+                    if (!alreadyAccepted) {
+                        // SideChatDraftView has no composer reference picker: send quoted annotations
+                        // (and any literal `<paws-context>` pasted text) via literalAnnotationPrefix so
+                        // private conversation references can never be resolved from quotes (R2-P0-4).
+                        const stageHasLiteralQuotes = annotated.annotations.length > 0 || frozenText.includes('<paws-context');
+                        try {
+                            await stageSessionMessage(
+                                newSessionId,
+                                stageHasLiteralQuotes ? '' : frozenText,
+                                undefined,
+                                'queue',
+                                annotated.annotations.length > 0
+                                    ? {
+                                        submissionId: firstTurnSubmissionId,
+                                        draftText: frozenText,
+                                        displayText: annotated.displayText,
+                                        annotations: annotated.annotations,
+                                        annotationReview: annotated.annotationReview,
+                                        literalAnnotationPrefix: annotated.text,
+                                    }
+                                    : stageHasLiteralQuotes
+                                        ? {
+                                            submissionId: firstTurnSubmissionId,
+                                            draftText: frozenText,
+                                            displayText: frozenText,
+                                            literalAnnotationPrefix: frozenText,
+                                        }
+                                        : {
+                                            submissionId: firstTurnSubmissionId,
+                                        },
+                            );
+                        } catch {
+                            // Never retire/promote the draft if staging fails (R2-P1-3): keep pendingTargetSessionId,
+                            // pendingTargetAttached=true, draftText, and draftKey annotations intact for an idempotent retry.
+                            updateDraft(parentRootSessionId, liveTab.id, {
+                                materializing: false,
+                                pendingTargetSessionId: newSessionId,
+                                pendingTargetAttached: true,
+                                error: t('common.retry'),
+                            });
+                            return;
+                        }
+                        updateDraft(parentRootSessionId, liveTab.id, { firstTurnAccepted: true });
+                    }
+
+                    // Cleanup runs strictly AFTER queue acceptance; a cleanup failure must never restore already-accepted work!
+                    try {
+                        annotated.commit();
+                    } catch {
+                        // Submitted revisions are already retired in memory by clearSubmitted; do not re-restore.
+                    }
+
+                    const nextTabId = promoteDraftToSession(parentRootSessionId, liveTab.id, newSessionId, derivedTitle, frozenAgent);
+                    rebindTransferredTarget(parentRootSessionId, liveTab.draftKey, newSessionId, nextTabId, newSessionId, derivedTitle);
+                } finally {
+                    materializingRef.current = false;
+                }
             });
         } catch (error) {
             updateDraft(parentRootSessionId, tab.id, {
@@ -946,7 +1002,7 @@ function SideChatDraftView({
                 error: error instanceof Error && error.message ? error.message : t('sideChat.startFailed'),
             });
         } finally {
-            inFlightRef.current = false;
+            sendQueuedRef.current = false;
             materializingRef.current = false;
         }
     };
@@ -1125,13 +1181,13 @@ function SideChatDraftView({
                 </div>
             )}
 
-            {tab.error && (
+            {(tab.error || (!tab.materializing && (Boolean(tab.pendingTargetSessionId) || tab.spawnOutcomeUnknown))) && (
                 <div
                     role="alert"
                     data-testid="sidechat-draft-error"
-                    style={{ fontSize: 12, color: c.textDestructive, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}
+                    style={{ fontSize: 12, color: tab.error ? c.textDestructive : c.textSecondary, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}
                 >
-                    <span style={{ flex: 1, minWidth: 160 }}>{tab.error}</span>
+                    <span style={{ flex: 1, minWidth: 160 }}>{tab.error || t('sideChat.resetLaunch')}</span>
                     {!tab.materializing && (Boolean(tab.pendingTargetSessionId) || tab.spawnOutcomeUnknown) && (
                         <button
                             type="button"
@@ -1405,14 +1461,23 @@ function SideChatLiveSessionView({
         if (archiving) return;
         setArchiving(true);
         try {
+            const sessionsSnapshot = storage.getState().sessions;
+            const chainIds = sessionsSnapshot[tab.sessionId]
+                ? (getConversationSessionChain(sessionsSnapshot, tab.sessionId) ?? [])
+                : [];
             await archiveSideChatSession(tab.sessionId);
-            clearTransferredForTarget(parentRootSessionId, tab.sessionId);
+            // Clear moved annotation badges across root, active execution, and every verified chain member (R3-P2-4).
+            const clearedTargets = new Set<string>([tab.sessionId, ...chainIds]);
+            if (resolvedExecutionId) clearedTargets.add(resolvedExecutionId);
+            for (const targetId of clearedTargets) {
+                clearTransferredForTarget(parentRootSessionId, targetId);
+            }
             onCloseTab();
         } catch {
             setNotice(t('common.error'));
             setArchiving(false);
         }
-    }, [archiving, onCloseTab, parentRootSessionId, tab.sessionId]);
+    }, [archiving, onCloseTab, parentRootSessionId, resolvedExecutionId, tab.sessionId]);
 
     const contextValue = React.useMemo(() => ({
         parentSessionId: parentRootSessionId,

@@ -216,4 +216,31 @@ describe('useSideChatWorkspaceStore', () => {
             targetSessionId: 'side-live-7',
         });
     });
+
+    it('persists spawnOutcomeUnknown across reload and locks launch identity fields until explicit resetDraftLaunch (R3-P1-3)', () => {
+        const store = useSideChatWorkspaceStore.getState();
+        const draft = store.openNewDraft('parent-1', { agent: 'codex', title: '中段重载' });
+        const originalLaunchId = draft.launchRequestId;
+        store.updateDraft('parent-1', draft.id, { materializing: true, spawnOutcomeUnknown: true });
+
+        // Simulate reload mid-spawn: restored draft keeps spawnOutcomeUnknown=true and refuses mutating agent
+        store.resetForTest();
+        store.syncPersistedSideChats('parent-1', [], '打开面板');
+        const restored = useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs[0];
+        expect(restored.kind).toBe('sidechat-draft');
+        if (restored.kind !== 'sidechat-draft') throw new Error('expected draft');
+        expect(restored.spawnOutcomeUnknown).toBe(true);
+        expect(restored.launchRequestId).toBe(originalLaunchId);
+
+        // Attempting to change agent while launch is locked must be ignored (no config mismatch trap)
+        store.updateDraft('parent-1', restored.id, { agent: 'claude' });
+        const stillLocked = useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs[0];
+        expect(stillLocked.kind === 'sidechat-draft' && stillLocked.agent).toBe('codex');
+
+        // Explicit resetDraftLaunch generates a fresh launchRequestId and unlocks agent changes
+        store.resetDraftLaunch('parent-1', restored.id);
+        store.updateDraft('parent-1', restored.id, { agent: 'claude' });
+        const unlocked = useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs[0];
+        expect(unlocked.kind === 'sidechat-draft' && unlocked.agent === 'claude' && unlocked.launchRequestId !== originalLaunchId).toBe(true);
+    });
 });

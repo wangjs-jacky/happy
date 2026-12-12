@@ -46,6 +46,7 @@ export type SideChatDraftTab = {
     draftText: string;
     pendingTargetSessionId: string | null;
     pendingTargetAttached: boolean;
+    firstTurnAccepted: boolean;
     spawnOutcomeUnknown: boolean;
     materializing: boolean;
     error: string | null;
@@ -119,6 +120,7 @@ type SideChatWorkspaceStoreState = {
             | 'draftText'
             | 'pendingTargetSessionId'
             | 'pendingTargetAttached'
+            | 'firstTurnAccepted'
             | 'spawnOutcomeUnknown'
             | 'materializing'
             | 'error'
@@ -168,6 +170,7 @@ function toPersistedDrafts(parentRootId: string, tabs: readonly SideChatTab[]): 
             draftText: tab.draftText,
             pendingTargetSessionId: tab.pendingTargetSessionId,
             ...(tab.pendingTargetAttached ? { pendingTargetAttached: true } : {}),
+            ...(tab.firstTurnAccepted ? { firstTurnAccepted: true } : {}),
             ...(tab.spawnOutcomeUnknown ? { spawnOutcomeUnknown: true } : {}),
             createdAt: tab.createdAt,
         }));
@@ -190,6 +193,7 @@ function fromPersistedDraft(draft: PersistedSideChatDraft): SideChatDraftTab {
         draftText: draft.draftText,
         pendingTargetSessionId: draft.pendingTargetSessionId,
         pendingTargetAttached: Boolean(draft.pendingTargetAttached),
+        firstTurnAccepted: Boolean(draft.firstTurnAccepted),
         spawnOutcomeUnknown: Boolean(draft.spawnOutcomeUnknown),
         materializing: false,
         error: null,
@@ -410,6 +414,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             draftText: '',
             pendingTargetSessionId: null,
             pendingTargetAttached: false,
+            firstTurnAccepted: false,
             spawnOutcomeUnknown: false,
             materializing: false,
             error: null,
@@ -539,8 +544,26 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             let changed = false;
             const tabs = current.tabs.map(tab => {
                 if (tab.id !== tabId || tab.kind !== 'sidechat-draft') return tab;
+                const locked = tab.materializing || Boolean(tab.pendingTargetSessionId) || tab.spawnOutcomeUnknown;
+                // Never mutate launch identity fields once a launch is in-flight/partial/unknown;
+                // require explicit resetDraftLaunch to start fresh with a new launchRequestId (R3-P1-3).
+                const safePatch = locked
+                    ? (() => {
+                        const {
+                            agent: _agent,
+                            modelMode: _modelMode,
+                            effortLevel: _effortLevel,
+                            fastMode: _fastMode,
+                            expectedCodexAccountProfileId: _expectedCodexAccountProfileId,
+                            magpieModel: _magpieModel,
+                            ...rest
+                        } = patch;
+                        return rest;
+                    })()
+                    : patch;
+                if (Object.keys(safePatch).length === 0) return tab;
                 changed = true;
-                return { ...tab, ...patch };
+                return { ...tab, ...safePatch };
             });
             if (!changed) return state;
             if (
@@ -554,6 +577,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 || patch.targetPermissionMode !== undefined
                 || patch.pendingTargetSessionId !== undefined
                 || patch.pendingTargetAttached !== undefined
+                || patch.firstTurnAccepted !== undefined
                 || patch.spawnOutcomeUnknown !== undefined
                 || patch.title !== undefined
             ) {
@@ -582,6 +606,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                     launchRequestId: uuid(),
                     pendingTargetSessionId: null,
                     pendingTargetAttached: false,
+                    firstTurnAccepted: false,
                     spawnOutcomeUnknown: false,
                     error: null,
                 };

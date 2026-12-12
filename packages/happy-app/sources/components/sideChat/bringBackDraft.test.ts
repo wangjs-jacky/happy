@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createBringBackDraftStore, formatBringBackMessage } from './bringBackDraft';
 
 function memoryStore(account = { current: true }) {
@@ -155,5 +155,41 @@ describe('bringBackDraft', () => {
         failWrite = false;
         reloaded.restore('parent-1', snapshot);
         expect(makeStore().getSnapshot('parent-1').map(s => s.id)).toEqual([item.id]);
+    });
+
+    it('prunes confirmed receipts after durable commit, keeps unconfirmed receipts without eviction, and purges after auth freeze (R3-P1-8, R3-P2-5)', async () => {
+        const storage = new Map<string, string>();
+        let frozen = false;
+        const mockLocalStorage = {
+            getItem: (k: string) => storage.get(k) ?? null,
+            setItem: (k: string, v: string) => { storage.set(k, v); },
+            removeItem: (k: string) => { storage.delete(k); },
+        };
+        vi.stubGlobal('localStorage', mockLocalStorage);
+        vi.doMock('@/auth/accountRuntime', () => ({
+            accountRuntimeCurrent: () => !frozen,
+            accountStorageId: (base: string) => `${base}-account-test`,
+            getActiveAccountKey: () => 'acct-test',
+        }));
+        vi.resetModules();
+        try {
+            const receipts = await import('./bringBackReceipts');
+            // Record 150 unconfirmed receipts -> NONE may be silently evicted
+            const many = Array.from({ length: 150 }, (_, i) => ({ id: `bb-${i}`, revision: 0 }));
+            expect(receipts.recordBringBackRetiredReceipts(many)).toBe(true);
+            expect(receipts.readBringBackRetiredReceipts()).toHaveLength(150);
+
+            // Confirming primary cleanup removes only confirmed receipts
+            receipts.confirmBringBackRetiredReceipts(many.slice(0, 149));
+            expect(receipts.readBringBackRetiredReceipts()).toEqual([{ id: 'bb-149', revision: 0 }]);
+
+            // After logout auth freeze, purgeBringBackRetiredReceipts MUST still wipe localStorage (R3-P2-5)
+            frozen = true;
+            receipts.purgeBringBackRetiredReceipts();
+            expect(storage.size).toBe(0);
+        } finally {
+            vi.doUnmock('@/auth/accountRuntime');
+            vi.unstubAllGlobals();
+        }
     });
 });

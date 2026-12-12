@@ -61,6 +61,19 @@ export const messageStagingQueue = createMessageStagingQueue({
         };
     },
     async prepare(message) {
+        // Defense in depth: never scan legacy combined annotation text for private references (R3-P0-5).
+        if (message.literalAnnotationPrefix === undefined && !message.manualRecovery && message.text) {
+            const quotes: string[] = [];
+            if (Array.isArray(message.annotations)) {
+                for (const item of message.annotations) if (item.quote.trim()) quotes.push(item.quote.trim());
+            }
+            if (Array.isArray(message.annotationReview?.items)) {
+                for (const item of message.annotationReview.items) if (item.quote.trim()) quotes.push(item.quote.trim());
+            }
+            if (quotes.some(quote => message.text.includes(quote))) {
+                return undefined;
+            }
+        }
         const draft = parseComposerDraft(message.text);
         if (!draft.references.length) return undefined;
         const credentials = sync.getCredentials();
@@ -251,7 +264,7 @@ export async function preserveConversationSwitchDraft(sessionId: string, submiss
     return Object.freeze({ sessionId, rootSessionId, ...manualRecoveryReceipt(id, namespace, assertOwner) });
 }
 
-export async function stageSessionMessage(sessionId: string, text: string, attachments?: AttachmentPreview[], delivery: 'queue' | 'steer' = 'queue', context?: Pick<StagedMessage, 'draftText' | 'displayText' | 'annotations' | 'annotationReview' | 'literalAnnotationPrefix' | 'bringBackSnippets' | 'fileReference'>) {
+export async function stageSessionMessage(sessionId: string, text: string, attachments?: AttachmentPreview[], delivery: 'queue' | 'steer' = 'queue', context?: Pick<StagedMessage, 'draftText' | 'displayText' | 'annotations' | 'annotationReview' | 'literalAnnotationPrefix' | 'bringBackSnippets' | 'fileReference'> & { submissionId?: string }) {
     const state = storage.getState();
     const session = state.sessions[sessionId];
     if (!session || !accountRuntimeCurrent()) throw new Error('Session unavailable');
@@ -304,7 +317,7 @@ export async function stageSessionMessage(sessionId: string, text: string, attac
             try { persisted = await persistStagedAttachments(namespace, selected); }
             catch { throw new StagedAttachmentSaveError('Attachment storage is unavailable'); }
         }
-        const id = uuid();
+        const id = context?.submissionId?.trim() || uuid();
         try {
             if (generation !== stagingGeneration || !accountRuntimeCurrent() || !storage.getState().sessions[sessionId]) throw new Error('Session unavailable');
             if (roleContext && (!roleContext.isCurrent() || storage.getState().sessions[sessionId]?.metadata?.machineId !== roleContext.machineId)) throw new Error('Role configuration target changed');

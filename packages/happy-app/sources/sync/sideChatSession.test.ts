@@ -137,4 +137,50 @@ describe('sideChatSession lifecycle safety and scaling', () => {
         expect(found.map(s => s.id)).toEqual(['side-match']);
         expect(elapsedMs).toBeLessThan(150);
     });
+
+    it('hides preparing side chats by default, rejects promote on incomplete chain, and retries archive after archiveRequested (R3-P0-4, R3-P1-6, R3-P1-7)', async () => {
+        mocks.sessions = {
+            'parent-1': makeSession('parent-1'),
+            'side-preparing': makeSession('side-preparing', {
+                metadata: { sideChat: { version: 1, parentSessionId: 'parent-1', preparing: true, launchRequestId: 'l1' } },
+            }),
+            'side-ready': makeSession('side-ready', {
+                metadata: { sideChat: { version: 1, parentSessionId: 'parent-1' } },
+            }),
+            // Incomplete chain: root points to missing intermediate, yet exec claims root
+            'broken-root': makeSession('broken-root', {
+                metadata: {
+                    conversationActiveSessionId: 'broken-leaf',
+                    sideChat: { version: 1, parentSessionId: 'parent-1' },
+                },
+            }),
+            'broken-leaf': makeSession('broken-leaf', {
+                metadata: {
+                    conversationRootSessionId: 'broken-root',
+                    continuationOfSessionId: 'missing-middle',
+                },
+            }),
+            // Retryable archive: lifecycleState already 'archiveRequested' after prior failed kill/archive RPC
+            'retry-archive': makeSession('retry-archive', {
+                metadata: {
+                    lifecycleState: 'archiveRequested',
+                    sideChat: { version: 1, parentSessionId: 'parent-1' },
+                },
+            }),
+        };
+
+        // R3-P0-4: preparing child hidden by default, visible only when includePreparing=true
+        expect(listSessionSideChats(mocks.sessions, 'parent-1').map(s => s.id)).toEqual(['side-ready']);
+        expect(listSessionSideChats(mocks.sessions, 'parent-1', undefined, { includePreparing: true }).map(s => s.id))
+            .toEqual(['side-preparing', 'side-ready']);
+
+        // R3-P1-7: promoteSideChatSession rejects incomplete chain AND preparing child
+        await expect(promoteSideChatSession('broken-root')).rejects.toThrow('side-chat-chain-unverified');
+        await expect(promoteSideChatSession('side-preparing')).rejects.toThrow('side-chat-preparing');
+
+        // R3-P1-6: archiveSideChatSession retries kill/archive on an archiveRequested session without re-requesting metadata
+        await archiveSideChatSession('retry-archive');
+        expect(mocks.requestArchive).not.toHaveBeenCalled();
+        expect(mocks.kill).toHaveBeenCalledWith('retry-archive');
+    });
 });

@@ -7,6 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('react-native', () => ({
     Platform: { OS: 'web', select: (values: Record<string, unknown>) => values.web ?? values.default },
 }));
+vi.mock('@/auth/accountRuntime', () => ({
+    getActiveAccountKey: () => 'acct-test',
+}));
 vi.mock('react-native-unistyles', async () => {
     const { appThemes } = await import('@/themePacks');
     return { useUnistyles: () => ({ theme: appThemes.ginghamDark }) };
@@ -144,5 +147,43 @@ describe('BringBackComposer.web', () => {
         // Remove pill -> renders null again
         act(() => (document.querySelector('[data-testid=bring-back-remove]') as HTMLButtonElement).click());
         expect(mount.innerHTML).toBe('');
+    });
+
+    it('preserves dirty edits across route/tab unmount and guards Send on remount (R3-P1-9)', () => {
+        const sessionId = `parent-bb-${++sessionSeq}`;
+        bringBackDraftStore.add(sessionId, {
+            sourceSessionId: 'side-unmount',
+            sourceTitle: '摘要 · 跨页编辑',
+            kind: 'summary',
+            variants: { balanced: '原始内容', compact: '短版', detailed: '详细' },
+        });
+
+        act(() => root.render(<BringBackComposer sessionId={sessionId} />));
+        act(() => (document.querySelector('[data-testid=bring-back-pill-edit]') as HTMLButtonElement).click());
+        const ta = document.querySelector('[data-testid=bring-back-textarea]') as HTMLTextAreaElement;
+        act(() => {
+            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(ta, '跨路由保留的草稿修改');
+            ta.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+
+        // Simulate route/tab unmount and remount
+        act(() => root.unmount());
+        root = createRoot(mount);
+        act(() => root.render(<BringBackComposer sessionId={sessionId} />));
+
+        // Pill shows unsaved indicator and guardDirtyBringBackEditor blocks Send + reopens editor with preserved text
+        expect(document.querySelector('[data-testid=bring-back-unsaved-dot]')).not.toBeNull();
+        let blocked = false;
+        act(() => { blocked = guardDirtyBringBackEditor(sessionId); });
+        expect(blocked).toBe(true);
+        const restoredTextarea = document.querySelector('[data-testid=bring-back-textarea]') as HTMLTextAreaElement;
+        expect(restoredTextarea).not.toBeNull();
+        expect(restoredTextarea.value).toBe('跨路由保留的草稿修改');
+        expect(document.querySelector('[data-testid=bring-back-dirty-guard]')).not.toBeNull();
+
+        // Explicit discard clears preserved draft and unlocks Send
+        act(() => (document.querySelector('[data-testid=bring-back-dirty-discard]') as HTMLButtonElement).click());
+        expect(document.querySelector('[data-testid=bring-back-unsaved-dot]')).toBeNull();
+        expect(guardDirtyBringBackEditor(sessionId)).toBe(false);
     });
 });

@@ -107,9 +107,14 @@ export function buildSideChatSummaryVariants(messages: readonly Message[]): Brin
     const latestAgent = agentTexts.at(-1) ?? '';
     const allAgentPoints = agentTexts.flatMap(extractSentences);
     const latestAgentPoints = extractSentences(latestAgent);
-    const primarySource = latestAgentPoints.length > 0 ? latestAgentPoints : allAgentPoints;
     const latestAgentLiteral = latestAgent ? stripCodeFencesKeepContent(latestAgent) : '';
     const latestAgentFirstLine = latestAgent ? firstMeaningfulFallback(latestAgent, 180) : '';
+    // If the latest reply is code-only (non-empty literal content, no prose sentences),
+    // do NOT fall back to stale earlier prose from previous turns (R3-P2-1).
+    const latestReplyIsCodeOnly = latestAgent.length > 0 && latestAgentPoints.length === 0 && latestAgentLiteral.length > 0;
+    const primarySource = latestReplyIsCodeOnly
+        ? []
+        : (latestAgentPoints.length > 0 ? latestAgentPoints : allAgentPoints);
 
     // Detailed: preserves concrete technical lines, paths, identifiers, code, and latest full steps
     const detailedParts: string[] = [];

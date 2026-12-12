@@ -13,6 +13,8 @@ export const SideChatMetadataSchema = z.object({
     originTitle: z.string().max(200).optional(),
     originMessageId: identifier.optional(),
     launchRequestId: identifier.optional(),
+    /** Present while context attachment & permission confirmation are still in progress. */
+    preparing: z.boolean().optional(),
     promotedAt: z.number().int().positive().optional(),
 }).strict();
 

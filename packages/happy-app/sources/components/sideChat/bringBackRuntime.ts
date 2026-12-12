@@ -11,6 +11,7 @@ import {
 } from './bringBackDraft';
 import {
     clearBringBackRetiredReceipts,
+    confirmBringBackRetiredReceipts,
     readBringBackRetiredReceipts,
     recordBringBackRetiredReceipts,
 } from './bringBackReceipts';
@@ -33,6 +34,7 @@ export const bringBackDraftStore = createBringBackDraftStore({
     writeDurable: (id, value) => writeDeviceStorage(getBringBackStorage(), `side-chat-bring-back-v1:${id}`, value),
     readRetired: readBringBackRetiredReceipts,
     recordRetired: recordBringBackRetiredReceipts,
+    confirmRetired: confirmBringBackRetiredReceipts,
     clearRetired: clearBringBackRetiredReceipts,
     newId: uuid,
     isCurrent: accountRuntimeCurrent,

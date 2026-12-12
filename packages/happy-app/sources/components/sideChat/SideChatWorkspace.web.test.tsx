@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
     accountKey: 'acct-test',
     sessions: {} as Record<string, Session>,
     sessionMessages: {} as Record<string, { messages: any[]; isLoaded?: boolean; hasMoreNewer?: boolean; isAtLatest?: boolean }>,
+    discussionModes: {} as Record<string, boolean>,
+    stagedMessages: [] as Array<{ id: string }>,
     materializeSideChatSession: vi.fn(),
     promoteSideChatSession: vi.fn(),
     archiveSideChatSession: vi.fn(),
@@ -66,11 +68,12 @@ vi.mock('@/sync/storage', () => ({
             sessions: mocks.sessions,
             sessionMessages: mocks.sessionMessages,
             settings: {},
-            localSettings: {},
+            localSettings: { sessionDiscussionModes: mocks.discussionModes },
             updateSessionDraft: mocks.updateSessionDraft,
         }),
     },
     useAllSessions: () => Object.values(mocks.sessions),
+    useLocalSetting: (key: string) => key === 'sessionDiscussionModes' ? mocks.discussionModes : {},
     useMachine: () => ({
         id: 'm-1',
         metadata: {
@@ -82,13 +85,14 @@ vi.mock('@/sync/storage', () => ({
             },
         },
     }),
-    useSetting: () => ({ 'm-1': ['claude', 'codex', 'antigravity', 'opencode'] }),
+    useSetting: (key: string) => key === 'agentDefaultOverrides' ? {} : ({ 'm-1': ['claude', 'codex', 'antigravity', 'opencode'] }),
 }));
 vi.mock('@/sync/sync', () => ({
     sync: {
         jumpToLatestMessages: (...args: unknown[]) => mocks.jumpToLatestMessages(...args),
         ensureMessagesLoaded: (...args: unknown[]) => mocks.ensureMessagesLoaded(...args),
         refreshSessions: (...args: unknown[]) => mocks.refreshSessions(...args),
+        hasPendingOutboxMessagesForSession: () => false,
     },
 }));
 vi.mock('@/hooks/useCodexAccounts', () => ({
@@ -114,6 +118,9 @@ vi.mock('@/sync/sideChatSession', async () => {
     };
 });
 vi.mock('@/sync/messageStagingQueueRuntime', () => ({
+    messageStagingQueue: {
+        getSnapshot: () => ({ messages: mocks.stagedMessages, barriers: {} }),
+    },
     stageSessionMessage: (...args: unknown[]) => mocks.stageSessionMessage(...args),
 }));
 vi.mock('@/components/annotations/annotationRuntime', async () => {
@@ -205,6 +212,8 @@ beforeEach(() => {
     useSideChatWorkspaceStore.getState().resetForTest();
     mocks.sessions = { 'parent-1': makeParentSession() };
     mocks.sessionMessages = {};
+    mocks.discussionModes = {};
+    mocks.stagedMessages = [];
     mocks.materializeSideChatSession.mockReset();
     mocks.promoteSideChatSession.mockReset();
     mocks.archiveSideChatSession.mockReset();
@@ -288,7 +297,9 @@ describe('SideChatWorkspace.web', () => {
             '先帮我把 fileIO 改成分片读取',
             undefined,
             'queue',
-            undefined,
+            expect.objectContaining({
+                submissionId: expect.stringMatching(/^sidechat-first-turn:/),
+            }),
         );
 
         // Live embedded session is mounted in-place
@@ -687,5 +698,96 @@ describe('SideChatWorkspace.web', () => {
                 }),
             }),
         );
+    });
+
+    it('reacts to parent discussion-mode toggle, clears active-execution badges on discard, and prevents duplicate first-turn submission (R3-P1-4, R3-P2-2, R3-P2-4)', async () => {
+        mocks.discussionModes = {};
+        mocks.stagedMessages = [];
+        const parent = mocks.sessions['parent-1'];
+        const { recordTransferredAnnotations, getTransferredAnnotations } = await import('@/components/annotations/annotationTransferTracker');
+
+        // 1. Reactive parent discussion-mode toggle surfaces policy picker on Antigravity draft (R3-P2-2)
+        act(() => root.render(
+            <SideChatWorkspace
+                parentRootSessionId="parent-1"
+                parentExecutionSessionId="parent-1"
+                parentConversationSessionIds={['parent-1']}
+                parentSession={parent}
+                active
+                canShowFilePanel
+                onOpenFiles={vi.fn()}
+                onOpenCapabilities={vi.fn()}
+                renderEmbeddedSession={(id) => <div data-testid={`embedded-${id}`}>{id}</div>}
+                onTransferAnnotationsToTarget={vi.fn()}
+            />,
+        ));
+        act(() => (document.querySelector('[data-testid=sidechat-launcher-new]') as HTMLButtonElement).click());
+        expect(document.querySelector('[data-testid=sidechat-permission-policy-picker]')).toBeNull();
+        // Parent enters read-only discussion mode -> re-render immediately surfaces picker!
+        mocks.discussionModes = { 'parent-1': true };
+        act(() => root.render(
+            <SideChatWorkspace
+                parentRootSessionId="parent-1"
+                parentExecutionSessionId="parent-1"
+                parentConversationSessionIds={['parent-1']}
+                parentSession={parent}
+                active
+                canShowFilePanel
+                onOpenFiles={vi.fn()}
+                onOpenCapabilities={vi.fn()}
+                renderEmbeddedSession={(id) => <div data-testid={`embedded-${id}`}>{id}</div>}
+                onTransferAnnotationsToTarget={vi.fn()}
+            />,
+        ));
+        expect(document.querySelector('[data-testid=sidechat-permission-policy-picker]')).not.toBeNull();
+
+        // 2. Discarding a switched side chat clears moved annotation badges tracked under its active execution ID (R3-P2-4)
+        mocks.discussionModes = {};
+        mocks.sessions['sc-disc-root'] = {
+            ...makeParentSession(),
+            id: 'sc-disc-root',
+            metadata: {
+                ...makeParentSession().metadata!,
+                conversationActiveSessionId: 'sc-disc-exec',
+                sideChat: { version: 1, parentSessionId: 'parent-1' },
+            },
+        };
+        mocks.sessions['sc-disc-exec'] = {
+            ...makeParentSession(),
+            id: 'sc-disc-exec',
+            metadata: {
+                ...makeParentSession().metadata!,
+                conversationRootSessionId: 'sc-disc-root',
+                continuationOfSessionId: 'sc-disc-root',
+            },
+        };
+        mocks.archiveSideChatSession.mockResolvedValueOnce(undefined);
+        recordTransferredAnnotations('parent-1', [{
+            annotation: { id: 'ann-active-1', messageId: 'm1', quote: 'q', anchorText: 'q', start: 0, end: 1, comment: 'c', revision: 0 },
+            number: 1,
+            targetKey: 'sc-disc-exec',
+            targetSessionId: 'sc-disc-root',
+            targetTitle: 'Switched child',
+            tabId: 'sc-session-sc-disc-root',
+        }]);
+        act(() => useSideChatWorkspaceStore.getState().openSessionTab('parent-1', mocks.sessions['sc-disc-root']));
+        act(() => root.render(
+            <SideChatWorkspace
+                parentRootSessionId="parent-1"
+                parentExecutionSessionId="parent-1"
+                parentConversationSessionIds={['parent-1']}
+                parentSession={parent}
+                active
+                canShowFilePanel
+                onOpenFiles={vi.fn()}
+                onOpenCapabilities={vi.fn()}
+                renderEmbeddedSession={(id) => <div data-testid={`embedded-${id}`}>{id}</div>}
+                onTransferAnnotationsToTarget={vi.fn()}
+            />,
+        ));
+        await act(async () => {
+            (document.querySelector('[data-testid=sidechat-discard]') as HTMLButtonElement).click();
+        });
+        expect(getTransferredAnnotations('parent-1')).toEqual([]);
     });
 });

@@ -9,6 +9,11 @@ describe('sideChat metadata schema', () => {
         expect(isUnpromotedSideChat({ sideChat: unpromoted })).toBe(true);
         expect(isUnpromotedSideChat({ metadata: { sideChat: unpromoted } })).toBe(true);
 
+        const preparing = { ...unpromoted, preparing: true };
+        expect(SideChatMetadataSchema.safeParse(preparing).success).toBe(true);
+        expect(isSideChatSession({ sideChat: preparing })).toBe(true);
+        expect(isUnpromotedSideChat({ sideChat: preparing })).toBe(true);
+
         const promoted = { ...unpromoted, promotedAt: 1797000000000 };
         expect(SideChatMetadataSchema.safeParse(promoted).success).toBe(true);
         expect(isSideChatSession({ sideChat: promoted })).toBe(true);

@@ -89,11 +89,13 @@ export function rebindTransferredTarget(
     notify();
 }
 
-export function clearTransferredForTarget(parentSessionId: string, targetKey: string): void {
+export function clearTransferredForTarget(parentSessionId: string, targetKeyOrSessionId: string): void {
     ensureAccountScope();
     const current = recordsByParent.get(parentSessionId);
     if (!current || current.length === 0) return;
-    const next = current.filter(entry => entry.targetKey !== targetKey);
+    const next = current.filter(
+        entry => entry.targetKey !== targetKeyOrSessionId && entry.targetSessionId !== targetKeyOrSessionId,
+    );
     if (next.length === current.length) return;
     if (next.length === 0) recordsByParent.delete(parentSessionId);
     else recordsByParent.set(parentSessionId, next);

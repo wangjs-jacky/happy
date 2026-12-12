@@ -295,6 +295,7 @@ export async function attachSessionContinuationContext(targetId: string, sourceI
     options?: {
         portableFork?: { forkedFromMessageId?: string };
         sideChat?: SideChatMetadata;
+        forkPermissionMode?: string | null;
         assertCurrent?: () => void;
         seedUiHandoff?: boolean;
     }): Promise<{ archive: PortableContextArchive; descriptor: PortableContextDescriptor }> {
@@ -374,9 +375,17 @@ export async function attachSessionContinuationContext(targetId: string, sourceI
         const updated = await sessionUpdateMetadata(targetId, target.metadata, target.metadataVersion, metadata => {
             assertCurrent();
             if (metadata.portableContextBoundary) throw new Error('portable-context-target-changed');
+            const rawSideChat = options?.sideChat ? (metadata.sideChat ?? options.sideChat) : undefined;
+            const readySideChat = rawSideChat
+                ? (() => {
+                    const { preparing: _preparing, ...rest } = rawSideChat;
+                    return rest;
+                })()
+                : undefined;
             return { ...metadata, continuationOfSessionId: sourceId, continuationContext: prepared.context, portableContext: descriptor,
                 portableContextAttachmentsRetained: { snapshotId: descriptor.id, sha256: descriptor.sha256 },
-                ...(options?.sideChat ? { sideChat: metadata.sideChat ?? options.sideChat } : {}),
+                ...(readySideChat ? { sideChat: readySideChat } : {}),
+                ...(options?.forkPermissionMode ? { forkPermissionMode: options.forkPermissionMode } : {}),
                 ...(options?.portableFork ? { portableFork: 1 as const, parentSessionId: sourceId,
                     ...(options.portableFork.forkedFromMessageId ? { forkedFromMessageId: options.portableFork.forkedFromMessageId } : {}) } : {}) };
         });

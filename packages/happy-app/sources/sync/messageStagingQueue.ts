@@ -286,11 +286,19 @@ export function createMessageStagingQueue(deps: {
         },
         enqueue(message: Omit<StagedMessage, 'status'>) {
             let retryFailedTurn = false;
+            let duplicate = false;
             return afterCommit(commit(state => {
+                // Idempotent by message.id so retrying an already-accepted first turn
+                // never creates a duplicate queued entry (R3-P1-4).
+                if (state.messages.some(m => m.id === message.id)) {
+                    duplicate = true;
+                    return state;
+                }
                 retryFailedTurn = deps.session(message.sessionId)?.state === 'failed'
                     && !state.messages.some(m => m.sessionId === message.sessionId && !m.manualRecovery) && !state.barriers[message.sessionId];
                 return { ...state, messages: [...state.messages, { ...message, status: 'queued' }] };
             }), () => {
+                if (duplicate) return;
                 if (retryFailedTurn) { void dispatch({ ...message, status: 'queued' }, false); return; }
                 refresh();
             });

@@ -84,3 +84,16 @@ it('protects uncommitted editor text on page exit and stops guarding after it is
     expect(savedExit.defaultPrevented).toBe(false);
     expect(store.getString('draft')).toBe('keep this text');
 });
+
+it('drains older queued writes before clearAll purgePrefix and orders post-clear writes after purge (R3-P1-1)', async () => {
+    const store = new module.MMKV({ id: 'clear-race-store' });
+    store.set('stale-a', 'must-not-resurrect-a');
+    store.set('stale-b', 'must-not-resurrect-b');
+    store.clearAll();
+    store.set('fresh-after-clear', 'must-survive');
+    await module.flushDeviceStorageWrites(store);
+    expect(store.getString('stale-a')).toBeUndefined();
+    expect(store.getString('stale-b')).toBeUndefined();
+    expect(store.getString('fresh-after-clear')).toBe('must-survive');
+    expect(store.getAllKeys()).toEqual(['fresh-after-clear']);
+});

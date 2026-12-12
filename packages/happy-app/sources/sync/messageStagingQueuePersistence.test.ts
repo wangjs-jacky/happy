@@ -73,9 +73,9 @@ it('restores file annotation snapshots and their separate display text after a r
     const annotation = { id: 'a', revision: 1, messageId: fileAnnotationSourceId(file), file, quote: 'text', anchorText: 'text', start: 0, end: 4, comment: 'Rewrite this' };
     const { createAnnotationReview } = await import('@/components/annotations/annotationMessage');
     const annotationReview = createAnnotationReview('', [annotation], { explain: 'Explain' });
-    persistence.messageStagingPersistence.save({ messages: [{ id: 'm', sessionId: 's', text: 'payload', draftText: '', displayText: 'doc.md: Rewrite this', annotations: [annotation], annotationReview, modeMeta: {}, status: 'queued' }], barriers: {} });
+    persistence.messageStagingPersistence.save({ messages: [{ id: 'm', sessionId: 's', text: 'Annotation 1\n> text\n\nRewrite this', draftText: '', displayText: 'doc.md: Rewrite this', annotations: [annotation], annotationReview, modeMeta: {}, status: 'queued' }], barriers: {} });
     const loaded = persistence.messageStagingPersistence.load().messages[0];
-    expect(loaded).toMatchObject({ draftText: '', displayText: 'doc.md: Rewrite this', annotations: [annotation], annotationReview });
+    expect(loaded).toMatchObject({ text: '', literalAnnotationPrefix: 'Annotation 1\n> text\n\nRewrite this', draftText: '', displayText: 'doc.md: Rewrite this', annotations: [annotation], annotationReview });
     persistence.messageStagingPersistence.save({ messages: [{ ...loaded, annotations: [{ ...annotation, file: { ...file, hash: 'wrong-source' } }] }], barriers: {} });
     expect(persistence.messageStagingPersistence.load().messages).toEqual([]);
 });

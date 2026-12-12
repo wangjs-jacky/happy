@@ -241,6 +241,32 @@ export function createAnnotationDraftStore(deps: {
                         deferredMutations.delete(toSessionId);
                         throw new Error('Account changed; reload required');
                     }
+                    // Route any deferred edits/removals made to moved annotations on the source key
+                    // onto the destination key so in-flight edits to moved items are never lost (R3-P0-1).
+                    const movedIdSet = new Set(moving.map(item => item.id));
+                    const rawFromDeferred = deferredMutations.get(fromSessionId);
+                    if (rawFromDeferred && rawFromDeferred.length > 0) {
+                        const stayOnFrom: DeferredMutation[] = [];
+                        const forwardToDest: DeferredMutation[] = [];
+                        for (const op of rawFromDeferred) {
+                            if ((op.kind === 'update' || op.kind === 'remove') && movedIdSet.has(op.id)) {
+                                forwardToDest.push(op);
+                            } else if (op.kind === 'clearSubmitted') {
+                                const movedSubmitted = op.submitted.filter(item => movedIdSet.has(item.id));
+                                const remainingSubmitted = op.submitted.filter(item => !movedIdSet.has(item.id));
+                                if (movedSubmitted.length > 0) forwardToDest.push({ kind: 'clearSubmitted', submitted: movedSubmitted });
+                                if (remainingSubmitted.length > 0) stayOnFrom.push({ kind: 'clearSubmitted', submitted: remainingSubmitted });
+                            } else {
+                                stayOnFrom.push(op);
+                            }
+                        }
+                        if (stayOnFrom.length > 0) deferredMutations.set(fromSessionId, stayOnFrom);
+                        else deferredMutations.delete(fromSessionId);
+                        if (forwardToDest.length > 0) {
+                            const existingToDeferred = deferredMutations.get(toSessionId) ?? [];
+                            deferredMutations.set(toSessionId, [...forwardToDest, ...existingToDeferred]);
+                        }
+                    }
                     replayDeferredForKey(toSessionId, nextToItems);
                     replayDeferredForKey(fromSessionId, remaining);
                     notify();

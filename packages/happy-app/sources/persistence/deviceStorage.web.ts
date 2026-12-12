@@ -39,14 +39,46 @@ function persist(key: string, value: string | null) {
     optimistic.set(key, value);
     const clearing = key.endsWith('\\@clear');
     const prefix = clearing ? key.slice(0, -'@clear'.length) : undefined;
-    const prior = pending.get(key);
+    const storePrefix = clearing ? prefix! : `${key.slice(0, key.indexOf('\\') + 1)}`;
+    const clearKey = `${storePrefix}@clear`;
+
+    const priors: Promise<void>[] = [];
+    if (clearing) {
+        // Wait for ALL currently queued writes under this store prefix (plus any prior clear)
+        // before running purgePrefix so an older queued write can never resurrect after clearAll (R3-P1-1).
+        for (const [pendingKey, promise] of pending) {
+            if (pendingKey.startsWith(storePrefix)) {
+                priors.push(promise);
+            }
+        }
+    } else {
+        const priorKey = pending.get(key);
+        if (priorKey) priors.push(priorKey);
+        const priorClear = pending.get(clearKey);
+        if (priorClear) priors.push(priorClear);
+    }
+
+    // Snapshot optimistic keys written before clearAll so later post-clear optimistic writes are preserved.
+    const clearedKeysAtStart = clearing
+        ? new Map([...optimistic.entries()].filter(([k]) => k.startsWith(storePrefix)))
+        : null;
+
     const run = () => (clearing ? currentDatabase().purgePrefix(prefix!) : currentDatabase().write(key, value));
-    const operation = prior ? prior.then(run, run) : run();
+    const operation = priors.length > 0
+        ? Promise.all(priors.map(p => p.catch(() => {}))).then(run)
+        : run();
     pending.set(key, operation);
     void operation.then(() => {
         if (pending.get(key) === operation) {
             pending.delete(key); optimistic.delete(key); failed.delete(key);
-            if (prefix) for (const k of optimistic.keys()) if (k.startsWith(prefix) && !pending.has(k)) { optimistic.delete(k); failed.delete(k); }
+            if (clearedKeysAtStart) {
+                for (const [k, snapVal] of clearedKeysAtStart) {
+                    if (!pending.has(k) && optimistic.get(k) === snapVal) {
+                        optimistic.delete(k);
+                        failed.delete(k);
+                    }
+                }
+            }
         }
     }, error => {
         if (pending.get(key) === operation) {
@@ -98,7 +130,10 @@ export async function writeDeviceStorageBatch(store: MMKV, entries: ReadonlyArra
         return { key: `${store.id}\\${entry.key}`, value: String(entry.value) };
     });
     const keys = new Set(fullEntries.map(entry => entry.key));
-    const priorPromises = [...pending].filter(([key]) => keys.has(key)).map(([, promise]) => promise);
+    const clearKey = `${store.id}\\@clear`;
+    const priorPromises = [...pending]
+        .filter(([key]) => keys.has(key) || key === clearKey)
+        .map(([, promise]) => promise);
     const operation = (async () => {
         if (priorPromises.length > 0) {
             await Promise.all(priorPromises.map(p => p.catch(() => {})));

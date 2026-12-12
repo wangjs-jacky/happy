@@ -223,10 +223,14 @@ export async function forkPortableSession(source: PortableForkSource, options: F
             if (!options.sideChat) return;
             const live = storage.getState().sessions[sessionId];
             if (!live?.metadata) return;
+            // Mark preparing=true so the main sidebar hides the half-initialized worker
+            // AND other tabs do NOT list it as an actionable side chat until context & permission
+            // commit cleanly in attachSessionContinuationContext (R3-P0-4).
             const updated = await sessionUpdateMetadata(sessionId, live.metadata, live.metadataVersion, metadata => ({
                 ...metadata,
                 parentSessionId: source.sessionId,
-                sideChat: options.sideChat,
+                ...(resolvedPermissionMode ? { forkPermissionMode: resolvedPermissionMode } : {}),
+                sideChat: { ...options.sideChat!, preparing: true },
             }));
             assertAccountRuntime();
             const current = storage.getState().sessions[sessionId];
@@ -313,6 +317,7 @@ export async function forkPortableSession(source: PortableForkSource, options: F
                     await attachSessionContinuationContext(spawnedTargetId, source.sessionId, prepared, {
                         portableFork: portableForkMeta,
                         sideChat: options.sideChat,
+                        forkPermissionMode: resolvedPermissionMode,
                         assertCurrent: assertAttemptCurrent,
                         seedUiHandoff: shouldSeedUiHandoff,
                     });
@@ -354,6 +359,7 @@ export async function forkPortableSession(source: PortableForkSource, options: F
         await attachSessionContinuationContext(targetId, source.sessionId, prepared, {
             portableFork: portableForkMeta,
             sideChat: options.sideChat,
+            forkPermissionMode: resolvedPermissionMode,
             seedUiHandoff: shouldSeedUiHandoff,
         });
         prepared.assertCurrent();

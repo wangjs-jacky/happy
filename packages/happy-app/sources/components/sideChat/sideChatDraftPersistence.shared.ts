@@ -17,6 +17,7 @@ export type PersistedSideChatDraft = {
     draftText: string;
     pendingTargetSessionId: string | null;
     pendingTargetAttached?: boolean;
+    firstTurnAccepted?: boolean;
     spawnOutcomeUnknown?: boolean;
     createdAt: number;
 };
@@ -39,5 +40,7 @@ export function isPersistedSideChatDraft(value: unknown): value is PersistedSide
         && typeof d.draftText === 'string'
         && (d.pendingTargetSessionId === null || typeof d.pendingTargetSessionId === 'string')
         && (d.pendingTargetAttached === undefined || typeof d.pendingTargetAttached === 'boolean')
+        && (d.firstTurnAccepted === undefined || typeof d.firstTurnAccepted === 'boolean')
+        && (d.spawnOutcomeUnknown === undefined || typeof d.spawnOutcomeUnknown === 'boolean')
         && typeof d.createdAt === 'number' && Number.isFinite(d.createdAt);
 }

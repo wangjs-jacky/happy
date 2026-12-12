@@ -362,8 +362,9 @@ describe('independent portable session fork', () => {
             agent: 'codex',
             expectedCodexAccountProfileId: 'prof-A',
         }));
-        // sideChat metadata MUST already be stamped on target even though context upload failed (prevents leaking to main sidebar)
-        expect(m.sessions.target.metadata.sideChat).toEqual(sideChat);
+        // sideChat metadata MUST already be stamped with preparing=true so main sidebar hides it
+        // AND other tabs do NOT list it as an actionable child before context upload commits (R1-P1-2, R3-P0-4).
+        expect(m.sessions.target.metadata.sideChat).toEqual({ ...sideChat, preparing: true });
 
         // Retry with existingTargetSessionId must NOT call spawn again
         m.corruptCommit = false;
@@ -376,6 +377,8 @@ describe('independent portable session fork', () => {
         expect(retry).toEqual({ type: 'success', sessionId: 'target' });
         expect(m.spawn).toHaveBeenCalledTimes(1);
         expect(m.sessions.target.metadata.portableFork).toBe(1);
+        // Once context upload commits, `preparing` MUST be cleared so the side chat becomes actionable (R3-P0-4)
+        expect(m.sessions.target.metadata.sideChat).toEqual(sideChat);
 
         // Magpie Codex passes magpieModel and explicitly clears expectedCodexAccountProfileId to null
         m.spawn.mockClear();
@@ -469,6 +472,29 @@ describe('independent portable session fork', () => {
         });
         expect(wrongProfile).toMatchObject({ type: 'error', errorMessage: 'portable-fork-target-mismatch' });
         expect(m.rpc).not.toHaveBeenCalled();
+    });
+
+    it('persists inherited Claude default confirmation policy in forkPermissionMode metadata so reload never reverts to bypassPermissions (R3-P0-3)', async () => {
+        const { forkPortableSession } = await import('./portableSessionFork');
+        const { resolveMessageModeMeta } = await import('./messageMeta');
+        m.sessions.source.metadata.flavor = 'codex';
+        m.sessions.source.permissionMode = 'acceptEdits';
+
+        const result = await forkPortableSession({ ...source, kind: 'codex' }, { targetAgent: 'claude' });
+        expect(result).toEqual({ type: 'success', sessionId: 'target' });
+        expect(m.sessions.target.metadata.forkPermissionMode).toBe('default');
+
+        // Simulate reload where local MMKV drops 'default' (session.permissionMode becomes null)
+        // while user's global Claude override is 'bypassPermissions'
+        const reloadedTarget = {
+            ...m.sessions.target,
+            permissionMode: null,
+        };
+        const resolvedAfterReload = resolveMessageModeMeta(reloadedTarget, {
+            agentDefaultOverrides: { claude: { permissionMode: 'bypassPermissions' } },
+        });
+        expect(resolvedAfterReload.permissionMode).toBe('default');
+        expect(resolvedAfterReload.permissionModeExplicit).toBe(true);
     });
 });
 afterEach(() => {

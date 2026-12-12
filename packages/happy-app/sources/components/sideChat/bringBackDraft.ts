@@ -53,7 +53,8 @@ export function createBringBackDraftStore(deps: {
     write: (sessionId: string, value: string) => void;
     writeDurable?: (sessionId: string, value: string) => Promise<void>;
     readRetired?: () => ReadonlyArray<{ id: string; revision: number }>;
-    recordRetired?: (entries: ReadonlyArray<{ id: string; revision: number }>) => void;
+    recordRetired?: (entries: ReadonlyArray<{ id: string; revision: number }>) => boolean | void;
+    confirmRetired?: (entries: ReadonlyArray<{ id: string; revision: number }>) => void;
     clearRetired?: (ids: readonly string[]) => void;
     newId: () => string;
     now?: () => number;
@@ -184,18 +185,23 @@ export function createBringBackDraftStore(deps: {
         clearSubmitted(sessionId: string, submitted: readonly BringBackSnippet[]): void {
             guard();
             if (submitted.length === 0) return;
+            const entries = submitted.map(item => ({ id: item.id, revision: item.revision }));
             const versions = new Map(submitted.map(item => [item.id, item.revision]));
             // Read current BEFORE recording retired receipts so load() does not
             // pre-filter submitted items and skip primary storage cleanup.
             const current = load(sessionId);
             const remaining = current.filter(item => versions.get(item.id) !== item.revision);
-            deps.recordRetired?.(submitted.map(item => ({ id: item.id, revision: item.revision })));
+            const receiptDurable = deps.recordRetired?.(entries) !== false;
             if (remaining.length === current.length) return;
             // The message has already been accepted by the queue. Retire submitted
             // revisions in memory AND durable receipt even if primary persistence fails,
             // so neither a subsequent send nor a reload can resurrect the accepted pill (R2-P1-9).
             try {
                 save(sessionId, remaining);
+                // Only confirm/prune synchronous receipts when no async durable writer is used.
+                if (!deps.writeDurable) {
+                    deps.confirmRetired?.(entries);
+                }
             } catch (error) {
                 if (!deps.isCurrent || deps.isCurrent()) {
                     const next = remaining.length ? remaining : EMPTY_BRING_BACK_SNIPPETS;
@@ -204,23 +210,36 @@ export function createBringBackDraftStore(deps: {
                 }
                 throw error;
             }
+            if (!receiptDurable && deps.writeDurable) {
+                throw new Error('Bring-back retirement receipt persistence failed');
+            }
         },
         async clearSubmittedDurable(sessionId: string, submitted: readonly BringBackSnippet[]): Promise<void> {
             guard();
             if (submitted.length === 0) return;
+            const entries = submitted.map(item => ({ id: item.id, revision: item.revision }));
             const versions = new Map(submitted.map(item => [item.id, item.revision]));
             const current = load(sessionId);
             const remaining = current.filter(item => versions.get(item.id) !== item.revision);
-            deps.recordRetired?.(submitted.map(item => ({ id: item.id, revision: item.revision })));
+            const receiptDurable = deps.recordRetired?.(entries) !== false;
             const next = remaining.length ? remaining : EMPTY_BRING_BACK_SNIPPETS;
             if (remaining.length !== current.length) {
                 cache.set(sessionId, next);
                 notify();
             }
-            if (deps.writeDurable) {
-                await deps.writeDurable(sessionId, JSON.stringify(next));
-            } else {
-                deps.write(sessionId, JSON.stringify(next));
+            try {
+                if (deps.writeDurable) {
+                    await deps.writeDurable(sessionId, JSON.stringify(next));
+                } else {
+                    deps.write(sessionId, JSON.stringify(next));
+                }
+                // Primary storage durably committed the cleaned list; prune confirmed receipts (R3-P1-8).
+                deps.confirmRetired?.(entries);
+            } catch (error) {
+                if (!receiptDurable) {
+                    throw new Error('Bring-back cleanup and retirement receipt persistence failed');
+                }
+                throw error;
             }
         },
         restore(sessionId: string, restored: readonly BringBackSnippet[]): void {

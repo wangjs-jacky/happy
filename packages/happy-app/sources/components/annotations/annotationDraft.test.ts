@@ -217,6 +217,37 @@ describe('annotation draft ownership and submission', () => {
         expect(store.getSnapshot('main').map(a => [a.id, a.comment])).toEqual([[a2.id, 'edited during failed transfer']]);
         expect(store.getSnapshot('side-1').map(a => a.id)).toEqual([a1.id, destNew.id]);
     });
+
+    it('routes mid-flight edits and removals of a moving annotation onto the destination key (R3-P0-1)', async () => {
+        const disk = new Map<string, string>();
+        let id = 0;
+        let releaseBatch!: () => void;
+        const store = createAnnotationDraftStore({
+            read: key => disk.get(key),
+            write: (key, value) => { disk.set(key, value); },
+            writeBatch: async (entries) => {
+                await new Promise<void>(resolve => { releaseBatch = resolve; });
+                for (const entry of entries) disk.set(entry.sessionId, entry.value);
+            },
+            newId: () => `ann-${++id}`,
+        });
+        const a1 = store.add('main', selection, 'original comment');
+        const a2 = store.add('main', { ...selection, messageId: 'reply-2' }, 'delete me mid-move');
+
+        const inFlight = store.transferAtomic('main', 'side-1', [a1.id, a2.id]);
+        await Promise.resolve();
+
+        // Edit a1 and remove a2 on the source key while their move is awaiting IndexedDB commit
+        store.update('main', a1.id, 'updated while moving');
+        store.remove('main', a2.id);
+
+        releaseBatch();
+        await inFlight;
+
+        expect(store.getSnapshot('main')).toEqual([]);
+        expect(store.getSnapshot('side-1').map(a => [a.id, a.comment])).toEqual([[a1.id, 'updated while moving']]);
+        expect(JSON.parse(disk.get('side-1')!).items.map((a: any) => [a.id, a.comment])).toEqual([[a1.id, 'updated while moving']]);
+    });
 });
 
 describe('workspace file annotations', () => {

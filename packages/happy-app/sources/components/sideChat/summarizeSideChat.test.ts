@@ -92,5 +92,18 @@ describe('summarizeSideChat', () => {
         expect(qPlusCode).not.toBeNull();
         expect(qPlusCode!.compact).toContain('chunkRead');
         expect(qPlusCode!.balanced).toContain('readFileChunk');
+
+        // Earlier prose turn + latest code-only reply must summarize the LATEST code reply, not stale prose (R3-P2-1)
+        const proseThenCode = buildSideChatSummaryVariants([
+            { kind: 'user-text', id: 'u1', localId: null, createdAt: 1, text: 'Inspect chunking' },
+            { kind: 'agent-text', id: 'a1', localId: null, createdAt: 2, text: 'Let me inspect the old files first.' },
+            { kind: 'user-text', id: 'u2', localId: null, createdAt: 3, text: 'Show final helper' },
+            { kind: 'agent-text', id: 'a2', localId: null, createdAt: 4, text: codeReply },
+        ]);
+        expect(proseThenCode).not.toBeNull();
+        expect(proseThenCode!.compact).toContain('chunkRead');
+        expect(proseThenCode!.compact).not.toContain('old files');
+        expect(proseThenCode!.balanced).toContain('readFileChunk');
+        expect(proseThenCode!.balanced).not.toContain('old files');
     });
 });

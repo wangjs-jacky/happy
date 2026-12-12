@@ -29,6 +29,7 @@ import { SideChatHostContext } from '@/components/sideChat/SideChatHostContext';
 import { useSideChatWorkspaceStore } from '@/components/sideChat/useSideChatWorkspaceStore';
 import { runDraftExclusive } from '@/components/sideChat/sideChatDraftLocks';
 import { resolvePortableForkAgent } from '@/sync/portableForkRuntime';
+import { assertPortableContextSourceScope } from '@/sync/portableContextScope';
 import { isSessionArchived } from '@/utils/sessionLifecycle';
 import { MessageStagingQueueView } from '@/components/MessageStagingQueueView';
 import { canSteerProjectedStagedMessage, projectConversationStagedMessages } from '@/sync/conversationStagingProjection';
@@ -1040,7 +1041,18 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     }, [fileWorkspace?.enabled, fileWorkspace?.snapshot.open]);
     const [desktopPanelMode, setDesktopPanelMode] = React.useState<'capabilities' | 'files' | 'sideChat'>('capabilities');
     const sideChatRootId = props.conversationRootId ?? sessionId;
-    const canShowSideChatPanel = Platform.OS === 'web' && desktopRightPanelAvailable && !props.embedded && !!session;
+    const isSideChatSourceSupported = React.useMemo(() => {
+        const meta = session?.metadata;
+        if (!meta?.machineId || !meta.path) return false;
+        if (!resolvePortableForkAgent(meta.flavor)) return false;
+        try {
+            assertPortableContextSourceScope(meta);
+            return true;
+        } catch {
+            return false;
+        }
+    }, [session?.metadata]);
+    const canShowSideChatPanel = Platform.OS === 'web' && desktopRightPanelAvailable && !props.embedded && isSideChatSourceSupported;
     const sideChatMaximized = useSideChatWorkspaceStore(state => Boolean(state.workspaces[sideChatRootId]?.maximized));
     const sideChatMaximizedActive = showDesktopRightPanel && desktopPanelMode === 'sideChat' && canShowSideChatPanel && sideChatMaximized;
     React.useEffect(() => {
@@ -1306,9 +1318,11 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     }, [navigation]);
 
     // Wire intra-session back / forward into the global SidebarNavigator arrows.
+    // Embedded/secondary side-chat panes must never overwrite or reset the primary session's nav (R3-P2-3).
     const canOverlayBack = overlayHistory.cursor > 0;
     const canOverlayForward = overlayHistory.cursor < overlayHistory.stack.length - 1;
     React.useEffect(() => {
+        if (props.secondaryPane || props.embedded) return;
         useOverlayNav.getState().publish({
             canBack: canOverlayBack,
             canForward: canOverlayForward,
@@ -1338,7 +1352,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
             },
         });
         return () => useOverlayNav.getState().reset();
-    }, [canOverlayBack, canOverlayForward]);
+    }, [canOverlayBack, canOverlayForward, props.embedded, props.secondaryPane]);
 
     // Warm Pierre's lazy web chunks while the user is still reading chat.
     React.useEffect(() => {
@@ -2873,17 +2887,19 @@ function SessionViewLoaded({
                             setEditingRecoveryId(recovery.id);
                             return;
                         }
-                        // Reserve/take the queued item FIRST so a racing dispatch or storage rejection
-                        // can never restore pills/annotations while the original stays sendable (R2-P1-10).
+                        // Verify editor ownership BEFORE taking, and if ownership is lost or the
+                        // composer becomes occupied while take awaits, preserve a durable backup
+                        // so a taken message is never permanently lost (R2-P1-10, R3-P0-2).
+                        if (!currentEditor()) return;
+                        if (composer.getMessage().trim() || selectedImagesRef.current.length) {
+                            Modal.alert(t('messageQueue.title'), t('messageQueue.occupied'));
+                            return;
+                        }
                         let recovered;
                         try { recovered = await messageStagingQueue.take(message.id); }
                         catch { Modal.alert(t('common.error'), t('common.retry')); return; }
                         if (!recovered) return;
-                        try {
-                            if (recovered.annotations) restoreAnnotatedMessage(sessionId, recovered.annotations);
-                            if (recovered.bringBackSnippets) restoreBringBackSnippets(sideChatRootId, recovered.bringBackSnippets);
-                        } catch {
-                            // Restore failed after take: preserve a durable recovery backup so no draft is lost.
+                        const preserveTakenBackup = async () => {
                             try {
                                 const backup = await preserveConversationSwitchDraft(sessionId, {
                                     prompt: recovered.text,
@@ -2898,10 +2914,24 @@ function SessionViewLoaded({
                                 });
                                 await backup.failed();
                             } catch { /* best-effort recovery backup */ }
+                        };
+                        if (!currentEditor()) {
+                            await preserveTakenBackup();
+                            return;
+                        }
+                        if (composer.getMessage().trim() || selectedImagesRef.current.length) {
+                            await preserveTakenBackup();
+                            Modal.alert(t('messageQueue.title'), t('messageQueue.occupied'));
+                            return;
+                        }
+                        try {
+                            if (recovered.annotations) restoreAnnotatedMessage(sessionId, recovered.annotations);
+                            if (recovered.bringBackSnippets) restoreBringBackSnippets(sideChatRootId, recovered.bringBackSnippets);
+                        } catch {
+                            await preserveTakenBackup();
                             Modal.alert(t('common.error'), t('messageAnnotations.saveError'));
                             return;
                         }
-                        if (!currentEditor()) return;
                         composer.setMessage(recovered.draftText ?? recovered.text);
                         if (recovered.fileReference) fileWorkspace?.setReference(recovered.fileReference);
                         const valid = availableStagedAttachments(recovered);

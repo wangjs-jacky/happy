@@ -107,7 +107,30 @@ export const messageStagingPersistence = {
                     && (m.fileReference === undefined || (m.fileReference && typeof m.fileReference.path === 'string' && typeof m.fileReference.hash === 'string' && (m.fileReference.quote === undefined || typeof m.fileReference.quote === 'string')))
                     && m.modeMeta && typeof m.modeMeta === 'object'
                     && ['queued', 'sending', 'failed'].includes(m.status)
-                    && (m.attachments === undefined || (Array.isArray(m.attachments) && m.attachments.every((a: any) => a && typeof a.uri === 'string' && typeof a.id === 'string' && (a.stagingKey === undefined || typeof a.stagingKey === 'string')))))) return value;
+                    && (m.attachments === undefined || (Array.isArray(m.attachments) && m.attachments.every((a: any) => a && typeof a.uri === 'string' && typeof a.id === 'string' && (a.stagingKey === undefined || typeof a.stagingKey === 'string')))))) {
+                // Migrate legacy persisted annotated messages whose combined quoted text lived
+                // in `text` without `literalAnnotationPrefix` so reload never feeds quoted
+                // `<paws-context>` tags into the private-reference parser (R3-P0-5).
+                const embedsAnnotationQuote = (m: any): boolean => {
+                    if (m.manualRecovery || m.literalAnnotationPrefix !== undefined || !m.text) return false;
+                    const quotes: string[] = [];
+                    if (Array.isArray(m.annotations)) {
+                        for (const item of m.annotations) if (typeof item?.quote === 'string' && item.quote.trim()) quotes.push(item.quote.trim());
+                    }
+                    if (Array.isArray(m.annotationReview?.items)) {
+                        for (const item of m.annotationReview.items) if (typeof item?.quote === 'string' && item.quote.trim()) quotes.push(item.quote.trim());
+                    }
+                    return quotes.some(quote => m.text.includes(quote));
+                };
+                return {
+                    ...value,
+                    messages: value.messages.map((m: any) => (
+                        embedsAnnotationQuote(m)
+                            ? { ...m, text: '', literalAnnotationPrefix: m.text }
+                            : m
+                    )),
+                };
+            }
         } catch { /* Start empty if the local cache is invalid. */ }
         return { messages: [], barriers: {} };
     },

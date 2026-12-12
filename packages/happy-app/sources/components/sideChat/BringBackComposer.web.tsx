@@ -2,6 +2,7 @@ import * as React from 'react';
 import { createPortal } from 'react-dom';
 import { useUnistyles } from 'react-native-unistyles';
 import { t } from '@/text';
+import { getActiveAccountKey } from '@/auth/accountRuntime';
 import { useWebPopoverDismiss } from '@/hooks/useWebPopoverDismiss';
 import {
     bringBackDraftStore,
@@ -14,25 +15,77 @@ import type { BringBackVariant } from './summarizeSideChat';
 import type { BringBackComposerProps } from './BringBackComposer';
 export { prepareBringBackMessage, restoreBringBackSnippets, useBringBackSnippets };
 
+type UnsavedEditDraft = {
+    text: string;
+    variant: BringBackVariant;
+};
+
+let unsavedAccountKey: string | null = null;
+const unsavedEdits = new Map<string, UnsavedEditDraft>();
+const unsavedListeners = new Set<() => void>();
+
+function ensureUnsavedAccountScope() {
+    const key = getActiveAccountKey();
+    if (unsavedAccountKey !== key) {
+        unsavedAccountKey = key;
+        unsavedEdits.clear();
+    }
+}
+
+function unsavedEditKey(sessionId: string, snippetId: string): string {
+    return `${sessionId}::${snippetId}`;
+}
+
+function getUnsavedEdit(sessionId: string, snippetId: string): UnsavedEditDraft | undefined {
+    ensureUnsavedAccountScope();
+    return unsavedEdits.get(unsavedEditKey(sessionId, snippetId));
+}
+
+function setUnsavedEdit(sessionId: string, snippetId: string, draft: UnsavedEditDraft | null): void {
+    ensureUnsavedAccountScope();
+    const key = unsavedEditKey(sessionId, snippetId);
+    if (!draft) {
+        if (!unsavedEdits.delete(key)) return;
+    } else {
+        const existing = unsavedEdits.get(key);
+        if (existing && existing.text === draft.text && existing.variant === draft.variant) return;
+        unsavedEdits.set(key, draft);
+    }
+    unsavedListeners.forEach(listener => listener());
+}
+
+function findUnsavedSnippetForSession(sessionId: string, snippets: readonly BringBackSnippet[]): BringBackSnippet | undefined {
+    ensureUnsavedAccountScope();
+    return snippets.find(snippet => unsavedEdits.has(unsavedEditKey(sessionId, snippet.id)));
+}
+
 /**
  * Coordinates dirty bring-back editor guards across external composer submissions
- * and all pill trigger/remove exit paths (R2-P1-7).
+ * and all pill trigger/remove exit paths — including preserved edits surviving unmount (R2-P1-7, R3-P1-9).
  */
 const dirtyEditorGuards = new Map<string, () => boolean>();
+const dirtyReopenHandlers = new Map<string, (snippetId: string) => boolean>();
 
 export function guardDirtyBringBackEditor(sessionId: string): boolean {
-    return dirtyEditorGuards.get(sessionId)?.() === true;
+    if (dirtyEditorGuards.get(sessionId)?.() === true) return true;
+    const snippets = bringBackDraftStore.getSnapshot(sessionId);
+    const unsaved = findUnsavedSnippetForSession(sessionId, snippets);
+    if (!unsaved) return false;
+    dirtyReopenHandlers.get(sessionId)?.(unsaved.id);
+    return true;
 }
 
 function BringBackEditorPopover({
     sessionId,
     snippet,
     anchorEl,
+    initialDirtyPrompt = null,
     onClose,
 }: {
     sessionId: string;
     snippet: BringBackSnippet;
     anchorEl: HTMLElement;
+    initialDirtyPrompt?: 'keyboard' | 'pointer' | null;
     onClose: (restoreFocus: boolean) => void;
 }) {
     const { theme } = useUnistyles();
@@ -40,14 +93,24 @@ function BringBackEditorPopover({
     const popoverRef = React.useRef<HTMLDivElement>(null);
     const textareaRef = React.useRef<HTMLTextAreaElement>(null);
     const composingRef = React.useRef(false);
-    const [text, setText] = React.useState(snippet.text);
-    const [variant, setVariant] = React.useState<BringBackVariant>(snippet.variant);
-    const [dirtyPrompt, setDirtyPrompt] = React.useState<'keyboard' | 'pointer' | null>(null);
+    const persistedDraft = React.useMemo(() => getUnsavedEdit(sessionId, snippet.id), [sessionId, snippet.id]);
+    const [text, setText] = React.useState(persistedDraft?.text ?? snippet.text);
+    const [variant, setVariant] = React.useState<BringBackVariant>(persistedDraft?.variant ?? snippet.variant);
+    const [dirtyPrompt, setDirtyPrompt] = React.useState<'keyboard' | 'pointer' | null>(initialDirtyPrompt);
     const [position, setPosition] = React.useState<{ left: number; top: number }>({ left: 16, top: 16 });
 
     const isDirty = text.trim() !== snippet.text.trim() || variant !== snippet.variant;
     const dirtyRef = React.useRef(isDirty);
     dirtyRef.current = isDirty;
+
+    // Persist unsaved edits outside component state so route/tab unmount never drops them (R3-P1-9).
+    React.useLayoutEffect(() => {
+        if (isDirty) {
+            setUnsavedEdit(sessionId, snippet.id, { text, variant });
+        } else {
+            setUnsavedEdit(sessionId, snippet.id, null);
+        }
+    }, [isDirty, sessionId, snippet.id, text, variant]);
 
     React.useEffect(() => {
         const checkDirty = () => {
@@ -148,6 +211,7 @@ function BringBackEditorPopover({
 
     const handleSave = (restoreFocus: boolean) => {
         const trimmed = text.trim();
+        setUnsavedEdit(sessionId, snippet.id, null);
         if (!trimmed) {
             bringBackDraftStore.remove(sessionId, snippet.id);
             onClose(restoreFocus);
@@ -158,6 +222,7 @@ function BringBackEditorPopover({
     };
 
     const handleRemove = () => {
+        setUnsavedEdit(sessionId, snippet.id, null);
         bringBackDraftStore.remove(sessionId, snippet.id);
         onClose(true);
     };
@@ -309,7 +374,10 @@ function BringBackEditorPopover({
                     <button
                         type="button"
                         data-testid="bring-back-dirty-discard"
-                        onClick={() => onClose(dirtyPrompt === 'keyboard')}
+                        onClick={() => {
+                            setUnsavedEdit(sessionId, snippet.id, null);
+                            onClose(dirtyPrompt === 'keyboard');
+                        }}
                         style={{
                             border: 0,
                             background: 'transparent',
@@ -408,11 +476,45 @@ export function BringBackComposer({ sessionId }: BringBackComposerProps) {
     const snippets = useBringBackSnippets(sessionId);
     const { theme } = useUnistyles();
     const c = theme.colors;
-    const [editing, setEditing] = React.useState<{ id: string; anchor: HTMLElement } | null>(null);
+    const [editing, setEditing] = React.useState<{ id: string; anchor: HTMLElement; prompt?: 'pointer' } | null>(null);
+    const pillButtonRefs = React.useRef(new Map<string, HTMLButtonElement>());
+    const [, bumpUnsaved] = React.useReducer(v => v + 1, 0);
+
+    React.useEffect(() => {
+        unsavedListeners.add(bumpUnsaved);
+        return () => { unsavedListeners.delete(bumpUnsaved); };
+    }, []);
+
+    React.useEffect(() => {
+        const reopen = (snippetId: string): boolean => {
+            const anchor = pillButtonRefs.current.get(snippetId);
+            if (!anchor) return false;
+            setEditing({ id: snippetId, anchor, prompt: 'pointer' });
+            return true;
+        };
+        dirtyReopenHandlers.set(sessionId, reopen);
+        return () => {
+            if (dirtyReopenHandlers.get(sessionId) === reopen) {
+                dirtyReopenHandlers.delete(sessionId);
+            }
+        };
+    }, [sessionId]);
 
     React.useEffect(() => {
         setEditing(null);
     }, [sessionId]);
+
+    // Prune unsaved drafts for snippets that have already been removed/submitted.
+    React.useEffect(() => {
+        ensureUnsavedAccountScope();
+        const activeIds = new Set(snippets.map(s => s.id));
+        const prefix = `${sessionId}::`;
+        for (const key of [...unsavedEdits.keys()]) {
+            if (key.startsWith(prefix) && !activeIds.has(key.slice(prefix.length))) {
+                unsavedEdits.delete(key);
+            }
+        }
+    }, [sessionId, snippets]);
 
     const activeSnippet = editing ? snippets.find(item => item.id === editing.id) ?? null : null;
 
@@ -443,17 +545,19 @@ export function BringBackComposer({ sessionId }: BringBackComposerProps) {
             </span>
             {snippets.map(snippet => {
                 const isOpen = editing?.id === snippet.id;
+                const hasUnsaved = Boolean(getUnsavedEdit(sessionId, snippet.id));
                 return (
                     <span
                         key={snippet.id}
                         data-testid="bring-back-pill"
                         data-snippet-id={snippet.id}
+                        data-unsaved={hasUnsaved ? 'true' : undefined}
                         style={{
                             display: 'inline-flex',
                             alignItems: 'center',
                             maxWidth: '100%',
                             borderRadius: 999,
-                            border: `1px solid ${isOpen ? c.accent : c.divider}`,
+                            border: `1px solid ${isOpen || hasUnsaved ? c.accent : c.divider}`,
                             background: isOpen ? c.surfaceSelected : c.surfaceHigh,
                             color: c.text,
                             fontSize: 12,
@@ -461,12 +565,17 @@ export function BringBackComposer({ sessionId }: BringBackComposerProps) {
                         }}
                     >
                         <button
+                            ref={el => {
+                                if (el) pillButtonRefs.current.set(snippet.id, el);
+                                else pillButtonRefs.current.delete(snippet.id);
+                            }}
                             type="button"
                             data-testid="bring-back-pill-edit"
                             aria-expanded={isOpen}
                             title={snippet.text}
                             onClick={event => {
-                                if (guardDirtyBringBackEditor(sessionId)) return;
+                                if (editing && editing.id !== snippet.id && guardDirtyBringBackEditor(sessionId)) return;
+                                if (editing && editing.id === snippet.id && guardDirtyBringBackEditor(sessionId)) return;
                                 if (isOpen) setEditing(null);
                                 else setEditing({ id: snippet.id, anchor: event.currentTarget });
                             }}
@@ -488,6 +597,19 @@ export function BringBackComposer({ sessionId }: BringBackComposerProps) {
                             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                 {snippet.sourceTitle}
                             </span>
+                            {hasUnsaved && (
+                                <span
+                                    aria-hidden="true"
+                                    data-testid="bring-back-unsaved-dot"
+                                    style={{
+                                        width: 6,
+                                        height: 6,
+                                        borderRadius: 999,
+                                        background: c.accent,
+                                        flexShrink: 0,
+                                    }}
+                                />
+                            )}
                             <span aria-hidden="true" style={{ color: c.textSecondary, fontSize: 11 }}>✎</span>
                         </button>
                         <button
@@ -497,6 +619,7 @@ export function BringBackComposer({ sessionId }: BringBackComposerProps) {
                             onClick={() => {
                                 if (guardDirtyBringBackEditor(sessionId)) return;
                                 if (isOpen) setEditing(null);
+                                setUnsavedEdit(sessionId, snippet.id, null);
                                 bringBackDraftStore.remove(sessionId, snippet.id);
                             }}
                             style={{
@@ -521,6 +644,7 @@ export function BringBackComposer({ sessionId }: BringBackComposerProps) {
                     sessionId={sessionId}
                     snippet={activeSnippet}
                     anchorEl={editing.anchor}
+                    initialDirtyPrompt={editing.prompt ?? null}
                     onClose={closeEditor}
                 />
             )}

@@ -6,7 +6,6 @@ export type BringBackRetirementEntry = {
 };
 
 const STORAGE_KEY_BASE = 'paws-bring-back-retired-v1';
-const MAX_ENTRIES = 128;
 
 function isRuntimeCurrent(): boolean {
     try {
@@ -18,8 +17,8 @@ function isRuntimeCurrent(): boolean {
     return true;
 }
 
-function storageKey(): string | null {
-    if (!isRuntimeCurrent()) return null;
+function resolveStorageKey(allowFrozen = false): string | null {
+    if (!allowFrozen && !isRuntimeCurrent()) return null;
     try {
         const fn = (accountRuntime as Record<string, unknown>).accountStorageId;
         if (typeof fn === 'function') {
@@ -78,29 +77,33 @@ function readRawList(key: string): BringBackRetirementEntry[] {
     return memoryReceipts.get(key) ?? [];
 }
 
-function writeRawList(key: string, entries: BringBackRetirementEntry[]): void {
-    const trimmed = entries.slice(-MAX_ENTRIES);
-    memoryReceipts.set(key, trimmed);
+/**
+ * Persists all unconfirmed retirement receipts without silently evicting them (R3-P1-8).
+ * Returns `false` if durable Web storage rejected the write so callers can surface failure.
+ */
+function writeRawList(key: string, entries: BringBackRetirementEntry[]): boolean {
+    memoryReceipts.set(key, entries);
     const web = getWebStorage();
-    if (web) {
-        try {
-            if (trimmed.length === 0) web.removeItem(key);
-            else web.setItem(key, JSON.stringify(trimmed));
-        } catch {
-            // Keep in-memory receipts even if localStorage quota is exhausted.
-        }
+    if (!web) return true;
+    try {
+        if (entries.length === 0) web.removeItem(key);
+        else web.setItem(key, JSON.stringify(entries));
+        return true;
+    } catch {
+        return false;
     }
 }
 
 export function readBringBackRetiredReceipts(): readonly BringBackRetirementEntry[] {
-    const key = storageKey();
+    const key = resolveStorageKey();
     if (!key) return [];
     return readRawList(key);
 }
 
-export function recordBringBackRetiredReceipts(entries: ReadonlyArray<BringBackRetirementEntry>): void {
-    const key = storageKey();
-    if (!key || entries.length === 0) return;
+export function recordBringBackRetiredReceipts(entries: ReadonlyArray<BringBackRetirementEntry>): boolean {
+    const key = resolveStorageKey();
+    if (!key) return false;
+    if (entries.length === 0) return true;
     const current = readRawList(key);
     const seen = new Set(current.map(e => `${e.id}:${e.revision}`));
     const next = [...current];
@@ -112,11 +115,24 @@ export function recordBringBackRetiredReceipts(entries: ReadonlyArray<BringBackR
         next.push({ id: entry.id, revision: entry.revision });
         changed = true;
     }
-    if (changed) writeRawList(key, next);
+    if (!changed) return true;
+    return writeRawList(key, next);
+}
+
+/** Removes retirement receipts ONLY after primary draft storage has durably confirmed cleanup (R3-P1-8). */
+export function confirmBringBackRetiredReceipts(entries: ReadonlyArray<BringBackRetirementEntry>): void {
+    const key = resolveStorageKey();
+    if (!key || entries.length === 0) return;
+    const confirmed = new Set(entries.map(entry => `${entry.id}:${entry.revision}`));
+    const current = readRawList(key);
+    const next = current.filter(entry => !confirmed.has(`${entry.id}:${entry.revision}`));
+    if (next.length !== current.length) {
+        writeRawList(key, next);
+    }
 }
 
 export function clearBringBackRetiredReceipts(ids: readonly string[]): void {
-    const key = storageKey();
+    const key = resolveStorageKey();
     if (!key || ids.length === 0) return;
     const idSet = new Set(ids);
     const current = readRawList(key);
@@ -126,8 +142,12 @@ export function clearBringBackRetiredReceipts(ids: readonly string[]): void {
     }
 }
 
+/**
+ * Purges durable retirement receipts for the current account scope, including
+ * during logout after `freezeAccountRuntime()` has frozen the runtime (R3-P2-5).
+ */
 export function purgeBringBackRetiredReceipts(): void {
-    const key = storageKey();
+    const key = resolveStorageKey(true);
     if (!key) return;
     memoryReceipts.delete(key);
     const web = getWebStorage();

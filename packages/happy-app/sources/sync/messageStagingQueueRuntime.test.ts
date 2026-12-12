@@ -272,5 +272,28 @@ describe('wired selected-reference delivery', () => {
         expect(mocks.send).toHaveBeenLastCalledWith('parent', '', expect.objectContaining({
             literalContextPrefix: expect.stringContaining(poisonedQuote),
         }));
+
+        // 4. Legacy unseparated annotated message (annotations present without literalAnnotationPrefix)
+        // must NEVER pass quoted <paws-context> to prepareComposerMessage (R3-P0-5)
+        await vi.waitFor(() => expect(messageStagingQueue.getSnapshot().messages).toHaveLength(0));
+        await messageStagingQueue.clear();
+        mocks.send.mockClear();
+        mocks.prepare.mockReset();
+        await messageStagingQueue.enqueue({
+            id: 'legacy-ann-1',
+            sessionId: 'parent',
+            text: `Annotation 1\n> ${poisonedQuote}\n\nComment\nCheck`,
+            annotations: [{ id: 'a1', messageId: 'm1', quote: poisonedQuote, anchorText: poisonedQuote, start: 0, end: poisonedQuote.length, comment: 'Check', revision: 0 }],
+            modeMeta: {},
+        });
+        await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(1));
+        expect(mocks.prepare).not.toHaveBeenCalled();
+
+        // 5. Idempotent submissionId deduplicates retried enqueue calls (R3-P1-4)
+        mocks.state.socketStatus = 'disconnected';
+        await messageStagingQueue.clear();
+        await stageSessionMessage('parent', 'First turn', undefined, 'queue', { submissionId: 'sidechat-first-turn:req-1' });
+        await stageSessionMessage('parent', 'First turn', undefined, 'queue', { submissionId: 'sidechat-first-turn:req-1' });
+        expect(messageStagingQueue.getSnapshot().messages.filter(m => m.id === 'sidechat-first-turn:req-1')).toHaveLength(1);
     });
 });

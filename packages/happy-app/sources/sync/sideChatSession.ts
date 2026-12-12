@@ -24,6 +24,7 @@ export function listSessionSideChats(
     sessions: Record<string, Session>,
     parentRootOrExecutionId: string,
     parentConversationIds?: readonly string[],
+    options?: { includePreparing?: boolean },
 ): Session[] {
     const values = Object.values(sessions);
     const resolver = createConversationSessionResolver(sessions, values);
@@ -40,11 +41,16 @@ export function listSessionSideChats(
         if (!childRoot || isSessionArchived(childRoot)) continue;
         const sideChat = getSideChatMetadata(childRoot.metadata);
         if (!sideChat) continue;
+        // Hide unready/preparing side chats from other tabs until context & permission commit (R3-P0-4).
+        if (sideChat.preparing === true && !options?.includePreparing) continue;
         const linkedParentRoot = resolver.resolveRoot(sideChat.parentSessionId) ?? sideChat.parentSessionId;
         if (!parentIds.has(sideChat.parentSessionId) && !parentIds.has(linkedParentRoot)) continue;
 
         const activeId = resolver.resolveActive(childRoot.id);
         if (!activeId) continue;
+        // Verify complete chain only for the few matched side chats of this parent (keeps O(N) scaling).
+        const chain = getConversationSessionChain(sessions, childRoot.id);
+        if (!chain || !chain.includes(childRoot.id) || !chain.includes(activeId)) continue;
         const activeSession = sessions[activeId];
         if (!activeSession || isSessionArchived(activeSession)) continue;
         const projected: Session = activeSession.id === childRoot.id
@@ -123,16 +129,21 @@ export async function materializeSideChatSession(input: {
     );
 }
 
-/** Promote an ephemeral side chat into the top-level session sidebar (validates root & side-chat ownership). */
+/** Promote an ephemeral side chat into the top-level session sidebar (validates complete chain & side-chat ownership). */
 export async function promoteSideChatSession(sessionId: string): Promise<void> {
     assertAccountRuntime();
     const sessions = storage.getState().sessions;
     const rootId = resolveConversationRootSessionId(sessions, sessionId);
     if (!rootId) throw new Error('side-chat-chain-unverified');
+    const chain = getConversationSessionChain(sessions, rootId);
+    if (!chain || !chain.includes(rootId) || !chain.includes(sessionId)) {
+        throw new Error('side-chat-chain-unverified');
+    }
     const current = sessions[rootId];
     if (!current?.metadata) throw new Error('side-chat-unavailable');
     const existing = getSideChatMetadata(current.metadata);
     if (!existing) throw new Error('not-a-side-chat');
+    if (existing.preparing === true) throw new Error('side-chat-preparing');
     if (existing.promotedAt !== undefined) return;
     const promotedAt = Date.now();
     const updated = await sessionUpdateMetadata(current.id, current.metadata, current.metadataVersion, metadata => {
@@ -157,6 +168,7 @@ export async function promoteSideChatSession(sessionId: string): Promise<void> {
  * Archive a live side chat using Paws's encrypted lifecycle metadata contract.
  * Fails closed unless side-chat ownership and the complete committed conversation
  * chain are verified — never falls back to raw/conflicting active pointers.
+ * Includes `archiveRequested` sessions so retries after failed kill/archive RPCs still complete (R3-P1-6).
  */
 export async function archiveSideChatSession(sessionId: string): Promise<void> {
     assertAccountRuntime();
@@ -168,15 +180,17 @@ export async function archiveSideChatSession(sessionId: string): Promise<void> {
         throw new Error('not-a-side-chat');
     }
     const chain = getConversationSessionChain(sessions, rootId);
-    if (!chain || !chain.includes(rootId)) {
+    if (!chain || !chain.includes(rootId) || !chain.includes(sessionId)) {
         throw new Error('side-chat-chain-unverified');
     }
     const targets = chain
         .map(id => sessions[id])
-        .filter((s): s is Session => Boolean(s && !isSessionArchived(s)));
+        .filter((s): s is Session => Boolean(s && s.metadata?.lifecycleState !== 'archived'));
     for (const session of targets) {
-        await sessionRequestArchiveMetadata(session);
-        assertAccountRuntime();
+        if (session.metadata?.lifecycleState !== 'archiveRequested') {
+            await sessionRequestArchiveMetadata(session);
+            assertAccountRuntime();
+        }
         const killResult = session.presence === 'online' && Boolean(session.metadata?.machineId)
             ? await sessionKill(session.id)
             : { success: false };
