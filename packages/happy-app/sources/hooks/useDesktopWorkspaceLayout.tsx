@@ -5,8 +5,10 @@ import { useDesktopWorkspacePathname } from './useDesktopWorkspacePathname';
 import { useLocalSettingMutable } from '@/sync/storage';
 import { useGlobalKeyboard } from '@/hooks/useGlobalKeyboard';
 import {
+    DESKTOP_MAIN_MIN_WIDTH,
     DESKTOP_PRIMARY_NAVIGATION_WIDTH,
     DESKTOP_RIGHT_PANEL_WIDE_DEFAULT_WIDTH,
+    DESKTOP_WIDE_MAIN_MIN_WIDTH,
     DESKTOP_WORKSPACE_OUTER_GAP,
     type DesktopPanelSide,
     getDesktopPanelResizeWidth,
@@ -18,7 +20,31 @@ import {
 import { useDesktopSidebarReveal } from './useDesktopSidebarReveal';
 import { isRunningOnMac } from '@/utils/platform';
 
+const WIDE_RIGHT_WIDTH_STORAGE_KEY = 'paws.desktopWideRightPanelWidth';
+
+function readStoredWideRightWidth(): number | null {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return null;
+    try {
+        const raw = window.localStorage?.getItem(WIDE_RIGHT_WIDTH_STORAGE_KEY);
+        if (!raw) return null;
+        const parsed = Number(raw);
+        return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : null;
+    } catch {
+        return null;
+    }
+}
+
+function writeStoredWideRightWidth(width: number): void {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+    try {
+        window.localStorage?.setItem(WIDE_RIGHT_WIDTH_STORAGE_KEY, String(Math.round(width)));
+    } catch {
+        // Ignore private browsing / quota failures.
+    }
+}
+
 type ResizeSession = {
+    mainMinWidth: number;
     oppositePanelVisible: boolean;
     oppositePanelWidth: number;
     rightMaxWidth?: number;
@@ -48,6 +74,7 @@ type DesktopWorkspaceLayoutValue = {
     continuePanelResize: (pointerX: number) => void;
     endPanelResize: () => void;
     resizePanelBy: (side: DesktopPanelSide, delta: number) => void;
+    resetWideRightPanelWidth: () => void;
     setLeftSidebarHovered: (hovered: boolean) => void;
     setLeftSidebarFocused: (focused: boolean) => void;
     setWideRightPanel: (wide: boolean) => void;
@@ -73,6 +100,7 @@ const EMPTY_LAYOUT: DesktopWorkspaceLayoutValue = {
     continuePanelResize: () => undefined,
     endPanelResize: () => undefined,
     resizePanelBy: () => undefined,
+    resetWideRightPanelWidth: () => undefined,
     setLeftSidebarHovered: () => undefined,
     setLeftSidebarFocused: () => undefined,
     setWideRightPanel: () => undefined,
@@ -114,7 +142,11 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
     const [liveLeftWidth, setLiveLeftWidth] = React.useState(storedLeftWidth);
     const [liveRightWidth, setLiveRightWidth] = React.useState(storedRightWidth);
     const [wideRightPanel, setWideRightPanel] = React.useState(false);
-    const [liveWideRightWidth, setLiveWideRightWidth] = React.useState(() => Math.max(storedRightWidth, DESKTOP_RIGHT_PANEL_WIDE_DEFAULT_WIDTH));
+    const [liveWideRightWidth, setLiveWideRightWidth] = React.useState(() => {
+        const persisted = readStoredWideRightWidth();
+        if (persisted !== null) return persisted;
+        return Math.max(storedRightWidth, DESKTOP_RIGHT_PANEL_WIDE_DEFAULT_WIDTH);
+    });
     const [resizingSide, setResizingSide] = React.useState<DesktopPanelSide | null>(null);
     const reveal = useDesktopSidebarReveal(enabled && !projectWorkspace && !zenMode && Platform.OS === 'web', resizingSide === 'left', !leftCollapsed);
     const resizeSessionRef = React.useRef<ResizeSession | null>(null);
@@ -147,7 +179,8 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
         });
     const reservedWidth = enabled && Platform.OS === 'web' ? DESKTOP_PRIMARY_NAVIGATION_WIDTH + 2 * DESKTOP_WORKSPACE_OUTER_GAP : 0;
     const layoutWindowWidth = Math.max(0, windowWidth - reservedWidth);
-    const rightMaxWidth = wideRightPanel ? getWideDesktopRightPanelMaxWidth(layoutWindowWidth) : undefined;
+    const effectiveMainMinWidth = wideRightPanel ? DESKTOP_WIDE_MAIN_MIN_WIDTH : DESKTOP_MAIN_MIN_WIDTH;
+    const rightMaxWidth = wideRightPanel ? getWideDesktopRightPanelMaxWidth(layoutWindowWidth, effectiveMainMinWidth) : undefined;
     const effectiveRightRequestedWidth = wideRightPanel ? liveWideRightWidth : liveRightWidth;
     const leftVisible = enabled && !zenMode && (projectWorkspace ? projectSidebarOpen : Platform.OS === 'web' ? reveal.visible : !leftCollapsed);
     const leftPinned = enabled && !projectWorkspace && !zenMode && !leftCollapsed;
@@ -156,16 +189,18 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
     const leftReservesRightSpace = rightVisible && (Platform.OS !== 'web' || leftPinned);
     const panelWidths = React.useMemo(() => getDesktopWorkspacePanelWidths({
         leftVisible: leftOccupiesSpace,
+        mainMinWidth: effectiveMainMinWidth,
         requestedLeftWidth: liveLeftWidth,
         requestedRightWidth: effectiveRightRequestedWidth,
         reservedWidth,
         rightMaxWidth,
         rightVisible,
         windowWidth,
-    }), [leftOccupiesSpace, liveLeftWidth, effectiveRightRequestedWidth, reservedWidth, rightMaxWidth, rightVisible, windowWidth]);
+    }), [effectiveMainMinWidth, leftOccupiesSpace, liveLeftWidth, effectiveRightRequestedWidth, reservedWidth, rightMaxWidth, rightVisible, windowWidth]);
     const leftExpandedWidth = React.useMemo(() => enabled
         ? getDesktopWorkspacePanelWidths({
             leftVisible: true,
+            mainMinWidth: effectiveMainMinWidth,
             requestedLeftWidth: liveLeftWidth,
             requestedRightWidth: effectiveRightRequestedWidth,
             reservedWidth,
@@ -173,10 +208,11 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
             rightVisible: leftReservesRightSpace,
             windowWidth,
         }).left
-        : 0, [enabled, liveLeftWidth, effectiveRightRequestedWidth, reservedWidth, rightMaxWidth, leftReservesRightSpace, windowWidth]);
+        : 0, [effectiveMainMinWidth, enabled, liveLeftWidth, effectiveRightRequestedWidth, reservedWidth, rightMaxWidth, leftReservesRightSpace, windowWidth]);
     const rightExpandedWidth = React.useMemo(() => rightPanelAvailable
         ? getDesktopWorkspacePanelWidths({
             leftVisible: leftOccupiesSpace,
+            mainMinWidth: effectiveMainMinWidth,
             requestedLeftWidth: liveLeftWidth,
             requestedRightWidth: effectiveRightRequestedWidth,
             reservedWidth,
@@ -184,9 +220,10 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
             rightVisible: true,
             windowWidth,
         }).right
-        : 0, [leftOccupiesSpace, liveLeftWidth, effectiveRightRequestedWidth, reservedWidth, rightMaxWidth, rightPanelAvailable, windowWidth]);
+        : 0, [effectiveMainMinWidth, leftOccupiesSpace, liveLeftWidth, effectiveRightRequestedWidth, reservedWidth, rightMaxWidth, rightPanelAvailable, windowWidth]);
     const leftMaximumWidth = getDesktopPanelResizeWidth({
         desiredWidth: Number.MAX_SAFE_INTEGER,
+        mainMinWidth: effectiveMainMinWidth,
         oppositePanelVisible: leftReservesRightSpace,
         oppositePanelWidth: panelWidths.right,
         side: 'left',
@@ -194,6 +231,7 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
     });
     const rightMaximumWidth = getDesktopPanelResizeWidth({
         desiredWidth: Number.MAX_SAFE_INTEGER,
+        mainMinWidth: effectiveMainMinWidth,
         oppositePanelVisible: leftOccupiesSpace,
         oppositePanelWidth: panelWidths.left,
         rightMaxWidth,
@@ -208,7 +246,9 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
         setResizingSide(null);
         if (session.side === 'left') {
             setStoredLeftWidth(liveLeftWidthRef.current);
-        } else if (!session.wideRightPanel) {
+        } else if (session.wideRightPanel) {
+            writeStoredWideRightWidth(liveWideRightWidthRef.current);
+        } else {
             setStoredRightWidth(liveRightWidthRef.current);
         }
     }, [setStoredLeftWidth, setStoredRightWidth]);
@@ -255,6 +295,7 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
         const sideVisible = side === 'left' ? leftVisible : rightVisible;
         if (!enabled || !sideVisible) return;
         resizeSessionRef.current = {
+            mainMinWidth: effectiveMainMinWidth,
             oppositePanelVisible: side === 'left' ? leftReservesRightSpace : leftOccupiesSpace,
             oppositePanelWidth: side === 'left' ? panelWidths.right : panelWidths.left,
             rightMaxWidth: side === 'right' ? rightMaxWidth : undefined,
@@ -265,7 +306,7 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
             windowWidth: layoutWindowWidth,
         };
         setResizingSide(side);
-    }, [enabled, layoutWindowWidth, leftVisible, leftOccupiesSpace, leftReservesRightSpace, leftExpandedWidth, panelWidths.left, panelWidths.right, rightMaxWidth, rightVisible, wideRightPanel]);
+    }, [effectiveMainMinWidth, enabled, layoutWindowWidth, leftVisible, leftOccupiesSpace, leftReservesRightSpace, leftExpandedWidth, panelWidths.left, panelWidths.right, rightMaxWidth, rightVisible, wideRightPanel]);
 
     const continuePanelResize = React.useCallback((pointerX: number) => {
         const session = resizeSessionRef.current;
@@ -274,6 +315,7 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
         const desiredWidth = session.startWidth + (session.side === 'left' ? pointerDelta : -pointerDelta);
         const nextWidth = getDesktopPanelResizeWidth({
             desiredWidth,
+            mainMinWidth: session.mainMinWidth,
             oppositePanelVisible: session.oppositePanelVisible,
             oppositePanelWidth: session.oppositePanelWidth,
             rightMaxWidth: session.rightMaxWidth,
@@ -298,6 +340,7 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
         const currentWidth = side === 'left' ? leftExpandedWidth : panelWidths.right;
         const nextWidth = getDesktopPanelResizeWidth({
             desiredWidth: currentWidth + delta,
+            mainMinWidth: effectiveMainMinWidth,
             oppositePanelVisible: side === 'left' ? leftReservesRightSpace : leftOccupiesSpace,
             oppositePanelWidth: side === 'left' ? panelWidths.right : panelWidths.left,
             rightMaxWidth: side === 'right' ? rightMaxWidth : undefined,
@@ -311,12 +354,14 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
         } else if (wideRightPanel) {
             liveWideRightWidthRef.current = nextWidth;
             setLiveWideRightWidth(nextWidth);
+            writeStoredWideRightWidth(nextWidth);
         } else {
             liveRightWidthRef.current = nextWidth;
             setLiveRightWidth(nextWidth);
             setStoredRightWidth(nextWidth);
         }
     }, [
+        effectiveMainMinWidth,
         enabled,
         layoutWindowWidth,
         leftVisible,
@@ -331,6 +376,23 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
         setStoredRightWidth,
         wideRightPanel,
     ]);
+
+    const resetWideRightPanelWidth = React.useCallback(() => {
+        if (!enabled || !rightVisible || !wideRightPanel) return;
+        const stageWidth = Math.max(0, layoutWindowWidth - (leftOccupiesSpace ? panelWidths.left : 0));
+        const halfWidth = getDesktopPanelResizeWidth({
+            desiredWidth: Math.round(stageWidth / 2),
+            mainMinWidth: DESKTOP_WIDE_MAIN_MIN_WIDTH,
+            oppositePanelVisible: leftOccupiesSpace,
+            oppositePanelWidth: panelWidths.left,
+            rightMaxWidth,
+            side: 'right',
+            windowWidth: layoutWindowWidth,
+        });
+        liveWideRightWidthRef.current = halfWidth;
+        setLiveWideRightWidth(halfWidth);
+        writeStoredWideRightWidth(halfWidth);
+    }, [enabled, layoutWindowWidth, leftOccupiesSpace, panelWidths.left, rightMaxWidth, rightVisible, wideRightPanel]);
 
     React.useEffect(() => {
         if (Platform.OS !== 'web' || !resizingSide || typeof document === 'undefined') return;
@@ -362,6 +424,7 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
         continuePanelResize,
         endPanelResize,
         resizePanelBy,
+        resetWideRightPanelWidth,
         setLeftSidebarHovered: reveal.setHovered,
         setLeftSidebarFocused: reveal.setFocused,
         setWideRightPanel,
@@ -382,6 +445,7 @@ export const DesktopWorkspaceLayoutProvider = React.memo(function DesktopWorkspa
         rightPanelAvailable,
         rightExpandedWidth,
         resizePanelBy,
+        resetWideRightPanelWidth,
         rightVisible,
         rightMaximumWidth,
         wideRightPanel,

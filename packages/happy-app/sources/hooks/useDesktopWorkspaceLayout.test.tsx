@@ -166,4 +166,23 @@ describe('desktop workspace sidebar integration', () => {
         expect(layout.leftVisible).toBe(true);
         expect(storage.values.desktopLeftSidebarCollapsed).toBe(true);
     });
+
+    it('lets Side Chat drag freely past 50/50 and resets cleanly to 50/50 on double-click reset', () => {
+        act(() => renderer.unmount());
+        storage.width = 1440;
+        mount();
+        act(() => layout.setWideRightPanel(true));
+        expect(layout.wideRightPanel).toBe(true);
+        expect(layout.rightMaximumWidth).toBeGreaterThan(700);
+
+        const startWidth = layout.rightWidth;
+        act(() => layout.beginPanelResize('right', 900));
+        act(() => layout.continuePanelResize(650));
+        expect(layout.rightWidth).toBe(startWidth + 250);
+        act(() => layout.endPanelResize());
+
+        act(() => layout.resetWideRightPanelWidth());
+        // layoutWindowWidth = 1440 - (60 + 20) = 1360 -> 50/50 = 680
+        expect(layout.rightWidth).toBe(680);
+    });
 });

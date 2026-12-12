@@ -3,71 +3,17 @@ import { assertAccountRuntime } from '@/auth/accountRuntime';
 import { getSessionName } from '@/utils/sessionUtils';
 import { isSessionArchived } from '@/utils/sessionLifecycle';
 import {
-    createConversationSessionResolver,
     getConversationSessionChain,
     resolveConversationRootSessionId,
 } from './conversationSession';
 import { forkPortableSession } from './portableSessionFork';
 import { resolvePortableForkAgent, type PortableForkAgent } from './portableForkRuntime';
+import { listSessionSideChats } from './sideChatQuery';
 import { sessionArchive, sessionKill, sessionRequestArchiveMetadata, sessionUpdateMetadata, type SpawnSessionResult } from './ops';
 import { storage } from './storage';
 import type { Session } from './storageTypes';
 
-export { resolvePortableForkAgent };
-
-/**
- * Lists all non-archived side chats belonging to a logical parent conversation.
- * Builds a single conversation index per snapshot (O(N)) and never projects
- * unverified/conflicting active worker pointers.
- */
-export function listSessionSideChats(
-    sessions: Record<string, Session>,
-    parentRootOrExecutionId: string,
-    parentConversationIds?: readonly string[],
-    options?: { includePreparing?: boolean },
-): Session[] {
-    const values = Object.values(sessions);
-    const resolver = createConversationSessionResolver(sessions, values);
-    const resolvedParentRoot = resolver.resolveRoot(parentRootOrExecutionId) ?? parentRootOrExecutionId;
-    const parentIds = new Set<string>([resolvedParentRoot, parentRootOrExecutionId, ...(parentConversationIds ?? [])]);
-    const byChildRoot = new Map<string, Session>();
-
-    for (const session of values) {
-        if (!session || isSessionArchived(session)) continue;
-        const verifiedRootId = resolver.resolveRoot(session.id);
-        // Conflicting/unverified chain pointers must not project arbitrary active sessions.
-        if (!verifiedRootId) continue;
-        const childRoot = sessions[verifiedRootId];
-        if (!childRoot || isSessionArchived(childRoot)) continue;
-        const sideChat = getSideChatMetadata(childRoot.metadata);
-        if (!sideChat) continue;
-        // Hide unready/preparing side chats from other tabs until context & permission commit (R3-P0-4).
-        if (sideChat.preparing === true && !options?.includePreparing) continue;
-        const linkedParentRoot = resolver.resolveRoot(sideChat.parentSessionId) ?? sideChat.parentSessionId;
-        if (!parentIds.has(sideChat.parentSessionId) && !parentIds.has(linkedParentRoot)) continue;
-
-        const activeId = resolver.resolveActive(childRoot.id);
-        if (!activeId) continue;
-        // Verify complete chain only for the few matched side chats of this parent (keeps O(N) scaling).
-        const chain = getConversationSessionChain(sessions, childRoot.id);
-        if (!chain || !chain.includes(childRoot.id) || !chain.includes(activeId)) continue;
-        const activeSession = sessions[activeId];
-        if (!activeSession || isSessionArchived(activeSession)) continue;
-        const projected: Session = activeSession.id === childRoot.id
-            ? childRoot
-            : {
-                ...activeSession,
-                id: childRoot.id,
-                createdAt: childRoot.createdAt,
-                metadata: activeSession.metadata
-                    ? { ...activeSession.metadata, summary: childRoot.metadata?.summary, sideChat }
-                    : childRoot.metadata,
-            };
-        byChildRoot.set(childRoot.id, projected);
-    }
-
-    return [...byChildRoot.values()].sort((a, b) => a.createdAt - b.createdAt);
-}
+export { listSessionSideChats, resolvePortableForkAgent };
 
 export async function materializeSideChatSession(input: {
     /** Logical conversation root ID stamped onto `sideChat.parentSessionId`. */

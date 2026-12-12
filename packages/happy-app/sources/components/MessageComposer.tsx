@@ -147,6 +147,8 @@ interface MessageComposerProps {
     onAddImages?: (images: AttachmentPreview[]) => void;
     onPrepareAddImages?: () => (images: AttachmentPreview[]) => void;
     imageAttachmentsOnly?: boolean;
+    /** Disable the `@` / `+` conversation context picker (e.g., unmaterialized side-chat drafts). */
+    disableContextPicker?: boolean;
 }
 
 const MAX_CONTEXT_SIZE = 190000;
@@ -771,9 +773,9 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
     const canAssociateMotionProject = Platform.OS === 'web' && isSession && !!props.sessionId
         && fileWorkspace?.sessionId === props.sessionId && !fileWorkspace.readOnly
         && !!fileWorkspace.root && !!fileWorkspace.requestMotionAssociation;
-    const mentionWord = findActiveWord(inputState.text, inputState.selection, ['@']);
+    const mentionWord = props.disableContextPicker ? null : findActiveWord(inputState.text, inputState.selection, ['@']);
     const contextIdentity = `${inputState.text}\u0000${inputState.selection.start}:${inputState.selection.end}`;
-    const contextOpen = contextFromButton || (!!mentionWord && dismissedContext !== contextIdentity);
+    const contextOpen = !props.disableContextPicker && (contextFromButton || (!!mentionWord && dismissedContext !== contextIdentity));
     const closeContext = React.useCallback((restoreFocus = true) => {
         setContextFromButton(false);
         setDismissedContext(contextIdentity);
@@ -1114,7 +1116,7 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
                                 <View style={[styles.actionButtonsLeft, Platform.OS !== 'web' && styles.nativeActionsLeft, props.discussionMode && styles.discussionActionsLeft]}>
 
                                 {/* The same content chooser as typing @. */}
-                                {!props.zenMode && (props.onPickImages || !props.imageAttachmentsOnly) && (
+                                {!props.zenMode && !props.disableContextPicker && (props.onPickImages || !props.imageAttachmentsOnly) && (
                                     <Pressable
                                         ref={contextTriggerRef}
                                         accessibilityRole="button"

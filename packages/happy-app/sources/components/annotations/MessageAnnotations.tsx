@@ -6,7 +6,12 @@ import type { AnnotationReview } from './annotationMessage';
 export type AnnotationSourceProps = { sessionId?: string; messageId: string; enabled: boolean; children: ReactNode };
 export type FileAnnotationSourceProps = { sessionId?: string; file: FileReference | null; children: ReactNode };
 export function AnnotatableFile({ children }: FileAnnotationSourceProps) { return <>{children}</>; }
-export type AnnotationComposerProps = { sessionId: string; onMoveAnnotationsToSideChat?: (ids: string[]) => void };
+export type AnnotationComposerProps = {
+    sessionId: string;
+    onMoveAnnotationsToSideChat?: (ids: string[]) => void;
+    transferDirection?: 'to-sidechat' | 'to-main';
+    dragDisabled?: boolean;
+};
 export function AnnotatableMessage({ children }: AnnotationSourceProps) { return <>{children}</>; }
 export function AnnotationComposer(_props: AnnotationComposerProps) { return null; }
 export function useMessageAnnotations(_sessionId: string) { return EMPTY_ANNOTATIONS; }

@@ -22,13 +22,15 @@ import { FileReferencePill } from '@/components/fileWorkspace/FileReferencePill'
 import { AgentContentView } from '@/components/AgentContentView';
 import { MessageComposer } from '@/components/MessageComposer';
 import { AnnotationComposer, useMessageAnnotations, prepareAnnotatedMessage, restoreAnnotatedMessage, transferMessageAnnotationsAtomic, getMessageAnnotationsSnapshot } from '@/components/annotations/MessageAnnotations';
-import { recordTransferredAnnotations } from '@/components/annotations/annotationTransferTracker';
+import { recordTransferredAnnotations, rebindTransferredAnnotationsById, removeTransferredAnnotation } from '@/components/annotations/annotationTransferTracker';
 import { BringBackComposer, guardDirtyBringBackEditor, useBringBackSnippets, prepareBringBackMessage, restoreBringBackSnippets } from '@/components/sideChat/BringBackComposer';
 import { SideChatWorkspace } from '@/components/sideChat/SideChatWorkspace';
+import { MainChatAnnotationDropZone } from '@/components/sideChat/MainChatAnnotationDropZone';
 import { SideChatHostContext } from '@/components/sideChat/SideChatHostContext';
 import { useSideChatWorkspaceStore } from '@/components/sideChat/useSideChatWorkspaceStore';
-import { runDraftExclusive } from '@/components/sideChat/sideChatDraftLocks';
+import { runDraftExclusive, runDraftsExclusive } from '@/components/sideChat/sideChatDraftLocks';
 import { resolvePortableForkAgent } from '@/sync/portableForkRuntime';
+import { listSessionSideChats } from '@/sync/sideChatQuery';
 import { assertPortableContextSourceScope } from '@/sync/portableContextScope';
 import { isSessionArchived } from '@/utils/sessionLifecycle';
 import { MessageStagingQueueView } from '@/components/MessageStagingQueueView';
@@ -56,6 +58,7 @@ import { SessionInfoDropdown } from '@/components/SessionInfoDropdown';
 import { PublicSessionShareDialog } from '@/components/PublicSessionShareDialog';
 import { SessionOrganizerDialog } from '@/components/SessionOrganizerDialog';
 import { DesktopRightPanel, DesktopRightPanelFrame, DesktopRightPanelToggleButton } from '@/components/DesktopRightPanel';
+import { DesktopPanelResizeHandle } from '@/components/DesktopPanelResizeHandle';
 import { DesktopPresenceTransition } from '@/components/DesktopPresenceTransition';
 import type { DesktopTransitionDirection } from '@/components/DesktopPresenceTransition.types';
 import { RightSwipePanelHost } from '@/components/RightSwipePanelHost';
@@ -88,6 +91,7 @@ import { isRunningOnMac } from '@/utils/platform';
 import { useDeviceType, useHeaderHeight, useIsLandscape, useIsTablet } from '@/utils/responsive';
 import {
     DESKTOP_MAIN_MIN_WIDTH,
+    DESKTOP_WIDE_MAIN_MIN_WIDTH,
     DESKTOP_WORKSPACE_OUTER_GAP,
     getPersistentHeaderContentInset,
     getDesktopRightPanelPresentation,
@@ -1033,7 +1037,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     const animatedRightPanelStyle = useAnimatedStyle(() => ({
         width: rightPanelAnim.value * rightPanelWidth,
         opacity: Platform.OS === 'web' ? 1 : rightPanelAnim.value,
-    }));
+    }), [rightPanelWidth]);
 
     const [sidebarMode, setSidebarMode] = React.useState<SidebarMode>(fileWorkspace?.enabled ? 'allFiles' : 'changes');
     React.useEffect(() => {
@@ -1160,6 +1164,15 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         }
 
         const executeTransfer = async (): Promise<boolean> => {
+            if (sourceSessionId.startsWith('sidechat-draft:')) {
+                const ws = useSideChatWorkspaceStore.getState().workspaces[sideChatRootId];
+                const sourceDraft = ws?.tabs.find(
+                    tab => tab.kind === 'sidechat-draft' && tab.draftKey === sourceSessionId,
+                );
+                if (!sourceDraft || (sourceDraft.kind === 'sidechat-draft' && sourceDraft.materializing)) {
+                    return false;
+                }
+            }
             if (storageTargetKey.startsWith('sidechat-draft:')) {
                 const ws = useSideChatWorkspaceStore.getState().workspaces[sideChatRootId];
                 const draftTab = ws?.tabs.find(
@@ -1178,27 +1191,96 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                 Modal.alert(t('common.error'), t('sideChat.transferFailed'));
                 return false;
             }
-            if (moved.length > 0 && sourceSessionId === sessionId) {
-                recordTransferredAnnotations(
-                    sideChatRootId,
-                    moved.map(annotation => ({
-                        annotation,
-                        number: Math.max(1, messageItems.findIndex(item => item.id === annotation.id) + 1),
-                        targetKey: storageTargetKey,
-                        targetTitle: resolvedTarget.targetTitle,
-                        tabId: resolvedTarget.tabId,
-                        ...(resolvedTarget.targetSessionId ? { targetSessionId: resolvedTarget.targetSessionId } : {}),
-                    })),
-                );
+            if (moved.length > 0) {
+                if (sourceSessionId === sessionId) {
+                    recordTransferredAnnotations(
+                        sideChatRootId,
+                        moved.map(annotation => ({
+                            annotation,
+                            number: Math.max(1, messageItems.findIndex(item => item.id === annotation.id) + 1),
+                            targetKey: storageTargetKey,
+                            targetTitle: resolvedTarget.targetTitle,
+                            tabId: resolvedTarget.tabId,
+                            ...(resolvedTarget.targetSessionId ? { targetSessionId: resolvedTarget.targetSessionId } : {}),
+                        })),
+                    );
+                } else {
+                    // Cross-tab side-chat transfer: rebind the moved annotations by ID so their
+                    // original parent badge numbers stay intact and click-jump to the new tab.
+                    rebindTransferredAnnotationsById(
+                        sideChatRootId,
+                        moved.map(annotation => annotation.id),
+                        {
+                            targetKey: storageTargetKey,
+                            tabId: resolvedTarget.tabId,
+                            targetTitle: resolvedTarget.targetTitle,
+                            ...(resolvedTarget.targetSessionId ? { targetSessionId: resolvedTarget.targetSessionId } : {}),
+                        },
+                    );
+                }
             }
             openSideChatPanel();
             return moved.length > 0;
         };
 
-        return storageTargetKey.startsWith('sidechat-draft:')
-            ? runDraftExclusive(storageTargetKey, executeTransfer)
+        const draftLocks = [
+            ...(sourceSessionId.startsWith('sidechat-draft:') ? [sourceSessionId] : []),
+            ...(storageTargetKey.startsWith('sidechat-draft:') ? [storageTargetKey] : []),
+        ];
+        return draftLocks.length > 0
+            ? runDraftsExclusive(draftLocks, executeTransfer)
             : executeTransfer();
     }, [canShowSideChatPanel, openSideChatPanel, session, sessionId, sideChatRootId]);
+
+    const isOwnedSideChatAnnotationSource = React.useCallback((sourceKey: string): boolean => {
+        if (!sourceKey || sourceKey === sessionId) return false;
+        if (sourceKey.startsWith(`sidechat-draft:${sideChatRootId}:`)) {
+            const ws = useSideChatWorkspaceStore.getState().workspaces[sideChatRootId];
+            return Boolean(ws?.tabs.some(
+                tab => tab.kind === 'sidechat-draft' && tab.draftKey === sourceKey && !tab.materializing,
+            ));
+        }
+        const sessions = storage.getState().sessions;
+        const linked = listSessionSideChats(sessions, sideChatRootId, props.conversationSessionIds);
+        for (const child of linked) {
+            if (child.id === sourceKey) return true;
+            const chain = getConversationSessionChain(sessions, child.id);
+            if (chain?.includes(sourceKey)) return true;
+        }
+        return false;
+    }, [props.conversationSessionIds, sessionId, sideChatRootId]);
+
+    const returnAnnotationsToParent = React.useCallback(async (
+        sourceSessionId: string,
+        annotationIds: readonly string[],
+    ): Promise<boolean> => {
+        if (!canShowSideChatPanel || !session || annotationIds.length === 0 || sourceSessionId === sessionId) return false;
+        const executeReturn = async (): Promise<boolean> => {
+            if (sourceSessionId.startsWith('sidechat-draft:')) {
+                const ws = useSideChatWorkspaceStore.getState().workspaces[sideChatRootId];
+                const draftTab = ws?.tabs.find(
+                    tab => tab.kind === 'sidechat-draft' && tab.draftKey === sourceSessionId,
+                );
+                if (!draftTab || (draftTab.kind === 'sidechat-draft' && draftTab.materializing)) {
+                    return false;
+                }
+            }
+            let returned;
+            try {
+                returned = await transferMessageAnnotationsAtomic(sourceSessionId, sessionId, annotationIds);
+            } catch {
+                Modal.alert(t('common.error'), t('sideChat.transferFailed'));
+                return false;
+            }
+            for (const item of returned) {
+                removeTransferredAnnotation(sideChatRootId, item.id);
+            }
+            return returned.length > 0;
+        };
+        return sourceSessionId.startsWith('sidechat-draft:')
+            ? runDraftExclusive(sourceSessionId, executeReturn)
+            : executeReturn();
+    }, [canShowSideChatPanel, session, sessionId, sideChatRootId]);
 
     const sideChatHostValue = React.useMemo(() => (
         canShowSideChatPanel
@@ -1213,11 +1295,11 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     ), [canShowSideChatPanel, focusSideChatTab, openSideChatPanel, sessionId, sideChatRootId, transferAnnotationsToSideChat]);
 
     // Each embedded side chat receives an isolated null FileWorkspaceContext (preventing
-    // parent file selections from leaking into child sends) and secondaryPane=true (preventing
-    // the side pane from stealing primary route ownership from the parent conversation).
+    // parent file selections from leaking into child sends), secondaryPane=true (preventing
+    // the side pane from stealing primary route ownership), and fullWidth (fitting the side pane).
     const renderEmbeddedSideChat = React.useCallback((sideSessionId: string) => (
         <FileWorkspaceContext.Provider value={null}>
-            <SessionView key={sideSessionId} id={sideSessionId} embedded hideEmbeddedHeader secondaryPane />
+            <SessionView key={sideSessionId} id={sideSessionId} embedded hideEmbeddedHeader secondaryPane fullWidth />
         </FileWorkspaceContext.Provider>
     ), []);
 
@@ -1807,6 +1889,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         const panel = directMotionProject ? <MotionWorkbench ref={directMotionRef} sessionId={sessionId}
             projectPath={directMotionProject.projectPath} visible onClose={closeMotion} /> : inspectorPanel;
         return <RightSwipePanelHost enabled={!!directMotionProject || !!delegatedPanel} gestureEnabled={false} fullWidth
+            transparentBackground={dreamskin && !!props.secondaryPane}
             open={!!directMotionProject || !!delegatedPanel} onOpenChange={open => {
                 if (open) return;
                 if (directMotionProject) {
@@ -1896,6 +1979,8 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         }] : []),
     ];
 
+    const sideChatSplitActive = showDesktopRightPanel && desktopPanelMode === 'sideChat' && canShowSideChatPanel && !fileWorkspaceOpen && !desktopMotionWorkspace;
+
     // Desktop layout: chat + one independently collapsible capability panel.
     // File browsing is a tab in that panel, so enabling it never removes quick
     // prompts or creates a fourth column.
@@ -1911,6 +1996,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                 }}
                 style={[
                     workspaceStyles.desktopMain,
+                    sideChatSplitActive && { minWidth: DESKTOP_WIDE_MAIN_MIN_WIDTH },
                     (fileWorkspaceOpen || desktopMotionWorkspace) && { flexGrow: 0, flexShrink: 0, flexBasis: workspaceChatWidth, width: workspaceChatWidth, minWidth: workspaceChatMinWidth },
                     ((fileWorkspaceOpen && fileWorkspace?.maximized) || (desktopMotionWorkspace && motionLayout.chatCollapsed) || sideChatMaximizedActive) && { display: 'none' },
                     dreamskin && { backgroundColor: 'transparent' },
@@ -1922,7 +2008,14 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
             >
                 {dreamskin && <DesktopSkinCanvas reading photo={false} readingWidth={desktopReadingWidth} skin={desktopSkinId} />}
                 <SideChatHostContext.Provider value={sideChatHostValue}>
-                    {mainContent}
+                    <MainChatAnnotationDropZone
+                        enabled={canShowSideChatPanel && showDesktopRightPanel && desktopPanelMode === 'sideChat'}
+                        targetSessionId={sessionId}
+                        canAcceptSource={isOwnedSideChatAnnotationSource}
+                        onDropAnnotations={(payload) => { void returnAnnotationsToParent(payload.sourceSessionId, payload.annotationIds); }}
+                    >
+                        {mainContent}
+                    </MainChatAnnotationDropZone>
                 </SideChatHostContext.Provider>
                 <View
                     pointerEvents="box-none"
@@ -1989,7 +2082,9 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                 pointerEvents={showDesktopRightPanel ? 'auto' : 'none'}
                 style={[
                     workspaceStyles.desktopPanelClip,
-                    animatedRightPanelStyle,
+                    Platform.OS === 'web'
+                        ? { width: showDesktopRightPanel ? rightPanelWidth : 0, opacity: 1 }
+                        : animatedRightPanelStyle,
                     sideChatMaximizedActive && { flex: 1, width: undefined },
                 ]}
             >
@@ -2003,12 +2098,23 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                     } as any : {})}
                     style={[
                         workspaceStyles.desktopPanel,
-                        sideChatMaximizedActive ? { flex: 1, width: undefined } : { width: rightPanelWidth },
                         Platform.OS === 'web' && workspaceStyles.desktopPanelWeb,
+                        sideChatMaximizedActive
+                            ? { flex: 1, left: 0, right: 0, width: undefined, paddingLeft: 0 }
+                            : { width: rightPanelWidth },
                         Platform.OS === 'web' && !showDesktopRightPanel && { display: 'none' },
                     ]}
                     testID="desktop-right-panel-motion"
                 >
+                    {Platform.OS === 'web' && showDesktopRightPanel && !sideChatMaximizedActive && (
+                        <DesktopPanelResizeHandle
+                            accessibilityLabel={t('desktopWorkspace.resizePanel', { panel: desktopPanelLabel })}
+                            offset={0}
+                            placement="gap"
+                            side="right"
+                            testID="desktop-right-panel-gap-resize-handle"
+                        />
+                    )}
                     {subagentSelection ? <DesktopRightPanelFrame surfaceColor={desktopPaneSurface} panelLabel={compactPanelLabel}>{inspectorPanel}</DesktopRightPanelFrame> : <DesktopRightPanel
                         activeTab={desktopPanelMode}
                         collapseAccessibilityLabel={t('desktopWorkspace.hidePanel', {
@@ -2053,6 +2159,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                                     onOpenCapabilities={() => setDesktopPanelMode('capabilities')}
                                     renderEmbeddedSession={renderEmbeddedSideChat}
                                     onTransferAnnotationsToTarget={transferAnnotationsToSideChat}
+                                    onReturnAnnotationsToParent={returnAnnotationsToParent}
                                 />
                             ) : (
                                 <SessionRightPanelContent

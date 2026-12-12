@@ -1016,6 +1016,8 @@ export const zhHans: TranslationStructure = {
         annotation: '批注', explain: '请解释这段内容。', additional: '补充说明',
         moveToSideChat: '移至右侧侧聊',
         dragToSideChatHint: '点选可多选 · 直接拖进右侧侧聊输入框',
+        returnToMain: '放回左侧主会话',
+        dragBackToMainHint: '点选可多选 · 直接拖回左侧主会话',
         movedToSideChat: ({ title }: { title: string }) => `已移至 ${title}`,
     },
     sideChat: {
@@ -1031,6 +1033,8 @@ export const zhHans: TranslationStructure = {
         inputPlaceholder: '想问什么都可以，或把左侧编号批注拖到这里…',
         dropHint: ({ title }: { title: string }) => `松手将批注移入「${title}」`,
         dropToCreateHint: '松手新建「侧聊」并带入拖拽的批注',
+        dropToReturnMainHint: '松手将批注放回左侧主会话',
+        resizeSplitHint: '左右拖动自由调节宽度（双击恢复 50/50）',
         addToConversation: '添加到对话',
         addingSummary: '正在提炼…',
         bringSingleBack: '仅带回此条',

@@ -76,6 +76,7 @@ vi.mock('@/sync/storage', () => ({
     useLocalSetting: (key: string) => key === 'sessionDiscussionModes' ? mocks.discussionModes : {},
     useMachine: () => ({
         id: 'm-1',
+        active: true,
         metadata: {
             cliAvailability: {
                 claude: true,
@@ -103,9 +104,88 @@ vi.mock('@/hooks/useCodexAccounts', () => ({
         profiles: [],
     }),
 }));
-vi.mock('@/hooks/useMagpieModelCatalog', () => ({
-    useMagpieModelCatalog: () => ({ catalog: null, loading: false }),
+vi.mock('@/hooks/useClaudeModelCatalog', () => ({
+    useClaudeModelCatalog: () => ({ catalog: null, loading: false, error: false, refresh: vi.fn() }),
 }));
+vi.mock('@/hooks/useAntigravityModelCatalog', () => ({
+    useAntigravityModelCatalog: () => ({ catalog: null, loading: false, error: false, refresh: vi.fn(), ensureFresh: vi.fn() }),
+}));
+vi.mock('@/hooks/useMagpieModelCatalog', () => ({
+    useMagpieModelCatalog: () => ({ catalog: null, loading: false, refresh: vi.fn() }),
+}));
+vi.mock('@/components/DesktopReadingWidth', async () => {
+    const ReactModule = await import('react');
+    return {
+        DesktopReadingWidthContext: ReactModule.createContext(720),
+    };
+});
+vi.mock('@/components/MessageComposer', async () => {
+    const ReactModule = await import('react');
+    const MessageComposer = ReactModule.forwardRef((props: any, ref: any) => {
+        const [text, setText] = ReactModule.useState<string>(props.initialValue ?? '');
+        const textRef = ReactModule.useRef(text);
+        textRef.current = text;
+        ReactModule.useImperativeHandle(ref, () => ({
+            getText: () => textRef.current,
+            setTextAndSelection: (next: string) => {
+                textRef.current = next;
+                setText(next);
+            },
+            focus: () => {},
+            blur: () => {},
+        }), []);
+        const canSend = !props.isSending && !props.isSendDisabled && (text.trim().length > 0 || Boolean(props.hasContext));
+        const modeSelector = props.modeSelector;
+        return (
+            <div data-testid="composer-input-panel" data-mode={props.mode} data-disable-context-picker={String(Boolean(props.disableContextPicker))}>
+                <div data-testid="composer-context-slot">{props.contextContent}</div>
+                <textarea
+                    data-testid="session-message-input"
+                    value={text}
+                    placeholder={props.placeholder}
+                    disabled={Boolean(props.isSending)}
+                    onChange={(event) => {
+                        const next = event.target.value;
+                        textRef.current = next;
+                        setText(next);
+                        props.onChangeText?.(next);
+                    }}
+                />
+                {modeSelector && (
+                    <div data-testid="session-composer-mode-selector" data-online={String(Boolean(modeSelector.online))}>
+                        <button
+                            type="button"
+                            data-testid="session-composer-mode-trigger"
+                            disabled={!modeSelector.online}
+                        >
+                            {modeSelector.agentSwitcher?.current} · {modeSelector.model?.name}
+                        </button>
+                        {(modeSelector.agentSwitcher?.options ?? []).map((opt: { key: string; label: string }) => (
+                            <button
+                                key={opt.key}
+                                type="button"
+                                data-testid={`session-composer-agent-${opt.key}`}
+                                disabled={!modeSelector.online}
+                                onClick={() => modeSelector.agentSwitcher?.onSelect(opt.key)}
+                            >
+                                {opt.label}
+                            </button>
+                        ))}
+                    </div>
+                )}
+                <button
+                    type="button"
+                    data-testid="message-composer-send-button"
+                    disabled={!canSend}
+                    onClick={() => props.onSend?.()}
+                >
+                    send
+                </button>
+            </div>
+        );
+    });
+    return { MessageComposer };
+});
 vi.mock('@/sync/sideChatSession', async () => {
     const { resolvePortableForkAgent } = await import('@/sync/portableForkRuntime');
     return {
@@ -136,8 +216,31 @@ vi.mock('@/components/annotations/annotationRuntime', async () => {
     };
 });
 vi.mock('@/components/annotations/MessageAnnotations', async () => {
-    const { annotationDraftStore } = await import('@/components/annotations/annotationRuntime');
+    const { annotationDraftStore, useMessageAnnotations } = await import('@/components/annotations/annotationRuntime');
     return {
+        AnnotationComposer: ({ sessionId, transferDirection, dragDisabled, onMoveAnnotationsToSideChat }: any) => {
+            const items = useMessageAnnotations(sessionId);
+            return (
+                <div
+                    data-testid="annotation-composer"
+                    data-session-id={sessionId}
+                    data-transfer-direction={transferDirection ?? ''}
+                    data-drag-disabled={String(Boolean(dragDisabled))}
+                >
+                    {items.map((item: any, idx: number) => (
+                        <button
+                            key={item.id}
+                            type="button"
+                            data-testid="annotation-drag-pill"
+                            disabled={Boolean(dragDisabled)}
+                            onClick={() => onMoveAnnotationsToSideChat?.([item.id])}
+                        >
+                            #{idx + 1}
+                        </button>
+                    ))}
+                </div>
+            );
+        },
         formatAnnotatedMessageFromSnapshot: (sessionId: string, text: string, annotations: any[]) => ({
             text: annotations.length > 0 ? `Quoted:\n${annotations.map(a => a.quote).join('\n')}\n\n${text}` : text,
             contextPrefix: annotations.length > 0 ? `Quoted:\n${annotations.map(a => a.quote).join('\n')}` : '',
@@ -230,6 +333,61 @@ afterEach(() => {
 });
 
 describe('SideChatWorkspace.web', () => {
+    it('inherits host transparent surface for DreamSkin, constrains width cleanly, and reuses real MessageComposer + AnnotationComposer', async () => {
+        const { annotationDraftStore } = await import('@/components/annotations/annotationRuntime');
+        const parent = mocks.sessions['parent-1'];
+        const onReturn = vi.fn().mockResolvedValue(true);
+
+        act(() => root.render(
+            <SideChatWorkspace
+                parentRootSessionId="parent-1"
+                parentExecutionSessionId="parent-1"
+                parentConversationSessionIds={['parent-1']}
+                parentSession={parent}
+                active
+                canShowFilePanel
+                onOpenFiles={vi.fn()}
+                onOpenCapabilities={vi.fn()}
+                renderEmbeddedSession={(id) => <div data-testid={`embedded-${id}`}>embedded:{id}</div>}
+                onTransferAnnotationsToTarget={vi.fn()}
+                onReturnAnnotationsToParent={onReturn}
+            />,
+        ));
+
+        // Root and tab bar MUST stay transparent so DesktopRightPanelFrame owns DreamSkin glass once
+        const workspace = document.querySelector('[data-testid=sidechat-workspace]') as HTMLDivElement;
+        const tabBar = document.querySelector('[data-testid=sidechat-tab-bar]') as HTMLDivElement;
+        expect(workspace.style.background).toBe('transparent');
+        expect(workspace.style.width).toBe('100%');
+        expect(['0', '0px']).toContain(workspace.style.minWidth);
+        expect(tabBar.style.background).toBe('transparent');
+
+        // Clicking "+" while already on the launcher immediately opens a lazy draft tab
+        act(() => (document.querySelector('[data-testid=sidechat-add-tab]') as HTMLButtonElement).click());
+        expect(document.querySelector('[data-testid=sidechat-draft-view]')).not.toBeNull();
+
+        // Real MessageComposer hosts AnnotationComposer inside contextContent (not floating above)
+        const composerPanel = document.querySelector('[data-testid=composer-input-panel]') as HTMLDivElement;
+        expect(composerPanel).not.toBeNull();
+        expect(composerPanel.dataset.mode).toBe('session');
+        expect(composerPanel.dataset.disableContextPicker).toBe('true');
+        const annotationComposer = composerPanel.querySelector('[data-testid=annotation-composer]') as HTMLDivElement;
+        expect(annotationComposer).not.toBeNull();
+        expect(annotationComposer.dataset.transferDirection).toBe('to-main');
+
+        // Returning an annotation from draft invokes onReturnAnnotationsToParent with draftKey
+        const draftTab = useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs[0];
+        if (draftTab.kind !== 'sidechat-draft') throw new Error('expected draft');
+        let added!: { id: string };
+        act(() => {
+            added = annotationDraftStore.add(draftTab.draftKey, { messageId: 'm1', quote: '引用', anchorText: '引用', start: 0, end: 2 }, '注释');
+        });
+        const pill = composerPanel.querySelector('[data-testid=annotation-drag-pill]') as HTMLButtonElement;
+        expect(pill).not.toBeNull();
+        act(() => pill.click());
+        expect(onReturn).toHaveBeenCalledWith(draftTab.draftKey, [added.id]);
+    });
+
     it('supports launcher -> lazy draft -> switch agent -> materialize -> promote to live session -> bring summary back', async () => {
         const parent = mocks.sessions['parent-1'];
         mocks.materializeSideChatSession.mockResolvedValue({ type: 'success', sessionId: 'side-live-1' });
@@ -268,21 +426,17 @@ describe('SideChatWorkspace.web', () => {
         expect(document.querySelector('[data-testid=sidechat-draft-view]')).not.toBeNull();
         expect(mocks.materializeSideChatSession).not.toHaveBeenCalled();
 
-        // Open agent picker and switch to Codex (captures bound Codex profile R1-P1-5)
-        act(() => (document.querySelector('[data-testid=sidechat-agent-picker-trigger]') as HTMLButtonElement).click());
-        expect(document.querySelector('[data-testid=sidechat-agent-picker]')).not.toBeNull();
-        act(() => (document.querySelector('[data-testid=sidechat-agent-option-codex]') as HTMLButtonElement).click());
-        act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
-        expect(document.querySelector('[data-testid=sidechat-agent-picker]')).toBeNull();
+        // Switch agent to Codex via real SessionComposerModeSelector agentSwitcher (captures bound Codex profile R1-P1-5)
+        act(() => (document.querySelector('[data-testid=session-composer-agent-codex]') as HTMLButtonElement).click());
 
         // Type first message & send
-        const input = document.querySelector('[data-testid=sidechat-draft-input]') as HTMLTextAreaElement;
+        const input = document.querySelector('[data-testid=session-message-input]') as HTMLTextAreaElement;
         act(() => {
             Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, '先帮我把 fileIO 改成分片读取');
             input.dispatchEvent(new Event('input', { bubbles: true }));
         });
         await act(async () => {
-            (document.querySelector('[data-testid=sidechat-draft-send]') as HTMLButtonElement).click();
+            (document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).click();
         });
 
         expect(mocks.materializeSideChatSession).toHaveBeenCalledWith(expect.objectContaining({
@@ -371,20 +525,20 @@ describe('SideChatWorkspace.web', () => {
             />,
         ));
         act(() => (document.querySelector('[data-testid=sidechat-launcher-new]') as HTMLButtonElement).click());
-        const input = document.querySelector('[data-testid=sidechat-draft-input]') as HTMLTextAreaElement;
+        const input = document.querySelector('[data-testid=session-message-input]') as HTMLTextAreaElement;
         act(() => {
             Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, '检查断连');
             input.dispatchEvent(new Event('input', { bubbles: true }));
         });
 
         await act(async () => {
-            (document.querySelector('[data-testid=sidechat-draft-send]') as HTMLButtonElement).click();
+            (document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).click();
         });
         expect(document.querySelector('[data-testid=sidechat-draft-error]')).not.toBeNull();
 
         // Second attempt must pass existingTargetSessionId='side-partial-1'
         await act(async () => {
-            (document.querySelector('[data-testid=sidechat-draft-send]') as HTMLButtonElement).click();
+            (document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).click();
         });
         expect(mocks.materializeSideChatSession).toHaveBeenNthCalledWith(2, expect.objectContaining({
             existingTargetSessionId: 'side-partial-1',
@@ -535,14 +689,14 @@ describe('SideChatWorkspace.web', () => {
             }, '解释这段');
         });
 
-        // 1st Send: spawn succeeds, stage fails -> draft MUST stay open with annotations intact and picker locked!
+        // 1st Send: spawn succeeds, stage fails -> draft MUST stay open with annotations intact and mode selector locked!
         await act(async () => {
-            (document.querySelector('[data-testid=sidechat-draft-send]') as HTMLButtonElement).click();
+            (document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).click();
         });
         expect(document.querySelector('[data-testid=sidechat-draft-view]')).not.toBeNull();
         expect(document.querySelector('[data-testid=sidechat-draft-error]')).not.toBeNull();
         expect(annotationDraftStore.getSnapshot(draftTab.draftKey)).toHaveLength(1);
-        expect((document.querySelector('[data-testid=sidechat-agent-picker-trigger]') as HTMLButtonElement).disabled).toBe(true);
+        expect((document.querySelector('[data-testid=session-composer-mode-trigger]') as HTMLButtonElement).disabled).toBe(true);
         expect(document.querySelector('[data-testid=sidechat-draft-reset-launch]')).not.toBeNull();
 
         // Verify quotes were sent via literalAnnotationPrefix with text='' (never scanned for references)
@@ -552,34 +706,34 @@ describe('SideChatWorkspace.web', () => {
 
         // 2nd Send (retry): MUST skip materializeSideChatSession and stage directly onto side-retry-stage-1!
         await act(async () => {
-            (document.querySelector('[data-testid=sidechat-draft-send]') as HTMLButtonElement).click();
+            (document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).click();
         });
         expect(mocks.materializeSideChatSession).toHaveBeenCalledTimes(1);
         expect(mocks.stageSessionMessage).toHaveBeenCalledTimes(2);
         expect(document.querySelector('[data-testid=embedded-side-retry-stage-1]')).not.toBeNull();
 
-        // Also verify reset launch unlocks picker and issues a fresh launchRequestId
+        // Also verify reset launch unlocks mode selector and issues a fresh launchRequestId
         act(() => (document.querySelector('[data-testid=sidechat-add-tab]') as HTMLButtonElement).click());
         act(() => (document.querySelector('[data-testid=sidechat-launcher-new]') as HTMLButtonElement).click());
         const secondDraft = useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs.find(t => t.kind === 'sidechat-draft')!;
         if (secondDraft.kind !== 'sidechat-draft') throw new Error('expected draft');
         mocks.materializeSideChatSession.mockResolvedValueOnce({ type: 'error', errorMessage: 'net err', sessionId: 'side-abandoned' });
-        const input2 = document.querySelector('[data-testid=sidechat-draft-input]') as HTMLTextAreaElement;
+        const input2 = document.querySelector('[data-testid=session-message-input]') as HTMLTextAreaElement;
         act(() => {
             Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input2, 'retry test');
             input2.dispatchEvent(new Event('input', { bubbles: true }));
         });
         await act(async () => {
-            (document.querySelector('[data-testid=sidechat-draft-send]') as HTMLButtonElement).click();
+            (document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).click();
         });
-        expect((document.querySelector('[data-testid=sidechat-agent-picker-trigger]') as HTMLButtonElement).disabled).toBe(true);
+        expect((document.querySelector('[data-testid=session-composer-mode-trigger]') as HTMLButtonElement).disabled).toBe(true);
         act(() => (document.querySelector('[data-testid=sidechat-draft-reset-launch]') as HTMLButtonElement).click());
-        expect((document.querySelector('[data-testid=sidechat-agent-picker-trigger]') as HTMLButtonElement).disabled).toBe(false);
+        expect((document.querySelector('[data-testid=session-composer-mode-trigger]') as HTMLButtonElement).disabled).toBe(false);
         const refreshed = useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs.find(t => t.id === secondDraft.id)!;
         expect(refreshed.kind === 'sidechat-draft' && refreshed.launchRequestId !== initialLaunchId && refreshed.pendingTargetSessionId === null).toBe(true);
     });
 
-    it('offers explicit permission policy choice for read-only parent targeting Antigravity and traps focus inside opened picker (R2-P0-5, R2-P2-4, R2-P2-6)', async () => {
+    it('offers explicit permission policy choice for read-only parent targeting Antigravity (R2-P0-5, R2-P2-6)', async () => {
         const readOnlyParent: Session = {
             ...makeParentSession(),
             permissionMode: 'read-only',
@@ -605,30 +759,22 @@ describe('SideChatWorkspace.web', () => {
         ));
         act(() => (document.querySelector('[data-testid=sidechat-launcher-new]') as HTMLButtonElement).click());
 
-        // Open picker -> focus moves inside picker onto selected option, Tab stays inside popover (R2-P2-4)
-        act(() => (document.querySelector('[data-testid=sidechat-agent-picker-trigger]') as HTMLButtonElement).click());
-        const picker = document.querySelector('[data-testid=sidechat-agent-picker]') as HTMLElement;
-        expect(picker.contains(document.activeElement)).toBe(true);
-        act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true })));
-        expect(picker.contains(document.activeElement)).toBe(true);
-
         // Switch to Antigravity -> read-only parent requires explicit permission choice (R2-P2-6)
-        act(() => (document.querySelector('[data-testid=sidechat-agent-option-antigravity]') as HTMLButtonElement).click());
-        act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+        act(() => (document.querySelector('[data-testid=session-composer-agent-antigravity]') as HTMLButtonElement).click());
 
-        const input = document.querySelector('[data-testid=sidechat-draft-input]') as HTMLTextAreaElement;
+        const input = document.querySelector('[data-testid=session-message-input]') as HTMLTextAreaElement;
         act(() => {
             Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, '检查权限');
             input.dispatchEvent(new Event('input', { bubbles: true }));
         });
         expect(document.querySelector('[data-testid=sidechat-permission-policy-picker]')).not.toBeNull();
-        expect((document.querySelector('[data-testid=sidechat-draft-send]') as HTMLButtonElement).disabled).toBe(true);
+        expect((document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).disabled).toBe(true);
 
         // Explicitly select Confirm (default) -> Send unlocks and sends targetPermissionMode: 'default'
         act(() => (document.querySelector('[data-testid=sidechat-permission-choice-confirm]') as HTMLButtonElement).click());
-        expect((document.querySelector('[data-testid=sidechat-draft-send]') as HTMLButtonElement).disabled).toBe(false);
+        expect((document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).disabled).toBe(false);
         await act(async () => {
-            (document.querySelector('[data-testid=sidechat-draft-send]') as HTMLButtonElement).click();
+            (document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).click();
         });
         expect(mocks.materializeSideChatSession).toHaveBeenCalledWith(expect.objectContaining({
             targetAgent: 'antigravity',

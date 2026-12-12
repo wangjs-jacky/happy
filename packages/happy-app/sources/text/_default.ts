@@ -1012,6 +1012,8 @@ export const en = {
         annotation: 'Annotation', explain: 'Please explain this passage.', additional: 'Additional instructions',
         moveToSideChat: 'Move to side chat',
         dragToSideChatHint: 'Select multiple or drag into side chat',
+        returnToMain: 'Return to main chat',
+        dragBackToMainHint: 'Select multiple or drag back to main chat',
         movedToSideChat: ({ title }: { title: string }) => `Moved to ${title}`,
     },
     sideChat: {
@@ -1027,6 +1029,8 @@ export const en = {
         inputPlaceholder: 'Ask anything, or drag numbered annotations here…',
         dropHint: ({ title }: { title: string }) => `Drop annotations into ${title}`,
         dropToCreateHint: 'Drop here to open a new side chat with these annotations',
+        dropToReturnMainHint: 'Drop here to return annotations to main chat',
+        resizeSplitHint: 'Drag to resize panels (double-click to reset 50/50)',
         addToConversation: 'Add to conversation',
         addingSummary: 'Summarizing…',
         bringSingleBack: 'Bring this reply back',

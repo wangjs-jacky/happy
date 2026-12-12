@@ -364,4 +364,43 @@ describe('side-chat draggable annotation pills and transferred indicators', () =
         act(() => transferredBadge.click());
         expect(focusSideChatTab).toHaveBeenCalledWith('sc-session-side-live-99', 'side-live-99');
     });
+
+    it('supports reverse draggable pills and return-to-main actions in both draft and live side chats', async () => {
+        const { SideChatMessageContext } = await import('../sideChat/SideChatMessageContext');
+        const sideSessionId = `side-live-${++session}`;
+        const first = annotationDraftStore.add(sideSessionId, { messageId: 'm1', quote: '第一段', anchorText: '第一段', start: 0, end: 3 }, '批注 1');
+        const second = annotationDraftStore.add(sideSessionId, { messageId: 'm1', quote: '第二段', anchorText: '第二段', start: 4, end: 7 }, '批注 2');
+        const onReturn = vi.fn();
+
+        act(() => root.render(
+            <SideChatMessageContext.Provider value={{
+                parentSessionId: 'parent-1',
+                sideSessionId,
+                sideChatTitle: '侧聊',
+                sideChatAgentLabel: 'Codex',
+                onBringSingleMessage: vi.fn(),
+                onReturnAnnotationsToParent: onReturn,
+            }}>
+                <AnnotationComposer sessionId={sideSessionId} />
+            </SideChatMessageContext.Provider>,
+        ));
+
+        const pills = [...document.querySelectorAll('[data-testid=annotation-drag-pill]')] as HTMLButtonElement[];
+        expect(pills).toHaveLength(2);
+        expect(pills[0].dataset.transferDirection).toBe('to-main');
+
+        act(() => pills[0].click());
+        const returnBtn = document.querySelector('[data-testid=annotation-return-to-main]') as HTMLButtonElement;
+        expect(returnBtn).not.toBeNull();
+        expect(returnBtn.textContent).toContain('(1)');
+        act(() => returnBtn.click());
+        expect(onReturn).toHaveBeenCalledWith(sideSessionId, [first.id]);
+
+        // Also supports single-row return inside the annotation list popover
+        act(() => (document.querySelector('[data-testid=annotation-summary]') as HTMLButtonElement).click());
+        const returnSingleButtons = [...document.querySelectorAll('[data-testid=annotation-return-single]')] as HTMLButtonElement[];
+        expect(returnSingleButtons).toHaveLength(2);
+        act(() => returnSingleButtons[1].click());
+        expect(onReturn).toHaveBeenLastCalledWith(sideSessionId, [second.id]);
+    });
 });

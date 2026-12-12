@@ -3,6 +3,7 @@ import {
     DESKTOP_LEFT_PANEL_MAX_WIDTH,
     DESKTOP_MAIN_MIN_WIDTH,
     DESKTOP_RIGHT_PANEL_MAX_WIDTH,
+    DESKTOP_WIDE_MAIN_MIN_WIDTH,
     getDesktopPanelResizeWidth,
     getDesktopPanelShortcutPresentation,
     getDesktopSidebarWidth,
@@ -303,7 +304,7 @@ describe('desktopNavigationLayout', () => {
         const wideMax = getWideDesktopRightPanelMaxWidth(1440);
         expect(wideMax).toBeGreaterThan(DESKTOP_RIGHT_PANEL_MAX_WIDTH);
         expect(getDesktopPanelResizeWidth({
-            desiredWidth: 900,
+            desiredWidth: 1200,
             oppositePanelVisible: false,
             oppositePanelWidth: 0,
             rightMaxWidth: wideMax,
@@ -320,5 +321,18 @@ describe('desktopNavigationLayout', () => {
         });
         expect(widths.right).toBe(wideMax);
         expect(widths.main).toBeGreaterThanOrEqual(DESKTOP_MAIN_MIN_WIDTH);
+
+        const splitWideMax = getWideDesktopRightPanelMaxWidth(1360, DESKTOP_WIDE_MAIN_MIN_WIDTH);
+        expect(splitWideMax).toBeGreaterThanOrEqual(700);
+        const dragged = getDesktopPanelResizeWidth({
+            desiredWidth: 760,
+            mainMinWidth: DESKTOP_WIDE_MAIN_MIN_WIDTH,
+            oppositePanelVisible: true,
+            oppositePanelWidth: 300,
+            rightMaxWidth: splitWideMax,
+            side: 'right',
+            windowWidth: 1360,
+        });
+        expect(dragged).toBe(720);
     });
 });

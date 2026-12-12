@@ -21,6 +21,10 @@ export type SideChatWorkspaceProps = {
         annotationIds: readonly string[],
         explicitTarget?: { tabId: string; targetKey: string; targetTitle: string; targetSessionId?: string },
     ) => Promise<boolean>;
+    onReturnAnnotationsToParent?: (
+        sourceSessionId: string,
+        annotationIds: readonly string[],
+    ) => Promise<boolean>;
 };
 
 export function SideChatWorkspace(_props: SideChatWorkspaceProps) {

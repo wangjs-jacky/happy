@@ -89,6 +89,37 @@ export function rebindTransferredTarget(
     notify();
 }
 
+export function rebindTransferredAnnotationsById(
+    parentSessionId: string,
+    annotationIds: readonly string[],
+    target: {
+        targetKey: string;
+        tabId: string;
+        targetTitle: string;
+        targetSessionId?: string;
+    },
+): void {
+    ensureAccountScope();
+    const current = recordsByParent.get(parentSessionId);
+    if (!current || current.length === 0 || annotationIds.length === 0) return;
+    const idSet = new Set(annotationIds);
+    let changed = false;
+    const next = current.map(entry => {
+        if (!idSet.has(entry.annotation.id)) return entry;
+        changed = true;
+        return {
+            ...entry,
+            targetKey: target.targetKey,
+            tabId: target.tabId,
+            targetTitle: target.targetTitle,
+            targetSessionId: target.targetSessionId,
+        };
+    });
+    if (!changed) return;
+    recordsByParent.set(parentSessionId, next);
+    notify();
+}
+
 export function clearTransferredForTarget(parentSessionId: string, targetKeyOrSessionId: string): void {
     ensureAccountScope();
     const current = recordsByParent.get(parentSessionId);
