@@ -295,5 +295,33 @@ describe('wired selected-reference delivery', () => {
         await stageSessionMessage('parent', 'First turn', undefined, 'queue', { submissionId: 'sidechat-first-turn:req-1' });
         await stageSessionMessage('parent', 'First turn', undefined, 'queue', { submissionId: 'sidechat-first-turn:req-1' });
         expect(messageStagingQueue.getSnapshot().messages.filter(m => m.id === 'sidechat-first-turn:req-1')).toHaveLength(1);
+
+        // 6. Recovered/edited literalDraft preserves literal boundary and never resolves raw <paws-context> (V2R1-P0-1)
+        mocks.state.socketStatus = 'connected';
+        await messageStagingQueue.clear();
+        mocks.send.mockClear();
+        mocks.prepare.mockReset();
+        await stageSessionMessage('parent', poisonedQuote, undefined, 'queue', {
+            submissionId: 'sidechat-first-turn:literal-1',
+            literalDraft: true,
+            draftText: poisonedQuote,
+        });
+        await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(1));
+        expect(mocks.prepare).not.toHaveBeenCalled();
+        expect(mocks.send).toHaveBeenLastCalledWith('parent', poisonedQuote, expect.objectContaining({
+            localId: 'sidechat-first-turn:literal-1',
+            skipComposerReferenceResolution: true,
+        }));
+
+        // 7. Manual recovery preserves literalDraft flag across preserveConversationSwitchDraft -> copy (V2R1-P0-1)
+        const literalPreserved = await preserveConversationSwitchDraft('parent', {
+            prompt: poisonedQuote,
+            draftText: poisonedQuote,
+            literalDraft: true,
+        });
+        await literalPreserved.failed();
+        const literalRecovered = copyConversationSwitchDraftRecovery(literalPreserved.id);
+        expect(literalRecovered?.message.literalDraft).toBe(true);
+        expect(literalRecovered?.message.draftText).toBe(poisonedQuote);
     });
 });

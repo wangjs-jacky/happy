@@ -6,6 +6,7 @@ import { resolvePortableForkAgent, type PortableForkAgent } from '@/sync/portabl
 import { enabledCodingAgents } from '@/utils/codingAgentSelection';
 import { getLatestSessionModelMetadata } from '@/utils/newSessionModelMetadata';
 import { resolveNewSessionModeSelection } from '@/utils/newSessionModeSelection';
+import { resolveAgentDefaultConfig } from '@/sync/agentDefaults';
 import { getEffortLevelsForModel, getSuggestedModelModes, type ModeOption } from '@/components/modelModeOptions';
 import { isMachineOnline } from '@/utils/machineUtils';
 import { supportsCodexFast } from '@/utils/codexFast';
@@ -55,6 +56,7 @@ export function useSideChatDraftModeSelector({
     expectedCodexAccountProfileId,
     magpieModel,
     launchLocked,
+    active = true,
     onChange,
 }: {
     parentSession: Session;
@@ -66,11 +68,18 @@ export function useSideChatDraftModeSelector({
     expectedCodexAccountProfileId?: string | null;
     magpieModel?: string | null;
     launchLocked: boolean;
+    /** False when the right pane is collapsed, unfocused, or showing another tab (V2R1-P2-12). */
+    active?: boolean;
     onChange: (patch: SideChatDraftSelectionPatch) => void;
 }): {
     modeSelector: SessionComposerModeSelectorConfig;
     liveCodexProfile: string | null | undefined;
     codexProfileUnresolved: boolean;
+    codexAccountLoading: boolean;
+    codexAccountError: boolean;
+    retryCodexAccounts: (() => Promise<boolean | void>) | undefined;
+    effectiveModelMode: string | null;
+    effectiveEffortLevel: string | null;
     machineOnline: boolean;
 } {
     const machineId = parentSession.metadata?.machineId ?? null;
@@ -184,19 +193,40 @@ export function useSideChatDraftModeSelector({
     );
 
     const activeModels = useMagpie ? magpieModels : nativeModels;
+    const effectiveDefaults = React.useMemo(
+        () => resolveAgentDefaultConfig(defaults, agent),
+        [agent, defaults],
+    );
+    const activeModelInput = useMagpie ? magpieModel : modelMode;
+    // Pass matching DraftModeSelection metadata so explicit Codex model/effort picks are
+    // respected by resolveNewSessionModeSelection instead of falling back to defaults (V2R1-P2-1).
     const selection = React.useMemo(() => resolveNewSessionModeSelection({
         agent,
         permissionMode: undefined,
-        modelMode: useMagpie ? magpieModel : modelMode,
+        modelMode: activeModelInput,
         effortLevel,
         agentDefaultOverrides: defaults,
+        modelSelection: activeModelInput && activeModelInput !== 'default'
+            ? { agent, defaultValue: effectiveDefaults.modelMode }
+            : undefined,
+        effortSelection: effortLevel && effortLevel !== 'default'
+            ? { agent, defaultValue: effectiveDefaults.effortLevel }
+            : undefined,
         modelOptions: activeModels,
         effortMetadata: modelMetadata,
-    }), [activeModels, agent, defaults, effortLevel, magpieModel, modelMetadata, modelMode, useMagpie]);
+    }), [activeModelInput, activeModels, agent, defaults, effectiveDefaults.effortLevel, effectiveDefaults.modelMode, effortLevel, modelMetadata]);
+
+    // Single canonical effective model key shared across displayed label, effort options,
+    // fast-mode support, and launch materialization (V2R1-P2-1).
+    const effectiveModelKey = React.useMemo(() => {
+        if (useMagpie && magpieModel) return magpieModel;
+        if (modelMode && modelMode !== 'default') return modelMode;
+        return selection.modelMode || 'default';
+    }, [magpieModel, modelMode, selection.modelMode, useMagpie]);
 
     const effortOptions = React.useMemo(
-        () => getEffortLevelsForModel(agent, useMagpie ? (magpieModel ?? 'default') : (selection.modelMode ?? 'default'), modelMetadata),
-        [agent, magpieModel, modelMetadata, selection.modelMode, useMagpie],
+        () => getEffortLevelsForModel(agent, effectiveModelKey, modelMetadata),
+        [agent, effectiveModelKey, modelMetadata],
     );
 
     const options = React.useMemo<ModeOption[]>(() => {
@@ -214,27 +244,37 @@ export function useSideChatDraftModeSelector({
             const matched = magpieModels.find(model => model.key === magpieModel);
             return { key: `magpie::${magpieModel}`, name: matched?.name ?? magpieModel };
         }
-        if (modelMode && modelMode !== 'default') {
-            return nativeModels.find(model => model.key === modelMode) ?? { key: modelMode, name: modelMode };
+        if (effectiveModelKey && effectiveModelKey !== 'default') {
+            return nativeModels.find(model => model.key === effectiveModelKey) ?? { key: effectiveModelKey, name: effectiveModelKey };
         }
-        return nativeModels.find(model => model.key === selection.modelMode)
+        return nativeModels.find(model => model.key === 'default')
             ?? nativeModels[0]
             ?? { key: 'default', name: t('agentInput.model.cliAutomatic') };
-    }, [magpieModel, magpieModels, modelMode, nativeModels, selection.modelMode, useMagpie]);
+    }, [effectiveModelKey, magpieModel, magpieModels, nativeModels, useMagpie]);
 
-    const displayedEffort = React.useMemo(
-        () => effortOptions.find(option => option.key === (effortLevel ?? selection.effortLevel)) ?? null,
-        [effortLevel, effortOptions, selection.effortLevel],
-    );
+    const displayedEffort = React.useMemo(() => {
+        const explicitMatch = effortLevel ? effortOptions.find(option => option.key === effortLevel) : undefined;
+        if (explicitMatch) return explicitMatch;
+        return effortOptions.find(option => option.key === selection.effortLevel) ?? null;
+    }, [effortLevel, effortOptions, selection.effortLevel]);
 
-    const supportsFast = supportsCodexFast(modelMetadata, useMagpie ? (magpieModel ?? 'default') : (modelMode ?? selection.modelMode));
-    const codexProfileUnresolved = agent === 'codex'
+    const effectiveModelMode = useMagpie
+        ? (magpieModel ?? null)
+        : (effectiveModelKey && effectiveModelKey !== 'default' ? effectiveModelKey : null);
+    const effectiveEffortLevel = displayedEffort && displayedEffort.key !== 'default'
+        ? displayedEffort.key
+        : (effortLevel && effortLevel !== 'default' ? effortLevel : null);
+
+    const supportsFast = supportsCodexFast(modelMetadata, effectiveModelKey);
+    const needsLiveCodexProfile = agent === 'codex'
         && !useMagpie
-        && expectedCodexAccountProfileId === undefined
-        && accountProfile === undefined;
+        && expectedCodexAccountProfileId === undefined;
+    const codexAccountLoading = needsLiveCodexProfile && accounts.loading;
+    const codexAccountError = needsLiveCodexProfile && !accounts.loading && Boolean(accounts.error);
+    const codexProfileUnresolved = codexAccountLoading || codexAccountError;
 
     const handleSelectAgent = React.useCallback((nextKey: string) => {
-        if (launchLocked) return;
+        if (!active || launchLocked) return;
         const target = agentChoices.find(choice => choice.key === nextKey);
         if (!target || (target.key === agent && !useMagpie)) return;
         onChange({
@@ -246,10 +286,10 @@ export function useSideChatDraftModeSelector({
             targetPermissionMode: undefined,
             expectedCodexAccountProfileId: target.key === 'codex' ? accountProfile : undefined,
         });
-    }, [accountProfile, agent, agentChoices, launchLocked, onChange, useMagpie]);
+    }, [accountProfile, active, agent, agentChoices, launchLocked, onChange, useMagpie]);
 
     const handleModelChange = React.useCallback((key: string) => {
-        if (launchLocked) return;
+        if (!active || launchLocked) return;
         if (key.startsWith('magpie::')) {
             const modelId = key.slice('magpie::'.length);
             if (!magpieModels.some(model => model.key === modelId)) return;
@@ -272,10 +312,10 @@ export function useSideChatDraftModeSelector({
             magpieModel: null,
             expectedCodexAccountProfileId: agent === 'codex' ? accountProfile : undefined,
         });
-    }, [accountProfile, agent, fastMode, launchLocked, magpieMetadata, magpieModels, onChange]);
+    }, [accountProfile, active, agent, fastMode, launchLocked, magpieMetadata, magpieModels, onChange]);
 
     const handleEffortChange = React.useCallback((key: string) => {
-        if (launchLocked) return;
+        if (!active || launchLocked) return;
         onChange({
             agent,
             modelMode,
@@ -284,10 +324,10 @@ export function useSideChatDraftModeSelector({
             magpieModel,
             expectedCodexAccountProfileId: agent === 'codex' ? (useMagpie ? null : accountProfile) : undefined,
         });
-    }, [accountProfile, agent, fastMode, launchLocked, magpieModel, modelMode, onChange, useMagpie]);
+    }, [accountProfile, active, agent, fastMode, launchLocked, magpieModel, modelMode, onChange, useMagpie]);
 
     const handleFastModeChange = React.useCallback((enabled: boolean) => {
-        if (launchLocked) return;
+        if (!active || launchLocked) return;
         onChange({
             agent,
             modelMode,
@@ -296,7 +336,7 @@ export function useSideChatDraftModeSelector({
             magpieModel,
             expectedCodexAccountProfileId: agent === 'codex' ? (useMagpie ? null : accountProfile) : undefined,
         });
-    }, [accountProfile, agent, effortLevel, launchLocked, magpieModel, modelMode, onChange, useMagpie]);
+    }, [accountProfile, active, agent, effortLevel, launchLocked, magpieModel, modelMode, onChange, useMagpie]);
 
     const refreshCurrent = agent === 'claude' ? claude.refresh : agent === 'antigravity' ? antigravity.refresh : undefined;
     const onRefreshModels = React.useMemo(() => {
@@ -309,7 +349,7 @@ export function useSideChatDraftModeSelector({
     const modeSelector = React.useMemo<SessionComposerModeSelectorConfig>(() => ({
         ownerScope: `sidechat-draft:${draftId}`,
         refreshScope: `sidechat-draft:${draftId}:${agent}`,
-        online: online && !launchLocked,
+        online: online && active && !launchLocked,
         unifiedCodex: agent === 'codex',
         preferModelList: options.length > 1,
         model: displayedModel,
@@ -332,6 +372,7 @@ export function useSideChatDraftModeSelector({
             onSelect: handleSelectAgent,
         },
     }), [
+        active,
         agent,
         agentChoices,
         antigravity.ensureFresh,
@@ -359,6 +400,11 @@ export function useSideChatDraftModeSelector({
         modeSelector,
         liveCodexProfile: accountProfile,
         codexProfileUnresolved,
+        codexAccountLoading,
+        codexAccountError,
+        retryCodexAccounts: accounts.reload,
+        effectiveModelMode,
+        effectiveEffortLevel,
         machineOnline: online,
     };
 }

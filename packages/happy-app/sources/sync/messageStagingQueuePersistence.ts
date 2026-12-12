@@ -2,6 +2,7 @@ import { isAnnotation } from '@/components/annotations/annotationDraft';
 import { AnnotationReviewSchema } from '@/components/annotations/annotationMessage';
 import { isBringBackSnippet } from '@/components/sideChat/bringBackDraft';
 import { purgeBringBackRetiredReceipts } from '@/components/sideChat/bringBackReceipts';
+import { validComposerReference } from './composerReferences';
 import { MMKV, flushDeviceStorageWrites, listDeviceStorageIds, addDeviceStorageString } from '@/persistence/deviceStorage';
 import { v4 as uuid } from 'uuid';
 import { accountStorageId, getRuntimeAccountSelection } from '@/auth/accountRuntime';
@@ -103,6 +104,8 @@ export const messageStagingPersistence = {
                     && (m.annotations === undefined || (Array.isArray(m.annotations) && m.annotations.every(isAnnotation)))
                     && (m.annotationReview === undefined || AnnotationReviewSchema.safeParse(m.annotationReview).success)
                     && (m.literalAnnotationPrefix === undefined || typeof m.literalAnnotationPrefix === 'string')
+                    && (m.literalDraft === undefined || typeof m.literalDraft === 'boolean')
+                    && (m.composerReferences === undefined || (Array.isArray(m.composerReferences) && m.composerReferences.every(validComposerReference)))
                     && (m.bringBackSnippets === undefined || (Array.isArray(m.bringBackSnippets) && m.bringBackSnippets.every(isBringBackSnippet)))
                     && (m.fileReference === undefined || (m.fileReference && typeof m.fileReference.path === 'string' && typeof m.fileReference.hash === 'string' && (m.fileReference.quote === undefined || typeof m.fileReference.quote === 'string')))
                     && m.modeMeta && typeof m.modeMeta === 'object'

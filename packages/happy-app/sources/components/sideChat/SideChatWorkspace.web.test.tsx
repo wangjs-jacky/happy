@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
     discussionModes: {} as Record<string, boolean>,
     stagedMessages: [] as Array<{ id: string }>,
     materializeSideChatSession: vi.fn(),
+    reconcileSideChatTargetPermissionPolicy: vi.fn(),
     promoteSideChatSession: vi.fn(),
     archiveSideChatSession: vi.fn(),
     stageSessionMessage: vi.fn(),
@@ -20,6 +21,18 @@ const mocks = vi.hoisted(() => ({
     jumpToLatestMessages: vi.fn(),
     ensureMessagesLoaded: vi.fn(),
     refreshSessions: vi.fn(),
+    flushDeviceStorageWrites: vi.fn<(...args: unknown[]) => Promise<void>>(async () => {}),
+    flushPersistedSideChatDrafts: vi.fn(async () => {}),
+    firstTurnReceipts: new Set<string>(),
+    recordSideChatFirstTurnReceipt: vi.fn(async (id: string) => { mocks.firstTurnReceipts.add(id); }),
+    hasPendingOutboxLocalId: vi.fn<(...args: unknown[]) => boolean>(() => false),
+    codexAccounts: {
+        loading: false,
+        error: null as string | null,
+        bindings: [{ machineId: 'm-1', profileId: 'codex-prof-1' as string | null }],
+        profiles: [] as unknown[],
+        reload: vi.fn(async () => true),
+    },
 }));
 
 vi.mock('react-native', () => ({
@@ -41,7 +54,11 @@ vi.mock('@/persistence/deviceStorage', () => {
     }
     return {
         MMKV: MockMMKV,
-        writeDeviceStorage: async (store: MockMMKV, key: string, value: string) => { store.set(key, value); },
+        flushDeviceStorageWrites: (...args: unknown[]) => mocks.flushDeviceStorageWrites(...args),
+        writeDeviceStorage: async (store: MockMMKV, key: string, value: string) => {
+            store.set(key, value);
+            await mocks.flushDeviceStorageWrites(store);
+        },
     };
 });
 vi.mock('react-native-unistyles', async () => {
@@ -94,15 +111,11 @@ vi.mock('@/sync/sync', () => ({
         ensureMessagesLoaded: (...args: unknown[]) => mocks.ensureMessagesLoaded(...args),
         refreshSessions: (...args: unknown[]) => mocks.refreshSessions(...args),
         hasPendingOutboxMessagesForSession: () => false,
+        hasPendingOutboxLocalId: (...args: unknown[]) => mocks.hasPendingOutboxLocalId(...args),
     },
 }));
 vi.mock('@/hooks/useCodexAccounts', () => ({
-    useCodexAccounts: () => ({
-        loading: false,
-        error: null,
-        bindings: [{ machineId: 'm-1', profileId: 'codex-prof-1' }],
-        profiles: [],
-    }),
+    useCodexAccounts: () => mocks.codexAccounts,
 }));
 vi.mock('@/hooks/useClaudeModelCatalog', () => ({
     useClaudeModelCatalog: () => ({ catalog: null, loading: false, error: false, refresh: vi.fn() }),
@@ -193,6 +206,7 @@ vi.mock('@/sync/sideChatSession', async () => {
         listSessionSideChats: (sessions: Record<string, Session>, parentSessionId: string) =>
             Object.values(sessions).filter(s => s.metadata?.sideChat?.parentSessionId === parentSessionId),
         materializeSideChatSession: (...args: unknown[]) => mocks.materializeSideChatSession(...args),
+        reconcileSideChatTargetPermissionPolicy: (...args: unknown[]) => mocks.reconcileSideChatTargetPermissionPolicy(...args),
         promoteSideChatSession: (...args: unknown[]) => mocks.promoteSideChatSession(...args),
         archiveSideChatSession: (...args: unknown[]) => mocks.archiveSideChatSession(...args),
     };
@@ -272,6 +286,9 @@ vi.mock('@/components/annotations/annotationDrag', () => ({
 vi.mock('./sideChatDraftPersistence', () => ({
     loadPersistedSideChatDrafts: () => [],
     savePersistedSideChatDrafts: () => {},
+    flushPersistedSideChatDrafts: () => mocks.flushPersistedSideChatDrafts(),
+    hasSideChatFirstTurnReceipt: (id: string) => mocks.firstTurnReceipts.has(id),
+    recordSideChatFirstTurnReceipt: (id: string) => mocks.recordSideChatFirstTurnReceipt(id),
 }));
 vi.mock('./bringBackRuntime', () => ({
     bringBackDraftStore: { add: (...args: unknown[]) => mocks.bringBackAdd(...args) },
@@ -318,10 +335,24 @@ beforeEach(() => {
     mocks.discussionModes = {};
     mocks.stagedMessages = [];
     mocks.materializeSideChatSession.mockReset();
+    mocks.reconcileSideChatTargetPermissionPolicy.mockReset();
+    mocks.reconcileSideChatTargetPermissionPolicy.mockResolvedValue({ ok: true, permissionMode: null });
     mocks.promoteSideChatSession.mockReset();
     mocks.archiveSideChatSession.mockReset();
     mocks.stageSessionMessage.mockReset();
     mocks.bringBackAdd.mockReset();
+    mocks.flushPersistedSideChatDrafts.mockReset();
+    mocks.flushPersistedSideChatDrafts.mockResolvedValue(undefined);
+    mocks.firstTurnReceipts.clear();
+    mocks.recordSideChatFirstTurnReceipt.mockReset();
+    mocks.recordSideChatFirstTurnReceipt.mockImplementation(async (id: string) => { mocks.firstTurnReceipts.add(id); });
+    mocks.hasPendingOutboxLocalId.mockReset();
+    mocks.hasPendingOutboxLocalId.mockReturnValue(false);
+    mocks.codexAccounts.loading = false;
+    mocks.codexAccounts.error = null;
+    mocks.codexAccounts.bindings = [{ machineId: 'm-1', profileId: 'codex-prof-1' }];
+    mocks.codexAccounts.reload.mockReset();
+    mocks.codexAccounts.reload.mockResolvedValue(true);
     mocks.jumpToLatestMessages.mockReset();
     mocks.ensureMessagesLoaded.mockReset();
     mocks.refreshSessions.mockReset();
@@ -935,5 +966,128 @@ describe('SideChatWorkspace.web', () => {
             (document.querySelector('[data-testid=sidechat-discard]') as HTMLButtonElement).click();
         });
         expect(getTransferredAnnotations('parent-1')).toEqual([]);
+    });
+
+    it('enforces durable pre-spawn flush, attached-worker policy revalidation, exact first-turn reconciliation, pinned Add, and Codex account retry (V2R1-P0-2, V2R1-P1-8, V2R1-P1-9, V2R1-P1-10, V2R1-P2-7, V2R1-P2-13)', async () => {
+        const parent = mocks.sessions['parent-1'];
+        act(() => root.render(
+            <SideChatWorkspace
+                parentRootSessionId="parent-1"
+                parentExecutionSessionId="parent-1"
+                parentConversationSessionIds={['parent-1']}
+                parentSession={parent}
+                active
+                canShowFilePanel
+                onOpenFiles={vi.fn()}
+                onOpenCapabilities={vi.fn()}
+                renderEmbeddedSession={(id) => <div data-testid={`embedded-${id}`}>{id}</div>}
+                onTransferAnnotationsToTarget={vi.fn()}
+            />,
+        ));
+
+        // 1. Pinned '+' button sits outside the scrollable tab strip next to maximize (V2R1-P2-7)
+        const strip = document.querySelector('[data-testid=sidechat-tab-strip]') as HTMLDivElement;
+        const addBtn = document.querySelector('[data-testid=sidechat-add-tab]') as HTMLButtonElement;
+        expect(strip).not.toBeNull();
+        expect(addBtn).not.toBeNull();
+        expect(strip.contains(addBtn)).toBe(false);
+
+        // Create draft & verify tab pill renders with drop target identity
+        act(() => (document.querySelector('[data-testid=sidechat-launcher-new]') as HTMLButtonElement).click());
+        const draftTab = useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs.find(t => t.kind === 'sidechat-draft')!;
+        expect(document.querySelector(`[data-testid="sidechat-tab-pill-${draftTab.id}"]`)).not.toBeNull();
+
+        // 2. Pre-spawn persistence failure blocks network spawn (V2R1-P1-8)
+        mocks.flushPersistedSideChatDrafts.mockRejectedValueOnce(new Error('idb-quota'));
+        const textarea = document.querySelector('[data-testid=session-message-input]') as HTMLTextAreaElement;
+        act(() => {
+            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, 'Check durability');
+            textarea.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await act(async () => {
+            (document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).click();
+        });
+        expect(mocks.materializeSideChatSession).not.toHaveBeenCalled();
+        expect(document.querySelector('[data-testid=sidechat-draft-error]')).not.toBeNull();
+
+        // 3. Attached-worker retry calls reconcileSideChatTargetPermissionPolicy and blocks staging on failure (V2R1-P0-2)
+        mocks.flushPersistedSideChatDrafts.mockResolvedValue(undefined);
+        mocks.materializeSideChatSession.mockResolvedValueOnce({ type: 'success', sessionId: 'side-attached-1' });
+        mocks.stageSessionMessage.mockRejectedValueOnce(new Error('transient-stage-fail'));
+        await act(async () => {
+            (document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).click();
+        });
+        expect(mocks.materializeSideChatSession).toHaveBeenCalledTimes(1);
+        expect(mocks.stageSessionMessage).toHaveBeenCalledTimes(1);
+        expect(mocks.stageSessionMessage).toHaveBeenLastCalledWith(
+            'side-attached-1',
+            'Check durability',
+            undefined,
+            'queue',
+            expect.objectContaining({ literalDraft: true }),
+        );
+
+        // On retry, policy reconciliation fails closed before staging
+        mocks.reconcileSideChatTargetPermissionPolicy.mockResolvedValueOnce({
+            ok: false,
+            errorMessage: 'portable-fork-permission-policy-required',
+        });
+        await act(async () => {
+            (document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).click();
+        });
+        expect(mocks.reconcileSideChatTargetPermissionPolicy).toHaveBeenCalledTimes(1);
+        expect(mocks.stageSessionMessage).toHaveBeenCalledTimes(1);
+
+        // 4. Unrelated user-text message from another client does NOT retire our unsent first turn,
+        // and failed ensureMessagesLoaded refuses to replay (V2R1-P1-9)
+        mocks.reconcileSideChatTargetPermissionPolicy.mockResolvedValue({ ok: true, permissionMode: 'default' });
+        mocks.ensureMessagesLoaded.mockRejectedValueOnce(new Error('offline'));
+        await act(async () => {
+            (document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).click();
+        });
+        expect(mocks.stageSessionMessage).toHaveBeenCalledTimes(1);
+
+        mocks.ensureMessagesLoaded.mockResolvedValueOnce(undefined);
+        mocks.sessionMessages['side-attached-1'] = {
+            isLoaded: true,
+            messages: [{ kind: 'user-text', id: 'other-1', localId: 'other-client-local-id', text: 'Unrelated turn', createdAt: 100 }],
+        };
+        mocks.stageSessionMessage.mockResolvedValueOnce(undefined);
+        await act(async () => {
+            (document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).click();
+        });
+        expect(mocks.stageSessionMessage).toHaveBeenCalledTimes(2);
+        expect(mocks.recordSideChatFirstTurnReceipt).toHaveBeenCalledWith(`sidechat-first-turn:${draftTab.launchRequestId}`);
+
+        // 5. Codex account lookup error shows actionable error + Retry control (V2R1-P2-13)
+        mocks.codexAccounts.loading = false;
+        mocks.codexAccounts.error = 'codex-account-operation-failed';
+        mocks.codexAccounts.bindings = [];
+        act(() => {
+            const created = useSideChatWorkspaceStore.getState().openNewDraft('parent-1', {
+                agent: 'codex',
+                title: 'Codex Draft',
+            });
+            useSideChatWorkspaceStore.getState().setActiveTab('parent-1', created.id);
+        });
+        act(() => root.render(
+            <SideChatWorkspace
+                parentRootSessionId="parent-1"
+                parentExecutionSessionId="parent-1"
+                parentConversationSessionIds={['parent-1']}
+                parentSession={parent}
+                active
+                canShowFilePanel
+                onOpenFiles={vi.fn()}
+                onOpenCapabilities={vi.fn()}
+                renderEmbeddedSession={(id) => <div data-testid={`embedded-${id}`}>{id}</div>}
+                onTransferAnnotationsToTarget={vi.fn()}
+            />,
+        ));
+        expect(document.querySelector('[data-testid=sidechat-codex-account-error]')).not.toBeNull();
+        const retryBtn = document.querySelector('[data-testid=sidechat-codex-account-retry]') as HTMLButtonElement;
+        expect(retryBtn).not.toBeNull();
+        await act(async () => { retryBtn.click(); });
+        expect(mocks.codexAccounts.reload).toHaveBeenCalledTimes(1);
     });
 });

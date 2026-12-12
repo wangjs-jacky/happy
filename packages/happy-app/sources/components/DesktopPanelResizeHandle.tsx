@@ -26,6 +26,7 @@ export const DesktopPanelResizeHandle = React.memo(function DesktopPanelResizeHa
     const [focused, setFocused] = React.useState(false);
     const [hovered, setHovered] = React.useState(false);
     const activePointerIdRef = React.useRef<number | null>(null);
+    const windowFallbackCleanupRef = React.useRef<(() => void) | null>(null);
     const {
         beginPanelResize,
         continuePanelResize,
@@ -62,26 +63,68 @@ export const DesktopPanelResizeHandle = React.memo(function DesktopPanelResizeHa
         resizePanelBy(side, delta);
     }, [currentWidth, maximumWidth, minimumWidth, resizePanelBy, side]);
 
-    // End any active drag if the handle unmounts mid-gesture.
+    // End any active drag and release window fallback listeners if the handle unmounts mid-gesture.
     React.useEffect(() => () => {
+        windowFallbackCleanupRef.current?.();
+        windowFallbackCleanupRef.current = null;
         if (activePointerIdRef.current !== null) {
             activePointerIdRef.current = null;
             endPanelResize();
         }
     }, [endPanelResize]);
 
+    const releaseFallbackListeners = React.useCallback(() => {
+        windowFallbackCleanupRef.current?.();
+        windowFallbackCleanupRef.current = null;
+    }, []);
+
     const handleWebPointerDown = React.useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+        // Accept only one primary pointer across the entire workspace layout (V2R1-P2-6).
+        if (event.isPrimary === false) return;
+        if (activePointerIdRef.current !== null || resizingSide !== null) return;
         if (event.button !== 0 && event.pointerType === 'mouse') return;
         event.preventDefault();
         event.stopPropagation();
-        activePointerIdRef.current = event.pointerId;
+        const pointerId = event.pointerId;
+        activePointerIdRef.current = pointerId;
+        let captured = false;
         try {
-            event.currentTarget.setPointerCapture?.(event.pointerId);
+            if (typeof event.currentTarget.setPointerCapture === 'function') {
+                event.currentTarget.setPointerCapture(pointerId);
+                captured = typeof event.currentTarget.hasPointerCapture === 'function'
+                    ? event.currentTarget.hasPointerCapture(pointerId)
+                    : true;
+            }
         } catch {
-            // Synthetic test events may not have a live pointer to capture.
+            captured = false;
+        }
+        if (!captured && typeof window !== 'undefined') {
+            // If pointer capture failed or is unsupported, attach window-level move/end
+            // listeners so releasing outside the divider never strands the resize session (V2R1-P2-6).
+            const onWindowMove = (nativeEvent: PointerEvent) => {
+                if (activePointerIdRef.current !== nativeEvent.pointerId) return;
+                continuePanelResize(nativeEvent.clientX);
+            };
+            const onWindowEnd = (nativeEvent: Event) => {
+                if (nativeEvent.type !== 'blur' && (nativeEvent as PointerEvent).pointerId !== pointerId) return;
+                if (activePointerIdRef.current !== pointerId) return;
+                activePointerIdRef.current = null;
+                releaseFallbackListeners();
+                endPanelResize();
+            };
+            window.addEventListener('pointermove', onWindowMove);
+            window.addEventListener('pointerup', onWindowEnd);
+            window.addEventListener('pointercancel', onWindowEnd);
+            window.addEventListener('blur', onWindowEnd);
+            windowFallbackCleanupRef.current = () => {
+                window.removeEventListener('pointermove', onWindowMove);
+                window.removeEventListener('pointerup', onWindowEnd);
+                window.removeEventListener('pointercancel', onWindowEnd);
+                window.removeEventListener('blur', onWindowEnd);
+            };
         }
         beginPanelResize(side, event.clientX);
-    }, [beginPanelResize, side]);
+    }, [beginPanelResize, continuePanelResize, endPanelResize, releaseFallbackListeners, resizingSide, side]);
 
     const handleWebPointerMove = React.useCallback((event: React.PointerEvent<HTMLDivElement>) => {
         if (activePointerIdRef.current !== event.pointerId) return;
@@ -91,6 +134,7 @@ export const DesktopPanelResizeHandle = React.memo(function DesktopPanelResizeHa
     const finishWebPointer = React.useCallback((event: React.PointerEvent<HTMLDivElement>) => {
         if (activePointerIdRef.current !== event.pointerId) return;
         activePointerIdRef.current = null;
+        releaseFallbackListeners();
         try {
             if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
                 event.currentTarget.releasePointerCapture?.(event.pointerId);
@@ -99,7 +143,7 @@ export const DesktopPanelResizeHandle = React.memo(function DesktopPanelResizeHa
             // Ignore capture release errors on detach.
         }
         endPanelResize();
-    }, [endPanelResize]);
+    }, [endPanelResize, releaseFallbackListeners]);
 
     const handleWebDoubleClick = React.useCallback((event: React.MouseEvent<HTMLDivElement>) => {
         if (side !== 'right' || !wideRightPanel) return;

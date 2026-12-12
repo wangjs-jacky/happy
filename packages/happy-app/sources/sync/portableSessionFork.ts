@@ -369,3 +369,104 @@ export async function forkPortableSession(source: PortableForkSource, options: F
         return { type: 'error', errorMessage: error instanceof Error ? error.message : String(error), ...(targetId ? { sessionId: targetId } : {}) };
     }
 }
+
+/**
+ * Revalidates the attached worker identity and reconciles the current effective
+ * permission policy BEFORE retrying first-turn staging on an already-attached
+ * side-chat target (V2R1-P0-2). Ensures a policy confirmed after partial spawn
+ * (e.g., parent entered discussion mode and user chose confirm/`default`) is
+ * actually applied and acknowledged on the worker before sending.
+ */
+export async function reconcileSideChatTargetPermissionPolicy(args: {
+    parentRootSessionId: string;
+    sourceSessionId: string;
+    targetSessionId: string;
+    targetAgent: PortableForkAgent;
+    targetPermissionMode?: string | null;
+    expectedCodexAccountProfileId?: string | null;
+    magpieModel?: string | null;
+    launchRequestId?: string;
+}): Promise<{ ok: true; permissionMode: string | null } | { ok: false; errorMessage: string }> {
+    try {
+        assertAccountRuntime();
+        const state = storage.getState();
+        const sourceSession = state.sessions[args.sourceSessionId];
+        const sourceMeta = sourceSession?.metadata;
+        const sourceAgent = resolvePortableForkAgent(sourceMeta?.flavor);
+        if (!sourceSession || !sourceMeta?.machineId || !sourceMeta.path || !sourceAgent) {
+            return { ok: false, errorMessage: 'side-chat-source-unavailable' };
+        }
+        const targetSession = state.sessions[args.targetSessionId];
+        validateExistingTargetWorker({
+            targetSession,
+            targetAgent: args.targetAgent,
+            machineId: sourceMeta.machineId,
+            directory: sourceMeta.path,
+            expectedCodexAccountProfileId: args.expectedCodexAccountProfileId,
+            magpieModel: args.magpieModel,
+            sideChat: {
+                version: 1,
+                parentSessionId: args.parentRootSessionId,
+                ...(args.launchRequestId ? { launchRequestId: args.launchRequestId } : {}),
+            },
+        });
+        const effectiveSourcePermission = resolveEffectiveSourcePermissionMode(
+            sourceSession,
+            state.settings,
+            state.localSettings,
+        );
+        const resolvedPermissionMode = resolveForkPermissionMode({
+            sourceAgent,
+            targetAgent: args.targetAgent,
+            sourcePermissionMode: effectiveSourcePermission,
+            explicitTargetPermissionMode: args.targetPermissionMode,
+        });
+        if (args.targetAgent === 'antigravity'
+            && (resolvedPermissionMode === 'default' || resolvedPermissionMode === 'bypassPermissions')) {
+            const currentAcpMode = targetSession?.metadata?.acpPermissionMode;
+            if ((currentAcpMode && currentAcpMode !== resolvedPermissionMode)
+                || (isRestrictivePermissionMode(effectiveSourcePermission) && currentAcpMode !== resolvedPermissionMode)
+                || (args.targetPermissionMode === 'default' && currentAcpMode !== 'default')) {
+                if (!await sessionSetPermissionMode(args.targetSessionId, resolvedPermissionMode)) {
+                    return { ok: false, errorMessage: 'portable-fork-permission-policy-rejected' };
+                }
+                assertAccountRuntime();
+                const refreshed = storage.getState().sessions[args.targetSessionId];
+                if (refreshed?.metadata) {
+                    storage.getState().applySessions([{
+                        ...refreshed,
+                        metadata: { ...refreshed.metadata, acpPermissionMode: resolvedPermissionMode },
+                    }]);
+                }
+            }
+        }
+        const latestTarget = storage.getState().sessions[args.targetSessionId];
+        if (latestTarget?.metadata && latestTarget.metadata.forkPermissionMode !== (resolvedPermissionMode ?? undefined)) {
+            const updated = await sessionUpdateMetadata(
+                args.targetSessionId,
+                latestTarget.metadata,
+                latestTarget.metadataVersion,
+                metadata => ({
+                    ...metadata,
+                    forkPermissionMode: resolvedPermissionMode ?? undefined,
+                }),
+            );
+            assertAccountRuntime();
+            const postUpdate = storage.getState().sessions[args.targetSessionId];
+            if (postUpdate && postUpdate.metadataVersion <= updated.version) {
+                storage.getState().applySessions([{
+                    ...postUpdate,
+                    metadata: updated.metadata,
+                    metadataVersion: updated.version,
+                }]);
+            }
+        }
+        storage.getState().updateSessionPermissionMode(args.targetSessionId, resolvedPermissionMode);
+        return { ok: true, permissionMode: resolvedPermissionMode };
+    } catch (error) {
+        return {
+            ok: false,
+            errorMessage: error instanceof Error ? error.message : String(error),
+        };
+    }
+}

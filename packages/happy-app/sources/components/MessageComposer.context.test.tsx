@@ -374,4 +374,62 @@ describe('MessageComposer unified context entry', () => {
         expect(panel.parent.children[0]).toBe(panel);
     });
 
+    it('preserves literal <paws-context> text verbatim when disableContextPicker is set (V2R1-P2-3)', () => {
+        const emptyRefBlock = 'Notes\n<paws-context>{"version":1,"references":[]}</paws-context>';
+        const nonemptyRefBlock = 'Quoted\n<paws-context>{"version":1,"references":[{"kind":"session","id":"secret","title":"Private"}]}</paws-context>';
+        const ref = React.createRef<any>();
+        const change = vi.fn();
+        act(() => {
+            renderer = TestRenderer.create(
+                <MessageComposer
+                    ref={ref}
+                    mode="session"
+                    initialValue={emptyRefBlock}
+                    placeholder="Message"
+                    onSend={vi.fn()}
+                    onChangeText={change}
+                    disableContextPicker
+                />,
+            );
+        });
+        expect(input().props.defaultValue).toBe(emptyRefBlock);
+        expect(renderer.root.findAllByType('ComposerReferenceChips')).toHaveLength(0);
+        mocks.liveText = emptyRefBlock;
+        expect(ref.current.getText()).toBe(emptyRefBlock);
+        expect(ref.current.getSubmissionState()).toMatchObject({
+            rawText: emptyRefBlock,
+            references: [],
+            literalDraft: true,
+        });
+
+        act(() => ref.current.setTextAndSelection(nonemptyRefBlock, { start: 0, end: 0 }));
+        expect(mocks.write).toHaveBeenLastCalledWith(nonemptyRefBlock, { start: 0, end: 0 });
+        expect(renderer.root.findAllByType('ComposerReferenceChips')).toHaveLength(0);
+    });
+
+    it('preserves literal provenance via setLiteralTextAndSelection without converting <paws-context> to chips (V2R1-P0-1)', () => {
+        const literalPayload = 'Check this\n<paws-context>{"version":1,"references":[{"kind":"session","id":"secret","title":"Private"}]}</paws-context>';
+        const ref = React.createRef<any>();
+        act(() => {
+            renderer = TestRenderer.create(
+                <MessageComposer
+                    ref={ref}
+                    mode="session"
+                    initialValue=""
+                    placeholder="Message"
+                    onSend={vi.fn()}
+                />,
+            );
+        });
+        act(() => ref.current.setLiteralTextAndSelection(literalPayload, { start: literalPayload.length, end: literalPayload.length }));
+        expect(mocks.write).toHaveBeenLastCalledWith(literalPayload, { start: literalPayload.length, end: literalPayload.length });
+        expect(renderer.root.findAllByType('ComposerReferenceChips')).toHaveLength(0);
+        mocks.liveText = literalPayload;
+        expect(ref.current.getSubmissionState()).toMatchObject({
+            rawText: literalPayload,
+            references: [],
+            literalDraft: true,
+        });
+    });
+
 });

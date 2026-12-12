@@ -55,6 +55,10 @@ export interface SpawnSessionArgs {
     annotationReview?: import('@/sync/messageStagingQueue').StagedMessage['annotationReview'];
     /** Literal quoted-annotation prefix prepended strictly after composer reference resolution. */
     literalAnnotationPrefix?: string;
+    /** Preserves literal provenance so recovered/edited drafts never resolve raw `<paws-context>` tags (V2R1-P0-1). */
+    literalDraft?: boolean;
+    /** Explicit structured references selected in the composer alongside a literal draft body. */
+    composerReferences?: readonly import('@/sync/composerReferences').ComposerReference[];
     /** Literal side-chat bring-back snippets appended strictly after composer reference resolution. */
     bringBackSnippets?: readonly BringBackSnippet[];
     /** Image attachments to send with the initial message (claude-only). */
@@ -449,6 +453,8 @@ export function createSessionSpawner(options: SessionSpawnerOptions = {}) {
                 pending.receipt = await sync.sendMessage(pending.sessionId, pending.args.prompt, { source: 'new_session',
                     ...(pending.args.displayText !== undefined ? { displayText: pending.args.displayText } : {}),
                     ...(pending.args.annotationReview ? { annotationReview: pending.args.annotationReview } : {}),
+                    ...(pending.args.literalDraft ? { skipComposerReferenceResolution: true } : {}),
+                    ...(pending.args.literalDraft && pending.args.composerReferences?.length ? { explicitComposerReferences: pending.args.composerReferences } : {}),
                     ...(literalContextPrefix ? { literalContextPrefix } : {}),
                     ...(literalDisplayPrefix ? { literalDisplayPrefix } : {}),
                     attachments: pending.args.images?.length ? pending.args.images : undefined, modeMeta,
@@ -493,6 +499,8 @@ export function createSessionSpawner(options: SessionSpawnerOptions = {}) {
                         receipt = await sync.sendMessage(pending.sessionId, pending.args.prompt, { source: 'new_session', attachments,
                             ...(pending.args.displayText !== undefined ? { displayText: pending.args.displayText } : {}),
                             ...(pending.args.annotationReview ? { annotationReview: pending.args.annotationReview } : {}),
+                            ...(pending.args.literalDraft ? { skipComposerReferenceResolution: true } : {}),
+                            ...(pending.args.literalDraft && pending.args.composerReferences?.length ? { explicitComposerReferences: pending.args.composerReferences } : {}),
                             ...(literalContextPrefix ? { literalContextPrefix } : {}),
                             ...(literalDisplayPrefix ? { literalDisplayPrefix } : {}),
                             ...(pending.handoff || assertPrepared ? { isCurrent } : {}),

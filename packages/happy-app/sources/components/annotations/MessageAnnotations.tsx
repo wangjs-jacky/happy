@@ -11,6 +11,8 @@ export type AnnotationComposerProps = {
     onMoveAnnotationsToSideChat?: (ids: string[]) => void;
     transferDirection?: 'to-sidechat' | 'to-main';
     dragDisabled?: boolean;
+    /** Freeze edit/remove actions while a first-turn draft snapshot is materializing (V2R1-P1-1). */
+    readOnly?: boolean;
 };
 export function AnnotatableMessage({ children }: AnnotationSourceProps) { return <>{children}</>; }
 export function AnnotationComposer(_props: AnnotationComposerProps) { return null; }

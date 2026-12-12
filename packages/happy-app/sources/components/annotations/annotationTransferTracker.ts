@@ -34,6 +34,33 @@ export function getTransferredAnnotations(parentSessionId: string): readonly Tra
     return recordsByParent.get(parentSessionId) ?? EMPTY_TRANSFERRED;
 }
 
+/**
+ * Computes one stable display number per non-file message annotation shared by
+ * transcript badges, composer pills, editors, and transferred-badge recording so
+ * file annotations never shift message numbers and sequential moves never collide
+ * on `#1` (V2R1-P2-10).
+ */
+export function resolveMessageAnnotationNumbers(
+    activeAnnotations: readonly MessageAnnotation[],
+    transferred: readonly TransferredAnnotationRecord[],
+): Map<string, number> {
+    const numbers = new Map<string, number>();
+    const used = new Set<number>();
+    for (const entry of transferred) {
+        numbers.set(entry.annotation.id, entry.number);
+        used.add(entry.number);
+    }
+    let nextNumber = 1;
+    for (const item of activeAnnotations) {
+        if (item.file || numbers.has(item.id)) continue;
+        while (used.has(nextNumber)) nextNumber += 1;
+        numbers.set(item.id, nextNumber);
+        used.add(nextNumber);
+        nextNumber += 1;
+    }
+    return numbers;
+}
+
 export function recordTransferredAnnotations(
     parentSessionId: string,
     entries: readonly TransferredAnnotationRecord[],

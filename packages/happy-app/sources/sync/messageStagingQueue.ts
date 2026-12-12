@@ -3,6 +3,7 @@ import type { MessageAnnotation } from '@/components/annotations/annotationDraft
 import type { AnnotationReview } from '@/components/annotations/annotationMessage';
 import type { BringBackSnippet } from '@/components/sideChat/bringBackDraft';
 import type { AttachmentPreview } from './attachmentTypes';
+import type { ComposerReference } from './composerReferences';
 import type { MessageModeMeta } from './messageMeta';
 
 export class StagedAttachmentSaveError extends Error {
@@ -25,6 +26,10 @@ export type StagedMessage = {
     annotationReview?: AnnotationReview;
     /** Literal quoted-annotation prefix prepended strictly after composer reference resolution (R2-P0-4). */
     literalAnnotationPrefix?: string;
+    /** Preserves literal provenance so edited/recovered turns never parse raw `<paws-context>` markup as private references (V2R1-P0-1). */
+    literalDraft?: boolean;
+    /** Explicit structured references selected in the composer alongside a literal draft body. */
+    composerReferences?: readonly ComposerReference[];
     bringBackSnippets?: readonly BringBackSnippet[];
     fileReference?: import('@/components/fileWorkspace/context').FileReference;
     attachments?: AttachmentPreview[];

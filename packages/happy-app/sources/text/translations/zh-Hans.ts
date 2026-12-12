@@ -1063,6 +1063,7 @@ export const zhHans: TranslationStructure = {
         transferFailed: '移动批注失败，原有草稿已原样保留。',
         loadingLatestFailed: '无法拉取侧聊最新消息，已取消过时摘要。',
         codexAccountLoading: '正在校验 Codex 账号绑定…',
+        codexAccountError: '校验 Codex 账号绑定失败，请重试后再发送。',
         permissionPolicyRequired: '当前会话为只读权限，目标 Agent 无法自动沿用同等只读约束，请明确选择权限策略或改用支持只读的 Agent。',
         useConfirmPolicy: '改用询问确认 (default)',
         permissionPolicySelected: '已明确确认：询问确认 (default)',

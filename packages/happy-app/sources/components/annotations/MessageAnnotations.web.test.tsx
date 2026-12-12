@@ -402,5 +402,74 @@ describe('side-chat draggable annotation pills and transferred indicators', () =
         expect(returnSingleButtons).toHaveLength(2);
         act(() => returnSingleButtons[1].click());
         expect(onReturn).toHaveBeenLastCalledWith(sideSessionId, [second.id]);
+
+        // Read-only mode freezes summary/edit/remove actions while materializing (V2R1-P1-1)
+        act(() => root.render(
+            <SideChatMessageContext.Provider value={{
+                parentSessionId: 'parent-1',
+                sideSessionId,
+                sideChatTitle: '侧聊',
+                sideChatAgentLabel: 'Codex',
+                onBringSingleMessage: vi.fn(),
+                onReturnAnnotationsToParent: onReturn,
+            }}>
+                <AnnotationComposer sessionId={sideSessionId} readOnly dragDisabled />
+            </SideChatMessageContext.Provider>,
+        ));
+        expect((document.querySelector('[data-testid=annotation-summary]') as HTMLButtonElement).disabled).toBe(true);
+        expect(document.querySelector('[data-testid=annotation-list]')).toBeNull();
+    });
+
+    it('keeps message annotation numbers independent of file annotations and non-colliding across sequential moves (V2R1-P2-10)', async () => {
+        const { resolveMessageAnnotationNumbers } = await import('./annotationTransferTracker');
+        const fileAnn = { id: 'f1', messageId: 'file:a.ts', quote: 'code', anchorText: 'code', start: 0, end: 4, comment: 'c', revision: 0, file: { path: 'a.ts', hash: 'h1' } };
+        const msg1 = { id: 'm1', messageId: 'msg-1', quote: 'one', anchorText: 'one', start: 0, end: 3, comment: 'c1', revision: 0 };
+        const msg2 = { id: 'm2', messageId: 'msg-1', quote: 'two', anchorText: 'two', start: 4, end: 7, comment: 'c2', revision: 0 };
+
+        const initial = resolveMessageAnnotationNumbers([fileAnn, msg1, msg2], []);
+        expect(initial.get('m1')).toBe(1);
+        expect(initial.get('m2')).toBe(2);
+        expect(initial.has('f1')).toBe(false);
+
+        // After moving msg1 (#1), msg2 remains #2 (never collides on #1)
+        const afterFirstMove = resolveMessageAnnotationNumbers([fileAnn, msg2], [{
+            annotation: msg1,
+            number: 1,
+            targetKey: 'draft-1',
+            targetTitle: 'Side',
+            tabId: 't1',
+        }]);
+        expect(afterFirstMove.get('m1')).toBe(1);
+        expect(afterFirstMove.get('m2')).toBe(2);
+    });
+
+    it('shows Return to main inside a live side-chat transcript badge editor (V2R1-P2-9)', async () => {
+        const { SideChatMessageContext } = await import('../sideChat/SideChatMessageContext');
+        const sideSessionId = `side-badge-${++session}`;
+        const item = annotationDraftStore.add(sideSessionId, { messageId: 'm1', quote: 'Live child quote', anchorText: 'Live child quote', start: 0, end: 16 }, 'check');
+        const onReturn = vi.fn();
+
+        act(() => root.render(
+            <SideChatMessageContext.Provider value={{
+                parentSessionId: 'parent-1',
+                sideSessionId,
+                sideChatTitle: '侧聊',
+                sideChatAgentLabel: 'Codex',
+                onBringSingleMessage: vi.fn(),
+                onReturnAnnotationsToParent: onReturn,
+            }}>
+                <AnnotatableMessage sessionId={sideSessionId} messageId="m1" enabled>
+                    <p>Live child quote here</p>
+                </AnnotatableMessage>
+            </SideChatMessageContext.Provider>,
+        ));
+
+        const badge = document.querySelector('[data-testid=annotation-badge]') as HTMLButtonElement;
+        expect(badge).not.toBeNull();
+        act(() => badge.click());
+        const returnBtn = document.querySelector('[data-testid=annotation-editor-return-main]') as HTMLButtonElement;
+        expect(returnBtn).not.toBeNull();
+        act(() => returnBtn.click());
+        expect(onReturn).toHaveBeenCalledWith(sideSessionId, [item.id]);
     });
 });

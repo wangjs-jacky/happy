@@ -15,14 +15,19 @@ import {
     listSessionSideChats,
     materializeSideChatSession,
     promoteSideChatSession,
+    reconcileSideChatTargetPermissionPolicy,
     resolvePortableForkAgent,
 } from '@/sync/sideChatSession';
 import { messageStagingQueue, stageSessionMessage } from '@/sync/messageStagingQueueRuntime';
 import { runDraftExclusive } from './sideChatDraftLocks';
+import {
+    flushPersistedSideChatDrafts,
+    hasSideChatFirstTurnReceipt,
+    recordSideChatFirstTurnReceipt,
+} from './sideChatDraftPersistence';
 import { getSessionName } from '@/utils/sessionUtils';
 import { describeSpawnSessionError } from '@/utils/spawnSessionError';
-import { MessageComposer } from '@/components/MessageComposer';
-import type { MultiTextInputHandle } from '@/components/MultiTextInput';
+import { MessageComposer, type MessageComposerHandle } from '@/components/MessageComposer';
 import { DesktopReadingWidthContext } from '@/components/DesktopReadingWidth';
 import {
     annotationDraftStore,
@@ -276,6 +281,7 @@ function SideChatDraftView({
     parentConversationSessionIds,
     parentSession,
     tab,
+    active,
     onTransferAnnotationsToTarget,
     onReturnAnnotationsToParent,
 }: {
@@ -284,6 +290,7 @@ function SideChatDraftView({
     parentConversationSessionIds: readonly string[];
     parentSession: Session;
     tab: SideChatDraftTab;
+    active: boolean;
     onTransferAnnotationsToTarget: SideChatWorkspaceProps['onTransferAnnotationsToTarget'];
     onReturnAnnotationsToParent?: SideChatWorkspaceProps['onReturnAnnotationsToParent'];
 }) {
@@ -291,9 +298,9 @@ function SideChatDraftView({
     const c = theme.colors;
     const activeDrag = useActiveAnnotationDrag();
     const [dragOver, setDragOver] = React.useState(false);
-    const [paneWidth, setPaneWidth] = React.useState(0);
+    const [paneSize, setPaneSize] = React.useState({ width: 0, height: 0 });
     const dropRef = React.useRef<HTMLDivElement>(null);
-    const composerInputRef = React.useRef<MultiTextInputHandle>(null);
+    const composerInputRef = React.useRef<MessageComposerHandle>(null);
     const sendQueuedRef = React.useRef(false);
     const materializingRef = React.useRef(tab.materializing);
     materializingRef.current = tab.materializing;
@@ -333,17 +340,22 @@ function SideChatDraftView({
         magpieModel?: string | null;
         targetPermissionMode?: string | null;
     }) => {
-        if (launchLocked) return;
+        if (!active || launchLocked) return;
         updateDraft(parentRootSessionId, tab.id, {
             ...patch,
             ...(patch.agent !== tab.agent ? { targetPermissionMode: undefined } : {}),
         });
-    }, [launchLocked, parentRootSessionId, tab.agent, tab.id, updateDraft]);
+    }, [active, launchLocked, parentRootSessionId, tab.agent, tab.id, updateDraft]);
 
     const {
         modeSelector,
         liveCodexProfile,
         codexProfileUnresolved,
+        codexAccountLoading,
+        codexAccountError,
+        retryCodexAccounts,
+        effectiveModelMode,
+        effectiveEffortLevel,
     } = useSideChatDraftModeSelector({
         parentSession,
         draftId: tab.id,
@@ -354,19 +366,28 @@ function SideChatDraftView({
         expectedCodexAccountProfileId: tab.expectedCodexAccountProfileId,
         magpieModel: tab.magpieModel,
         launchLocked,
+        active,
         onChange: handleSelectionPatch,
     });
 
     React.useEffect(() => {
         const el = dropRef.current;
         if (!el) return;
-        const updateWidth = () => {
-            const next = Math.round(el.getBoundingClientRect().width);
-            if (next > 0) setPaneWidth(current => (current === next ? current : next));
+        const updateSize = () => {
+            const rect = el.getBoundingClientRect();
+            const nextWidth = Math.round(rect.width);
+            const nextHeight = Math.round(rect.height);
+            if (nextWidth > 0 || nextHeight > 0) {
+                setPaneSize(current => (
+                    current.width === nextWidth && current.height === nextHeight
+                        ? current
+                        : { width: nextWidth, height: nextHeight }
+                ));
+            }
         };
-        updateWidth();
+        updateSize();
         if (typeof ResizeObserver === 'undefined') return;
-        const observer = new ResizeObserver(updateWidth);
+        const observer = new ResizeObserver(updateSize);
         observer.observe(el);
         return () => observer.disconnect();
     }, []);
@@ -440,27 +461,52 @@ function SideChatDraftView({
                     if (frozenText.trim().length === 0 && frozenAnnotations.length === 0 && !liveTab.firstTurnAccepted) return;
 
                     const frozenAgent = liveTab.agent;
-                    const frozenModelMode = liveTab.modelMode;
-                    const frozenEffortLevel = liveTab.effortLevel;
+                    const frozenModelMode = liveTab.modelMode ?? effectiveModelMode;
+                    const frozenEffortLevel = liveTab.effortLevel ?? effectiveEffortLevel;
                     const frozenFastMode = liveTab.fastMode;
                     const frozenMagpieModel = liveTab.magpieModel ?? null;
                     const frozenExpectedCodexProfile = frozenAgent === 'codex'
                         ? (frozenMagpieModel ? null : (liveTab.expectedCodexAccountProfileId !== undefined ? liveTab.expectedCodexAccountProfileId : liveCodexProfile))
                         : undefined;
+                    if (frozenAgent === 'codex' && !frozenMagpieModel && frozenExpectedCodexProfile === undefined) {
+                        updateDraft(parentRootSessionId, liveTab.id, {
+                            materializing: false,
+                            error: t('sideChat.codexAccountError'),
+                        });
+                        return;
+                    }
                     const frozenPermissionMode = liveTab.targetPermissionMode;
                     const frozenLaunchRequestId = liveTab.launchRequestId;
                     const firstTurnSubmissionId = `sidechat-first-turn:${frozenLaunchRequestId}`;
                     let existingTargetId = liveTab.pendingTargetSessionId ?? undefined;
                     let newSessionId = existingTargetId ?? '';
+                    const wasPreSpawnUnlocked = !liveTab.pendingTargetSessionId && !liveTab.pendingTargetAttached && !liveTab.spawnOutcomeUnknown;
 
-                    // Durably persist `spawnOutcomeUnknown: true` and latest typed text BEFORE calling spawn so
-                    // reloading mid-launch keeps the picker locked and prevents launchRequestId config mismatch (R3-P1-3).
+                    // Durably persist the frozen launch configuration (including resolved Codex profile,
+                    // effective model/effort, typed text, and `spawnOutcomeUnknown: true`) BEFORE calling
+                    // spawn so reload or binding changes mid-launch cannot alter identity (R3-P1-3, V2R1-P1-8, V2R1-P1-10).
                     updateDraft(parentRootSessionId, liveTab.id, {
                         ...(frozenText !== liveTab.draftText ? { draftText: frozenText } : {}),
+                        ...(wasPreSpawnUnlocked && frozenModelMode !== liveTab.modelMode ? { modelMode: frozenModelMode } : {}),
+                        ...(wasPreSpawnUnlocked && frozenEffortLevel !== liveTab.effortLevel ? { effortLevel: frozenEffortLevel } : {}),
+                        ...(wasPreSpawnUnlocked && frozenAgent === 'codex' && frozenExpectedCodexProfile !== undefined
+                            ? { expectedCodexAccountProfileId: frozenExpectedCodexProfile }
+                            : {}),
                         materializing: true,
                         ...(!liveTab.pendingTargetAttached ? { spawnOutcomeUnknown: true } : {}),
                         error: null,
                     });
+
+                    try {
+                        await flushPersistedSideChatDrafts();
+                    } catch {
+                        updateDraft(parentRootSessionId, liveTab.id, {
+                            materializing: false,
+                            ...(wasPreSpawnUnlocked ? { spawnOutcomeUnknown: false } : {}),
+                            error: t('common.retry'),
+                        });
+                        return;
+                    }
 
                     if (!liveTab.pendingTargetAttached || !existingTargetId) {
                         // If a prior spawn had an unknown network outcome, refresh sessions first and
@@ -535,34 +581,82 @@ function SideChatDraftView({
                             pendingTargetAttached: true,
                             spawnOutcomeUnknown: false,
                         });
+                        try {
+                            await flushPersistedSideChatDrafts();
+                        } catch {
+                            updateDraft(parentRootSessionId, liveTab.id, {
+                                materializing: false,
+                                error: t('common.retry'),
+                            });
+                            return;
+                        }
+                    } else {
+                        // Revalidate worker identity and reconcile/confirm the current effective
+                        // permission policy on the already-attached worker before retrying staging (V2R1-P0-2).
+                        const reconciled = await reconcileSideChatTargetPermissionPolicy({
+                            parentRootSessionId,
+                            sourceSessionId: parentExecutionSessionId,
+                            targetSessionId: existingTargetId,
+                            targetAgent: frozenAgent,
+                            targetPermissionMode: frozenPermissionMode,
+                            expectedCodexAccountProfileId: frozenExpectedCodexProfile,
+                            magpieModel: frozenMagpieModel,
+                            launchRequestId: frozenLaunchRequestId,
+                        });
+                        if (!reconciled.ok) {
+                            const detail = reconciled.errorMessage === 'portable-fork-permission-policy-required'
+                                ? t('sideChat.permissionPolicyRequired')
+                                : (reconciled.errorMessage || t('sideChat.startFailed'));
+                            updateDraft(parentRootSessionId, liveTab.id, {
+                                materializing: false,
+                                error: detail,
+                            });
+                            return;
+                        }
                     }
 
                     const snippetSeed = frozenText.trim() || frozenAnnotations[0]?.comment || frozenAnnotations[0]?.quote || t('sideChat.tabTitle');
                     const derivedTitle = snippetSeed.replace(/\s+/g, ' ').slice(0, 32);
                     const annotated = formatAnnotatedMessageFromSnapshot(liveTab.draftKey, frozenText, frozenAnnotations);
 
-                    // Prevent duplicate first turns after reload or second-tab retries:
-                    // check persisted acceptance, deterministic staging queue ID, pending outbox,
-                    // and existing target transcript before calling stageSessionMessage (R3-P1-4).
+                    // Reconcile strictly by our exact deterministic firstTurnSubmissionId (durable
+                    // receipt, staging queue ID, exact outbox localId, or transcript localId) so
+                    // unrelated activity from another client can never retire an unsent first turn,
+                    // and a failed history read never silently replays (R3-P1-4, V2R1-P1-9).
                     let alreadyAccepted = liveTab.firstTurnAccepted
+                        || hasSideChatFirstTurnReceipt(firstTurnSubmissionId)
                         || Boolean(messageStagingQueue?.getSnapshot?.().messages.some(m => m.id === firstTurnSubmissionId))
-                        || Boolean(sync.hasPendingOutboxMessagesForSession?.(newSessionId));
-                    if (!alreadyAccepted && liveTab.pendingTargetAttached && existingTargetId) {
+                        || Boolean(sync.hasPendingOutboxLocalId?.(newSessionId, firstTurnSubmissionId));
+                    if (!alreadyAccepted && liveTab.pendingTargetAttached && existingTargetId && typeof sync.ensureMessagesLoaded === 'function') {
                         try {
-                            await sync.ensureMessagesLoaded?.(newSessionId);
+                            await sync.ensureMessagesLoaded(newSessionId);
                         } catch {
-                            // Proceed to check cached messages if load fails.
+                            updateDraft(parentRootSessionId, liveTab.id, {
+                                materializing: false,
+                                error: t('common.retry'),
+                            });
+                            return;
                         }
-                        const existingMessages = storage.getState().sessionMessages?.[newSessionId]?.messages ?? [];
-                        if (existingMessages.some(m => m.kind === 'user-text')) {
+                        const msgBucket = storage.getState().sessionMessages?.[newSessionId];
+                        if (msgBucket && msgBucket.isLoaded === false) {
+                            updateDraft(parentRootSessionId, liveTab.id, {
+                                materializing: false,
+                                error: t('common.retry'),
+                            });
+                            return;
+                        }
+                        const existingMessages = msgBucket?.messages ?? [];
+                        if (existingMessages.some(m => m.kind === 'user-text' && m.localId === firstTurnSubmissionId)) {
                             alreadyAccepted = true;
+                            await recordSideChatFirstTurnReceipt(firstTurnSubmissionId).catch(() => {});
                         }
                     }
 
                     if (!alreadyAccepted) {
-                        // SideChatDraftView disables composer reference picking: send quoted annotations
-                        // (and any literal `<paws-context>` pasted text) via literalAnnotationPrefix so
-                        // private conversation references can never be resolved from quotes (R2-P0-4).
+                        // SideChatDraftView disables composer reference picking: always mark literalDraft=true
+                        // and send quoted annotations (or literal `<paws-context>` pasted text) via
+                        // literalAnnotationPrefix so neither initial send nor queued Edit can ever resolve
+                        // private conversation references (R2-P0-4, V2R1-P0-1).
                         const stageHasLiteralQuotes = annotated.annotations.length > 0 || frozenText.includes('<paws-context');
                         try {
                             await stageSessionMessage(
@@ -573,6 +667,7 @@ function SideChatDraftView({
                                 annotated.annotations.length > 0
                                     ? {
                                         submissionId: firstTurnSubmissionId,
+                                        literalDraft: true,
                                         draftText: frozenText,
                                         displayText: annotated.displayText,
                                         annotations: annotated.annotations,
@@ -582,12 +677,14 @@ function SideChatDraftView({
                                     : stageHasLiteralQuotes
                                         ? {
                                             submissionId: firstTurnSubmissionId,
+                                            literalDraft: true,
                                             draftText: frozenText,
                                             displayText: frozenText,
                                             literalAnnotationPrefix: frozenText,
                                         }
                                         : {
                                             submissionId: firstTurnSubmissionId,
+                                            literalDraft: true,
                                         },
                             );
                         } catch {
@@ -601,7 +698,9 @@ function SideChatDraftView({
                             });
                             return;
                         }
+                        await recordSideChatFirstTurnReceipt(firstTurnSubmissionId).catch(() => {});
                         updateDraft(parentRootSessionId, liveTab.id, { firstTurnAccepted: true });
+                        await flushPersistedSideChatDrafts().catch(() => {});
                     }
 
                     // Cleanup runs strictly AFTER queue acceptance; a cleanup failure must never restore already-accepted work!
@@ -627,6 +726,8 @@ function SideChatDraftView({
             materializingRef.current = false;
         }
     }, [
+        effectiveEffortLevel,
+        effectiveModelMode,
         liveCodexProfile,
         parentConversationSessionIds,
         parentExecutionSessionId,
@@ -638,6 +739,14 @@ function SideChatDraftView({
         updateDraft,
     ]);
 
+    const compactDraftComposer = paneSize.width > 0 && paneSize.width < 420;
+    const maxInputHeight = paneSize.height > 0
+        ? Math.max(72, Math.min(260, Math.floor(paneSize.height * 0.34)))
+        : 220;
+    const maxContextHeight = paneSize.height > 0
+        ? Math.max(64, Math.min(180, Math.floor(paneSize.height * 0.24)))
+        : 140;
+
     return (
         <div
             ref={dropRef}
@@ -647,6 +756,7 @@ function SideChatDraftView({
                 width: '100%',
                 minWidth: 0,
                 minHeight: 0,
+                overflow: 'hidden',
                 boxSizing: 'border-box',
                 display: 'flex',
                 flexDirection: 'column',
@@ -660,7 +770,7 @@ function SideChatDraftView({
                 transition: 'background-color 140ms ease',
             }}
         >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '0 14px', color: c.textSecondary, fontSize: 11 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '0 14px', color: c.textSecondary, fontSize: 11, flexShrink: 0 }}>
                 <span style={{ flex: 1, height: 1, background: c.divider }} />
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '80%' }}>
                     {t('sideChat.contextFrom', { title: parentTitle })}
@@ -668,14 +778,56 @@ function SideChatDraftView({
                 <span style={{ flex: 1, height: 1, background: c.divider }} />
             </div>
 
-            <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', padding: '12px 18px', textAlign: 'center', gap: 10 }}>
+            <div style={{ flex: '1 1 0', minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', padding: '8px 18px', textAlign: 'center', gap: 10 }}>
                 <div style={{ fontSize: 13, color: c.textSecondary, lineHeight: 1.65, maxWidth: 320 }}>
                     {tab.materializing
                         ? t('sideChat.startingSideChat')
-                        : codexProfileUnresolved
+                        : codexAccountLoading
                             ? t('sideChat.codexAccountLoading')
                             : t('sideChat.emptyHint')}
                 </div>
+                {codexAccountError && (
+                    <div
+                        role="alert"
+                        data-testid="sidechat-codex-account-error"
+                        style={{
+                            display: 'flex',
+                            flexWrap: 'wrap',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            gap: 8,
+                            padding: '8px 12px',
+                            borderRadius: 10,
+                            border: `1px solid ${c.divider}`,
+                            background: c.surfaceHigh,
+                            color: c.textDestructive,
+                            fontSize: 12,
+                            maxWidth: 320,
+                        }}
+                    >
+                        <span>{t('sideChat.codexAccountError')}</span>
+                        {retryCodexAccounts && (
+                            <button
+                                type="button"
+                                data-testid="sidechat-codex-account-retry"
+                                onClick={() => { void retryCodexAccounts(); }}
+                                style={{
+                                    border: `1px solid ${c.divider}`,
+                                    borderRadius: 8,
+                                    padding: '4px 10px',
+                                    background: c.surface,
+                                    color: c.text,
+                                    font: 'inherit',
+                                    fontSize: 12,
+                                    fontWeight: 500,
+                                    cursor: 'pointer',
+                                }}
+                            >
+                                {t('common.retry')}
+                            </button>
+                        )}
+                    </div>
+                )}
                 {isIncomingDrag && (
                     <div
                         data-testid="sidechat-draft-drop-hint"
@@ -799,8 +951,8 @@ function SideChatDraftView({
 
             {/* Reuse the real main-session MessageComposer (DreamSkin frosted surface, real AnnotationComposer
                 inside the composer card with bi-directional drag, and real SessionComposerModeSelector!). */}
-            <div style={{ width: '100%', minWidth: 0, flexShrink: 0 }}>
-                <DesktopReadingWidthContext.Provider value={paneWidth || 720}>
+            <div style={{ width: '100%', minWidth: 0, maxHeight: '100%', minHeight: 0, flexShrink: 0 }}>
+                <DesktopReadingWidthContext.Provider value={paneSize.width || 720}>
                     <MessageComposer
                         ref={composerInputRef}
                         mode="session"
@@ -810,6 +962,10 @@ function SideChatDraftView({
                         onSend={() => { void handleSendDraft(); }}
                         isSending={tab.materializing}
                         isSendDisabled={sendDisabled}
+                        editable={!tab.materializing}
+                        compact={compactDraftComposer}
+                        maxInputHeight={maxInputHeight}
+                        maxContextHeight={maxContextHeight}
                         blockSend={false}
                         hasContext={draftAnnotations.length > 0 || tab.firstTurnAccepted}
                         contextContent={
@@ -817,6 +973,7 @@ function SideChatDraftView({
                                 sessionId={tab.draftKey}
                                 transferDirection="to-main"
                                 dragDisabled={tab.materializing}
+                                readOnly={tab.materializing}
                                 onMoveAnnotationsToSideChat={tab.materializing ? undefined : handleReturnAnnotations}
                             />
                         }
@@ -835,6 +992,7 @@ function SideChatLiveSessionView({
     parentRootSessionId,
     tab,
     liveSession,
+    active,
     renderEmbeddedSession,
     onTransferAnnotationsToTarget,
     onReturnAnnotationsToParent,
@@ -843,7 +1001,8 @@ function SideChatLiveSessionView({
     parentRootSessionId: string;
     tab: SideChatSessionTab;
     liveSession: Session | undefined;
-    renderEmbeddedSession: (sessionId: string) => React.ReactNode;
+    active: boolean;
+    renderEmbeddedSession: SideChatWorkspaceProps['renderEmbeddedSession'];
     onTransferAnnotationsToTarget: SideChatWorkspaceProps['onTransferAnnotationsToTarget'];
     onReturnAnnotationsToParent?: SideChatWorkspaceProps['onReturnAnnotationsToParent'];
     onCloseTab: () => void;
@@ -1156,7 +1315,7 @@ function SideChatLiveSessionView({
             )}
             <div style={{ flex: 1, width: '100%', minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
                 <SideChatMessageContext.Provider value={contextValue}>
-                    {renderEmbeddedSession(tab.sessionId)}
+                    {renderEmbeddedSession(tab.sessionId, { active })}
                 </SideChatMessageContext.Provider>
             </div>
         </div>
@@ -1247,6 +1406,185 @@ function SideChatLinkedView({
     );
 }
 
+function SideChatTabPill({
+    tab,
+    index,
+    isActive,
+    isHovered,
+    canClose,
+    tabRef,
+    onHoverEnter,
+    onHoverLeave,
+    onSelect,
+    onKeyDown,
+    onClose,
+    onDropAnnotations,
+}: {
+    tab: SideChatTab;
+    index: number;
+    isActive: boolean;
+    isHovered: boolean;
+    canClose: boolean;
+    tabRef: (el: HTMLButtonElement | null) => void;
+    onHoverEnter: () => void;
+    onHoverLeave: () => void;
+    onSelect: () => void;
+    onKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => void;
+    onClose: (wasFocused: boolean) => void;
+    onDropAnnotations: (
+        sourceSessionId: string,
+        annotationIds: readonly string[],
+        target: { tabId: string; targetKey: string; targetTitle: string; targetSessionId?: string },
+    ) => void;
+}) {
+    const { theme } = useUnistyles();
+    const c = theme.colors;
+    const pillRef = React.useRef<HTMLDivElement>(null);
+    const [dragOver, setDragOver] = React.useState(false);
+    const onDropRef = React.useRef(onDropAnnotations);
+    onDropRef.current = onDropAnnotations;
+    const onSelectRef = React.useRef(onSelect);
+    onSelectRef.current = onSelect;
+
+    const isEligibleDropTab = (tab.kind === 'sidechat-draft' && !tab.materializing) || tab.kind === 'sidechat-session';
+
+    React.useEffect(() => {
+        const el = pillRef.current;
+        if (!el || !isEligibleDropTab) return;
+        const targetKey = tab.kind === 'sidechat-draft' ? tab.draftKey : tab.sessionId;
+        return registerAnnotationDropTarget({
+            element: el,
+            targetKey: `tab:${tab.id}:${targetKey}`,
+            canDrop: (payload) => {
+                if (tab.kind === 'sidechat-draft') {
+                    return !tab.materializing && payload.sourceSessionId !== tab.draftKey;
+                }
+                if (tab.kind === 'sidechat-session') {
+                    const sessions = storage.getState().sessions;
+                    const activeExecId = sessions[tab.sessionId]
+                        ? resolveConversationSessionId(sessions, tab.sessionId)
+                        : tab.sessionId;
+                    if (!activeExecId) return false;
+                    if (payload.sourceSessionId === activeExecId || payload.sourceSessionId === tab.sessionId) return false;
+                    const chain = sessions[tab.sessionId] ? getConversationSessionChain(sessions, tab.sessionId) : null;
+                    if (chain?.includes(payload.sourceSessionId)) return false;
+                    return true;
+                }
+                return false;
+            },
+            onDragEnter: () => setDragOver(true),
+            onDragLeave: () => setDragOver(false),
+            onDrop: (payload) => {
+                setDragOver(false);
+                if (tab.kind === 'sidechat-draft') {
+                    if (tab.materializing || payload.sourceSessionId === tab.draftKey) return;
+                    onSelectRef.current();
+                    onDropRef.current(payload.sourceSessionId, payload.annotationIds, {
+                        tabId: tab.id,
+                        targetKey: tab.draftKey,
+                        targetTitle: tab.title,
+                    });
+                    return;
+                }
+                if (tab.kind === 'sidechat-session') {
+                    const sessions = storage.getState().sessions;
+                    const activeExecId = sessions[tab.sessionId]
+                        ? resolveConversationSessionId(sessions, tab.sessionId)
+                        : tab.sessionId;
+                    if (!activeExecId) return;
+                    if (payload.sourceSessionId === activeExecId || payload.sourceSessionId === tab.sessionId) return;
+                    const chain = sessions[tab.sessionId] ? getConversationSessionChain(sessions, tab.sessionId) : null;
+                    if (chain?.includes(payload.sourceSessionId)) return;
+                    onSelectRef.current();
+                    onDropRef.current(payload.sourceSessionId, payload.annotationIds, {
+                        tabId: tab.id,
+                        targetKey: activeExecId,
+                        targetTitle: tab.title,
+                        targetSessionId: tab.sessionId,
+                    });
+                }
+            },
+        });
+    }, [isEligibleDropTab, tab]);
+
+    return (
+        <div
+            ref={pillRef}
+            data-testid={`sidechat-tab-pill-${tab.id}`}
+            data-drop-active={dragOver ? 'true' : undefined}
+            onMouseEnter={onHoverEnter}
+            onMouseLeave={onHoverLeave}
+            style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                maxWidth: 168,
+                minWidth: 0,
+                borderRadius: 8,
+                background: dragOver
+                    ? c.surfaceSelected
+                    : isActive
+                        ? c.surfaceSelected
+                        : isHovered
+                            ? c.surfacePressed
+                            : 'transparent',
+                border: `1px solid ${dragOver ? c.accent : isActive ? c.divider : 'transparent'}`,
+                flexShrink: 0,
+                transition: 'background-color 110ms ease, border-color 110ms ease',
+            }}
+        >
+            <button
+                ref={tabRef}
+                type="button"
+                role="tab"
+                tabIndex={isActive ? 0 : -1}
+                aria-selected={isActive}
+                data-testid={`sidechat-tab-${tab.id}`}
+                onClick={onSelect}
+                onKeyDown={event => onKeyDown(event, index)}
+                style={{
+                    border: 0,
+                    background: 'transparent',
+                    color: dragOver ? c.accent : isActive ? c.text : c.textSecondary,
+                    padding: '4px 8px',
+                    font: 'inherit',
+                    fontSize: 12,
+                    fontWeight: isActive || dragOver ? 600 : 400,
+                    cursor: 'pointer',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    maxWidth: canClose ? 136 : 164,
+                }}
+            >
+                {tab.title}
+            </button>
+            {canClose && (
+                <button
+                    type="button"
+                    data-testid={`sidechat-tab-close-${tab.id}`}
+                    aria-label={t('sideChat.close')}
+                    onClick={event => {
+                        const wasFocused = event.currentTarget === document.activeElement || isActive;
+                        onClose(wasFocused);
+                    }}
+                    style={{
+                        border: 0,
+                        background: 'transparent',
+                        color: c.textSecondary,
+                        padding: '4px 6px 4px 2px',
+                        cursor: 'pointer',
+                        font: 'inherit',
+                        fontSize: 12,
+                        lineHeight: 1,
+                    }}
+                >
+                    ×
+                </button>
+            )}
+        </div>
+    );
+}
+
 export function SideChatWorkspace({
     parentRootSessionId,
     parentExecutionSessionId,
@@ -1282,6 +1620,7 @@ export function SideChatWorkspace({
     const closeTab = useSideChatWorkspaceStore(state => state.closeTab);
     const toggleMaximized = useSideChatWorkspaceStore(state => state.toggleMaximized);
 
+    const tabStripRef = React.useRef<HTMLDivElement | null>(null);
     const tabRefs = React.useRef(new Map<string, HTMLButtonElement | null>());
     const launcherPrimaryRef = React.useRef<HTMLButtonElement | null>(null);
     const pendingFocusRestoreRef = React.useRef(false);
@@ -1399,6 +1738,29 @@ export function SideChatWorkspace({
         openLauncher(parentRootSessionId, t('sideChat.openPanel'));
     }, [activeTab?.kind, handleCreateSideChat, openLauncher, parentRootSessionId]);
 
+    const revealTabInStrip = React.useCallback((tabId: string) => {
+        const el = tabRefs.current.get(tabId);
+        if (!el) return;
+        const strip = tabStripRef.current;
+        if (strip && strip.clientWidth > 0 && el.offsetWidth > 0) {
+            const left = el.offsetLeft;
+            const right = left + el.offsetWidth;
+            if (left < strip.scrollLeft) {
+                strip.scrollLeft = left;
+            } else if (right > strip.scrollLeft + strip.clientWidth) {
+                strip.scrollLeft = right - strip.clientWidth;
+            }
+            return;
+        }
+        el.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }, []);
+
+    // Reveal the selected tab inside the horizontal overflow strip whenever activeTab changes (V2R1-P2-7).
+    React.useEffect(() => {
+        if (!activeTab) return;
+        revealTabInStrip(activeTab.id);
+    }, [activeTab?.id, revealTabInStrip]);
+
     // Restore keyboard focus cleanly to the surviving active tab (or launcher) after closing a tab.
     React.useEffect(() => {
         if (!pendingFocusRestoreRef.current || !activeTab) return;
@@ -1407,7 +1769,8 @@ export function SideChatWorkspace({
             ? (launcherPrimaryRef.current ?? tabRefs.current.get(activeTab.id))
             : tabRefs.current.get(activeTab.id);
         focusTarget?.focus({ preventScroll: true });
-    }, [activeTab?.id, activeTab?.kind, tabs.length]);
+        revealTabInStrip(activeTab.id);
+    }, [activeTab?.id, activeTab?.kind, revealTabInStrip, tabs.length]);
 
     const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
         if (tabs.length <= 1) return;
@@ -1421,6 +1784,7 @@ export function SideChatWorkspace({
         const nextTab = tabs[nextIndex];
         setActiveTab(parentRootSessionId, nextTab.id);
         tabRefs.current.get(nextTab.id)?.focus({ preventScroll: true });
+        revealTabInStrip(nextTab.id);
     };
 
     return (
@@ -1455,81 +1819,38 @@ export function SideChatWorkspace({
                     minWidth: 0,
                 }}
             >
-                <div style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 4, overflowX: 'auto' }}>
+                <div
+                    ref={tabStripRef}
+                    data-testid="sidechat-tab-strip"
+                    style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 4, overflowX: 'auto' }}
+                >
                     {tabs.map((tab, index) => {
                         const isActive = tab.id === activeTab?.id;
                         const isHovered = hoveredTabId === tab.id;
                         const canClose = (tabs.length > 1 || tab.kind !== 'launcher')
                             && !(tab.kind === 'sidechat-draft' && tab.materializing);
                         return (
-                            <div
+                            <SideChatTabPill
                                 key={tab.id}
-                                onMouseEnter={() => setHoveredTabId(tab.id)}
-                                onMouseLeave={() => setHoveredTabId(current => (current === tab.id ? null : current))}
-                                style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    maxWidth: 168,
-                                    minWidth: 0,
-                                    borderRadius: 8,
-                                    background: isActive ? c.surfaceSelected : isHovered ? c.surfacePressed : 'transparent',
-                                    border: `1px solid ${isActive ? c.divider : 'transparent'}`,
-                                    flexShrink: 0,
-                                    transition: 'background-color 110ms ease',
+                                tab={tab}
+                                index={index}
+                                isActive={isActive}
+                                isHovered={isHovered}
+                                canClose={canClose}
+                                tabRef={el => { tabRefs.current.set(tab.id, el); }}
+                                onHoverEnter={() => setHoveredTabId(tab.id)}
+                                onHoverLeave={() => setHoveredTabId(current => (current === tab.id ? null : current))}
+                                onSelect={() => setActiveTab(parentRootSessionId, tab.id)}
+                                onKeyDown={handleTabKeyDown}
+                                onClose={wasFocused => { void handleCloseTab(tab.id, wasFocused); }}
+                                onDropAnnotations={(sourceSessionId, annotationIds, target) => {
+                                    void onTransferAnnotationsToTarget(sourceSessionId, annotationIds, target);
                                 }}
-                            >
-                                <button
-                                    ref={el => { tabRefs.current.set(tab.id, el); }}
-                                    type="button"
-                                    role="tab"
-                                    tabIndex={isActive ? 0 : -1}
-                                    aria-selected={isActive}
-                                    data-testid={`sidechat-tab-${tab.id}`}
-                                    onClick={() => setActiveTab(parentRootSessionId, tab.id)}
-                                    onKeyDown={event => handleTabKeyDown(event, index)}
-                                    style={{
-                                        border: 0,
-                                        background: 'transparent',
-                                        color: isActive ? c.text : c.textSecondary,
-                                        padding: '4px 8px',
-                                        font: 'inherit',
-                                        fontSize: 12,
-                                        fontWeight: isActive ? 600 : 400,
-                                        cursor: 'pointer',
-                                        overflow: 'hidden',
-                                        textOverflow: 'ellipsis',
-                                        whiteSpace: 'nowrap',
-                                        maxWidth: canClose ? 136 : 164,
-                                    }}
-                                >
-                                    {tab.title}
-                                </button>
-                                {canClose && (
-                                    <button
-                                        type="button"
-                                        data-testid={`sidechat-tab-close-${tab.id}`}
-                                        aria-label={t('sideChat.close')}
-                                        onClick={event => {
-                                            const wasFocused = event.currentTarget === document.activeElement || isActive;
-                                            void handleCloseTab(tab.id, wasFocused);
-                                        }}
-                                        style={{
-                                            border: 0,
-                                            background: 'transparent',
-                                            color: c.textSecondary,
-                                            padding: '4px 6px 4px 2px',
-                                            cursor: 'pointer',
-                                            font: 'inherit',
-                                            fontSize: 12,
-                                            lineHeight: 1,
-                                        }}
-                                    >
-                                        ×
-                                    </button>
-                                )}
-                            </div>
+                            />
                         );
                     })}
+                </div>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
                     <button
                         type="button"
                         data-testid="sidechat-add-tab"
@@ -1557,35 +1878,35 @@ export function SideChatWorkspace({
                     >
                         +
                     </button>
+                    <button
+                        type="button"
+                        data-testid="sidechat-maximize-toggle"
+                        aria-pressed={maximized}
+                        aria-label={t(maximized ? 'sideChat.restore' : 'sideChat.maximize')}
+                        title={t(maximized ? 'sideChat.restore' : 'sideChat.maximize')}
+                        onClick={() => toggleMaximized(parentRootSessionId)}
+                        onMouseEnter={() => setHoveredAction('maximize')}
+                        onMouseLeave={() => setHoveredAction(current => (current === 'maximize' ? null : current))}
+                        style={{
+                            border: 0,
+                            background: maximized ? c.surfaceSelected : hoveredAction === 'maximize' ? c.surfacePressed : 'transparent',
+                            color: maximized ? c.accent : hoveredAction === 'maximize' ? c.text : c.textSecondary,
+                            borderRadius: 8,
+                            width: 28,
+                            height: 28,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            cursor: 'pointer',
+                            font: 'inherit',
+                            fontSize: 13,
+                            flexShrink: 0,
+                            transition: 'background-color 110ms ease',
+                        }}
+                    >
+                        {maximized ? '⤡' : '⤢'}
+                    </button>
                 </div>
-                <button
-                    type="button"
-                    data-testid="sidechat-maximize-toggle"
-                    aria-pressed={maximized}
-                    aria-label={t(maximized ? 'sideChat.restore' : 'sideChat.maximize')}
-                    title={t(maximized ? 'sideChat.restore' : 'sideChat.maximize')}
-                    onClick={() => toggleMaximized(parentRootSessionId)}
-                    onMouseEnter={() => setHoveredAction('maximize')}
-                    onMouseLeave={() => setHoveredAction(current => (current === 'maximize' ? null : current))}
-                    style={{
-                        border: 0,
-                        background: maximized ? c.surfaceSelected : hoveredAction === 'maximize' ? c.surfacePressed : 'transparent',
-                        color: maximized ? c.accent : hoveredAction === 'maximize' ? c.text : c.textSecondary,
-                        borderRadius: 8,
-                        width: 28,
-                        height: 28,
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        cursor: 'pointer',
-                        font: 'inherit',
-                        fontSize: 13,
-                        flexShrink: 0,
-                        transition: 'background-color 110ms ease',
-                    }}
-                >
-                    {maximized ? '⤡' : '⤢'}
-                </button>
             </div>
 
             {activeTab?.kind === 'launcher' && (
@@ -1611,6 +1932,7 @@ export function SideChatWorkspace({
                     parentConversationSessionIds={parentConversationSessionIds}
                     parentSession={parentSession}
                     tab={activeTab}
+                    active={active}
                     onTransferAnnotationsToTarget={onTransferAnnotationsToTarget}
                     onReturnAnnotationsToParent={onReturnAnnotationsToParent}
                 />
@@ -1622,6 +1944,7 @@ export function SideChatWorkspace({
                     parentRootSessionId={parentRootSessionId}
                     tab={activeTab}
                     liveSession={linkedById.get(activeTab.sessionId)}
+                    active={active}
                     renderEmbeddedSession={renderEmbeddedSession}
                     onTransferAnnotationsToTarget={onTransferAnnotationsToTarget}
                     onReturnAnnotationsToParent={onReturnAnnotationsToParent}

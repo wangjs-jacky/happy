@@ -427,4 +427,55 @@ describe('MessageComposer web image paste', () => {
         expect(event!.defaultPrevented).toBe(false);
         expect(composer.onAddImages).not.toHaveBeenCalled();
     });
+
+    it('routes OS file drops strictly to the hovered split pane and never steals drops over a side draft (V2R1-P1-7)', async () => {
+        const mainPane = document.createElement('div');
+        mainPane.setAttribute('data-testid', 'desktop-workspace-main');
+        const mainContainer = document.createElement('div');
+        mainContainer.getClientRects = () => [new DOMRect(0, 0, 400, 100)] as any;
+        mainPane.append(mainContainer);
+
+        const sidePane = document.createElement('div');
+        sidePane.setAttribute('data-testid', 'sidechat-workspace');
+        const sideDropZone = document.createElement('div');
+        sidePane.append(sideDropZone);
+        document.body.append(mainPane, sidePane);
+
+        const mainOnAdd = vi.fn();
+        act(() => {
+            renderers.push(TestRenderer.create(
+                <MessageComposer mode="session" initialValue="" placeholder="Main" onSend={vi.fn()} onAddImages={mainOnAdd} />,
+                { createNodeMock: (element: any) => element.props.testID === 'message-composer-content' ? mainContainer : null },
+            ));
+        });
+
+        const makeFileDrop = (type: 'dragover' | 'drop') => {
+            const event = new Event(type, { bubbles: true, cancelable: true });
+            const file = new File(['img'], 'shot.png', { type: 'image/png' });
+            Object.defineProperty(event, 'dataTransfer', {
+                value: { types: ['Files'], files: [file], dropEffect: 'none' },
+            });
+            return event;
+        };
+
+        // Dropping a file over the Side Chat draft pane MUST NOT attach to the Main Chat composer
+        let sideDropEvent!: Event;
+        await act(async () => {
+            sideDropEvent = makeFileDrop('drop');
+            sideDropZone.dispatchEvent(sideDropEvent);
+            await vi.dynamicImportSettled();
+        });
+        expect(sideDropEvent.defaultPrevented).toBe(false);
+        expect(mainOnAdd).not.toHaveBeenCalled();
+
+        // Dropping a file over the Main Chat pane attaches to the Main Chat composer
+        let mainDropEvent!: Event;
+        await act(async () => {
+            mainDropEvent = makeFileDrop('drop');
+            mainContainer.dispatchEvent(mainDropEvent);
+            await vi.dynamicImportSettled();
+        });
+        expect(mainDropEvent.defaultPrevented).toBe(true);
+        expect(mainOnAdd).toHaveBeenCalledTimes(1);
+    });
 });

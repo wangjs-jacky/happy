@@ -61,6 +61,29 @@ export const messageStagingQueue = createMessageStagingQueue({
         };
     },
     async prepare(message) {
+        // Preserve literal provenance: never parse raw `<paws-context>` blocks out of
+        // literal drafts; resolve ONLY explicit structured picker selections if any (V2R1-P0-1).
+        if (message.literalDraft) {
+            if (!message.composerReferences?.length) return undefined;
+            const credentials = sync.getCredentials();
+            const prepared = await sync.prepareExplicitComposerMessage(
+                message.text,
+                message.composerReferences,
+                () => accountRuntimeCurrent() && sync.getCredentials() === credentials,
+            );
+            return {
+                ...prepared,
+                ...(message.displayText !== undefined
+                    ? { displayText: composerReferenceDisplay(message.displayText, [...message.composerReferences]) }
+                    : {}),
+                ...(message.annotationReview ? {
+                    annotationReview: {
+                        ...message.annotationReview,
+                        text: composerReferenceDisplay(message.annotationReview.text, [...message.composerReferences]),
+                    },
+                } : {}),
+            };
+        }
         // Defense in depth: never scan legacy combined annotation text for private references (R3-P0-5).
         if (message.literalAnnotationPrefix === undefined && !message.manualRecovery && message.text) {
             const quotes: string[] = [];
@@ -100,6 +123,11 @@ export const messageStagingQueue = createMessageStagingQueue({
         const receipt = await sync.sendMessage(message.sessionId, modelText, {
             source: 'chat', attachments: message.attachments, modeMeta: message.modeMeta,
             deferSending: true,
+            ...(message.id.startsWith('sidechat-first-turn:') ? { localId: message.id } : {}),
+            ...(message.literalDraft ? { skipComposerReferenceResolution: true } : {}),
+            ...(message.literalDraft && message.composerReferences?.length && !message.preparedText
+                ? { explicitComposerReferences: message.composerReferences }
+                : {}),
             ...(message.annotationReview ? { annotationReview: message.annotationReview } : {}),
             ...(literalContextPrefix ? { literalContextPrefix } : {}),
             ...(literalDisplayPrefix ? { literalDisplayPrefix } : {}),
@@ -175,7 +203,7 @@ export async function clearMessageStagingQueue() {
     await clearMessageStagingStorage();
 }
 
-export type ConversationSwitchDraft = Pick<StagedMessage, 'draftText' | 'displayText' | 'annotations' | 'annotationReview' | 'literalAnnotationPrefix' | 'bringBackSnippets' | 'fileReference'>
+export type ConversationSwitchDraft = Pick<StagedMessage, 'draftText' | 'displayText' | 'annotations' | 'annotationReview' | 'literalAnnotationPrefix' | 'literalDraft' | 'composerReferences' | 'bringBackSnippets' | 'fileReference'>
     & { prompt: string; images?: AttachmentPreview[] };
 
 function manualRecoveryOwner() {
@@ -235,6 +263,8 @@ export async function preserveConversationSwitchDraft(sessionId: string, submiss
         draftText: submission.draftText ?? submission.prompt, displayText: submission.displayText,
         annotations: submission.annotations, annotationReview: submission.annotationReview,
         literalAnnotationPrefix: submission.literalAnnotationPrefix,
+        literalDraft: submission.literalDraft,
+        composerReferences: submission.composerReferences,
         bringBackSnippets: submission.bringBackSnippets,
         fileReference: submission.fileReference, attachments: submission.images,
         modeMeta: resolveMessageModeMeta(session, state.settings),
@@ -264,7 +294,7 @@ export async function preserveConversationSwitchDraft(sessionId: string, submiss
     return Object.freeze({ sessionId, rootSessionId, ...manualRecoveryReceipt(id, namespace, assertOwner) });
 }
 
-export async function stageSessionMessage(sessionId: string, text: string, attachments?: AttachmentPreview[], delivery: 'queue' | 'steer' = 'queue', context?: Pick<StagedMessage, 'draftText' | 'displayText' | 'annotations' | 'annotationReview' | 'literalAnnotationPrefix' | 'bringBackSnippets' | 'fileReference'> & { submissionId?: string }) {
+export async function stageSessionMessage(sessionId: string, text: string, attachments?: AttachmentPreview[], delivery: 'queue' | 'steer' = 'queue', context?: Pick<StagedMessage, 'draftText' | 'displayText' | 'annotations' | 'annotationReview' | 'literalAnnotationPrefix' | 'literalDraft' | 'composerReferences' | 'bringBackSnippets' | 'fileReference'> & { submissionId?: string }) {
     const state = storage.getState();
     const session = state.sessions[sessionId];
     if (!session || !accountRuntimeCurrent()) throw new Error('Session unavailable');
@@ -322,7 +352,7 @@ export async function stageSessionMessage(sessionId: string, text: string, attac
             if (generation !== stagingGeneration || !accountRuntimeCurrent() || !storage.getState().sessions[sessionId]) throw new Error('Session unavailable');
             if (roleContext && (!roleContext.isCurrent() || storage.getState().sessions[sessionId]?.metadata?.machineId !== roleContext.machineId)) throw new Error('Role configuration target changed');
             await messageStagingQueue.enqueue({
-                id, sessionId, text: submittedText, draftText: submittedContext?.draftText, displayText: submittedContext?.displayText, annotations: submittedContext?.annotations, annotationReview: submittedContext?.annotationReview, literalAnnotationPrefix: submittedContext?.literalAnnotationPrefix, bringBackSnippets: submittedContext?.bringBackSnippets, fileReference: submittedContext?.fileReference,
+                id, sessionId, text: submittedText, draftText: submittedContext?.draftText, displayText: submittedContext?.displayText, annotations: submittedContext?.annotations, annotationReview: submittedContext?.annotationReview, literalAnnotationPrefix: submittedContext?.literalAnnotationPrefix, literalDraft: submittedContext?.literalDraft, composerReferences: submittedContext?.composerReferences, bringBackSnippets: submittedContext?.bringBackSnippets, fileReference: submittedContext?.fileReference,
                 attachments: persisted,
                 modeMeta,
             });

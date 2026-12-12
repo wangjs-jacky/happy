@@ -149,6 +149,26 @@ interface MessageComposerProps {
     imageAttachmentsOnly?: boolean;
     /** Disable the `@` / `+` conversation context picker (e.g., unmaterialized side-chat drafts). */
     disableContextPicker?: boolean;
+    /** Prevent text/reference edits while a first-turn spawn snapshot is frozen in flight (V2R1-P1-1). */
+    editable?: boolean;
+    /** Seed initialValue literally without parsing `<paws-context>` blocks (V2R1-P0-1, V2R1-P2-3). */
+    initialLiteralDraft?: boolean;
+    /** Force compact action-row layout based on measured pane width rather than window width (V2R1-P2-8). */
+    compact?: boolean;
+    /** Cap textarea auto-grow height in short split panes so the action row stays reachable (V2R1-P2-8). */
+    maxInputHeight?: number;
+    /** Cap context-chip strip height with internal vertical scroll in short panes (V2R1-P2-8). */
+    maxContextHeight?: number;
+}
+
+export interface MessageComposerHandle extends MultiTextInputHandle {
+    setLiteralTextAndSelection?: (text: string, selection: { start: number; end: number }) => void;
+    getSubmissionState?: () => {
+        rawText: string;
+        serializedText: string;
+        references: readonly ComposerReference[];
+        literalDraft: boolean;
+    };
 }
 
 const MAX_CONTEXT_SIZE = 190000;
@@ -237,9 +257,13 @@ const stylesheet = StyleSheet.create((theme, runtime) => ({
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'space-between',
+        minWidth: 0,
+        maxWidth: '100%',
     },
     nativeActionsLeft: { flex: 0, flexBasis: 'auto', flexShrink: 0, overflow: 'visible' },
     nativeActionsRight: { flex: 1, minWidth: 0, flexShrink: 1, justifyContent: 'flex-end' },
+    compactActionsLeft: { flex: 0, flexBasis: 'auto', flexShrink: 0, overflow: 'visible' },
+    compactActionsRight: { flex: 1, minWidth: 0, flexShrink: 1, justifyContent: 'flex-end', marginLeft: 4 },
     // Yoga gives positive `flex` an implicit zero basis, even with flexBasis:auto.
     // Keep the icons at their intrinsic width and give remaining space to the model.
     discussionActionsLeft: { flex: 0, flexBasis: 'auto', flexShrink: 0 },
@@ -534,11 +558,17 @@ const AgentInputContextChips = React.memo(function AgentInputContextChips(p: Con
     );
 });
 
-export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle, MessageComposerProps>((props, ref) => {
+export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle, MessageComposerProps>((props, ref) => {
     const readingWidth = useDesktopReadingWidth();
     const styles = stylesheet;
     const { theme } = useUnistyles();
     const { width: screenWidth } = useWindowDimensions();
+    const isEditable = props.editable ?? true;
+    const effectiveCompact = props.compact ?? (screenWidth < 600);
+    const literalOnlyRef = React.useRef(Boolean(props.disableContextPicker || props.initialLiteralDraft));
+    if (props.disableContextPicker) literalOnlyRef.current = true;
+    const disableContextPickerRef = React.useRef(Boolean(props.disableContextPicker));
+    disableContextPickerRef.current = Boolean(props.disableContextPicker);
     const [hoveredAction, setHoveredAction] = React.useState<'attach' | 'send' | 'new-session' | null>(null);
     const [focusedAction, setFocusedAction] = React.useState<'send' | 'new-session' | null>(null);
     const [directoryInvalid, setDirectoryInvalid] = React.useState(false);
@@ -554,7 +584,11 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
     // `hasText` drives only the send-button appearance/enabled state. It's
     // updated via startTransition from the keystroke handler so a busy reducer
     // never blocks the next character from landing in the textarea.
-    const initialDraft = React.useRef(parseComposerDraft(props.initialValue)).current;
+    const initialDraft = React.useRef(
+        (props.disableContextPicker || props.initialLiteralDraft)
+            ? { text: props.initialValue, references: [] as ComposerReference[] }
+            : parseComposerDraft(props.initialValue),
+    ).current;
     const [references, setReferences] = React.useState<ComposerReference[]>(initialDraft.references);
     const referencesRef = React.useRef(references);
     referencesRef.current = references;
@@ -596,14 +630,53 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
     // Forward each operation to the live handle rather than retaining the first
     // render's callbacks (or a handle whose input has since been replaced).
     React.useImperativeHandle(ref, () => ({
-        getText: () => serializeComposerDraft(inputRef.current?.getText() ?? '', referencesRef.current),
+        getText: () => {
+            const raw = inputRef.current?.getText() ?? '';
+            if (disableContextPickerRef.current) return raw;
+            return serializeComposerDraft(raw, referencesRef.current);
+        },
         setTextAndSelection: (text, selection) => {
+            if (disableContextPickerRef.current) {
+                literalOnlyRef.current = true;
+                referencesRef.current = [];
+                setReferences([]);
+                inputRef.current?.setTextAndSelection(text, {
+                    start: Math.min(selection.start, text.length),
+                    end: Math.min(selection.end, text.length),
+                });
+                return;
+            }
+            literalOnlyRef.current = false;
             const parsed = parseComposerDraft(text);
             referencesRef.current = parsed.references;
             setReferences(parsed.references);
             inputRef.current?.setTextAndSelection(parsed.text, {
                 start: Math.min(selection.start, parsed.text.length), end: Math.min(selection.end, parsed.text.length),
             });
+        },
+        setLiteralTextAndSelection: (text, selection) => {
+            literalOnlyRef.current = true;
+            referencesRef.current = [];
+            setReferences([]);
+            inputRef.current?.setTextAndSelection(text, {
+                start: Math.min(selection.start, text.length),
+                end: Math.min(selection.end, text.length),
+            });
+        },
+        getSubmissionState: () => {
+            const rawText = inputRef.current?.getText() ?? '';
+            const refs = disableContextPickerRef.current ? [] : [...referencesRef.current];
+            const literalDraft = Boolean(
+                disableContextPickerRef.current
+                || literalOnlyRef.current
+                || (refs.length === 0 && rawText.includes('<paws-context')),
+            );
+            return {
+                rawText,
+                serializedText: disableContextPickerRef.current || literalDraft ? rawText : serializeComposerDraft(rawText, refs),
+                references: refs,
+                literalDraft,
+            };
         },
         focus: () => inputRef.current?.focus(),
         blur: () => inputRef.current?.blur(),
@@ -612,7 +685,7 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
     // Web paste/drag — intercept image pastes and file drops for the
     // attachment feature. Both handlers funnel through props.onAddImages.
     React.useEffect(() => {
-        if (Platform.OS !== 'web' || !props.onAddImages) return;
+        if (Platform.OS !== 'web' || !props.onAddImages || !isEditable) return;
         const composerElement = composerContentRef.current as unknown as HTMLElement | null;
         if (!composerElement) return;
 
@@ -638,6 +711,28 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
         // Only a visible composer may own a document-wide drag. A retained
         // home composer otherwise receives the same drop as the session composer.
         const isVisible = () => composerElement.isConnected && composerElement.getClientRects().length > 0 && !composerElement.closest('[inert], [aria-hidden="true"]');
+        const PANE_SELECTOR = '[data-testid="sidechat-workspace"], [data-testid="desktop-workspace-main"]';
+        const ownsFileDropTarget = (e: DragEvent): boolean => {
+            const composerPane = composerElement.closest(PANE_SELECTOR);
+            let targetElement = e.target instanceof Element ? e.target : null;
+            if ((!targetElement || targetElement === document.body || targetElement === document.documentElement)
+                && typeof document.elementFromPoint === 'function'
+                && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)
+                && (e.clientX > 0 || e.clientY > 0)) {
+                targetElement = document.elementFromPoint(e.clientX, e.clientY);
+            }
+            const targetPane = targetElement?.closest(PANE_SELECTOR) ?? null;
+            if (targetPane) {
+                // When split panes are visible, ONLY the composer inside the hovered pane
+                // owns the drop — preventing parent drops from stealing drops over a side draft
+                // or a live side chat (V2R1-P1-7).
+                return composerPane === targetPane;
+            }
+            if (composerPane?.getAttribute('data-testid') === 'sidechat-workspace') {
+                return false;
+            }
+            return true;
+        };
         let disposed = false;
         const isFileDrag = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes('Files');
         let overlay: HTMLDivElement | null = null;
@@ -647,8 +742,21 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
             overlay = document.createElement('div');
             overlay.setAttribute('role', 'status');
             overlay.setAttribute('data-testid', 'file-drop-overlay');
+            const composerPane = composerElement.closest(PANE_SELECTOR);
+            const rect = composerPane && typeof composerPane.getBoundingClientRect === 'function'
+                ? composerPane.getBoundingClientRect()
+                : null;
+            const boundsStyle = rect && rect.width > 0 && rect.height > 0
+                ? {
+                    position: 'fixed',
+                    top: `${rect.top}px`,
+                    left: `${rect.left}px`,
+                    width: `${rect.width}px`,
+                    height: `${rect.height}px`,
+                }
+                : { position: 'fixed', inset: '0' };
             Object.assign(overlay.style, {
-                position: 'fixed', inset: '0', zIndex: '2147483647', pointerEvents: 'none',
+                ...boundsStyle, zIndex: '2147483647', pointerEvents: 'none',
                 display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
                 backgroundColor: theme.colors.surface, opacity: '0.96', color: theme.colors.text,
                 textAlign: 'center', gap: '12px',
@@ -667,6 +775,10 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
         };
         const handleDragOver = (e: DragEvent) => {
             if (e.defaultPrevented || !isVisible() || !isFileDrag(e)) return;
+            if (!ownsFileDropTarget(e)) {
+                hideOverlay();
+                return;
+            }
             e.preventDefault();
             if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
             showOverlay();
@@ -676,7 +788,7 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
         };
         const handleDrop = async (e: DragEvent) => {
             hideOverlay();
-            if (e.defaultPrevented || !isVisible() || !isFileDrag(e)) return;
+            if (e.defaultPrevented || !isVisible() || !isFileDrag(e) || !ownsFileDropTarget(e)) return;
             e.preventDefault();
             const files = Array.from(e.dataTransfer?.files ?? []);
             const add = props.onPrepareAddImages?.() ?? props.onAddImages!;
@@ -733,7 +845,7 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
             document.removeEventListener('dragend', hideOverlay);
             document.removeEventListener('drop', handleDrop);
         };
-    }, [props.onAddImages, props.onPrepareAddImages, props.imageAttachmentsOnly, theme]);
+    }, [isEditable, props.onAddImages, props.onPrepareAddImages, props.imageAttachmentsOnly, theme]);
 
     // Autocomplete state — text + selection. Updated via startTransition so
     // typing renders the character immediately and the autocomplete pipeline
@@ -745,10 +857,15 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
 
     const onChangeTextProp = props.onChangeText;
     const handleTextChange = React.useCallback((text: string) => {
+        if (!disableContextPickerRef.current && text === '' && referencesRef.current.length === 0) {
+            literalOnlyRef.current = false;
+        }
         React.startTransition(() => {
             setHasText(text.trim().length > 0 || referencesRef.current.length > 0);
         });
-        onChangeTextProp?.(serializeComposerDraft(text, referencesRef.current));
+        onChangeTextProp?.(
+            disableContextPickerRef.current || literalOnlyRef.current ? text : serializeComposerDraft(text, referencesRef.current),
+        );
     }, [onChangeTextProp]);
 
     const handleInputStateChange = React.useCallback((newState: TextInputState) => {
@@ -761,7 +878,7 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
         inputRef,
         composerContentRef,
         selection: inputState.selection,
-        disabled: Boolean(props.isSending),
+        disabled: Boolean(props.isSending) || !isEditable,
         onBeforeStart: props.onDismissPrediction,
     });
 
@@ -820,12 +937,15 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
     }, [inputState.selection, contextIdentity, props.onManageDelegationRoles, contextFromButton, canAssociateMotionProject, fileWorkspace?.requestMotionAssociation]);
 
     const removeReference = React.useCallback((reference: ComposerReference) => {
+        if (!isEditable) return;
         referencesRef.current = referencesRef.current.filter(r => r.kind !== reference.kind || r.id !== reference.id);
         setReferences(referencesRef.current);
         const text = inputRef.current?.getText() ?? '';
         setHasText(!!text.trim() || referencesRef.current.length > 0);
-        onChangeTextProp?.(serializeComposerDraft(text, referencesRef.current));
-    }, [onChangeTextProp]);
+        onChangeTextProp?.(
+            disableContextPickerRef.current || literalOnlyRef.current ? text : serializeComposerDraft(text, referencesRef.current),
+        );
+    }, [isEditable, onChangeTextProp]);
 
     // Use the tracked selection from inputState
     const activeWord = useActiveWord(inputState.text, inputState.selection, autocompletePrefixes);
@@ -1073,7 +1193,11 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
                 <Shaker ref={sendBlockShakerRef}>
                 <View style={styles.composerPanelContainer}>
                 <View ref={composerPanelRef} style={[styles.unifiedPanel, composerSurface]} testID="composer-input-panel">
-                    {props.contextContent}
+                    {props.contextContent ? (
+                        props.maxContextHeight && Platform.OS === 'web'
+                            ? <View style={{ maxHeight: props.maxContextHeight, overflow: 'auto' as any, minWidth: 0 }}>{props.contextContent}</View>
+                            : props.contextContent
+                    ) : null}
                     {/* Attachment preview strip */}
                     {props.selectedImages && props.selectedImages.length > 0 && (
                         <AgentInputAttachmentStrip
@@ -1090,6 +1214,7 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
                                 testID={isSession ? 'session-message-input' : 'new-session-message-input'}
                                 ref={inputRef}
                                 defaultValue={initialDraft.text}
+                                editable={isEditable}
                                 paddingTop={Platform.OS === 'web' ? 10 : 8}
                                 paddingBottom={Platform.OS === 'web' ? 10 : 8}
                                 onChangeText={handleTextChange}
@@ -1097,7 +1222,7 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
                                 onInputActivity={props.onPredictionInputActivity ?? props.onDismissPrediction}
                                 onKeyPress={handleKeyPress}
                                 onStateChange={handleInputStateChange}
-                                maxHeight={Platform.OS === 'web' ? 480 : 120}
+                                maxHeight={props.maxInputHeight ?? (Platform.OS === 'web' ? 480 : 120)}
                             />
                         </View>
                         {predictionText && <Text testID="composer-prediction-text"
@@ -1110,10 +1235,10 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
 
                     {/* Action buttons below input */}
                     <View style={styles.actionButtonsContainer}>
-                        <View style={{ flexDirection: 'column', flex: 1, gap: 2 }}>
+                        <View style={{ flexDirection: 'column', flex: 1, minWidth: 0, gap: 2 }}>
                             {/* Composer actions stay on one row. */}
                             <View testID="composer-actions-row" style={styles.actionButtonsRow}>
-                                <View style={[styles.actionButtonsLeft, Platform.OS !== 'web' && styles.nativeActionsLeft, props.discussionMode && styles.discussionActionsLeft]}>
+                                <View style={[styles.actionButtonsLeft, Platform.OS !== 'web' && styles.nativeActionsLeft, effectiveCompact && styles.compactActionsLeft, props.discussionMode && styles.discussionActionsLeft]}>
 
                                 {/* The same content chooser as typing @. */}
                                 {!props.zenMode && !props.disableContextPicker && (props.onPickImages || !props.imageAttachmentsOnly) && (
@@ -1165,12 +1290,12 @@ export const MessageComposer = React.memo(React.forwardRef<MultiTextInputHandle,
                                 </View>
 
                                 {/* Model selection and primary action. */}
-                                <View style={[styles.actionButtonsRight, Platform.OS !== 'web' && styles.nativeActionsRight, props.discussionMode && styles.discussionActionsRight]}>
+                                <View style={[styles.actionButtonsRight, Platform.OS !== 'web' && styles.nativeActionsRight, effectiveCompact && styles.compactActionsRight, props.discussionMode && styles.discussionActionsRight]}>
                                 {/* Inline execution controls are desktop affordances. Narrow Web and native
                                     layouts keep the compact composer and use the existing session menu. */}
                                 {props.trailingControls}
                                 {isSession && props.modeSelector ? (
-                                    <SessionComposerModeSelector {...props.modeSelector} compact={screenWidth < 600} />
+                                    <SessionComposerModeSelector {...props.modeSelector} compact={effectiveCompact} />
                                 ) : null}
 
                                 {Platform.OS === 'web' && props.newSessionAgent && props.onNewSession ? (

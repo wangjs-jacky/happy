@@ -10,6 +10,8 @@ const mocks = vi.hoisted(() => ({
     machineActive: true,
     codexProfile: 'codex-prof-1' as string | null,
     codexLoading: false,
+    codexError: null as string | null,
+    codexReload: vi.fn(async () => true),
     magpieCatalog: null as any,
 }));
 
@@ -34,9 +36,10 @@ vi.mock('@/sync/storage', () => ({
 vi.mock('@/hooks/useCodexAccounts', () => ({
     useCodexAccounts: () => ({
         loading: mocks.codexLoading,
-        error: null,
+        error: mocks.codexError,
         bindings: [{ machineId: 'm-1', profileId: mocks.codexProfile }],
         profiles: [],
+        reload: mocks.codexReload,
     }),
 }));
 vi.mock('@/hooks/useClaudeModelCatalog', () => ({
@@ -94,6 +97,8 @@ beforeEach(() => {
     mocks.machineActive = true;
     mocks.codexProfile = 'codex-prof-1';
     mocks.codexLoading = false;
+    mocks.codexError = null;
+    mocks.codexReload.mockReset();
     mocks.magpieCatalog = null;
 });
 
@@ -148,5 +153,50 @@ describe('useSideChatDraftModeSelector', () => {
         expect(latest.modeSelector.agentSwitcher?.options).toEqual([]);
         act(() => latest.modeSelector.onModelChange('gpt-6.3-astra'));
         expect(onChange).not.toHaveBeenCalled();
+    });
+
+    it('uses explicit Codex model effort options, closes popover when pane is inactive, and exposes Codex account lookup error retry (V2R1-P2-1, V2R1-P2-12, V2R1-P2-13)', () => {
+        const parent = makeParentSession();
+        parent.metadata!.models = [
+            { code: 'gpt-6.1-sol', value: 'GPT-6.1 Sol', supportedEffortLevels: ['low', 'medium'] },
+            { code: 'gpt-6.3-astra', value: 'GPT-6.3 Astra', supportedEffortLevels: ['high', 'ultra'] },
+        ];
+        mocks.sessions = [parent];
+        let latest!: ReturnType<typeof useSideChatDraftModeSelector>;
+
+        function Harness({ active = true, expectedProfile }: { active?: boolean; expectedProfile?: string | null }) {
+            latest = useSideChatDraftModeSelector({
+                parentSession: parent,
+                draftId: 'draft-2',
+                agent: 'codex',
+                modelMode: 'gpt-6.3-astra',
+                effortLevel: null,
+                fastMode: false,
+                expectedCodexAccountProfileId: expectedProfile,
+                magpieModel: null,
+                launchLocked: false,
+                active,
+                onChange: vi.fn(),
+            });
+            return null;
+        }
+
+        // Explicit Codex model uses ITS OWN effort levels (high/ultra), not gpt-6.1-sol's (low/medium) (V2R1-P2-1)
+        act(() => root.render(<Harness expectedProfile="codex-prof-1" />));
+        expect(latest.modeSelector.model?.key).toBe('gpt-6.3-astra');
+        expect(latest.modeSelector.effortOptions.map(o => o.key)).toEqual(['default', 'high', 'ultra']);
+        expect(latest.effectiveModelMode).toBe('gpt-6.3-astra');
+
+        // Collapsing right pane (active=false) marks modeSelector offline so its portal closes (V2R1-P2-12)
+        act(() => root.render(<Harness active={false} expectedProfile="codex-prof-1" />));
+        expect(latest.modeSelector.online).toBe(false);
+
+        // Codex account lookup failure exposes codexAccountError + retryCodexAccounts (V2R1-P2-13)
+        mocks.codexError = 'codex-account-operation-failed';
+        act(() => root.render(<Harness active />));
+        expect(latest.codexAccountLoading).toBe(false);
+        expect(latest.codexAccountError).toBe(true);
+        expect(latest.codexProfileUnresolved).toBe(true);
+        expect(latest.retryCodexAccounts).toBe(mocks.codexReload);
     });
 });

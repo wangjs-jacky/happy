@@ -113,6 +113,72 @@ function isComposerElementVisible(node: View | null): boolean {
     return true;
 }
 
+type WebVoiceShortcutParticipant = {
+    order: number;
+    lastActivatedAt: number;
+    composerContentRef: React.RefObject<View | null>;
+    statusRef: React.RefObject<ComposerVoiceStatus>;
+};
+
+let voiceShortcutOrderCounter = 0;
+let voiceActivationCounter = 0;
+const webVoiceShortcutParticipants = new Set<WebVoiceShortcutParticipant>();
+
+function getComposerPaneScope(element: HTMLElement | null): HTMLElement | null {
+    if (!element) return null;
+    return element.closest<HTMLElement>('[data-testid="sidechat-workspace"], [data-testid="desktop-workspace-main"]') ?? element;
+}
+
+function isActiveWebVoiceShortcutOwner(self: WebVoiceShortcutParticipant): boolean {
+    if (!isComposerElementVisible(self.composerContentRef.current)) return false;
+    const visible: WebVoiceShortcutParticipant[] = [];
+    for (const participant of webVoiceShortcutParticipants) {
+        if (isComposerElementVisible(participant.composerContentRef.current)) {
+            visible.push(participant);
+        }
+    }
+    if (visible.length <= 1) return true;
+
+    // 1. An actively recording composer keeps exclusive shortcut ownership so pressing the
+    //    shortcut again stops that dictation instead of starting another pane.
+    const activeRecording = visible.find(
+        participant => participant.statusRef.current === 'listening' || participant.statusRef.current === 'connecting',
+    );
+    if (activeRecording) {
+        return activeRecording === self;
+    }
+
+    // 2. If focus lives inside a specific composer or its split pane, route strictly to it (V2R1-P1-6).
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    if (activeEl instanceof Element) {
+        const directFocusOwner = visible.find(participant => {
+            const el = participant.composerContentRef.current as unknown as HTMLElement | null;
+            return Boolean(el && el.contains(activeEl));
+        });
+        if (directFocusOwner) {
+            return directFocusOwner === self;
+        }
+        const paneFocusOwner = visible.find(participant => {
+            const scope = getComposerPaneScope(participant.composerContentRef.current as unknown as HTMLElement | null);
+            return Boolean(scope && scope.contains(activeEl));
+        });
+        if (paneFocusOwner) {
+            return paneFocusOwner === self;
+        }
+    }
+
+    // 3. Otherwise route to the most recently interacted visible composer (tie-break by registration order).
+    let winner = visible[0];
+    for (let i = 1; i < visible.length; i += 1) {
+        const candidate = visible[i];
+        if (candidate.lastActivatedAt > winner.lastActivatedAt
+            || (candidate.lastActivatedAt === winner.lastActivatedAt && candidate.order < winner.order)) {
+            winner = candidate;
+        }
+    }
+    return winner === self;
+}
+
 export function useComposerVoiceDictation({
     inputRef,
     composerContentRef,
@@ -639,9 +705,26 @@ export function useComposerVoiceDictation({
             return;
         }
 
+        const participant: WebVoiceShortcutParticipant = {
+            order: ++voiceShortcutOrderCounter,
+            lastActivatedAt: 0,
+            composerContentRef,
+            statusRef,
+        };
+        webVoiceShortcutParticipants.add(participant);
+
+        const markActivated = (event: Event) => {
+            const target = event.target;
+            if (!(target instanceof Element)) return;
+            const scope = getComposerPaneScope(composerContentRef.current as unknown as HTMLElement | null);
+            if (scope && scope.contains(target)) {
+                participant.lastActivatedAt = ++voiceActivationCounter;
+            }
+        };
+
         const handleKeyDown = (event: KeyboardEvent) => {
             if (event.defaultPrevented || event.repeat) return;
-            if (!isComposerElementVisible(composerContentRef.current)) return;
+            if (!isActiveWebVoiceShortcutOwner(participant)) return;
             if (!matchesVoiceShortcut(event, shortcut, isMac)) return;
 
             event.preventDefault();
@@ -708,10 +791,15 @@ export function useComposerVoiceDictation({
             }
         };
 
+        document.addEventListener('focusin', markActivated, true);
+        document.addEventListener('pointerdown', markActivated, true);
         window.addEventListener('keydown', handleKeyDown, true);
         window.addEventListener('keyup', handleKeyUp, true);
         window.addEventListener('blur', handleWindowBlur);
         return () => {
+            webVoiceShortcutParticipants.delete(participant);
+            document.removeEventListener('focusin', markActivated, true);
+            document.removeEventListener('pointerdown', markActivated, true);
             window.removeEventListener('keydown', handleKeyDown, true);
             window.removeEventListener('keyup', handleKeyUp, true);
             window.removeEventListener('blur', handleWindowBlur);

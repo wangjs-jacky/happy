@@ -7,3 +7,11 @@ export function loadPersistedSideChatDrafts(_parentRootId: string): PersistedSid
 }
 
 export function savePersistedSideChatDrafts(_parentRootId: string, _drafts: readonly PersistedSideChatDraft[]): void {}
+
+export async function flushPersistedSideChatDrafts(): Promise<void> {}
+
+export function hasSideChatFirstTurnReceipt(_submissionId: string): boolean {
+    return false;
+}
+
+export async function recordSideChatFirstTurnReceipt(_submissionId: string): Promise<void> {}

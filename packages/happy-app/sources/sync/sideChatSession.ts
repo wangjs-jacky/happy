@@ -6,14 +6,14 @@ import {
     getConversationSessionChain,
     resolveConversationRootSessionId,
 } from './conversationSession';
-import { forkPortableSession } from './portableSessionFork';
+import { forkPortableSession, reconcileSideChatTargetPermissionPolicy } from './portableSessionFork';
 import { resolvePortableForkAgent, type PortableForkAgent } from './portableForkRuntime';
 import { listSessionSideChats } from './sideChatQuery';
 import { sessionArchive, sessionKill, sessionRequestArchiveMetadata, sessionUpdateMetadata, type SpawnSessionResult } from './ops';
 import { storage } from './storage';
 import type { Session } from './storageTypes';
 
-export { listSessionSideChats, resolvePortableForkAgent };
+export { listSessionSideChats, reconcileSideChatTargetPermissionPolicy, resolvePortableForkAgent };
 
 export async function materializeSideChatSession(input: {
     /** Logical conversation root ID stamped onto `sideChat.parentSessionId`. */

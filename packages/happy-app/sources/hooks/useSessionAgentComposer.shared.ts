@@ -236,6 +236,8 @@ export function useSessionAgentComposer(args: SessionAgentComposerArgs): Session
                 prompt: submission.prompt, displayText: submission.displayText, images: submission.images, continuationSourceSessionId: session.id,
                 ...(submission.annotationReview ? { annotationReview: submission.annotationReview } : {}),
                 ...(submission.literalAnnotationPrefix ? { literalAnnotationPrefix: submission.literalAnnotationPrefix } : {}),
+                ...(submission.literalDraft ? { literalDraft: true } : {}),
+                ...(submission.composerReferences?.length ? { composerReferences: submission.composerReferences } : {}),
                 ...(submission.bringBackSnippets?.length ? { bringBackSnippets: submission.bringBackSnippets } : {}),
                 ...(submission.fileReference?.motion ? { motionReference: submission.fileReference } : {}),
                 ...(continueInCurrentConversation ? { continueInCurrentConversation: true } : {}),

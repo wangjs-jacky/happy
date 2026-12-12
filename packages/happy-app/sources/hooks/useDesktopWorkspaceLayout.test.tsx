@@ -182,7 +182,39 @@ describe('desktop workspace sidebar integration', () => {
         act(() => layout.endPanelResize());
 
         act(() => layout.resetWideRightPanelWidth());
-        // layoutWindowWidth = 1440 - (60 + 20) = 1360 -> 50/50 = 680
-        expect(layout.rightWidth).toBe(680);
+        // layoutWindowWidth = 1440 - (60 + 20) = 1360; Web right pane includes 10px outer gap,
+        // so rightWidth = (1360 + 10) / 2 = 685 -> main = 675, visible right card = 675 (exact 50/50).
+        expect(layout.rightWidth).toBe(685);
+    });
+
+    it('holds the compressed left width during drag and achieves exact 50/50 reset on constrained viewports (V2R1-P2-4)', () => {
+        act(() => renderer.unmount());
+        storage.width = 1100;
+        storage.values.desktopLeftSidebarCollapsed = false;
+        storage.values.desktopLeftSidebarWidth = 360;
+        mount();
+        act(() => layout.setWideRightPanel(true));
+        // Push wide right width to max so both left (360) and right are compressed:
+        // layoutWindowWidth = 1020, mainMinWidth = 340 -> availableForPanels = 680.
+        act(() => layout.resizePanelBy('right', 400));
+        const compressedLeft = layout.leftWidth;
+        const compressedRight = layout.rightWidth;
+        expect(compressedLeft + compressedRight).toBeLessThanOrEqual(680);
+
+        // Dragging right divider by -1px moves right edge by exactly 1px without reapportionment jump
+        act(() => layout.beginPanelResize('right', 700));
+        act(() => layout.continuePanelResize(701));
+        expect(layout.leftWidth).toBe(compressedLeft);
+        expect(layout.rightWidth).toBe(compressedRight - 1);
+        act(() => layout.endPanelResize());
+        expect(layout.leftWidth).toBe(compressedLeft);
+        expect(layout.rightWidth).toBe(compressedRight - 1);
+
+        // Double-click reset centers Main and Right card cleanly accounting for the 10px Web outer gap
+        act(() => layout.resetWideRightPanelWidth());
+        const stageWidth = (1100 - 80) - layout.leftWidth;
+        const mainWidth = stageWidth - layout.rightWidth;
+        const visibleRightCard = layout.rightWidth - 10;
+        expect(Math.abs(mainWidth - visibleRightCard)).toBeLessThanOrEqual(1);
     });
 });

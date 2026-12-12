@@ -7,7 +7,7 @@ import { observeRoleConfigurationRealtimeMessage, observeRoleConfigurationSavedM
 import { isAgyConfigPending } from './agyConfigPending';
 import { isTaskPermissionModeSelectable } from '@/utils/taskPermissionModes';
 import { createScheduledTasksController } from './scheduledTasks';
-import { resolveComposerReferences, parseComposerDraft, composerReferenceDisplay, buildComposerReferenceExcerpt } from './composerReferences';
+import { resolveComposerReferences, resolveExplicitComposerReferences, parseComposerDraft, composerReferenceDisplay, buildComposerReferenceExcerpt, type ComposerReference } from './composerReferences';
 import { getUserMessageDisplayText } from '@/components/messageDisplayText';
 import { saveSessionWarmMessageTime } from './sessionWarmCache';
 import { getConversationMessageTime } from './sessionConversationTime';
@@ -408,6 +408,12 @@ type SendMessageOptions = {
     /** Fence a route-independent submission against logout or server changes. */
     isCurrent?: () => boolean;
     displayText?: string;
+    /** Optional deterministic client localId (e.g. side-chat first-turn reconciliation). */
+    localId?: string;
+    /** Skip parsing `<paws-context>` tags out of `text` so literal drafts never resolve private references (V2R1-P0-1). */
+    skipComposerReferenceResolution?: boolean;
+    /** Explicit structured references selected in the composer alongside a literal draft body. */
+    explicitComposerReferences?: readonly ComposerReference[];
     /** Literal user-approved context (e.g. side-chat bring-back pills) appended strictly AFTER composer reference resolution. */
     literalContextPrefix?: string;
     /** Literal display prefix matching `literalContextPrefix`, combined with visible message / annotation review. */
@@ -2324,6 +2330,24 @@ class Sync {
         });
     };
 
+    public prepareExplicitComposerMessage = async (
+        literalText: string,
+        references: readonly ComposerReference[],
+        isCurrent: () => boolean = () => true,
+    ) => {
+        const owner = this.encryption;
+        return resolveExplicitComposerReferences(literalText, references, {
+            isCurrent: () => isCurrent() && this.encryption === owner && accountRuntimeCurrent(),
+            session: this.readComposerSessionContext,
+            plugin: async id => {
+                if (this.getPluginCatalogSnapshot().status !== 'ready') await this.refreshPluginCatalog();
+                const plugin = this.getPluginCatalogSnapshot().plugins.find(p => p.manifest.id === id && p.status.installed);
+                if (!plugin) throw new Error('composer-context-unavailable');
+                return { title: plugin.manifest.title.default, description: plugin.manifest.description.default };
+            },
+        });
+    };
+
     private failedCodexRecovery = new FailedCodexSessionRecovery();
 
     async sendMessage(sessionId: string, text: string, options?: SendMessageOptions): Promise<LocalMessageQueueReceipt> {
@@ -2621,7 +2645,14 @@ class Sync {
         const { editedFromMessageId, source = 'chat', attachments } = options ?? {};
         let displayText = options?.displayText;
         let annotationReview = options?.annotationReview;
-        if (parseComposerDraft(text).references.length) {
+        if (options?.explicitComposerReferences?.length) {
+            const explicitRefs = [...options.explicitComposerReferences];
+            const prepared = await this.prepareExplicitComposerMessage(text, explicitRefs, () => isCurrent() && this.encryption === encryptionOwner);
+            if (!isCurrent() || this.encryption !== encryptionOwner) throw new Error('local-message-session-unavailable');
+            displayText = displayText ? composerReferenceDisplay(displayText, explicitRefs) : prepared.displayText;
+            if (annotationReview) annotationReview = { ...annotationReview, text: composerReferenceDisplay(annotationReview.text, explicitRefs) };
+            text = prepared.text;
+        } else if (!options?.skipComposerReferenceResolution && parseComposerDraft(text).references.length) {
             const parsed = parseComposerDraft(text);
             const prepared = await this.prepareComposerMessage(text, () => isCurrent() && this.encryption === encryptionOwner);
             if (!isCurrent() || this.encryption !== encryptionOwner) throw new Error('local-message-session-unavailable');
@@ -2744,8 +2775,8 @@ class Sync {
             }
         }
 
-        // Generate local ID
-        const localId = randomUUID();
+        // Generate local ID (or honor deterministic client localId for first-turn reconciliation)
+        const localId = options?.localId?.trim() || randomUUID();
 
         // Determine sentFrom based on platform
         let sentFrom: string;
@@ -4016,6 +4047,10 @@ class Sync {
 
     public hasPendingOutboxMessagesForSession(sessionId: string): boolean {
         return this.pendingOutbox.get(sessionId)?.some(message => !message.deferred && !message.blocked) ?? false;
+    }
+
+    public hasPendingOutboxLocalId(sessionId: string, localId: string): boolean {
+        return this.pendingOutbox.get(sessionId)?.some(message => message.localId === localId && !message.blocked) ?? false;
     }
 
     // Artifact methods

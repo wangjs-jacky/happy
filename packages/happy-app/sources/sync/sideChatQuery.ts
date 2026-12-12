@@ -15,10 +15,13 @@ export function listSessionSideChats(
     sessions: Record<string, Session>,
     parentRootOrExecutionId: string,
     parentConversationIds?: readonly string[],
-    options?: { includePreparing?: boolean },
+    options?: {
+        includePreparing?: boolean;
+        resolver?: ReturnType<typeof createConversationSessionResolver>;
+    },
 ): Session[] {
     const values = Object.values(sessions);
-    const resolver = createConversationSessionResolver(sessions, values);
+    const resolver = options?.resolver ?? createConversationSessionResolver(sessions, values);
     const resolvedParentRoot = resolver.resolveRoot(parentRootOrExecutionId) ?? parentRootOrExecutionId;
     const parentIds = new Set<string>([resolvedParentRoot, parentRootOrExecutionId, ...(parentConversationIds ?? [])]);
     const byChildRoot = new Map<string, Session>();

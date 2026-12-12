@@ -496,6 +496,62 @@ describe('independent portable session fork', () => {
         expect(resolvedAfterReload.permissionMode).toBe('default');
         expect(resolvedAfterReload.permissionModeExplicit).toBe(true);
     });
+
+    it('revalidates and enforces confirmed permission policy on an already-attached Antigravity worker before retry (V2R1-P0-2)', async () => {
+        const { reconcileSideChatTargetPermissionPolicy } = await import('./portableSessionFork');
+        m.sessions.source.metadata.flavor = 'codex';
+        m.localSettings = { sessionDiscussionModes: { source: true } };
+        m.sessions.target = {
+            id: 'target',
+            metadataVersion: 2,
+            permissionMode: 'bypassPermissions',
+            metadata: {
+                flavor: 'antigravity',
+                machineId: 'machine',
+                path: '/project',
+                acpPermissionMode: 'bypassPermissions',
+                sideChat: { version: 1, parentSessionId: 'source', launchRequestId: 'req-retry-1' },
+            },
+        };
+
+        // Without explicit confirmation, restrictive parent blocks Antigravity retry
+        const missingPolicy = await reconcileSideChatTargetPermissionPolicy({
+            parentRootSessionId: 'source',
+            sourceSessionId: 'source',
+            targetSessionId: 'target',
+            targetAgent: 'antigravity',
+            launchRequestId: 'req-retry-1',
+        });
+        expect(missingPolicy).toEqual({ ok: false, errorMessage: 'portable-fork-permission-policy-required' });
+
+        // Once user confirms default policy, reconcile MUST call sessionSetPermissionMode('target', 'default')
+        m.setPermissionMode.mockResolvedValueOnce(true);
+        const confirmed = await reconcileSideChatTargetPermissionPolicy({
+            parentRootSessionId: 'source',
+            sourceSessionId: 'source',
+            targetSessionId: 'target',
+            targetAgent: 'antigravity',
+            targetPermissionMode: 'default',
+            launchRequestId: 'req-retry-1',
+        });
+        expect(confirmed).toEqual({ ok: true, permissionMode: 'default' });
+        expect(m.setPermissionMode).toHaveBeenCalledWith('target', 'default');
+        expect(m.updateSessionPermissionMode).toHaveBeenCalledWith('target', 'default');
+        expect(m.sessions.target.metadata.forkPermissionMode).toBe('default');
+
+        // If the worker rejects the permission change, retry MUST fail closed
+        m.sessions.target.metadata.acpPermissionMode = 'bypassPermissions';
+        m.setPermissionMode.mockResolvedValueOnce(false);
+        const rejected = await reconcileSideChatTargetPermissionPolicy({
+            parentRootSessionId: 'source',
+            sourceSessionId: 'source',
+            targetSessionId: 'target',
+            targetAgent: 'antigravity',
+            targetPermissionMode: 'default',
+            launchRequestId: 'req-retry-1',
+        });
+        expect(rejected).toEqual({ ok: false, errorMessage: 'portable-fork-permission-policy-rejected' });
+    });
 });
 afterEach(() => {
     resetPortableForkRuntime();

@@ -15,7 +15,7 @@ export type SideChatWorkspaceProps = {
     canShowFilePanel: boolean;
     onOpenFiles: (mode: 'allFiles' | 'changes') => void;
     onOpenCapabilities: () => void;
-    renderEmbeddedSession: (sessionId: string) => React.ReactNode;
+    renderEmbeddedSession: (sessionId: string, options?: { active?: boolean }) => React.ReactNode;
     onTransferAnnotationsToTarget: (
         sourceSessionId: string,
         annotationIds: readonly string[],

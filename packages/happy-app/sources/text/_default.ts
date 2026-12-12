@@ -1059,6 +1059,7 @@ export const en = {
         transferFailed: 'Could not move annotations. Your drafts were kept unchanged.',
         loadingLatestFailed: 'Could not load the latest side-chat messages before summarizing.',
         codexAccountLoading: 'Checking Codex account binding…',
+        codexAccountError: 'Unable to check Codex account binding. Retry before starting.',
         permissionPolicyRequired: 'Current chat uses read-only permissions, which this target agent cannot enforce automatically. Choose an explicit permission policy or switch to a read-only agent.',
         useConfirmPolicy: 'Use Confirm (default)',
         permissionPolicySelected: 'Explicit policy: Confirm (default)',

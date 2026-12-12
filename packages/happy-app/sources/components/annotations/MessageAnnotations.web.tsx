@@ -11,7 +11,7 @@ import { useFileWorkspace } from '../fileWorkspace/context';
 import { documentDirty } from '../fileWorkspace/controller';
 import { fileAnnotationUi, useFileAnnotationUi } from './fileAnnotationUi';
 import { registerAnnotationDraggable } from './annotationDrag';
-import { useTransferredAnnotations } from './annotationTransferTracker';
+import { resolveMessageAnnotationNumbers, useTransferredAnnotations } from './annotationTransferTracker';
 import { useSideChatHost } from '../sideChat/SideChatHostContext';
 import { useSideChatMessageContext } from '../sideChat/SideChatMessageContext';
 export { useMessageAnnotations };
@@ -342,6 +342,7 @@ export function AnnotationComposer({
     onMoveAnnotationsToSideChat,
     transferDirection,
     dragDisabled = false,
+    readOnly = false,
 }: AnnotationComposerProps) {
     const allItems = useMessageAnnotations(sessionId);
     const items = React.useMemo(() => allItems.filter(a => !a.file), [allItems]);
@@ -349,10 +350,22 @@ export function AnnotationComposer({
     const workspace = useFileWorkspace();
     const sideChatHost = useSideChatHost();
     const sideChatMessage = useSideChatMessageContext();
+    const isParentComposer = sideChatHost?.parentSessionId === sessionId;
+    const parentTransferred = useTransferredAnnotations(
+        isParentComposer ? (sideChatHost.parentRootSessionId ?? sessionId) : undefined,
+    );
+    const numberMap = React.useMemo(
+        () => resolveMessageAnnotationNumbers(items, isParentComposer ? parentTransferred : []),
+        [isParentComposer, items, parentTransferred],
+    );
+    const getDisplayNumber = React.useCallback(
+        (id: string, fallbackIndex: number) => numberMap.get(id) ?? (fallbackIndex + 1),
+        [numberMap],
+    );
     const effectiveDirection: 'to-sidechat' | 'to-main' = transferDirection
         ?? (onMoveAnnotationsToSideChat
             ? 'to-sidechat'
-            : sideChatHost?.parentSessionId === sessionId
+            : isParentComposer
                 ? 'to-sidechat'
                 : sideChatMessage?.onReturnAnnotationsToParent
                     ? 'to-main'
@@ -379,6 +392,13 @@ export function AnnotationComposer({
         const owner = ref.current;
         return () => { if (editRequest?.sessionId === sessionId && editRequest.focus && owner?.contains(editRequest.focus)) closeEditor(); };
     }, [sessionId]);
+    // Freeze and close annotation popovers/editors immediately while materializing (V2R1-P1-1).
+    React.useEffect(() => {
+        if (!readOnly) return;
+        setOpen(false);
+        setSelectedIds([]);
+        if (editRequest?.sessionId === sessionId) closeEditor();
+    }, [readOnly, sessionId]);
     React.useEffect(() => {
         if (selectedIds.length === 0) return;
         const valid = new Set(items.map(item => item.id));
@@ -389,41 +409,42 @@ export function AnnotationComposer({
     }, [items, selectedIds.length]);
     // Background routes can retain another composer for this same session.
     // Only the instance whose trigger opened the editor may host its portal.
-    const editedItem = request?.sessionId === sessionId && request.focus && request.focus === trigger.current ? items.find(a => a.id === request.id) : undefined;
+    const editedItem = !readOnly && request?.sessionId === sessionId && request.focus && request.focus === trigger.current ? items.find(a => a.id === request.id) : undefined;
     const close = React.useCallback(() => { closeEditor(); }, []);
     const orderedSelectedIds = React.useMemo(
         () => items.filter(item => selectedIds.includes(item.id)).map(item => item.id),
         [items, selectedIds],
     );
     const toggleSelected = React.useCallback((id: string) => {
+        if (readOnly) return;
         setSelectedIds(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id]);
-    }, []);
+    }, [readOnly]);
     const isReturnToMain = effectiveDirection === 'to-main';
     return <div ref={ref} data-testid="annotation-composer" style={{ position: 'relative', minWidth: 0, padding: allItems.length ? '12px 14px 0' : 0, color: c.text }}>
         {fileItems.length > 0 && <FileAnnotationSummary sessionId={sessionId} items={fileItems} workspace={workspace} />}
         {items.length > 0 && (
             <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, maxWidth: '100%' }}>
-                <button ref={trigger} type="button" data-testid="annotation-summary" aria-expanded={open} aria-controls={listId} onClick={() => setOpen(value => !value)} style={{ border: `1px solid ${c.divider}`, borderRadius: 10, padding: '6px 10px', background: c.surface, color: c.text, cursor: 'pointer', display: 'inline-flex', gap: 7, alignItems: 'center', font: 'inherit', fontSize: 12 }}><Icon name="comment" />{t('messageAnnotations.count', { count: items.length })}<span aria-hidden="true">{open ? '⌄' : '⌃'}</span></button>
+                <button ref={trigger} type="button" data-testid="annotation-summary" aria-expanded={open} aria-controls={listId} disabled={readOnly} onClick={() => { if (!readOnly) setOpen(value => !value); }} style={{ border: `1px solid ${c.divider}`, borderRadius: 10, padding: '6px 10px', background: c.surface, color: c.text, cursor: readOnly ? 'default' : 'pointer', opacity: readOnly ? 0.65 : 1, display: 'inline-flex', gap: 7, alignItems: 'center', font: 'inherit', fontSize: 12 }}><Icon name="comment" />{t('messageAnnotations.count', { count: items.length })}<span aria-hidden="true">{open ? '⌄' : '⌃'}</span></button>
                 {(transferAction || isReturnToMain) && items.map((item, index) => (
                     <DraggableComposerPill
                         key={item.id}
                         sessionId={sessionId}
                         item={item}
-                        number={index + 1}
+                        number={getDisplayNumber(item.id, index)}
                         selected={selectedIds.includes(item.id)}
                         transferDirection={effectiveDirection}
-                        dragDisabled={dragDisabled || !transferAction}
+                        dragDisabled={readOnly || dragDisabled || !transferAction}
                         onToggleSelect={() => toggleSelected(item.id)}
                         getDragPayload={() => {
                             if (selectedIds.includes(item.id) && orderedSelectedIds.length > 1) {
-                                const numbers = orderedSelectedIds.map(id => items.findIndex(entry => entry.id === id) + 1);
+                                const numbers = orderedSelectedIds.map(id => getDisplayNumber(id, items.findIndex(entry => entry.id === id)));
                                 return { annotationIds: orderedSelectedIds, numbers };
                             }
-                            return { annotationIds: [item.id], numbers: [index + 1] };
+                            return { annotationIds: [item.id], numbers: [getDisplayNumber(item.id, index)] };
                         }}
                     />
                 ))}
-                {transferAction && !dragDisabled && orderedSelectedIds.length > 0 && (
+                {transferAction && !readOnly && !dragDisabled && orderedSelectedIds.length > 0 && (
                     <button
                         type="button"
                         data-testid={isReturnToMain ? 'annotation-return-to-main' : 'annotation-move-to-side-chat'}
@@ -452,9 +473,11 @@ export function AnnotationComposer({
                 )}
             </div>
         )}
-        {open && items.length > 0 && trigger.current && <FloatingPanel anchor={trigger.current.getBoundingClientRect()} label={t('messageAnnotations.list')} testId="annotation-list" width={640} maxHeight="min(440px, 50dvh)" onClose={closeList} ignoreOutside={trigger.current}><div id={listId}>
-            {items.map((item, index) => <div key={item.id} data-testid={`annotation-row-${item.id}`} style={{ display: 'grid', gridTemplateColumns: '22px minmax(0, 1fr) auto', gap: 8, padding: '14px 0', borderTop: index ? `1px solid ${c.divider}` : undefined, fontSize: 13 }}>
-                <span style={{ color: c.textSecondary }}>{index + 1}.</span><div style={{ minWidth: 0 }}>{item.file && <div data-testid="annotation-source-file" title={item.file.path} style={{ color: c.textSecondary, fontSize: 12, overflowWrap: 'anywhere', marginBottom: 6 }}>{fileAnnotationLabel(item.file)}</div>}<div style={{ color: c.textSecondary, fontSize: 11 }}>{t('messageAnnotations.selectedText')}</div><div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', lineHeight: 1.65, margin: '3px 0 10px' }}>{item.quote}</div><div style={{ color: c.textSecondary, fontSize: 11 }}>{item.comment ? t('messageAnnotations.yourComment') : t('messageAnnotations.noComment')}</div>{item.comment && <div data-testid="annotation-saved-comment" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', lineHeight: 1.65, marginTop: 3 }}>{item.comment}</div>}</div>
+        {open && !readOnly && items.length > 0 && trigger.current && <FloatingPanel anchor={trigger.current.getBoundingClientRect()} label={t('messageAnnotations.list')} testId="annotation-list" width={640} maxHeight="min(440px, 50dvh)" onClose={closeList} ignoreOutside={trigger.current}><div id={listId}>
+            {items.map((item, index) => {
+                const displayNumber = getDisplayNumber(item.id, index);
+                return <div key={item.id} data-testid={`annotation-row-${item.id}`} style={{ display: 'grid', gridTemplateColumns: '22px minmax(0, 1fr) auto', gap: 8, padding: '14px 0', borderTop: index ? `1px solid ${c.divider}` : undefined, fontSize: 13 }}>
+                <span style={{ color: c.textSecondary }}>{displayNumber}.</span><div style={{ minWidth: 0 }}>{item.file && <div data-testid="annotation-source-file" title={item.file.path} style={{ color: c.textSecondary, fontSize: 12, overflowWrap: 'anywhere', marginBottom: 6 }}>{fileAnnotationLabel(item.file)}</div>}<div style={{ color: c.textSecondary, fontSize: 11 }}>{t('messageAnnotations.selectedText')}</div><div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', lineHeight: 1.65, margin: '3px 0 10px' }}>{item.quote}</div><div style={{ color: c.textSecondary, fontSize: 11 }}>{item.comment ? t('messageAnnotations.yourComment') : t('messageAnnotations.noComment')}</div>{item.comment && <div data-testid="annotation-saved-comment" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', lineHeight: 1.65, marginTop: 3 }}>{item.comment}</div>}</div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                     {transferAction && !dragDisabled && (
                         <SmallButton
@@ -467,13 +490,14 @@ export function AnnotationComposer({
                             <Icon name={isReturnToMain ? 'returnMain' : 'sideChat'} />
                         </SmallButton>
                     )}
-                    <SmallButton data-testid="annotation-edit" aria-label={t('messageAnnotations.editNumber', { number: index + 1 })} onClick={event => { requestEdit(sessionId, item.id, event.currentTarget.getBoundingClientRect(), trigger.current); setOpen(false); }}><Icon name="edit" /></SmallButton>
-                    <SmallButton data-testid="annotation-remove" aria-label={t('messageAnnotations.removeNumber', { number: index + 1 })} onClick={() => { try { annotationDraftStore.remove(sessionId, item.id); } catch { setError(t('messageAnnotations.saveError')); } }}><Icon name="trash" /></SmallButton>
+                    <SmallButton data-testid="annotation-edit" disabled={readOnly} aria-label={t('messageAnnotations.editNumber', { number: displayNumber })} onClick={event => { if (readOnly) return; requestEdit(sessionId, item.id, event.currentTarget.getBoundingClientRect(), trigger.current); setOpen(false); }}><Icon name="edit" /></SmallButton>
+                    <SmallButton data-testid="annotation-remove" disabled={readOnly} aria-label={t('messageAnnotations.removeNumber', { number: displayNumber })} onClick={() => { if (readOnly) return; try { annotationDraftStore.remove(sessionId, item.id); } catch { setError(t('messageAnnotations.saveError')); } }}><Icon name="trash" /></SmallButton>
                 </div>
-            </div>)}
+            </div>;
+            })}
         </div></FloatingPanel>}
         {error && <div role="alert" style={{ color: c.textDestructive, fontSize: 12 }}>{error}</div>}
-        {editedItem && request && <CommentEditor key={request.sequence} sessionId={sessionId} item={editedItem} request={request} number={items.indexOf(editedItem) + 1} onClose={close} onMoveToSideChat={dragDisabled ? undefined : transferAction} transferDirection={effectiveDirection} />}
+        {editedItem && request && <CommentEditor key={request.sequence} sessionId={sessionId} item={editedItem} request={request} number={getDisplayNumber(editedItem.id, items.indexOf(editedItem))} onClose={close} onMoveToSideChat={dragDisabled ? undefined : transferAction} transferDirection={effectiveDirection} />}
     </div>;
 }
 
@@ -575,7 +599,9 @@ function AnnotationSource({ sessionId, messageId, file, children }: Omit<Annotat
     const items = useMessageAnnotations(sessionId);
     const annotations = React.useMemo(() => items.filter(a => a.messageId === messageId), [items, messageId]);
     const sideChatHost = useSideChatHost();
-    const transferOwnerId = sideChatHost?.parentSessionId === sessionId
+    const sideChatMessage = useSideChatMessageContext();
+    const isParentSource = !file && sideChatHost?.parentSessionId === sessionId;
+    const transferOwnerId = isParentSource
         ? (sideChatHost.parentRootSessionId ?? sessionId)
         : sessionId;
     const allTransferred = useTransferredAnnotations(file ? undefined : transferOwnerId);
@@ -583,7 +609,20 @@ function AnnotationSource({ sessionId, messageId, file, children }: Omit<Annotat
         () => (file ? [] : allTransferred.filter(entry => entry.annotation.messageId === messageId)),
         [allTransferred, file, messageId],
     );
-    const moveToSideChat = !file && sideChatHost?.parentSessionId === sessionId ? sideChatHost.moveAnnotationsToSideChat : undefined;
+    const messageNumberMap = React.useMemo(
+        () => (file ? null : resolveMessageAnnotationNumbers(items, isParentSource ? allTransferred : [])),
+        [allTransferred, file, isParentSource, items],
+    );
+    const fileItems = React.useMemo(() => (file ? items.filter(a => Boolean(a.file)) : []), [file, items]);
+    const isReturnToMain = !file && !isParentSource && Boolean(sideChatMessage?.onReturnAnnotationsToParent);
+    const moveAction = React.useMemo<((ids: string[]) => void) | undefined>(() => {
+        if (file) return undefined;
+        if (isParentSource) return sideChatHost?.moveAnnotationsToSideChat;
+        if (sideChatMessage?.onReturnAnnotationsToParent) {
+            return (ids: string[]) => { void sideChatMessage.onReturnAnnotationsToParent?.(sessionId, ids); };
+        }
+        return undefined;
+    }, [file, isParentSource, sessionId, sideChatHost, sideChatMessage]);
     const ui = useFileAnnotationUi(sessionId);
     const marking = !!file && ui.marking;
     const root = React.useRef<HTMLDivElement>(null);
@@ -621,7 +660,10 @@ function AnnotationSource({ sessionId, messageId, file, children }: Omit<Annotat
                 if (!file || ui.activeId === a.id) ranges.push(range);
                 const rect = range.getBoundingClientRect();
                 const last = typeof range.getClientRects === 'function' ? Array.from(range.getClientRects()).at(-1) ?? rect : rect;
-                positions.push({ id: a.id, number: items.indexOf(a) + 1, top: (file ? last.top - 12 : rect.bottom - 24) - base.top, left: file ? Math.max(0, Math.min(last.right - base.left - 6, base.width - 30)) : 0 });
+                const displayNumber = file
+                    ? Math.max(1, fileItems.indexOf(a) + 1)
+                    : (messageNumberMap?.get(a.id) ?? 1);
+                positions.push({ id: a.id, number: displayNumber, top: (file ? last.top - 12 : rect.bottom - 24) - base.top, left: file ? Math.max(0, Math.min(last.right - base.left - 6, base.width - 30)) : 0 });
             }
             for (const entry of transferredForMessage) {
                 const range = annotationRange(source.current, entry.annotation);
@@ -665,7 +707,7 @@ function AnnotationSource({ sessionId, messageId, file, children }: Omit<Annotat
         observer.observe(source.current!); mutations.observe(source.current!, { subtree: true, childList: true, characterData: true });
         window.addEventListener('scroll', schedule, true); window.addEventListener('resize', schedule); layout();
         return () => { observer.disconnect(); mutations.disconnect(); window.removeEventListener('scroll', schedule, true); window.removeEventListener('resize', schedule); if (frame !== undefined) cancelAnimationFrame(frame); (CSS as unknown as { highlights?: { delete: (name: string) => void } }).highlights?.delete(highlightName); };
-    }, [annotations, transferredForMessage, items, highlightName, pending, ui.activeId, file?.path]);
+    }, [annotations, transferredForMessage, items, fileItems, messageNumberMap, highlightName, pending, ui.activeId, file?.path]);
     React.useEffect(() => {
         if (!file || !ui.focus || !source.current) return;
         const item = items.find(a => a.id === ui.focus!.id);
@@ -821,7 +863,7 @@ function AnnotationSource({ sessionId, messageId, file, children }: Omit<Annotat
         })}
         {selection && !request && createPortal(<button type="button" data-testid="annotation-add" onMouseDown={event => event.preventDefault()} onClick={() => open(selection)} style={{ ...button, position: 'fixed', zIndex: 9999, left: Math.max(12, Math.min(selection.rect.left, window.innerWidth - 170)), top: Math.max(12, Math.min(selection.rect.top - 44, window.innerHeight - 48)), padding: '9px 12px', background: c.surface, border: `1px solid ${c.divider}`, boxShadow: `0 4px 20px ${c.shadow.color}` }}><Icon name="comment" />{t(file ? 'messageAnnotations.addFile' : 'messageAnnotations.add')}</button>, document.body)}
         {error && <div role="alert" style={{ color: c.textDestructive, fontSize: 12 }}>{error}</div>}
-        {editedItem && request && <CommentEditor key={request.sequence} sessionId={sessionId} item={editedItem} request={request} number={items.filter(a => !a.file).indexOf(editedItem) + 1} onClose={closeEditor} onMoveToSideChat={moveToSideChat} />}
+        {editedItem && request && <CommentEditor key={request.sequence} sessionId={sessionId} item={editedItem} request={request} number={messageNumberMap?.get(editedItem.id) ?? 1} onClose={closeEditor} onMoveToSideChat={moveAction} transferDirection={isReturnToMain ? 'to-main' : 'to-sidechat'} />}
     </div>;
 }
 
