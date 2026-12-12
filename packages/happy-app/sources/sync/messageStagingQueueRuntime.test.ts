@@ -257,5 +257,20 @@ describe('wired selected-reference delivery', () => {
         const recovered = copyConversationSwitchDraftRecovery(preserved.id);
         expect(recovered?.message.bringBackSnippets).toEqual([snippet]);
         expect(recovered?.message.draftText).toBe('');
+
+        // 3. Quoted <paws-context> inside literalAnnotationPrefix is NEVER passed to prepareComposerMessage (R2-P0-4)
+        await messageStagingQueue.clear();
+        mocks.send.mockClear();
+        mocks.prepare.mockReset();
+        await stageSessionMessage('parent', '', undefined, 'queue', {
+            draftText: '',
+            displayText: 'Quoted annotation',
+            literalAnnotationPrefix: `Annotation 1\n> ${poisonedQuote}\n\nComment\nExplain`,
+        });
+        await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(1));
+        expect(mocks.prepare).not.toHaveBeenCalled();
+        expect(mocks.send).toHaveBeenLastCalledWith('parent', '', expect.objectContaining({
+            literalContextPrefix: expect.stringContaining(poisonedQuote),
+        }));
     });
 });

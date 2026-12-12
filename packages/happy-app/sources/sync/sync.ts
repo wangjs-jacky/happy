@@ -593,6 +593,7 @@ class Sync {
     private sessionMessageRetention = new SessionMessageRetention(3);
     private activeOpenSession: SessionRouteOperation | null = null;
     private sessionRouteOwnership = new SessionRouteOwnership();
+    private secondarySessionLeases = new Map<string, Set<symbol>>();
     private sessionRouteOperations = new WeakMap<SessionOpenPromise, SessionRouteOperation>();
     private pendingOutbox = new Map<string, OutboxMessage[]>();
     private sessionMessageQueue = new Map<string, NormalizedMessage[]>();
@@ -747,6 +748,7 @@ class Sync {
     async create(credentials: AuthCredentials, encryption: Encryption) {
         this.sessionRouteOwnership.resetEntryPosition();
         sessionTextStream.activate(null);
+        this.secondarySessionLeases.clear();
         clearSecondarySessionTextStreams();
         this.credentials = credentials;
         this.resetPortableContextSegmentCache(encryption);
@@ -771,6 +773,7 @@ class Sync {
     async restore(credentials: AuthCredentials, encryption: Encryption) {
         this.sessionRouteOwnership.resetEntryPosition();
         sessionTextStream.activate(null);
+        this.secondarySessionLeases.clear();
         clearSecondarySessionTextStreams();
         // NOTE: No awaiting anything here, we're restoring from a disk (ie app restarted)
         // Purchases sync is invalidated in #init() and will complete asynchronously
@@ -879,6 +882,7 @@ class Sync {
 
     public resetLocalHistory = async (): Promise<void> => {
         sessionTextStream.activate(null);
+        this.secondarySessionLeases.clear();
         clearSecondarySessionTextStreams();
         this.historyPrefetch.stop();
         clearSessionWarmCache();
@@ -1265,12 +1269,17 @@ class Sync {
             });
             if (this.localHistory !== history) return;
             this.changesSupported = capability === 'supported';
+            const visibleIds = new Set<string>();
+            const primaryId = storage.getState().currentViewingSessionId ?? this.sessionRouteOwnership.current()?.sessionId;
+            if (primaryId) visibleIds.add(primaryId);
+            for (const secondaryId of this.secondarySessionLeases.keys()) {
+                visibleIds.add(secondaryId);
+            }
             if (capability === 'unsupported') {
                 // Old servers still support lightweight per-session snapshots.
                 // Their seq includes metadata events, so an ambiguous increase may
                 // require an empty forward request, but unchanged seq never does.
-                const id = storage.getState().currentViewingSessionId;
-                if (id) {
+                for (const id of visibleIds) {
                     const owner = this.captureHistoryOwner(id);
                     const previous = await history.readSnapshot(id);
                     if (!owner.isCurrent()) return;
@@ -1285,8 +1294,7 @@ class Sync {
                 }
                 return;
             }
-            const id = storage.getState().currentViewingSessionId ?? this.sessionRouteOwnership.current()?.sessionId;
-            if (id) {
+            for (const id of visibleIds) {
                 const window = this.historyWindows.get(id);
                 const change = await history.readChange(id);
                 if (window && change && change.lastMessageSeq > (window.newestSeq ?? 0)) {
@@ -1628,11 +1636,23 @@ class Sync {
         return sync;
     }
 
+    private isSecondarySessionActive(sessionId: string): boolean {
+        return (this.secondarySessionLeases.get(sessionId)?.size ?? 0) > 0;
+    }
+
+    private isVisibleSession(sessionId: string): boolean {
+        return storage.getState().currentViewingSessionId === sessionId
+            || this.sessionRouteOwnership.ownsSession(sessionId)
+            || this.isSecondarySessionActive(sessionId);
+    }
+
     private retainSessionMessageCache(sessionId: string): void {
         if (!this.sessionMessageCacheGenerations.has(sessionId)) {
             this.sessionMessageCacheGenerations.set(sessionId, {});
         }
-        for (const evictedSessionId of this.sessionMessageRetention.touch(sessionId)) {
+        // Pin all mounted visible primary and secondary owners so opening child side
+        // chats can never evict the mounted parent conversation from the 3-entry LRU (R2-P1-5).
+        for (const evictedSessionId of this.sessionMessageRetention.touch(sessionId, id => this.isVisibleSession(id))) {
             this.releaseSessionMessageCache(evictedSessionId, false);
         }
     }
@@ -3661,22 +3681,60 @@ class Sync {
     }
 
     /**
-     * Secondary read/stream subscription for split-pane embedded Side Chats.
-     * Hydrates the session and keeps its live text stream active without stealing
-     * primary route ownership, prefetch, or `currentViewingSessionId` from the main chat.
+     * Secondary read/stream lease for split-pane embedded Side Chats.
+     * Pins the cache and activates the secondary stream once per mount without touching
+     * primary route ownership, prefetch, `currentViewingSessionId`, or voice focus (R2-P1-5/6, R2-P2-5).
      */
-    public openSecondarySession = async (sessionId: string): Promise<'ready' | 'not-found'> => {
+    public acquireSecondarySession = (sessionId: string): { lease: symbol; release: () => void } => {
+        const lease = Symbol(`secondary:${sessionId}`);
+        let set = this.secondarySessionLeases.get(sessionId);
+        if (!set) {
+            set = new Set();
+            this.secondarySessionLeases.set(sessionId, set);
+        }
+        set.add(lease);
         activateSecondarySessionTextStream(sessionId);
         this.retainSessionMessageCache(sessionId);
-        const found = await this.ensureSessionHydrated(sessionId);
-        if (!found) return 'not-found';
-        await this.ensureMessagesLoaded(sessionId);
-        this.onSessionVisible(sessionId, { loadMessages: false });
-        return 'ready';
+        let released = false;
+        return {
+            lease,
+            release: () => {
+                if (released) return;
+                released = true;
+                const current = this.secondarySessionLeases.get(sessionId);
+                if (current) {
+                    current.delete(lease);
+                    if (current.size === 0) {
+                        this.secondarySessionLeases.delete(sessionId);
+                    }
+                }
+                deactivateSecondarySessionTextStream(sessionId);
+                for (const evictedSessionId of this.sessionMessageRetention.prune(id => this.isVisibleSession(id))) {
+                    this.releaseSessionMessageCache(evictedSessionId, false);
+                }
+            },
+        };
     }
 
-    public leaveSecondarySession = (sessionId: string): void => {
-        deactivateSecondarySessionTextStream(sessionId);
+    /**
+     * Fenced secondary hydration: fetches session + messages only while `lease` remains
+     * active and owned by the same credentials/encryption, never triggering `voiceHooks.onSessionFocus`.
+     */
+    public hydrateSecondarySession = async (sessionId: string, lease: symbol): Promise<'ready' | 'not-found' | 'cancelled'> => {
+        const credentials = this.credentials;
+        const encryption = this.encryption;
+        const isStillLeased = () => this.credentials === credentials
+            && this.encryption === encryption
+            && Boolean(this.secondarySessionLeases.get(sessionId)?.has(lease));
+        if (!isStillLeased()) return 'cancelled';
+        this.retainSessionMessageCache(sessionId);
+        const found = await this.ensureSessionHydrated(sessionId);
+        if (!isStillLeased()) return 'cancelled';
+        if (!found) return 'not-found';
+        await this.ensureMessagesLoaded(sessionId);
+        if (!isStillLeased()) return 'cancelled';
+        gitStatusSync.getSync(sessionId).invalidate();
+        return 'ready';
     }
 
     public openSession = (sessionId: string, owner = this.beginSessionRoute(sessionId), options: { retry?: boolean; initialPosition?: 'latest' } = {}): SessionOpenPromise => {
@@ -5284,7 +5342,7 @@ class Sync {
             if (!applied.current) return;
             if (!didInvalidateGit
                 && applied.hasMutableToolResult
-                && storage.getState().currentViewingSessionId === sessionId) {
+                && this.isVisibleSession(sessionId)) {
                 gitStatusSync.invalidate(sessionId);
                 didInvalidateGit = true;
             }
@@ -5533,13 +5591,19 @@ class Sync {
         if (!parsed.success) return;
         const { sid } = parsed.data;
         const route = this.sessionRouteOwnership.current();
+        const isPrimaryInteractive = Boolean(route && route.phase === 'interactive' && route.sessionId === sid);
+        const isSecondary = this.isSecondarySessionActive(sid);
         const credentials = this.credentials;
         const encryption = this.encryption.getSessionEncryption(sid);
-        if (!route || route.phase !== 'interactive' || route.sessionId !== sid || !encryption) return;
-        await receiveSessionTextStream(parsed.data, value => encryption.decryptRaw(value), () =>
-            this.credentials === credentials && this.sessionRouteOwnership.owns(route)
-            && this.sessionRouteOwnership.current()?.phase === 'interactive'
-            && this.encryption.getSessionEncryption(sid) === encryption);
+        if ((!isPrimaryInteractive && !isSecondary) || !encryption) return;
+        await receiveSessionTextStream(parsed.data, value => encryption.decryptRaw(value), () => {
+            if (this.credentials !== credentials || this.encryption.getSessionEncryption(sid) !== encryption) return false;
+            if (isPrimaryInteractive && route && this.sessionRouteOwnership.owns(route)
+                && this.sessionRouteOwnership.current()?.phase === 'interactive') {
+                return true;
+            }
+            return this.isSecondarySessionActive(sid);
+        });
     };
 
     private subscribeToUpdates = () => {
@@ -5720,8 +5784,7 @@ class Sync {
                     // plus admitted queued rows can authorize the live fast path.
                     const currentLastSeq = this.getSessionProjectedMessageSeq(updateData.body.sid, true);
                     const incomingSeq = updateData.body.message.seq;
-                    const isVisible = storage.getState().currentViewingSessionId === updateData.body.sid
-                        || this.sessionRouteOwnership.ownsSession(updateData.body.sid);
+                    const isVisible = this.isVisibleSession(updateData.body.sid);
                     if (currentLastSeq !== null && incomingSeq <= currentLastSeq) {
                         // Duplicate or out-of-order delivery. The cache already
                         // owns this sequence, so neither history nor Git needs
@@ -5890,7 +5953,7 @@ class Sync {
                 // Agent-state updates carry permissions/control state, not a
                 // concrete mutable tool result, so they do not refresh Git.
                 if (updateData.body.agentState) {
-                    const isVisible = storage.getState().currentViewingSessionId === updateData.body.id;
+                    const isVisible = this.isVisibleSession(updateData.body.id);
 
                     // Check for new permission requests and notify voice assistant
                     if (agentState?.requests && Object.keys(agentState.requests).length > 0) {

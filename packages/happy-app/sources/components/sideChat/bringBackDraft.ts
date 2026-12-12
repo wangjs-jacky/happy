@@ -51,6 +51,10 @@ export function isBringBackSnippet(value: unknown): value is BringBackSnippet {
 export function createBringBackDraftStore(deps: {
     read: (sessionId: string) => string | undefined;
     write: (sessionId: string, value: string) => void;
+    writeDurable?: (sessionId: string, value: string) => Promise<void>;
+    readRetired?: () => ReadonlyArray<{ id: string; revision: number }>;
+    recordRetired?: (entries: ReadonlyArray<{ id: string; revision: number }>) => void;
+    clearRetired?: (ids: readonly string[]) => void;
     newId: () => string;
     now?: () => number;
     isCurrent?: () => boolean;
@@ -63,16 +67,28 @@ export function createBringBackDraftStore(deps: {
     };
     const notify = () => listeners.forEach(listener => listener());
 
+    const filterRetired = (items: readonly BringBackSnippet[]): readonly BringBackSnippet[] => {
+        const retired = deps.readRetired?.();
+        if (!retired || retired.length === 0) return items;
+        const retiredTokens = new Set(retired.map(entry => `${entry.id}:${entry.revision}`));
+        const filtered = items.filter(item => !retiredTokens.has(`${item.id}:${item.revision}`));
+        return filtered.length === items.length ? items : (filtered.length ? filtered : EMPTY_BRING_BACK_SNIPPETS);
+    };
+
     const load = (sessionId: string): readonly BringBackSnippet[] => {
         if (deps.isCurrent && !deps.isCurrent()) return EMPTY_BRING_BACK_SNIPPETS;
         const cached = cache.get(sessionId);
-        if (cached) return cached;
+        if (cached) {
+            const cleaned = filterRetired(cached);
+            if (cleaned !== cached) cache.set(sessionId, cleaned);
+            return cleaned;
+        }
         let parsed: readonly BringBackSnippet[] = EMPTY_BRING_BACK_SNIPPETS;
         try {
             const raw = deps.read(sessionId);
             const value = raw ? JSON.parse(raw) : [];
             if (Array.isArray(value)) {
-                const valid = value.filter(isBringBackSnippet);
+                const valid = filterRetired(value.filter(isBringBackSnippet));
                 parsed = valid.length ? valid : EMPTY_BRING_BACK_SNIPPETS;
             }
         } catch {
@@ -82,52 +98,66 @@ export function createBringBackDraftStore(deps: {
         return parsed;
     };
 
-    const save = (sessionId: string, list: readonly BringBackSnippet[]) => {
+    const save = (sessionId: string, items: readonly BringBackSnippet[]) => {
         guard();
-        const next = list.length ? list : EMPTY_BRING_BACK_SNIPPETS;
+        const next = items.length ? items : EMPTY_BRING_BACK_SNIPPETS;
         deps.write(sessionId, JSON.stringify(next));
         cache.set(sessionId, next);
         notify();
     };
 
     return {
-        getSnapshot: load,
-        subscribe: (listener: () => void) => {
+        subscribe(listener: () => void): () => void {
             listeners.add(listener);
             return () => { listeners.delete(listener); };
         },
+        getSnapshot(sessionId: string): readonly BringBackSnippet[] {
+            return load(sessionId);
+        },
         add(sessionId: string, input: NewBringBackSnippetInput): BringBackSnippet {
             guard();
-            const variant = input.variant ?? 'balanced';
-            const selectedBody = input.variants[variant]?.trim();
-            if (!selectedBody) throw new Error('Empty bring-back snippet');
-            const item: BringBackSnippet = {
+            const variant: BringBackVariant = input.variant ?? 'balanced';
+            const body = (input.variants[variant] || input.variants.balanced || input.variants.detailed || input.variants.compact || '').trim();
+            if (!body) {
+                throw new Error('Bring-back snippet body cannot be empty');
+            }
+            const snippet: BringBackSnippet = {
                 id: deps.newId(),
                 sourceSessionId: input.sourceSessionId,
-                sourceTitle: input.sourceTitle,
+                sourceTitle: input.sourceTitle.trim() || 'Side Chat',
                 ...(input.sourceAgentLabel ? { sourceAgentLabel: input.sourceAgentLabel } : {}),
                 kind: input.kind,
-                text: selectedBody,
+                text: body,
                 variant,
-                variants: input.variants,
+                variants: {
+                    balanced: input.variants.balanced.trim() || body,
+                    compact: input.variants.compact.trim() || body,
+                    detailed: input.variants.detailed.trim() || body,
+                },
                 createdAt: now(),
                 revision: 0,
             };
-            save(sessionId, [...load(sessionId), item]);
-            return item;
+            const next = [...load(sessionId), snippet];
+            save(sessionId, next);
+            return snippet;
         },
         updateText(sessionId: string, id: string, text: string, variant?: BringBackVariant): void {
             guard();
+            const trimmed = text.trim();
+            if (!trimmed) return;
             const list = load(sessionId);
             const index = list.findIndex(item => item.id === id);
             if (index < 0) return;
             const current = list[index];
-            const trimmed = text.trim();
-            if (!trimmed) return;
             const nextVariant = variant ?? current.variant;
-            if (trimmed === current.text && nextVariant === current.variant) return;
+            if (current.text === trimmed && current.variant === nextVariant) return;
             const next = [...list];
-            next[index] = { ...current, text: trimmed, variant: nextVariant, revision: current.revision + 1 };
+            next[index] = {
+                ...current,
+                text: trimmed,
+                variant: nextVariant,
+                revision: current.revision + 1,
+            };
             save(sessionId, next);
         },
         selectVariant(sessionId: string, id: string, variant: BringBackVariant): void {
@@ -155,12 +185,15 @@ export function createBringBackDraftStore(deps: {
             guard();
             if (submitted.length === 0) return;
             const versions = new Map(submitted.map(item => [item.id, item.revision]));
+            // Read current BEFORE recording retired receipts so load() does not
+            // pre-filter submitted items and skip primary storage cleanup.
             const current = load(sessionId);
             const remaining = current.filter(item => versions.get(item.id) !== item.revision);
+            deps.recordRetired?.(submitted.map(item => ({ id: item.id, revision: item.revision })));
             if (remaining.length === current.length) return;
             // The message has already been accepted by the queue. Retire submitted
-            // revisions in memory even if durable cleanup fails, so a subsequent send
-            // can never silently re-attach the already-accepted snippet.
+            // revisions in memory AND durable receipt even if primary persistence fails,
+            // so neither a subsequent send nor a reload can resurrect the accepted pill (R2-P1-9).
             try {
                 save(sessionId, remaining);
             } catch (error) {
@@ -172,9 +205,28 @@ export function createBringBackDraftStore(deps: {
                 throw error;
             }
         },
+        async clearSubmittedDurable(sessionId: string, submitted: readonly BringBackSnippet[]): Promise<void> {
+            guard();
+            if (submitted.length === 0) return;
+            const versions = new Map(submitted.map(item => [item.id, item.revision]));
+            const current = load(sessionId);
+            const remaining = current.filter(item => versions.get(item.id) !== item.revision);
+            deps.recordRetired?.(submitted.map(item => ({ id: item.id, revision: item.revision })));
+            const next = remaining.length ? remaining : EMPTY_BRING_BACK_SNIPPETS;
+            if (remaining.length !== current.length) {
+                cache.set(sessionId, next);
+                notify();
+            }
+            if (deps.writeDurable) {
+                await deps.writeDurable(sessionId, JSON.stringify(next));
+            } else {
+                deps.write(sessionId, JSON.stringify(next));
+            }
+        },
         restore(sessionId: string, restored: readonly BringBackSnippet[]): void {
             guard();
             if (restored.length === 0) return;
+            deps.clearRetired?.(restored.map(item => item.id));
             const current = load(sessionId);
             const currentIds = new Set(current.map(item => item.id));
             const merged = [...restored.filter(item => !currentIds.has(item.id)), ...current];

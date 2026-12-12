@@ -12,8 +12,9 @@ const m = vi.hoisted(() => ({
     sessions: {} as Record<string, any>,
     sessionMessages: {} as Record<string, any>,
     machines: { machine: { active: true } },
-    segments: {} as Record<string, any>, read: vi.fn(), spawn: vi.fn(), update: vi.fn(), rpc: vi.fn(), hydrate: vi.fn(),
+    segments: {} as Record<string, any>, read: vi.fn(), spawn: vi.fn(), update: vi.fn(), setPermissionMode: vi.fn(), rpc: vi.fn(), hydrate: vi.fn(),
     wireSeq: vi.fn(), blockKey: vi.fn(), corruptCommit: false,
+    settings: {} as any, localSettings: {} as any,
     updateSessionPermissionMode: vi.fn(), updateSessionModelMode: vi.fn(), updateSessionEffortLevel: vi.fn(), updateSessionFastMode: vi.fn(),
     applySessions: (rows: any[]) => { for (const row of rows) m.sessions[row.id] = row; },
 }));
@@ -22,7 +23,7 @@ vi.mock('expo-crypto', () => ({ randomUUID: () => '9efc1c63-e694-44c6-b14e-3b1e6
 vi.mock('./storage', () => ({ storage: { getState: () => m, subscribe: () => () => {} } }));
 vi.mock('./sync', () => ({ sync: { readPortableContextSegment: m.read, getMessageWireSeq: m.wireSeq, getMessageWireBlockKey: m.blockKey } }));
 vi.mock('./apiSocket', () => ({ apiSocket: { sessionRPC: m.rpc, machineRPC: vi.fn() } }));
-vi.mock('./ops', () => ({ machineSpawnNewSession: m.spawn, sessionUpdateMetadata: m.update }));
+vi.mock('./ops', () => ({ machineSpawnNewSession: m.spawn, sessionUpdateMetadata: m.update, sessionSetPermissionMode: m.setPermissionMode }));
 vi.mock('./ensureSessionHydratedWithRetry', () => ({ ensureSessionHydratedWithRetry: m.hydrate }));
 vi.mock('@/auth/accountRuntime', () => ({ assertAccountRuntime: () => {}, getRuntimeAccountSelection: () => null }));
 vi.mock('@/utils/machineUtils', () => ({ isMachineOnline: () => true }));
@@ -30,6 +31,8 @@ vi.mock('@/utils/machineUtils', () => ({ isMachineOnline: () => true }));
 let chunks: string[];
 beforeEach(() => {
     vi.clearAllMocks(); chunks = []; m.corruptCommit = false;
+    m.settings = {}; m.localSettings = {};
+    m.setPermissionMode.mockResolvedValue(true);
     resetPortableForkRuntime();
     m.sessionMessages = {};
     m.sessions = { source: { id: 'source', seq: 5, metadataVersion: 1,
@@ -46,7 +49,15 @@ beforeEach(() => {
     m.wireSeq.mockReturnValue(3); m.blockKey.mockReturnValue('text:0'); m.hydrate.mockResolvedValue(true);
     m.spawn.mockImplementation(async options => {
         m.sessions.target = { id: 'target', seq: 0, metadataVersion: 1,
-            metadata: { machineId: 'machine', path: options.directory, flavor: options.agent, hostPid: 200, portableContextProtocol: 1 } };
+            metadata: {
+                machineId: 'machine',
+                path: options.directory,
+                flavor: options.agent,
+                hostPid: 200,
+                portableContextProtocol: 1,
+                ...(options.expectedCodexAccountProfileId ? { codexAccountProfileId: options.expectedCodexAccountProfileId } : {}),
+                ...(options.magpieModel ? { codexMagpieConnection: true } : {}),
+            } };
         return { type: 'success', sessionId: 'target' };
     });
     m.update.mockImplementation(async (_id, metadata, version, change) => ({ metadata: change(metadata), version: version + 1 }));
@@ -368,6 +379,11 @@ describe('independent portable session fork', () => {
 
         // Magpie Codex passes magpieModel and explicitly clears expectedCodexAccountProfileId to null
         m.spawn.mockClear();
+        m.spawn.mockImplementationOnce(async options => {
+            m.sessions.target = { id: 'target', seq: 0, metadataVersion: 1,
+                metadata: { machineId: 'machine', path: options.directory, flavor: options.agent, hostPid: 201, portableContextProtocol: 1, codexMagpieConnection: true } };
+            return { type: 'success', sessionId: 'target' };
+        });
         const magpieRes = await forkPortableSession(source, {
             targetAgent: 'codex',
             magpieModel: 'magpie-pro',
@@ -379,6 +395,80 @@ describe('independent portable session fork', () => {
             magpieModel: 'magpie-pro',
             expectedCodexAccountProfileId: null,
         }));
+    });
+
+    it('enforces effective metadata/discussion read-only policy and confirms Antigravity ACP policy before first turn (R2-P0-5)', async () => {
+        const { resolveEffectiveSourcePermissionMode, resolveForkPermissionMode, forkPortableSession } = await import('./portableSessionFork');
+
+        // Metadata-only Codex read-only mode (session.permissionMode unset)
+        m.sessions.source.metadata.flavor = 'codex';
+        m.sessions.source.permissionMode = undefined;
+        m.sessions.source.metadata.currentOperatingModeCode = 'read-only';
+        expect(resolveEffectiveSourcePermissionMode(m.sessions.source, m.settings, m.localSettings)).toBe('read-only');
+
+        // Antigravity rejects read-only / plan without explicit supported mode
+        expect(() => resolveForkPermissionMode({ sourceAgent: 'codex', targetAgent: 'antigravity', sourcePermissionMode: 'read-only' }))
+            .toThrow('portable-fork-permission-policy-required');
+        expect(() => resolveForkPermissionMode({ sourceAgent: 'codex', targetAgent: 'antigravity', sourcePermissionMode: 'read-only', explicitTargetPermissionMode: 'plan' }))
+            .toThrow('portable-fork-permission-policy-required');
+
+        // Blocked before spawn without explicit targetPermissionMode
+        const blocked = await forkPortableSession({ ...source, kind: 'codex' }, { targetAgent: 'antigravity' });
+        expect(blocked).toMatchObject({ type: 'error', errorMessage: 'portable-fork-permission-policy-required' });
+        expect(m.spawn).not.toHaveBeenCalled();
+
+        // With explicit targetPermissionMode='default', confirms policy with Antigravity worker when metadata had bypassPermissions
+        m.spawn.mockImplementationOnce(async options => {
+            m.sessions.target = { id: 'target', seq: 0, metadataVersion: 1,
+                metadata: { machineId: 'machine', path: options.directory, flavor: 'antigravity', hostPid: 202, portableContextProtocol: 1, acpPermissionMode: 'bypassPermissions' } };
+            return { type: 'success', sessionId: 'target' };
+        });
+        const confirmed = await forkPortableSession({ ...source, kind: 'codex' }, {
+            targetAgent: 'antigravity',
+            targetPermissionMode: 'default',
+        });
+        expect(confirmed).toEqual({ type: 'success', sessionId: 'target' });
+        expect(m.setPermissionMode).toHaveBeenCalledWith('target', 'default');
+        expect(m.sessions.target.metadata.acpPermissionMode).toBe('default');
+
+        // Discussion mode on parent is also treated as effective read-only
+        m.sessions.source.metadata.currentOperatingModeCode = undefined;
+        m.localSettings = { sessionDiscussionModes: { source: true } };
+        expect(resolveEffectiveSourcePermissionMode(m.sessions.source, m.settings, m.localSettings)).toBe('read-only');
+    });
+
+    it('rejects reusing existingTargetSessionId when worker provider or Codex profile mismatches (R2-P0-6)', async () => {
+        const { forkPortableSession } = await import('./portableSessionFork');
+        m.sessions.target = {
+            id: 'target',
+            seq: 0,
+            metadataVersion: 1,
+            metadata: {
+                machineId: 'machine',
+                path: '/project',
+                flavor: 'codex',
+                codexAccountProfileId: 'prof-A',
+                hostPid: 205,
+                portableContextProtocol: 1,
+            },
+        };
+
+        // Switching requested agent to claude while passing Codex existingTargetSessionId must fail closed
+        const wrongAgent = await forkPortableSession(source, {
+            targetAgent: 'claude',
+            existingTargetSessionId: 'target',
+        });
+        expect(wrongAgent).toMatchObject({ type: 'error', errorMessage: 'portable-fork-target-mismatch' });
+        expect(m.rpc).not.toHaveBeenCalled();
+
+        // Changing expected Codex profile to prof-B while reusing prof-A worker must fail closed
+        const wrongProfile = await forkPortableSession(source, {
+            targetAgent: 'codex',
+            expectedCodexAccountProfileId: 'prof-B',
+            existingTargetSessionId: 'target',
+        });
+        expect(wrongProfile).toMatchObject({ type: 'error', errorMessage: 'portable-fork-target-mismatch' });
+        expect(m.rpc).not.toHaveBeenCalled();
     });
 });
 afterEach(() => {

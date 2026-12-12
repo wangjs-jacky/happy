@@ -83,5 +83,14 @@ describe('summarizeSideChat', () => {
         expect(fromTranscript).not.toBeNull();
         expect(fromTranscript!.compact.trim().length).toBeGreaterThan(0);
         expect(fromTranscript!.balanced).toContain('chunkRead');
+
+        // Question + code-only reply must still include the code reply in compact & balanced (R2-P2-2)
+        const qPlusCode = buildSideChatSummaryVariants([
+            { kind: 'user-text', id: 'q1', localId: null, createdAt: 1, text: 'How do I read chunks safely?' },
+            { kind: 'agent-text', id: 'a1', localId: null, createdAt: 2, text: codeReply },
+        ]);
+        expect(qPlusCode).not.toBeNull();
+        expect(qPlusCode!.compact).toContain('chunkRead');
+        expect(qPlusCode!.balanced).toContain('readFileChunk');
     });
 });

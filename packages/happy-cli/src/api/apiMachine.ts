@@ -414,12 +414,23 @@ export class ApiMachineClient {
             changed: async (change) => { await this.updateDaemonState(state => projectGoalChangeState(state, change)); },
         });
 
+        type SpawnLaunchEntry = {
+            fingerprint: string;
+            promise: Promise<SpawnSessionResult>;
+            result?: SpawnSessionResult;
+        };
+        const spawnLaunchDedupe = new Map<string, SpawnLaunchEntry>();
+        const MAX_SPAWN_LAUNCH_DEDUPE = 256;
+
         this.rpcHandlerManager.registerHandler('spawn-happy-session', async (params: any) => {
-            const { directory, sessionId, approvedNewDirectoryCreation, agent, environmentVariables, token, codexSessionGrant, model: requestedModel, effort, resumeClaudeSessionId, resumeCodexThreadId, parentSessionId, forkedFromMessageId } = params || {};
+            const { directory, sessionId, approvedNewDirectoryCreation, agent, environmentVariables, token, codexSessionGrant, model: requestedModel, effort, resumeClaudeSessionId, resumeCodexThreadId, parentSessionId, forkedFromMessageId, launchRequestId: rawLaunchRequestId } = params || {};
             const magpie = requestedModel?.connection === 'magpie';
             const magpieModel = magpie ? requestedModel.id : undefined;
             const model = magpie ? undefined : requestedModel;
             const traceId = traceIdFromParams(params?.traceId);
+            const launchRequestId = typeof rawLaunchRequestId === 'string' && rawLaunchRequestId.trim().length > 0 && rawLaunchRequestId.length <= 128
+                ? rawLaunchRequestId.trim()
+                : undefined;
 
             if (!directory) {
                 throw new Error('Directory is required');
@@ -440,7 +451,38 @@ export class ApiMachineClient {
                 throw new Error('Magpie selection requires a fresh native Codex session');
             }
 
-            const result = await spawnSession({
+            const fingerprint = launchRequestId
+                ? JSON.stringify({
+                    directory,
+                    agent: agent ?? null,
+                    magpieModel: magpieModel ?? null,
+                    model: model ?? null,
+                    effort: effort ?? null,
+                    hasCodexGrant: codexSessionGrant !== undefined,
+                    parentSessionId: parentSessionId ?? null,
+                    forkedFromMessageId: forkedFromMessageId ?? null,
+                })
+                : null;
+
+            if (launchRequestId && fingerprint) {
+                const existing = spawnLaunchDedupe.get(launchRequestId);
+                if (existing) {
+                    if (existing.fingerprint !== fingerprint) {
+                        return { type: 'error', errorMessage: 'Launch request configuration mismatch' };
+                    }
+                    const resolved = existing.result ?? await existing.promise;
+                    if (resolved.type === 'success') {
+                        logger.debug(`[API MACHINE] Deduplicated spawn-happy-session ${launchRequestId} -> ${resolved.sessionId}`);
+                        return { type: 'success', sessionId: resolved.sessionId };
+                    }
+                    // Previous attempt failed deterministically; allow a clean retry.
+                    if (spawnLaunchDedupe.get(launchRequestId) === existing) {
+                        spawnLaunchDedupe.delete(launchRequestId);
+                    }
+                }
+            }
+
+            const runSpawn = async (): Promise<SpawnSessionResult> => spawnSession({
                 directory,
                 sessionId,
                 machineId: this.machine.id,
@@ -458,6 +500,32 @@ export class ApiMachineClient {
                 forkedFromMessageId,
                 ...(traceId ? { traceId } : {}),
             });
+
+            let result: SpawnSessionResult;
+            if (launchRequestId && fingerprint) {
+                const promise = runSpawn();
+                const entry: SpawnLaunchEntry = { fingerprint, promise };
+                if (spawnLaunchDedupe.size >= MAX_SPAWN_LAUNCH_DEDUPE) {
+                    const oldestKey = spawnLaunchDedupe.keys().next().value;
+                    if (oldestKey !== undefined) spawnLaunchDedupe.delete(oldestKey);
+                }
+                spawnLaunchDedupe.set(launchRequestId, entry);
+                try {
+                    result = await promise;
+                    if (result.type === 'success') {
+                        entry.result = result;
+                    } else if (spawnLaunchDedupe.get(launchRequestId) === entry) {
+                        spawnLaunchDedupe.delete(launchRequestId);
+                    }
+                } catch (error) {
+                    if (spawnLaunchDedupe.get(launchRequestId) === entry) {
+                        spawnLaunchDedupe.delete(launchRequestId);
+                    }
+                    throw error;
+                }
+            } else {
+                result = await runSpawn();
+            }
 
             switch (result.type) {
                 case 'success':

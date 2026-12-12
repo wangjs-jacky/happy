@@ -2,7 +2,7 @@ import * as React from 'react';
 import { createPortal } from 'react-dom';
 import { useUnistyles } from 'react-native-unistyles';
 import { t } from '@/text';
-import { fileAnnotationLabel, fileAnnotationSourceId, formatAnnotatedMessage, type MessageAnnotation, type AnnotationSelection } from './annotationDraft';
+import { fileAnnotationLabel, fileAnnotationSourceId, formatAnnotatedMessage, formatAnnotationContextOnly, type MessageAnnotation, type AnnotationSelection } from './annotationDraft';
 import { createAnnotationReview } from './annotationMessage';
 import { annotationDraftStore, useMessageAnnotations } from './annotationRuntime';
 import { annotationRange, readAnnotationRange, readAnnotationSelection } from './annotationSelection';
@@ -793,8 +793,14 @@ export function getMessageAnnotationsSnapshot(sessionId: string): readonly Messa
 }
 export function formatAnnotatedMessageFromSnapshot(sessionId: string, text: string, snapshot: readonly MessageAnnotation[]) {
     const labels = { intro: t('messageAnnotations.promptIntro'), annotation: t('messageAnnotations.annotation'), quote: t('messageAnnotations.selectedText'), comment: t('messageAnnotations.yourComment'), explain: t('messageAnnotations.explain'), additional: t('messageAnnotations.additional'), fileInstructions: t('messageAnnotations.fileInstructions'), fileReview: t('messageAnnotations.fileReview') };
+    const contextPrefix = formatAnnotationContextOnly(snapshot, labels);
+    const userText = snapshot.length > 0
+        ? (text.trim() ? `${labels.additional}\n${text}` : '')
+        : text;
     return {
         text: formatAnnotatedMessage(text, snapshot, labels),
+        contextPrefix,
+        userText,
         displayText: formatAnnotatedMessage(text, snapshot, labels, false),
         annotations: snapshot,
         annotationReview: createAnnotationReview(text, snapshot, labels),

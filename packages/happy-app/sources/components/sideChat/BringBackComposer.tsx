@@ -19,7 +19,12 @@ export function prepareBringBackMessage(_sessionId: string, text: string) {
         displayText: text,
         snippets: EMPTY_BRING_BACK_SNIPPETS,
         commit: () => {},
+        commitDurable: async () => {},
     };
 }
 
 export function restoreBringBackSnippets(_sessionId: string, _snippets: readonly BringBackSnippet[]) {}
+
+export function guardDirtyBringBackEditor(_sessionId: string): boolean {
+    return false;
+}

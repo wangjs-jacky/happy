@@ -272,6 +272,8 @@ export interface SpawnSessionOptions {
     parentSessionId?: string;
     /** Happy message id used as the rewind point (only set for "duplicate"). */
     forkedFromMessageId?: string;
+    /** Idempotent client launch token used by daemon spawn-happy-session to dedupe lost-response retries. */
+    launchRequestId?: string;
 }
 
 // Options for forking a Claude session on a machine
@@ -342,7 +344,7 @@ export interface ResumeSessionOptions {
  */
 export async function machineSpawnNewSession(options: SpawnSessionOptions): Promise<SpawnSessionResult> {
     if (isRetiredAgentFlavor(options.agent)) return { type: 'error', errorMessage: 'personal-agent-retired' };
-    const { machineId, directory, traceId, approvedNewDirectoryCreation = false, token, agent, environmentVariables, resumeClaudeSessionId, resumeCodexThreadId, parentSessionId, forkedFromMessageId } = options;
+    const { machineId, directory, traceId, approvedNewDirectoryCreation = false, token, agent, environmentVariables, resumeClaudeSessionId, resumeCodexThreadId, parentSessionId, forkedFromMessageId, launchRequestId } = options;
     const { magpieModel } = options;
     if (magpieModel && (agent !== 'codex' || resumeClaudeSessionId || resumeCodexThreadId || parentSessionId
         || options.expectedCodexAccountProfileId != null)) {
@@ -355,6 +357,7 @@ export async function machineSpawnNewSession(options: SpawnSessionOptions): Prom
         type: 'spawn-in-directory', directory, traceId, approvedNewDirectoryCreation,
         ...(agent === 'codex' ? {} : { token }), agent, environmentVariables,
         resumeClaudeSessionId, resumeCodexThreadId, parentSessionId, forkedFromMessageId,
+        ...(launchRequestId ? { launchRequestId } : {}),
     }, options.expectedCodexAccountProfileId);
 }
 

@@ -112,4 +112,48 @@ describe('bringBackDraft', () => {
         expect(store.getSnapshot('parent-1')).toEqual([]);
         expect(notifications).toBe(1);
     });
+
+    it('uses durable retirement receipts so failed primary storage never resurrects accepted pills on reload (R2-P1-9)', () => {
+        const db = new Map<string, string>();
+        let retired: Array<{ id: string; revision: number }> = [];
+        let failWrite = false;
+        let seq = 0;
+        const makeStore = () => createBringBackDraftStore({
+            read: id => db.get(id),
+            write: (id, value) => {
+                if (failWrite) throw new Error('idb failed');
+                db.set(id, value);
+            },
+            readRetired: () => retired,
+            recordRetired: entries => { retired = [...retired, ...entries]; },
+            clearRetired: ids => {
+                const set = new Set(ids);
+                retired = retired.filter(e => !set.has(e.id));
+            },
+            newId: () => `bb-${++seq}`,
+            now: () => 3000 + seq,
+        });
+
+        const first = makeStore();
+        const item = first.add('parent-1', {
+            sourceSessionId: 'side-1',
+            sourceTitle: '已发送摘要',
+            kind: 'summary',
+            variants: { balanced: 'body', compact: 'body', detailed: 'body' },
+        });
+        const snapshot = first.getSnapshot('parent-1');
+
+        // Primary write fails during clearSubmitted, leaving stale JSON in db
+        failWrite = true;
+        expect(() => first.clearSubmitted('parent-1', snapshot)).toThrow('idb failed');
+
+        // Reload with fresh store instance: durable retirement receipt prevents resurrection!
+        const reloaded = makeStore();
+        expect(reloaded.getSnapshot('parent-1')).toEqual([]);
+
+        // Explicit Take Back (restore) clears retired receipt so restored pill survives next reload
+        failWrite = false;
+        reloaded.restore('parent-1', snapshot);
+        expect(makeStore().getSnapshot('parent-1').map(s => s.id)).toEqual([item.id]);
+    });
 });

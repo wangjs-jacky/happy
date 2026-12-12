@@ -185,4 +185,35 @@ describe('useSideChatWorkspaceStore', () => {
         expect(target.tabId).not.toBe(busyDraft.id);
         expect(target.targetKey).not.toBe(busyDraft.draftKey);
     });
+
+    it('restores persisted drafts before an early getOrCreateAnnotationTarget or openNewDraft so Move never overwrites saved drafts (R2-P0-2)', () => {
+        const store = useSideChatWorkspaceStore.getState();
+        const saved = store.openNewDraft('parent-1', { agent: 'codex', title: '已有草稿' });
+        store.updateDraft('parent-1', saved.id, { draftText: '重要未发送内容' });
+
+        // Simulate reload: reset in-memory store, then immediately call Move (getOrCreateAnnotationTarget) BEFORE panel mount
+        store.resetForTest();
+        const target = store.getOrCreateAnnotationTarget('parent-1', { agent: 'claude', title: '新草稿' });
+        expect(target.tabId).toBe(saved.id);
+        expect(target.targetKey).toBe(saved.draftKey);
+        expect(useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs).toHaveLength(1);
+
+        // Calling openNewDraft before panel mount must ALSO merge saved draft rather than overwriting it
+        store.resetForTest();
+        const extra = store.openNewDraft('parent-1', { agent: 'claude', title: '第二草稿' });
+        const tabs = useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs;
+        expect(tabs.map(t => t.id)).toEqual([saved.id, extra.id]);
+    });
+
+    it('includes targetSessionId when getOrCreateAnnotationTarget resolves a live side-chat tab (R2-P2-1)', () => {
+        const store = useSideChatWorkspaceStore.getState();
+        const live = makeSideSession('side-live-7', 'parent-1');
+        store.openSessionTab('parent-1', live);
+        const target = store.getOrCreateAnnotationTarget('parent-1', { agent: 'codex', title: '新草稿' });
+        expect(target).toMatchObject({
+            tabId: 'sc-session-side-live-7',
+            targetKey: 'side-live-7',
+            targetSessionId: 'side-live-7',
+        });
+    });
 });

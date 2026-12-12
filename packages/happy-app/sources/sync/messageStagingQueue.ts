@@ -23,6 +23,8 @@ export type StagedMessage = {
     manualRecovery?: { kind: 'conversation-switch'; rootSessionId: string; accepted?: true };
     annotations?: readonly MessageAnnotation[];
     annotationReview?: AnnotationReview;
+    /** Literal quoted-annotation prefix prepended strictly after composer reference resolution (R2-P0-4). */
+    literalAnnotationPrefix?: string;
     bringBackSnippets?: readonly BringBackSnippet[];
     fileReference?: import('@/components/fileWorkspace/context').FileReference;
     attachments?: AttachmentPreview[];

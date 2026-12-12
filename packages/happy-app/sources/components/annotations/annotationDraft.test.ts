@@ -171,6 +171,52 @@ describe('annotation draft ownership and submission', () => {
         expect(pendingStore.getSnapshot('side-1').map(item => item.id)).toEqual([a1.id]);
         expect(JSON.parse(disk.get('side-1')!).items.map((item: any) => item.id)).toEqual([a1.id]);
     });
+
+    it('replays concurrent destination additions and source edits cleanly across an in-flight transferAtomic (R2-P0-3)', async () => {
+        const disk = new Map<string, string>();
+        let id = 0;
+        let releaseBatch!: () => void;
+        let abortBatch = false;
+        const store = createAnnotationDraftStore({
+            read: key => disk.get(key),
+            write: (key, value) => { disk.set(key, value); },
+            writeBatch: async (entries) => {
+                await new Promise<void>(resolve => { releaseBatch = resolve; });
+                if (abortBatch) throw new Error('batch aborted');
+                for (const entry of entries) disk.set(entry.sessionId, entry.value);
+            },
+            newId: () => `ann-${++id}`,
+        });
+        const a1 = store.add('main', selection, 'move me');
+        const a2 = store.add('main', { ...selection, messageId: 'reply-b' }, 'stay and edit');
+
+        const inFlight = store.transferAtomic('main', 'side-1', [a1.id]);
+        await Promise.resolve();
+
+        // Concurrent mutations on BOTH destination and source while IndexedDB batch is in flight
+        const destNew = store.add('side-1', { ...selection, messageId: 'reply-dest' }, 'added mid-transfer');
+        store.update('main', a2.id, 'edited mid-transfer');
+
+        releaseBatch();
+        await inFlight;
+
+        // Destination must contain BOTH the moved a1 AND the concurrently added destNew
+        expect(store.getSnapshot('side-1').map(a => a.id)).toEqual([a1.id, destNew.id]);
+        expect(JSON.parse(disk.get('side-1')!).items.map((a: any) => a.id)).toEqual([a1.id, destNew.id]);
+        // Source must NOT duplicate a1 AND must preserve a2's mid-transfer edit
+        expect(store.getSnapshot('main').map(a => [a.id, a.comment])).toEqual([[a2.id, 'edited mid-transfer']]);
+        expect(JSON.parse(disk.get('main')!).items.map((a: any) => [a.id, a.comment])).toEqual([[a2.id, 'edited mid-transfer']]);
+
+        // Now verify aborting a transfer STILL preserves a concurrent user edit without losing it
+        abortBatch = true;
+        const failing = store.transferAtomic('main', 'side-1', [a2.id]);
+        await Promise.resolve();
+        store.update('main', a2.id, 'edited during failed transfer');
+        releaseBatch();
+        await expect(failing).rejects.toThrow('batch aborted');
+        expect(store.getSnapshot('main').map(a => [a.id, a.comment])).toEqual([[a2.id, 'edited during failed transfer']]);
+        expect(store.getSnapshot('side-1').map(a => a.id)).toEqual([a1.id, destNew.id]);
+    });
 });
 
 describe('workspace file annotations', () => {

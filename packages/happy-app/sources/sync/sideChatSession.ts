@@ -2,7 +2,11 @@ import { getSideChatMetadata, type SideChatMetadata } from '@slopus/happy-wire';
 import { assertAccountRuntime } from '@/auth/accountRuntime';
 import { getSessionName } from '@/utils/sessionUtils';
 import { isSessionArchived } from '@/utils/sessionLifecycle';
-import { resolveConversationRootSessionId } from './conversationSession';
+import {
+    createConversationSessionResolver,
+    getConversationSessionChain,
+    resolveConversationRootSessionId,
+} from './conversationSession';
 import { forkPortableSession } from './portableSessionFork';
 import { resolvePortableForkAgent, type PortableForkAgent } from './portableForkRuntime';
 import { sessionArchive, sessionKill, sessionRequestArchiveMetadata, sessionUpdateMetadata, type SpawnSessionResult } from './ops';
@@ -12,31 +16,37 @@ import type { Session } from './storageTypes';
 export { resolvePortableForkAgent };
 
 /**
- * Lists all non-archived side chats belonging to a logical parent conversation
- * (resolving both parent and child conversation chains after in-chat agent switches).
+ * Lists all non-archived side chats belonging to a logical parent conversation.
+ * Builds a single conversation index per snapshot (O(N)) and never projects
+ * unverified/conflicting active worker pointers.
  */
 export function listSessionSideChats(
     sessions: Record<string, Session>,
     parentRootOrExecutionId: string,
     parentConversationIds?: readonly string[],
 ): Session[] {
-    const resolvedParentRoot = resolveConversationRootSessionId(sessions, parentRootOrExecutionId) ?? parentRootOrExecutionId;
+    const values = Object.values(sessions);
+    const resolver = createConversationSessionResolver(sessions, values);
+    const resolvedParentRoot = resolver.resolveRoot(parentRootOrExecutionId) ?? parentRootOrExecutionId;
     const parentIds = new Set<string>([resolvedParentRoot, parentRootOrExecutionId, ...(parentConversationIds ?? [])]);
     const byChildRoot = new Map<string, Session>();
 
-    for (const session of Object.values(sessions)) {
+    for (const session of values) {
         if (!session || isSessionArchived(session)) continue;
-        const childRootId = resolveConversationRootSessionId(sessions, session.id) ?? session.id;
-        const childRoot = sessions[childRootId] ?? session;
-        if (isSessionArchived(childRoot)) continue;
-        const sideChat = getSideChatMetadata(childRoot.metadata) ?? getSideChatMetadata(session.metadata);
+        const verifiedRootId = resolver.resolveRoot(session.id);
+        // Conflicting/unverified chain pointers must not project arbitrary active sessions.
+        if (!verifiedRootId) continue;
+        const childRoot = sessions[verifiedRootId];
+        if (!childRoot || isSessionArchived(childRoot)) continue;
+        const sideChat = getSideChatMetadata(childRoot.metadata);
         if (!sideChat) continue;
-        const linkedParentRoot = resolveConversationRootSessionId(sessions, sideChat.parentSessionId) ?? sideChat.parentSessionId;
+        const linkedParentRoot = resolver.resolveRoot(sideChat.parentSessionId) ?? sideChat.parentSessionId;
         if (!parentIds.has(sideChat.parentSessionId) && !parentIds.has(linkedParentRoot)) continue;
 
-        const activeId = childRoot.metadata?.conversationActiveSessionId ?? childRoot.id;
-        const activeSession = sessions[activeId] ?? childRoot;
-        if (isSessionArchived(activeSession)) continue;
+        const activeId = resolver.resolveActive(childRoot.id);
+        if (!activeId) continue;
+        const activeSession = sessions[activeId];
+        if (!activeSession || isSessionArchived(activeSession)) continue;
         const projected: Session = activeSession.id === childRoot.id
             ? childRoot
             : {
@@ -113,15 +123,17 @@ export async function materializeSideChatSession(input: {
     );
 }
 
-/** Promote an ephemeral side chat into the top-level session sidebar (writes to its logical root). */
+/** Promote an ephemeral side chat into the top-level session sidebar (validates root & side-chat ownership). */
 export async function promoteSideChatSession(sessionId: string): Promise<void> {
     assertAccountRuntime();
     const sessions = storage.getState().sessions;
-    const rootId = resolveConversationRootSessionId(sessions, sessionId) ?? sessionId;
-    const current = sessions[rootId] ?? sessions[sessionId];
+    const rootId = resolveConversationRootSessionId(sessions, sessionId);
+    if (!rootId) throw new Error('side-chat-chain-unverified');
+    const current = sessions[rootId];
     if (!current?.metadata) throw new Error('side-chat-unavailable');
     const existing = getSideChatMetadata(current.metadata);
-    if (!existing || existing.promotedAt !== undefined) return;
+    if (!existing) throw new Error('not-a-side-chat');
+    if (existing.promotedAt !== undefined) return;
     const promotedAt = Date.now();
     const updated = await sessionUpdateMetadata(current.id, current.metadata, current.metadataVersion, metadata => {
         const latest = getSideChatMetadata(metadata);
@@ -141,14 +153,25 @@ export async function promoteSideChatSession(sessionId: string): Promise<void> {
     }
 }
 
-/** Archive a live side chat using Paws's encrypted lifecycle metadata contract. */
+/**
+ * Archive a live side chat using Paws's encrypted lifecycle metadata contract.
+ * Fails closed unless side-chat ownership and the complete committed conversation
+ * chain are verified — never falls back to raw/conflicting active pointers.
+ */
 export async function archiveSideChatSession(sessionId: string): Promise<void> {
     assertAccountRuntime();
     const sessions = storage.getState().sessions;
-    const rootId = resolveConversationRootSessionId(sessions, sessionId) ?? sessionId;
+    const rootId = resolveConversationRootSessionId(sessions, sessionId);
+    if (!rootId) throw new Error('side-chat-chain-unverified');
     const root = sessions[rootId];
-    const activeId = root?.metadata?.conversationActiveSessionId ?? rootId;
-    const targets = [...new Set([activeId, rootId, sessionId])]
+    if (!root?.metadata || !getSideChatMetadata(root.metadata)) {
+        throw new Error('not-a-side-chat');
+    }
+    const chain = getConversationSessionChain(sessions, rootId);
+    if (!chain || !chain.includes(rootId)) {
+        throw new Error('side-chat-chain-unverified');
+    }
+    const targets = chain
         .map(id => sessions[id])
         .filter((s): s is Session => Boolean(s && !isSessionArchived(s)));
     for (const session of targets) {

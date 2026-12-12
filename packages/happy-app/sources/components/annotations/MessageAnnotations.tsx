@@ -10,7 +10,7 @@ export type AnnotationComposerProps = { sessionId: string; onMoveAnnotationsToSi
 export function AnnotatableMessage({ children }: AnnotationSourceProps) { return <>{children}</>; }
 export function AnnotationComposer(_props: AnnotationComposerProps) { return null; }
 export function useMessageAnnotations(_sessionId: string) { return EMPTY_ANNOTATIONS; }
-export function prepareAnnotatedMessage(_sessionId: string, text: string) { return { text, displayText: text, annotations: EMPTY_ANNOTATIONS, annotationReview: undefined as AnnotationReview | undefined, commit: () => {} }; }
+export function prepareAnnotatedMessage(_sessionId: string, text: string) { return { text, contextPrefix: '', userText: text, displayText: text, annotations: EMPTY_ANNOTATIONS, annotationReview: undefined as AnnotationReview | undefined, commit: () => {} }; }
 
 export function restoreAnnotatedMessage(_sessionId: string, _annotations: readonly MessageAnnotation[]) {}
 
@@ -23,7 +23,7 @@ export async function transferMessageAnnotationsAtomic(_fromSessionId: string, _
 }
 
 export function formatAnnotatedMessageFromSnapshot(_sessionId: string, text: string, _snapshot: readonly MessageAnnotation[]) {
-    return { text, displayText: text, annotations: EMPTY_ANNOTATIONS, annotationReview: undefined as AnnotationReview | undefined, commit: () => {} };
+    return { text, contextPrefix: '', userText: text, displayText: text, annotations: EMPTY_ANNOTATIONS, annotationReview: undefined as AnnotationReview | undefined, commit: () => {} };
 }
 
 export function getMessageAnnotationsSnapshot(_sessionId: string): readonly MessageAnnotation[] {

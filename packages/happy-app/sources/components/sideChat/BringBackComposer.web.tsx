@@ -14,6 +14,16 @@ import type { BringBackVariant } from './summarizeSideChat';
 import type { BringBackComposerProps } from './BringBackComposer';
 export { prepareBringBackMessage, restoreBringBackSnippets, useBringBackSnippets };
 
+/**
+ * Coordinates dirty bring-back editor guards across external composer submissions
+ * and all pill trigger/remove exit paths (R2-P1-7).
+ */
+const dirtyEditorGuards = new Map<string, () => boolean>();
+
+export function guardDirtyBringBackEditor(sessionId: string): boolean {
+    return dirtyEditorGuards.get(sessionId)?.() === true;
+}
+
 function BringBackEditorPopover({
     sessionId,
     snippet,
@@ -38,6 +48,20 @@ function BringBackEditorPopover({
     const isDirty = text.trim() !== snippet.text.trim() || variant !== snippet.variant;
     const dirtyRef = React.useRef(isDirty);
     dirtyRef.current = isDirty;
+
+    React.useEffect(() => {
+        const checkDirty = () => {
+            if (!dirtyRef.current) return false;
+            setDirtyPrompt('pointer');
+            return true;
+        };
+        dirtyEditorGuards.set(sessionId, checkDirty);
+        return () => {
+            if (dirtyEditorGuards.get(sessionId) === checkDirty) {
+                dirtyEditorGuards.delete(sessionId);
+            }
+        };
+    }, [sessionId]);
 
     React.useEffect(() => {
         textareaRef.current?.focus({ preventScroll: true });
@@ -442,6 +466,7 @@ export function BringBackComposer({ sessionId }: BringBackComposerProps) {
                             aria-expanded={isOpen}
                             title={snippet.text}
                             onClick={event => {
+                                if (guardDirtyBringBackEditor(sessionId)) return;
                                 if (isOpen) setEditing(null);
                                 else setEditing({ id: snippet.id, anchor: event.currentTarget });
                             }}
@@ -470,6 +495,7 @@ export function BringBackComposer({ sessionId }: BringBackComposerProps) {
                             data-testid="bring-back-remove"
                             aria-label={t('common.delete')}
                             onClick={() => {
+                                if (guardDirtyBringBackEditor(sessionId)) return;
                                 if (isOpen) setEditing(null);
                                 bringBackDraftStore.remove(sessionId, snippet.id);
                             }}

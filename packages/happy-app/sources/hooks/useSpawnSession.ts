@@ -53,6 +53,8 @@ export interface SpawnSessionArgs {
     displayText?: string;
     /** Optional structured annotation review attached alongside the initial prompt. */
     annotationReview?: import('@/sync/messageStagingQueue').StagedMessage['annotationReview'];
+    /** Literal quoted-annotation prefix prepended strictly after composer reference resolution. */
+    literalAnnotationPrefix?: string;
     /** Literal side-chat bring-back snippets appended strictly after composer reference resolution. */
     bringBackSnippets?: readonly BringBackSnippet[];
     /** Image attachments to send with the initial message (claude-only). */
@@ -171,7 +173,7 @@ export function configureSpawnedSession(sessionId: string, args: Pick<SpawnSessi
 
 /** Empty AGY sessions have no first message to apply their launch permission. */
 async function configureEmptyAntigravitySession(sessionId: string, args: SpawnSessionArgs, isCurrent: () => boolean): Promise<void> {
-    if (args.agent !== 'antigravity' || args.continueInCurrentConversation || args.prompt || args.images?.length || args.bringBackSnippets?.length) return;
+    if (args.agent !== 'antigravity' || args.continueInCurrentConversation || args.prompt || args.images?.length || args.literalAnnotationPrefix || args.bringBackSnippets?.length) return;
     assertAccountRuntime();
     if (!isCurrent()) throw new Error('Antigravity launch is no longer current');
     const worker = storage.getState().sessions[sessionId]?.metadata;
@@ -441,7 +443,8 @@ export function createSessionSpawner(options: SessionSpawnerOptions = {}) {
                     effort: pending.args.effortLevel && pending.args.effortLevel !== 'default' ? pending.args.effortLevel : null,
                     fast: pending.args.fastMode === true,
                 };
-                const literalContextPrefix = formatBringBackLiteralPrefix(pending.args.bringBackSnippets, t('sideChat.bringBackPromptIntro'));
+                const bringBackPrefix = formatBringBackLiteralPrefix(pending.args.bringBackSnippets, t('sideChat.bringBackPromptIntro'));
+                const literalContextPrefix = [bringBackPrefix, pending.args.literalAnnotationPrefix].filter(Boolean).join('\n\n') || undefined;
                 const literalDisplayPrefix = formatBringBackDisplayPrefix(pending.args.bringBackSnippets);
                 pending.receipt = await sync.sendMessage(pending.sessionId, pending.args.prompt, { source: 'new_session',
                     ...(pending.args.displayText !== undefined ? { displayText: pending.args.displayText } : {}),
@@ -469,7 +472,7 @@ export function createSessionSpawner(options: SessionSpawnerOptions = {}) {
                 }
             }
             const attachments = pending.args.images?.length ? pending.args.images : undefined;
-            if (pending.args.prompt || attachments || pending.args.bringBackSnippets?.length) {
+            if (pending.args.prompt || attachments || pending.args.literalAnnotationPrefix || pending.args.bringBackSnippets?.length) {
                 try {
                     if (pending.handoff?.context) await pending.handoff.context.verifyCurrent?.();
                     if (!mountedRef.current || pendingHydration.current !== pending) {
@@ -484,7 +487,8 @@ export function createSessionSpawner(options: SessionSpawnerOptions = {}) {
                     if (pending.conversation) pending.conversation.sendingStarted = true;
                     let receipt: LocalMessageQueueReceipt;
                     try {
-                        const literalContextPrefix = formatBringBackLiteralPrefix(pending.args.bringBackSnippets, t('sideChat.bringBackPromptIntro'));
+                        const bringBackPrefix = formatBringBackLiteralPrefix(pending.args.bringBackSnippets, t('sideChat.bringBackPromptIntro'));
+                        const literalContextPrefix = [bringBackPrefix, pending.args.literalAnnotationPrefix].filter(Boolean).join('\n\n') || undefined;
                         const literalDisplayPrefix = formatBringBackDisplayPrefix(pending.args.bringBackSnippets);
                         receipt = await sync.sendMessage(pending.sessionId, pending.args.prompt, { source: 'new_session', attachments,
                             ...(pending.args.displayText !== undefined ? { displayText: pending.args.displayText } : {}),

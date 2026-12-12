@@ -39,7 +39,9 @@ function persist(key: string, value: string | null) {
     optimistic.set(key, value);
     const clearing = key.endsWith('\\@clear');
     const prefix = clearing ? key.slice(0, -'@clear'.length) : undefined;
-    const operation = clearing ? currentDatabase().purgePrefix(prefix!) : currentDatabase().write(key, value);
+    const prior = pending.get(key);
+    const run = () => (clearing ? currentDatabase().purgePrefix(prefix!) : currentDatabase().write(key, value));
+    const operation = prior ? prior.then(run, run) : run();
     pending.set(key, operation);
     void operation.then(() => {
         if (pending.get(key) === operation) {
@@ -96,16 +98,37 @@ export async function writeDeviceStorageBatch(store: MMKV, entries: ReadonlyArra
         return { key: `${store.id}\\${entry.key}`, value: String(entry.value) };
     });
     const keys = new Set(fullEntries.map(entry => entry.key));
-    // Wait for any earlier in-flight writes on these exact keys before starting the atomic batch.
-    await Promise.all([...pending].filter(([key]) => keys.has(key)).map(([, promise]) => promise));
+    const priorPromises = [...pending].filter(([key]) => keys.has(key)).map(([, promise]) => promise);
+    const operation = (async () => {
+        if (priorPromises.length > 0) {
+            await Promise.all(priorPromises.map(p => p.catch(() => {})));
+        }
+        for (const key of keys) {
+            const priorError = failed.get(key);
+            if (priorError) throw priorError.error;
+        }
+        await currentDatabase().writeBatch(fullEntries);
+    })();
     for (const key of keys) {
-        const priorError = failed.get(key);
-        if (priorError) throw priorError.error;
+        pending.set(key, operation);
     }
-    await currentDatabase().writeBatch(fullEntries);
-    for (const key of keys) {
-        optimistic.delete(key);
-        failed.delete(key);
+    try {
+        await operation;
+        // Only clear optimistic/failed state for keys that had NO newer write queued after this batch.
+        for (const key of keys) {
+            if (pending.get(key) === operation) {
+                pending.delete(key);
+                optimistic.delete(key);
+                failed.delete(key);
+            }
+        }
+    } catch (error) {
+        for (const key of keys) {
+            if (pending.get(key) === operation) {
+                pending.delete(key);
+            }
+        }
+        throw error;
     }
 }
 export async function retryWebStorageWrites() {

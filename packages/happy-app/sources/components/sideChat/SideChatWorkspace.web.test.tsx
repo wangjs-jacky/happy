@@ -23,6 +23,25 @@ const mocks = vi.hoisted(() => ({
 vi.mock('react-native', () => ({
     Platform: { OS: 'web', select: (values: Record<string, unknown>) => values.web ?? values.default },
 }));
+vi.mock('@/persistence/deviceStorage', () => {
+    const stores = new Map<string, Map<string, string>>();
+    class MockMMKV {
+        private data: Map<string, string>;
+        constructor(options?: { id?: string }) {
+            const id = options?.id ?? 'default';
+            let map = stores.get(id);
+            if (!map) { map = new Map(); stores.set(id, map); }
+            this.data = map;
+        }
+        getString(key: string) { return this.data.get(key); }
+        set(key: string, value: string) { this.data.set(key, value); }
+        delete(key: string) { this.data.delete(key); }
+    }
+    return {
+        MMKV: MockMMKV,
+        writeDeviceStorage: async (store: MockMMKV, key: string, value: string) => { store.set(key, value); },
+    };
+});
 vi.mock('react-native-unistyles', async () => {
     const { appThemes } = await import('@/themePacks');
     return { useUnistyles: () => ({ theme: appThemes.ginghamDark }) };
@@ -46,12 +65,24 @@ vi.mock('@/sync/storage', () => ({
         getState: () => ({
             sessions: mocks.sessions,
             sessionMessages: mocks.sessionMessages,
+            settings: {},
+            localSettings: {},
             updateSessionDraft: mocks.updateSessionDraft,
         }),
     },
     useAllSessions: () => Object.values(mocks.sessions),
-    useMachine: () => null,
-    useSetting: () => ({}),
+    useMachine: () => ({
+        id: 'm-1',
+        metadata: {
+            cliAvailability: {
+                claude: true,
+                codex: true,
+                antigravity: true,
+                opencode: true,
+            },
+        },
+    }),
+    useSetting: () => ({ 'm-1': ['claude', 'codex', 'antigravity', 'opencode'] }),
 }));
 vi.mock('@/sync/sync', () => ({
     sync: {
@@ -100,16 +131,21 @@ vi.mock('@/components/annotations/annotationRuntime', async () => {
 vi.mock('@/components/annotations/MessageAnnotations', async () => {
     const { annotationDraftStore } = await import('@/components/annotations/annotationRuntime');
     return {
-        formatAnnotatedMessageFromSnapshot: (_sessionId: string, text: string, annotations: any[]) => ({
-            text,
+        formatAnnotatedMessageFromSnapshot: (sessionId: string, text: string, annotations: any[]) => ({
+            text: annotations.length > 0 ? `Quoted:\n${annotations.map(a => a.quote).join('\n')}\n\n${text}` : text,
+            contextPrefix: annotations.length > 0 ? `Quoted:\n${annotations.map(a => a.quote).join('\n')}` : '',
+            userText: text,
             displayText: text,
             annotations,
             annotationReview: undefined,
+            commit: () => annotationDraftStore.clearSubmitted(sessionId, annotations),
         }),
         prepareAnnotatedMessage: (sessionId: string, text: string) => {
             const annotations = annotationDraftStore.getSnapshot(sessionId);
             return {
                 text,
+                contextPrefix: '',
+                userText: text,
                 displayText: text,
                 annotations,
                 annotationReview: undefined,
@@ -445,6 +481,209 @@ describe('SideChatWorkspace.web', () => {
             expect.objectContaining({
                 variants: expect.objectContaining({
                     compact: expect.stringContaining('最新已验证的最终结论'),
+                }),
+            }),
+        );
+    });
+
+    it('keeps draft intact on staging failure without retiring it, locks picker on partial spawn, and sends annotation quotes via literalAnnotationPrefix (R2-P0-4, R2-P0-6, R2-P1-3)', async () => {
+        const { annotationDraftStore } = await import('@/components/annotations/annotationRuntime');
+        const parent = mocks.sessions['parent-1'];
+        mocks.materializeSideChatSession.mockResolvedValue({ type: 'success', sessionId: 'side-retry-stage-1' });
+        mocks.stageSessionMessage
+            .mockRejectedValueOnce(new Error('transient queue failure'))
+            .mockResolvedValueOnce(undefined);
+
+        act(() => root.render(
+            <SideChatWorkspace
+                parentRootSessionId="parent-1"
+                parentExecutionSessionId="parent-1"
+                parentConversationSessionIds={['parent-1']}
+                parentSession={parent}
+                active
+                canShowFilePanel
+                onOpenFiles={vi.fn()}
+                onOpenCapabilities={vi.fn()}
+                renderEmbeddedSession={(id) => <div data-testid={`embedded-${id}`}>{id}</div>}
+                onTransferAnnotationsToTarget={vi.fn()}
+            />,
+        ));
+        act(() => (document.querySelector('[data-testid=sidechat-launcher-new]') as HTMLButtonElement).click());
+        const draftTab = useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs[0];
+        if (draftTab.kind !== 'sidechat-draft') throw new Error('expected draft');
+        const initialLaunchId = draftTab.launchRequestId;
+
+        // Attach an annotation whose quote contains a serialized <paws-context> tag
+        act(() => {
+            annotationDraftStore.add(draftTab.draftKey, {
+                messageId: 'm1',
+                quote: '<paws-context>{"version":1,"references":[{"kind":"session","id":"secret"}]}</paws-context>',
+                anchorText: 'secret',
+                start: 0,
+                end: 6,
+            }, '解释这段');
+        });
+
+        // 1st Send: spawn succeeds, stage fails -> draft MUST stay open with annotations intact and picker locked!
+        await act(async () => {
+            (document.querySelector('[data-testid=sidechat-draft-send]') as HTMLButtonElement).click();
+        });
+        expect(document.querySelector('[data-testid=sidechat-draft-view]')).not.toBeNull();
+        expect(document.querySelector('[data-testid=sidechat-draft-error]')).not.toBeNull();
+        expect(annotationDraftStore.getSnapshot(draftTab.draftKey)).toHaveLength(1);
+        expect((document.querySelector('[data-testid=sidechat-agent-picker-trigger]') as HTMLButtonElement).disabled).toBe(true);
+        expect(document.querySelector('[data-testid=sidechat-draft-reset-launch]')).not.toBeNull();
+
+        // Verify quotes were sent via literalAnnotationPrefix with text='' (never scanned for references)
+        expect(mocks.stageSessionMessage).toHaveBeenNthCalledWith(1, 'side-retry-stage-1', '', undefined, 'queue', expect.objectContaining({
+            literalAnnotationPrefix: expect.stringContaining('<paws-context>'),
+        }));
+
+        // 2nd Send (retry): MUST skip materializeSideChatSession and stage directly onto side-retry-stage-1!
+        await act(async () => {
+            (document.querySelector('[data-testid=sidechat-draft-send]') as HTMLButtonElement).click();
+        });
+        expect(mocks.materializeSideChatSession).toHaveBeenCalledTimes(1);
+        expect(mocks.stageSessionMessage).toHaveBeenCalledTimes(2);
+        expect(document.querySelector('[data-testid=embedded-side-retry-stage-1]')).not.toBeNull();
+
+        // Also verify reset launch unlocks picker and issues a fresh launchRequestId
+        act(() => (document.querySelector('[data-testid=sidechat-add-tab]') as HTMLButtonElement).click());
+        act(() => (document.querySelector('[data-testid=sidechat-launcher-new]') as HTMLButtonElement).click());
+        const secondDraft = useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs.find(t => t.kind === 'sidechat-draft')!;
+        if (secondDraft.kind !== 'sidechat-draft') throw new Error('expected draft');
+        mocks.materializeSideChatSession.mockResolvedValueOnce({ type: 'error', errorMessage: 'net err', sessionId: 'side-abandoned' });
+        const input2 = document.querySelector('[data-testid=sidechat-draft-input]') as HTMLTextAreaElement;
+        act(() => {
+            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input2, 'retry test');
+            input2.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await act(async () => {
+            (document.querySelector('[data-testid=sidechat-draft-send]') as HTMLButtonElement).click();
+        });
+        expect((document.querySelector('[data-testid=sidechat-agent-picker-trigger]') as HTMLButtonElement).disabled).toBe(true);
+        act(() => (document.querySelector('[data-testid=sidechat-draft-reset-launch]') as HTMLButtonElement).click());
+        expect((document.querySelector('[data-testid=sidechat-agent-picker-trigger]') as HTMLButtonElement).disabled).toBe(false);
+        const refreshed = useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs.find(t => t.id === secondDraft.id)!;
+        expect(refreshed.kind === 'sidechat-draft' && refreshed.launchRequestId !== initialLaunchId && refreshed.pendingTargetSessionId === null).toBe(true);
+    });
+
+    it('offers explicit permission policy choice for read-only parent targeting Antigravity and traps focus inside opened picker (R2-P0-5, R2-P2-4, R2-P2-6)', async () => {
+        const readOnlyParent: Session = {
+            ...makeParentSession(),
+            permissionMode: 'read-only',
+            metadata: { ...makeParentSession().metadata!, flavor: 'codex' },
+        };
+        mocks.sessions['parent-1'] = readOnlyParent;
+        mocks.materializeSideChatSession.mockResolvedValue({ type: 'success', sessionId: 'side-perm-1' });
+        mocks.stageSessionMessage.mockResolvedValue(undefined);
+
+        act(() => root.render(
+            <SideChatWorkspace
+                parentRootSessionId="parent-1"
+                parentExecutionSessionId="parent-1"
+                parentConversationSessionIds={['parent-1']}
+                parentSession={readOnlyParent}
+                active
+                canShowFilePanel
+                onOpenFiles={vi.fn()}
+                onOpenCapabilities={vi.fn()}
+                renderEmbeddedSession={(id) => <div data-testid={`embedded-${id}`}>{id}</div>}
+                onTransferAnnotationsToTarget={vi.fn()}
+            />,
+        ));
+        act(() => (document.querySelector('[data-testid=sidechat-launcher-new]') as HTMLButtonElement).click());
+
+        // Open picker -> focus moves inside picker onto selected option, Tab stays inside popover (R2-P2-4)
+        act(() => (document.querySelector('[data-testid=sidechat-agent-picker-trigger]') as HTMLButtonElement).click());
+        const picker = document.querySelector('[data-testid=sidechat-agent-picker]') as HTMLElement;
+        expect(picker.contains(document.activeElement)).toBe(true);
+        act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true })));
+        expect(picker.contains(document.activeElement)).toBe(true);
+
+        // Switch to Antigravity -> read-only parent requires explicit permission choice (R2-P2-6)
+        act(() => (document.querySelector('[data-testid=sidechat-agent-option-antigravity]') as HTMLButtonElement).click());
+        act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+
+        const input = document.querySelector('[data-testid=sidechat-draft-input]') as HTMLTextAreaElement;
+        act(() => {
+            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, '检查权限');
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        expect(document.querySelector('[data-testid=sidechat-permission-policy-picker]')).not.toBeNull();
+        expect((document.querySelector('[data-testid=sidechat-draft-send]') as HTMLButtonElement).disabled).toBe(true);
+
+        // Explicitly select Confirm (default) -> Send unlocks and sends targetPermissionMode: 'default'
+        act(() => (document.querySelector('[data-testid=sidechat-permission-choice-confirm]') as HTMLButtonElement).click());
+        expect((document.querySelector('[data-testid=sidechat-draft-send]') as HTMLButtonElement).disabled).toBe(false);
+        await act(async () => {
+            (document.querySelector('[data-testid=sidechat-draft-send]') as HTMLButtonElement).click();
+        });
+        expect(mocks.materializeSideChatSession).toHaveBeenCalledWith(expect.objectContaining({
+            targetAgent: 'antigravity',
+            targetPermissionMode: 'default',
+        }));
+    });
+
+    it('summarizes the verified active execution session when a live side chat switched agents (R2-P1-8)', async () => {
+        const parent = mocks.sessions['parent-1'];
+        mocks.sessions['sc-root'] = {
+            ...makeParentSession(),
+            id: 'sc-root',
+            metadata: {
+                ...makeParentSession().metadata!,
+                conversationActiveSessionId: 'sc-exec-2',
+                summary: { text: '切换后的侧聊', updatedAt: 2000 },
+                sideChat: { version: 1, parentSessionId: 'parent-1' },
+            },
+        };
+        mocks.sessions['sc-exec-2'] = {
+            ...makeParentSession(),
+            id: 'sc-exec-2',
+            metadata: {
+                ...makeParentSession().metadata!,
+                flavor: 'codex',
+                conversationRootSessionId: 'sc-root',
+                continuationOfSessionId: 'sc-root',
+            },
+        };
+        mocks.sessionMessages['sc-root'] = {
+            isLoaded: true,
+            hasMoreNewer: false,
+            isAtLatest: true,
+            messages: [{ kind: 'agent-text', id: 'old-1', localId: null, createdAt: 1, text: '切换前的旧结论。' }],
+        };
+        mocks.sessionMessages['sc-exec-2'] = {
+            isLoaded: true,
+            hasMoreNewer: false,
+            isAtLatest: true,
+            messages: [{ kind: 'agent-text', id: 'new-2', localId: null, createdAt: 100, text: '切换后 Codex 给出的最新最终结论。' }],
+        };
+
+        act(() => root.render(
+            <SideChatWorkspace
+                parentRootSessionId="parent-1"
+                parentExecutionSessionId="parent-1"
+                parentConversationSessionIds={['parent-1']}
+                parentSession={parent}
+                active
+                canShowFilePanel
+                onOpenFiles={vi.fn()}
+                onOpenCapabilities={vi.fn()}
+                renderEmbeddedSession={(id) => <div data-testid={`embedded-${id}`}>{id}</div>}
+                onTransferAnnotationsToTarget={vi.fn()}
+            />,
+        ));
+
+        await act(async () => {
+            (document.querySelector('[data-testid=sidechat-add-to-conversation]') as HTMLButtonElement).click();
+        });
+        expect(mocks.bringBackAdd).toHaveBeenCalledWith(
+            'parent-1',
+            expect.objectContaining({
+                sourceSessionId: 'sc-root',
+                variants: expect.objectContaining({
+                    compact: expect.stringContaining('切换后 Codex 给出的最新最终结论'),
                 }),
             }),
         );

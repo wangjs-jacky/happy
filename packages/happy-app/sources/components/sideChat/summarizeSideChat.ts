@@ -108,6 +108,8 @@ export function buildSideChatSummaryVariants(messages: readonly Message[]): Brin
     const allAgentPoints = agentTexts.flatMap(extractSentences);
     const latestAgentPoints = extractSentences(latestAgent);
     const primarySource = latestAgentPoints.length > 0 ? latestAgentPoints : allAgentPoints;
+    const latestAgentLiteral = latestAgent ? stripCodeFencesKeepContent(latestAgent) : '';
+    const latestAgentFirstLine = latestAgent ? firstMeaningfulFallback(latestAgent, 180) : '';
 
     // Detailed: preserves concrete technical lines, paths, identifiers, code, and latest full steps
     const detailedParts: string[] = [];
@@ -124,14 +126,17 @@ export function buildSideChatSummaryVariants(messages: readonly Message[]): Brin
     const detailed = truncate(detailedParts.join('\n\n') || stripCodeFencesKeepContent(detailedFallbackSource), 1400);
     if (!detailed) return null;
 
-    // Compact: single concise sentence (falls back to literal/code line when reply is code-only)
+    // Compact: prefer latest prose sentence, then latest literal/code reply fallback BEFORE
+    // ever falling back to just the user question (R2-P2-2).
     const compactRaw = primarySource[0]
+        || latestAgentFirstLine
         || cleanLine(stripMarkdownNoise(userTexts.at(-1) ?? ''))
-        || firstMeaningfulFallback(latestAgent || userTexts.at(-1) || '', 180)
+        || firstMeaningfulFallback(userTexts.at(-1) ?? '', 180)
         || firstMeaningfulFallback(detailed, 180);
     const compact = truncate(compactRaw, 180);
 
-    // Balanced: 3-5 concise bullets combining latest takeaways, falling back to literal content if code-only
+    // Balanced: 3-5 concise bullets combining latest takeaways; when the latest reply is
+    // code-only (primarySource empty), prefer literal code lines over question-only text (R2-P2-2).
     const balancedBullets: string[] = [];
     const seen = new Set<string>();
     const pushUnique = (line: string) => {
@@ -141,22 +146,26 @@ export function buildSideChatSummaryVariants(messages: readonly Message[]): Brin
         balancedBullets.push(`• ${cleaned}`);
     };
 
-    if (userTexts.length > 0 && primarySource.length < 3) {
-        const topic = extractSentences(userTexts[0])[0];
-        if (topic) pushUnique(topic);
-    }
-    for (const point of primarySource) {
-        if (balancedBullets.length >= 4) break;
-        pushUnique(point);
-    }
-    if (balancedBullets.length < 2) {
-        for (const point of allAgentPoints) {
+    if (primarySource.length > 0) {
+        if (userTexts.length > 0 && primarySource.length < 3) {
+            const topic = extractSentences(userTexts[0])[0];
+            if (topic) pushUnique(topic);
+        }
+        for (const point of primarySource) {
             if (balancedBullets.length >= 4) break;
             pushUnique(point);
         }
+        if (balancedBullets.length < 2) {
+            for (const point of allAgentPoints) {
+                if (balancedBullets.length >= 4) break;
+                pushUnique(point);
+            }
+        }
     }
     const balanced = truncate(
-        balancedBullets.length > 0 ? balancedBullets.join('\n') : (truncate(stripCodeFencesKeepContent(latestAgent), 640) || compact || detailed),
+        balancedBullets.length > 0
+            ? balancedBullets.join('\n')
+            : (truncate(latestAgentLiteral, 640) || compact || detailed),
         640,
     );
 

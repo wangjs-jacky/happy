@@ -38,7 +38,7 @@ vi.mock('./bringBackRuntime', async () => {
     };
 });
 
-import { BringBackComposer } from './BringBackComposer.web';
+import { BringBackComposer, guardDirtyBringBackEditor } from './BringBackComposer.web';
 import { bringBackDraftStore } from './bringBackRuntime';
 
 let root: Root;
@@ -116,19 +116,30 @@ describe('BringBackComposer.web', () => {
         expect(document.querySelector('[data-testid=bring-back-editor]')).toBeNull();
         expect(document.activeElement).toBe(editButton);
 
-        // Dirty edit + outside click shows explicit Save/Discard guard instead of silently discarding (R1-P1-11)
+        // Dirty edit + outside click, pill trigger click, remove click, AND external send guard are ALL blocked until explicit Save/Discard (R1-P1-11, R2-P1-7)
         act(() => editButton.click());
         const dirtyTextarea = document.querySelector('[data-testid=bring-back-textarea]') as HTMLTextAreaElement;
         act(() => {
             Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(dirtyTextarea, '尚未保存的新改法');
             dirtyTextarea.dispatchEvent(new Event('input', { bubbles: true }));
         });
-        act(() => document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })));
-        expect(document.querySelector('[data-testid=bring-back-editor]')).not.toBeNull();
+        // External composer Send check returns true and opens guard
+        let blocked = false;
+        act(() => { blocked = guardDirtyBringBackEditor(sessionId); });
+        expect(blocked).toBe(true);
         expect(document.querySelector('[data-testid=bring-back-dirty-guard]')).not.toBeNull();
+
+        // Clicking the pill trigger or remove button while dirty must NOT silently dismiss or delete
+        act(() => editButton.click());
+        expect(document.querySelector('[data-testid=bring-back-editor]')).not.toBeNull();
+        act(() => (document.querySelector('[data-testid=bring-back-remove]') as HTMLButtonElement).click());
+        expect(bringBackDraftStore.getSnapshot(sessionId)).toHaveLength(1);
+        expect(document.querySelector('[data-testid=bring-back-editor]')).not.toBeNull();
+
         act(() => (document.querySelector('[data-testid=bring-back-dirty-save]') as HTMLButtonElement).click());
         expect(document.querySelector('[data-testid=bring-back-editor]')).toBeNull();
         expect(bringBackDraftStore.getSnapshot(sessionId)[0].text).toBe('尚未保存的新改法');
+        expect(guardDirtyBringBackEditor(sessionId)).toBe(false);
 
         // Remove pill -> renders null again
         act(() => (document.querySelector('[data-testid=bring-back-remove]') as HTMLButtonElement).click());

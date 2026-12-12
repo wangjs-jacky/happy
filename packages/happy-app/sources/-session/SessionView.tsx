@@ -23,15 +23,16 @@ import { AgentContentView } from '@/components/AgentContentView';
 import { MessageComposer } from '@/components/MessageComposer';
 import { AnnotationComposer, useMessageAnnotations, prepareAnnotatedMessage, restoreAnnotatedMessage, transferMessageAnnotationsAtomic, getMessageAnnotationsSnapshot } from '@/components/annotations/MessageAnnotations';
 import { recordTransferredAnnotations } from '@/components/annotations/annotationTransferTracker';
-import { BringBackComposer, useBringBackSnippets, prepareBringBackMessage, restoreBringBackSnippets } from '@/components/sideChat/BringBackComposer';
+import { BringBackComposer, guardDirtyBringBackEditor, useBringBackSnippets, prepareBringBackMessage, restoreBringBackSnippets } from '@/components/sideChat/BringBackComposer';
 import { SideChatWorkspace } from '@/components/sideChat/SideChatWorkspace';
 import { SideChatHostContext } from '@/components/sideChat/SideChatHostContext';
 import { useSideChatWorkspaceStore } from '@/components/sideChat/useSideChatWorkspaceStore';
+import { runDraftExclusive } from '@/components/sideChat/sideChatDraftLocks';
 import { resolvePortableForkAgent } from '@/sync/portableForkRuntime';
 import { isSessionArchived } from '@/utils/sessionLifecycle';
 import { MessageStagingQueueView } from '@/components/MessageStagingQueueView';
 import { canSteerProjectedStagedMessage, projectConversationStagedMessages } from '@/sync/conversationStagingProjection';
-import { copyConversationSwitchDraftRecovery, messageStagingQueue, stageSessionMessage } from '@/sync/messageStagingQueueRuntime';
+import { copyConversationSwitchDraftRecovery, messageStagingQueue, preserveConversationSwitchDraft, stageSessionMessage } from '@/sync/messageStagingQueueRuntime';
 import { accountRuntimeCurrent, getActiveAccountKey } from '@/auth/accountRuntime';
 import { prepareThinkingMessage } from '@/sync/thinkingModeMessage';
 import { thinkingDisplayText } from '@/thinking/submission';
@@ -811,6 +812,20 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         composer.setMessage(current.trim() ? `${current}\n\n${text}` : text);
     }, [sessionId, subagentInspector]);
 
+    // Secondary pane acquires strictly ONE lease per focused mount (decoupled from retryGeneration)
+    // so retries never stack stream subscriptions or leak cache pins (R2-P2-5).
+    const secondaryLeaseRef = React.useRef<{ sessionId: string; lease: symbol; release: () => void } | null>(null);
+    React.useEffect(() => {
+        if (!props.secondaryPane || !isFocused) return;
+        const acquired = sync.acquireSecondarySession(sessionId);
+        const entry = { sessionId, ...acquired };
+        secondaryLeaseRef.current = entry;
+        return () => {
+            if (secondaryLeaseRef.current === entry) secondaryLeaseRef.current = null;
+            acquired.release();
+        };
+    }, [sessionId, props.secondaryPane, isFocused]);
+
     React.useEffect(() => {
         // Transparent desktop modals retain the conversation underneath. Only
         // the focused route owns synchronization; returning reacquires a fresh
@@ -823,9 +838,11 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         if (props.secondaryPane) {
             setRouteOwner(null);
             setSessionResolution('loading');
+            const lease = secondaryLeaseRef.current?.sessionId === sessionId ? secondaryLeaseRef.current.lease : null;
+            if (!lease) return;
             const openSecondary = (index: number) => {
-                void sync.openSecondarySession(sessionId).then((resolution) => {
-                    if (cancelled) return;
+                void sync.hydrateSecondarySession(sessionId, lease).then((resolution) => {
+                    if (cancelled || resolution === 'cancelled') return;
                     if (resolution === 'ready') hasOpenedSession.current = true;
                     setSessionResolution(resolution);
                 }).catch(() => {
@@ -842,7 +859,6 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
             return () => {
                 cancelled = true;
                 if (retryTimer) clearTimeout(retryTimer);
-                sync.leaveSecondarySession(sessionId);
             };
         }
 
@@ -1104,7 +1120,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         const parentMagpie = flavor === 'codex' && session.metadata?.codexMagpieConnection === true
             ? (session.modelMode ?? session.metadata?.currentModelCode ?? null)
             : null;
-        const target = explicitTarget ?? store.getOrCreateAnnotationTarget(sideChatRootId, {
+        const resolvedTarget = explicitTarget ?? store.getOrCreateAnnotationTarget(sideChatRootId, {
             agent: flavor,
             modelMode: session.modelMode ?? session.metadata?.currentModelCode ?? null,
             effortLevel: session.effortLevel ?? session.metadata?.currentThoughtLevelCode ?? null,
@@ -1116,30 +1132,60 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                 : {}),
             title: t('sideChat.tabTitle'),
         });
-        const sourceSnapshot = getMessageAnnotationsSnapshot(sourceSessionId);
-        const messageItems = sourceSnapshot.filter(item => !item.file);
-        let moved;
-        try {
-            moved = await transferMessageAnnotationsAtomic(sourceSessionId, target.targetKey, annotationIds);
-        } catch {
-            Modal.alert(t('common.error'), t('sideChat.transferFailed'));
-            return false;
+        // For implicit moves targeting a live switched side chat, resolve its verified active
+        // execution ID for annotation storage while retaining its stable root in targetSessionId (R2-P1-8, R2-P2-1).
+        let storageTargetKey = resolvedTarget.targetKey;
+        if (!explicitTarget && resolvedTarget.targetSessionId) {
+            const allSessions = storage.getState().sessions;
+            const activeExecId = allSessions[resolvedTarget.targetSessionId]
+                ? resolveConversationSessionId(allSessions, resolvedTarget.targetSessionId)
+                : resolvedTarget.targetSessionId;
+            if (!activeExecId) {
+                Modal.alert(t('common.error'), t('sideChat.transferFailed'));
+                return false;
+            }
+            storageTargetKey = activeExecId;
         }
-        if (moved.length > 0 && sourceSessionId === sessionId) {
-            recordTransferredAnnotations(
-                sideChatRootId,
-                moved.map(annotation => ({
-                    annotation,
-                    number: Math.max(1, messageItems.findIndex(item => item.id === annotation.id) + 1),
-                    targetKey: target.targetKey,
-                    targetTitle: target.targetTitle,
-                    tabId: target.tabId,
-                    ...(explicitTarget?.targetSessionId ? { targetSessionId: explicitTarget.targetSessionId } : {}),
-                })),
-            );
-        }
-        openSideChatPanel();
-        return moved.length > 0;
+
+        const executeTransfer = async (): Promise<boolean> => {
+            if (storageTargetKey.startsWith('sidechat-draft:')) {
+                const ws = useSideChatWorkspaceStore.getState().workspaces[sideChatRootId];
+                const draftTab = ws?.tabs.find(
+                    tab => tab.kind === 'sidechat-draft' && tab.draftKey === storageTargetKey,
+                );
+                if (!draftTab || (draftTab.kind === 'sidechat-draft' && draftTab.materializing)) {
+                    return false;
+                }
+            }
+            const sourceSnapshot = getMessageAnnotationsSnapshot(sourceSessionId);
+            const messageItems = sourceSnapshot.filter(item => !item.file);
+            let moved;
+            try {
+                moved = await transferMessageAnnotationsAtomic(sourceSessionId, storageTargetKey, annotationIds);
+            } catch {
+                Modal.alert(t('common.error'), t('sideChat.transferFailed'));
+                return false;
+            }
+            if (moved.length > 0 && sourceSessionId === sessionId) {
+                recordTransferredAnnotations(
+                    sideChatRootId,
+                    moved.map(annotation => ({
+                        annotation,
+                        number: Math.max(1, messageItems.findIndex(item => item.id === annotation.id) + 1),
+                        targetKey: storageTargetKey,
+                        targetTitle: resolvedTarget.targetTitle,
+                        tabId: resolvedTarget.tabId,
+                        ...(resolvedTarget.targetSessionId ? { targetSessionId: resolvedTarget.targetSessionId } : {}),
+                    })),
+                );
+            }
+            openSideChatPanel();
+            return moved.length > 0;
+        };
+
+        return storageTargetKey.startsWith('sidechat-draft:')
+            ? runDraftExclusive(storageTargetKey, executeTransfer)
+            : executeTransfer();
     }, [canShowSideChatPanel, openSideChatPanel, session, sessionId, sideChatRootId]);
 
     const sideChatHostValue = React.useMemo(() => (
@@ -2076,23 +2122,29 @@ const ChatComposer = React.memo(function ChatComposer(props: ChatComposerProps) 
         React.startTransition(() => setMessage(text));
     }, [updateDraft, prediction.onTextChange, relayDraft]);
 
+    const handleCallbacksRef = React.useRef({ clearDraft, updateDraft, flushDraft, relayDraft });
+    handleCallbacksRef.current = { clearDraft, updateDraft, flushDraft, relayDraft };
+
+    // Keep handle object identity stable across routine re-renders of the same
+    // mounted composer (only changing on unmount/remount) so async ownership checks
+    // (`composerHandleRef.current === composer`) stay true during queue edits.
     React.useImperativeHandle(composerHandleRef, () => ({
         getMessage: () => inputHandleRef.current?.getText() ?? '',
-        flushDraft: () => flushDraft(inputHandleRef.current?.getText()),
+        flushDraft: () => handleCallbacksRef.current.flushDraft(inputHandleRef.current?.getText()),
         clearMessage: () => {
-            relayDraft?.setText('');
+            handleCallbacksRef.current.relayDraft?.setText('');
             inputHandleRef.current?.setTextAndSelection('', { start: 0, end: 0 });
             setMessage('');
-            clearDraft();
+            handleCallbacksRef.current.clearDraft();
         },
         setMessage: (text: string) => {
-            relayDraft?.setText(text);
-            updateDraft(text);
+            handleCallbacksRef.current.relayDraft?.setText(text);
+            handleCallbacksRef.current.updateDraft(text);
             inputHandleRef.current?.setTextAndSelection(text, { start: text.length, end: text.length });
             inputHandleRef.current?.focus();
             setMessage(text);
         },
-    }), [clearDraft, updateDraft, flushDraft, relayDraft]);
+    }), []);
 
     return (
         <MessageComposer
@@ -2334,10 +2386,16 @@ function SessionViewLoaded({
             const submittedRecovery = editingRecovery.current;
             const liveMessage = composer?.getMessage() ?? '';
             const annotated = prepareAnnotatedMessage(sessionId, liveMessage);
-            // Keep bring-back snippets strictly out of annotated/composer text so
-            // quoted <paws-context> references inside side-chat replies are never
-            // resolved as private conversation excerpts (R1-P0-4).
+            // Keep quoted annotations AND bring-back snippets strictly out of composer
+            // reference parsing so quoted <paws-context> references are never resolved
+            // as private conversation excerpts (R1-P0-4, R2-P0-4).
             const broughtBack = prepareBringBackMessage(sideChatRootId, '');
+            const userBody = annotated.annotations.length > 0
+                ? (annotated.userText ?? annotated.text)
+                : annotated.text;
+            const literalAnnotationPrefix = annotated.annotations.length > 0
+                ? (annotated.contextPrefix || undefined)
+                : undefined;
             const submittedReference = fileWorkspace?.reference;
             const submittedImages = selectedImagesRef.current;
             const completeSubmission = (fileMessage: ReturnType<typeof buildFileContextMessage>) => {
@@ -2345,6 +2403,7 @@ function SessionViewLoaded({
                     || composerHandleRef.current !== composer) throw new Error('The conversation owner changed before preparing the message.');
                 return { prompt: fileMessage.text, images: submittedImages, draftText: liveMessage,
                 ...(annotated.annotations.length ? { displayText: annotated.displayText, annotations: annotated.annotations, annotationReview: annotated.annotationReview } : {}),
+                ...(literalAnnotationPrefix ? { literalAnnotationPrefix } : {}),
                 ...(broughtBack.snippets.length ? { bringBackSnippets: broughtBack.snippets } : {}),
                 ...(fileMessage.fileReference ? { fileReference: fileMessage.fileReference } : {}),
                 onPreserved: () => retireEditedRecovery(submittedRecovery),
@@ -2353,7 +2412,14 @@ function SessionViewLoaded({
                         || composerHandleRef.current !== composer) return;
                     let cleanupFailed = false;
                     try { annotated.commit(); } catch { cleanupFailed = true; }
-                    try { broughtBack.commit(); } catch { cleanupFailed = true; }
+                    if (broughtBack.snippets.length > 0) {
+                        try { broughtBack.commit(); } catch { cleanupFailed = true; }
+                        if (broughtBack.commitDurable) {
+                            void broughtBack.commitDurable().catch(() => {
+                                Modal.alert(t('messageAnnotations.submitted'), t('messageAnnotations.cleanupError'));
+                            });
+                        }
+                    }
                     if (fileMessage.fileReference && !fileMessage.fileReference.motion) fileWorkspace?.setReference(current => current === submittedReference ? null : current);
                     if (composerHandleRef.current === composer) {
                         if (composer?.getMessage() === liveMessage) composer.clearMessage();
@@ -2365,8 +2431,8 @@ function SessionViewLoaded({
                 };
             };
             return submittedReference?.motion && fileWorkspace?.prepareMotionContext
-                ? prepareFileContextMessage(annotated.text, submittedReference, fileWorkspace.prepareMotionContext).then(completeSubmission)
-                : completeSubmission(buildFileContextMessage(annotated.text, submittedReference ?? null));
+                ? prepareFileContextMessage(userBody, submittedReference, fileWorkspace.prepareMotionContext).then(completeSubmission)
+                : completeSubmission(buildFileContextMessage(userBody, submittedReference ?? null));
         },
     });
 
@@ -2417,17 +2483,26 @@ function SessionViewLoaded({
     const isTaskRunning = sessionStatus.state === 'running' || sessionStatus.state === 'permission_required';
     const submitComposer = React.useCallback((delivery: 'queue' | 'steer') => {
         if (sendInFlight.current) return;
+        // Block submission while a bring-back pill popover has unsaved edits (R2-P1-7).
+        if (guardDirtyBringBackEditor(sideChatRootId)) return;
         const composer = composerHandleRef.current;
         const account = getActiveAccountKey();
         const credentials = sync.getCredentials();
         const submittedRecovery = editingRecovery.current;
         const liveMessage = composer?.getMessage() ?? '';
         const annotated = prepareAnnotatedMessage(sessionId, liveMessage);
-        // Keep bring-back snippets strictly out of annotated/composer text so
-        // quoted <paws-context> tags are never resolved as private conversations (R1-P0-4).
+        // Keep quoted annotations AND bring-back snippets strictly out of composer
+        // reference parsing so quoted <paws-context> tags are never resolved as private
+        // conversations (R1-P0-4, R2-P0-4).
         const broughtBack = prepareBringBackMessage(sideChatRootId, '');
+        const userBody = annotated.annotations.length > 0
+            ? (annotated.userText ?? annotated.text)
+            : annotated.text;
+        const literalAnnotationPrefix = annotated.annotations.length > 0
+            ? (annotated.contextPrefix || undefined)
+            : undefined;
         const submittedReference = fileWorkspace?.reference;
-        if (annotated.text.trim() || broughtBack.snippets.length > 0 || selectedImages.length > 0) {
+        if (annotated.annotations.length > 0 || userBody.trim() || broughtBack.snippets.length > 0 || selectedImages.length > 0) {
             const attachments = selectedImages.length > 0 ? selectedImages : undefined;
             sendInFlight.current = true;
             void (async () => {
@@ -2436,14 +2511,15 @@ function SessionViewLoaded({
                     // CLI slash commands are handled between turns, rather
                     // than inserted literally into the model's current turn.
                     try {
-                        fileMessage = await prepareFileContextMessage(annotated.text, submittedReference ?? null, fileWorkspace?.prepareMotionContext);
+                        fileMessage = await prepareFileContextMessage(userBody, submittedReference ?? null, fileWorkspace?.prepareMotionContext);
                         if (!accountRuntimeCurrent() || getActiveAccountKey() !== account || sync.getCredentials() !== credentials
                             || composerHandleRef.current !== composer) return;
                         const submittedText = prepareThinkingMessage(sessionId, fileMessage.text);
-                        const stageDelivery = (annotated.text.trimStart().startsWith('/') && broughtBack.snippets.length === 0) ? 'queue' : delivery;
-                        if (fileMessage.fileReference || annotated.annotations.length || broughtBack.snippets.length || submittedText !== fileMessage.text) await stageSessionMessage(sessionId, submittedText, attachments, stageDelivery, {
+                        const stageDelivery = (annotated.annotations.length === 0 && broughtBack.snippets.length === 0 && userBody.trimStart().startsWith('/')) ? 'queue' : delivery;
+                        if (fileMessage.fileReference || annotated.annotations.length || literalAnnotationPrefix || broughtBack.snippets.length || submittedText !== fileMessage.text) await stageSessionMessage(sessionId, submittedText, attachments, stageDelivery, {
                             draftText: liveMessage,
                             ...(annotated.annotations.length ? { displayText: annotated.displayText, annotations: annotated.annotations, annotationReview: annotated.annotationReview } : {}),
+                            ...(literalAnnotationPrefix ? { literalAnnotationPrefix } : {}),
                             ...(broughtBack.snippets.length ? { bringBackSnippets: broughtBack.snippets } : {}),
                             ...(submittedText !== fileMessage.text ? { displayText: thinkingDisplayText(liveMessage, annotated.displayText, fileMessage.fileReference?.path, t('messageQueue.attachments')) } : {}),
                             fileReference: fileMessage.fileReference,
@@ -2459,7 +2535,10 @@ function SessionViewLoaded({
                     if (fileMessage.fileReference && !fileMessage.fileReference.motion) fileWorkspace?.setReference(current => current === submittedReference ? null : current);
                     let cleanupFailed = false;
                     try { annotated.commit(); } catch { cleanupFailed = true; }
-                    try { broughtBack.commit(); } catch { cleanupFailed = true; }
+                    try {
+                        if (broughtBack.commitDurable) await broughtBack.commitDurable();
+                        else broughtBack.commit();
+                    } catch { cleanupFailed = true; }
                     if (Platform.OS === 'web') setFollowLatestRequest(value => value + 1);
                     if (composerHandleRef.current === composer) {
                         if (composer?.getMessage() === liveMessage) composer.clearMessage();
@@ -2654,8 +2733,8 @@ function SessionViewLoaded({
             blockSend={false}
             hasContext={annotations.length > 0 || bringBackSnippets.length > 0 || !!fileWorkspace?.reference}
             contextContent={<><BringBackComposer sessionId={sideChatRootId} /><AnnotationComposer sessionId={sessionId} /><FileReferencePill /></>}
-            onSend={agentComposer?.pendingAgent ? () => { void agentComposer.submitInChat(); } : handleSend}
-            onNewSession={agentComposer?.pendingAgent ? () => { void agentComposer.submitNewSession(); } : undefined}
+            onSend={agentComposer?.pendingAgent ? () => { if (!guardDirtyBringBackEditor(sideChatRootId)) void agentComposer.submitInChat(); } : handleSend}
+            onNewSession={agentComposer?.pendingAgent ? () => { if (!guardDirtyBringBackEditor(sideChatRootId)) void agentComposer.submitNewSession(); } : undefined}
             newSessionAgent={agentComposer?.pendingAgent}
             isSending={agentComposer?.sending}
             sendingAction={agentComposer?.sendingAction}
@@ -2794,15 +2873,35 @@ function SessionViewLoaded({
                             setEditingRecoveryId(recovery.id);
                             return;
                         }
-                        try {
-                            if (message.annotations) restoreAnnotatedMessage(sessionId, message.annotations);
-                            if (message.bringBackSnippets) restoreBringBackSnippets(sideChatRootId, message.bringBackSnippets);
-                        }
-                        catch { Modal.alert(t('common.error'), t('messageAnnotations.saveError')); return; }
+                        // Reserve/take the queued item FIRST so a racing dispatch or storage rejection
+                        // can never restore pills/annotations while the original stays sendable (R2-P1-10).
                         let recovered;
                         try { recovered = await messageStagingQueue.take(message.id); }
                         catch { Modal.alert(t('common.error'), t('common.retry')); return; }
                         if (!recovered) return;
+                        try {
+                            if (recovered.annotations) restoreAnnotatedMessage(sessionId, recovered.annotations);
+                            if (recovered.bringBackSnippets) restoreBringBackSnippets(sideChatRootId, recovered.bringBackSnippets);
+                        } catch {
+                            // Restore failed after take: preserve a durable recovery backup so no draft is lost.
+                            try {
+                                const backup = await preserveConversationSwitchDraft(sessionId, {
+                                    prompt: recovered.text,
+                                    draftText: recovered.draftText,
+                                    displayText: recovered.displayText,
+                                    annotations: recovered.annotations,
+                                    annotationReview: recovered.annotationReview,
+                                    literalAnnotationPrefix: recovered.literalAnnotationPrefix,
+                                    bringBackSnippets: recovered.bringBackSnippets,
+                                    fileReference: recovered.fileReference,
+                                    images: availableStagedAttachments(recovered),
+                                });
+                                await backup.failed();
+                            } catch { /* best-effort recovery backup */ }
+                            Modal.alert(t('common.error'), t('messageAnnotations.saveError'));
+                            return;
+                        }
+                        if (!currentEditor()) return;
                         composer.setMessage(recovered.draftText ?? recovered.text);
                         if (recovered.fileReference) fileWorkspace?.setReference(recovered.fileReference);
                         const valid = availableStagedAttachments(recovered);

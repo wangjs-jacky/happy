@@ -1,14 +1,35 @@
 import { assertAccountRuntime, getRuntimeAccountSelection } from '@/auth/accountRuntime';
 import { isMachineOnline } from '@/utils/machineUtils';
-import { getAgentPermissionModeForTaskLevel, getTaskPermissionLevelForAgentMode } from '@/utils/taskPermissionModes';
 import { storage } from './storage';
-import type { Metadata } from './storageTypes';
+import type { Metadata, Session } from './storageTypes';
 import { sync } from './sync';
-import { machineSpawnNewSession, sessionUpdateMetadata, type ForkOptions, type SpawnSessionResult } from './ops';
+import {
+    machineSpawnNewSession,
+    sessionSetPermissionMode,
+    sessionUpdateMetadata,
+    type ForkOptions,
+    type SpawnSessionResult,
+} from './ops';
 import { ensureSessionHydratedWithRetry } from './ensureSessionHydratedWithRetry';
 import { attachSessionContinuationContext, prepareSessionContinuationContext } from './sessionContextHandoff';
 import { assertPortableContextSourceScope, type PortableForkBoundary } from './portableContext';
-import { buildInstantForkPreviewMessages, registerPendingPortableFork, type PortableForkAgent } from './portableForkRuntime';
+import {
+    buildInstantForkPreviewMessages,
+    isRestrictivePermissionMode,
+    isSupportedTargetPermissionMode,
+    registerPendingPortableFork,
+    resolveEffectiveSourcePermissionMode,
+    resolveForkPermissionMode,
+    resolvePortableForkAgent,
+    type PortableForkAgent,
+} from './portableForkRuntime';
+
+export {
+    isRestrictivePermissionMode,
+    isSupportedTargetPermissionMode,
+    resolveEffectiveSourcePermissionMode,
+    resolveForkPermissionMode,
+};
 
 export type PortableForkSource = { kind: PortableForkAgent; sessionId: string; machineId: string; directory: string };
 
@@ -58,41 +79,42 @@ export async function listPortableForkPoints(sessionId: string): Promise<{ id: s
         .map(item => ({ id: `seq:${item.seq}`, text: item.text, timestamp: 0 }));
 }
 
-/**
- * Resolves the child session's permission mode when forking across coding agents.
- * Never silently weakens a restrictive (`read-only` / `plan`) policy into a write-capable mode.
- */
-export function resolveForkPermissionMode(args: {
-    sourceAgent: PortableForkAgent;
+function validateExistingTargetWorker(args: {
+    targetSession: Session | undefined;
     targetAgent: PortableForkAgent;
-    sourcePermissionMode: string | null | undefined;
-    explicitTargetPermissionMode?: string | null;
-}): string | null {
-    const { sourceAgent, targetAgent, sourcePermissionMode, explicitTargetPermissionMode } = args;
-    if (explicitTargetPermissionMode !== undefined) {
-        return explicitTargetPermissionMode;
+    machineId: string;
+    directory: string;
+    expectedCodexAccountProfileId?: string | null;
+    magpieModel?: string | null;
+    sideChat?: ForkOptions['sideChat'];
+}): void {
+    const meta = args.targetSession?.metadata;
+    if (!meta) throw new Error('portable-fork-target-mismatch');
+    const actualAgent = resolvePortableForkAgent(meta.flavor);
+    if (actualAgent !== args.targetAgent) throw new Error('portable-fork-target-mismatch');
+    if (meta.machineId !== args.machineId || meta.path !== args.directory) {
+        throw new Error('portable-fork-target-mismatch');
     }
-    if (!sourcePermissionMode) return null;
-    if (sourceAgent === targetAgent) return sourcePermissionMode;
-
-    if (sourcePermissionMode === 'read-only' || sourcePermissionMode === 'plan') {
-        if (targetAgent === 'codex') return 'read-only';
-        if (targetAgent === 'claude' || targetAgent === 'antigravity') return 'plan';
-        throw new Error('portable-fork-permission-policy-required');
+    if (args.targetAgent === 'codex') {
+        if (args.magpieModel) {
+            if (meta.codexMagpieConnection !== true) throw new Error('portable-fork-target-mismatch');
+        } else if (args.expectedCodexAccountProfileId !== undefined) {
+            if (meta.codexMagpieConnection === true) throw new Error('portable-fork-target-mismatch');
+            const actualProfile = meta.codexAccountProfileId ?? null;
+            if (actualProfile !== args.expectedCodexAccountProfileId) {
+                throw new Error('portable-fork-target-mismatch');
+            }
+        }
     }
-
-    const level = getTaskPermissionLevelForAgentMode(sourceAgent, sourcePermissionMode);
-    if (!level) {
-        return getAgentPermissionModeForTaskLevel(targetAgent, 'confirm') ?? null;
+    if (args.sideChat && meta.sideChat) {
+        if (meta.sideChat.parentSessionId !== args.sideChat.parentSessionId) {
+            throw new Error('portable-fork-target-mismatch');
+        }
+        if (args.sideChat.launchRequestId && meta.sideChat.launchRequestId
+            && meta.sideChat.launchRequestId !== args.sideChat.launchRequestId) {
+            throw new Error('portable-fork-target-mismatch');
+        }
     }
-    if (level === 'automatic') {
-        return getAgentPermissionModeForTaskLevel(targetAgent, 'automatic')
-            ?? getAgentPermissionModeForTaskLevel(targetAgent, 'confirm')
-            ?? null;
-    }
-    return getAgentPermissionModeForTaskLevel(targetAgent, level)
-        ?? getAgentPermissionModeForTaskLevel(targetAgent, 'confirm')
-        ?? null;
 }
 
 /** A new provider session receives a verified immutable prefix, with no writes
@@ -103,10 +125,12 @@ export async function forkPortableSession(source: PortableForkSource, options: F
         assertAccountRuntime();
         const owner = sync.encryption;
         const account = getRuntimeAccountSelection();
-        const original = storage.getState().sessions[source.sessionId];
+        const stateSnapshot = storage.getState();
+        const original = stateSnapshot.sessions[source.sessionId];
         const targetAgent: PortableForkAgent = options.targetAgent ?? source.kind;
         const sameAgent = targetAgent === source.kind;
         const shouldSeedUiHandoff = options.seedUiHandoff ?? !options.sideChat;
+        const targetDirectory = options.targetDirectory ?? source.directory;
         const assertSource = () => {
             assertAccountRuntime();
             if (sync.encryption !== owner || getRuntimeAccountSelection() !== account) {
@@ -134,12 +158,41 @@ export async function forkPortableSession(source: PortableForkSource, options: F
         const portableForkMeta = {
             ...(options.cutAfterMessageId ? { forkedFromMessageId: options.forkedFromMessageId ?? options.cutAfterMessageId } : {}),
         };
+        const effectiveSourcePermission = resolveEffectiveSourcePermissionMode(
+            original,
+            stateSnapshot.settings,
+            stateSnapshot.localSettings,
+        );
         const resolvedPermissionMode = resolveForkPermissionMode({
             sourceAgent: source.kind,
             targetAgent,
-            sourcePermissionMode: original?.permissionMode,
+            sourcePermissionMode: effectiveSourcePermission,
             explicitTargetPermissionMode: options.targetPermissionMode,
         });
+        const confirmTargetPermissionPolicy = async (sessionId: string) => {
+            if (targetAgent !== 'antigravity' || (resolvedPermissionMode !== 'default' && resolvedPermissionMode !== 'bypassPermissions')) {
+                return;
+            }
+            const target = storage.getState().sessions[sessionId];
+            const currentAcpMode = target?.metadata?.acpPermissionMode;
+            // Confirm ACP permission policy with the worker before the first turn whenever
+            // the worker's metadata conflicts with the resolved policy (e.g. bypassPermissions
+            // when confirm/default is required, or explicit non-default selection).
+            if ((currentAcpMode && currentAcpMode !== resolvedPermissionMode)
+                || (isRestrictivePermissionMode(effectiveSourcePermission) && currentAcpMode !== resolvedPermissionMode)) {
+                if (!await sessionSetPermissionMode(sessionId, resolvedPermissionMode)) {
+                    throw new Error('portable-fork-permission-policy-rejected');
+                }
+                assertAccountRuntime();
+                const refreshed = storage.getState().sessions[sessionId];
+                if (refreshed?.metadata) {
+                    storage.getState().applySessions([{
+                        ...refreshed,
+                        metadata: { ...refreshed.metadata, acpPermissionMode: resolvedPermissionMode },
+                    }]);
+                }
+            }
+        };
         const applyInheritedModes = (sessionId: string) => {
             const current = storage.getState();
             current.updateSessionPermissionMode(sessionId, resolvedPermissionMode);
@@ -156,9 +209,10 @@ export async function forkPortableSession(source: PortableForkSource, options: F
         };
         const buildSpawnOptions = () => ({
             machineId: source.machineId,
-            directory: options.targetDirectory ?? source.directory,
+            directory: targetDirectory,
             agent: targetAgent,
             approvedNewDirectoryCreation: false,
+            ...(options.sideChat?.launchRequestId ? { launchRequestId: options.sideChat.launchRequestId } : {}),
             ...(targetAgent === 'codex' && options.magpieModel
                 ? { magpieModel: options.magpieModel, expectedCodexAccountProfileId: null as null }
                 : targetAgent === 'codex' && options.expectedCodexAccountProfileId !== undefined
@@ -215,6 +269,18 @@ export async function forkPortableSession(source: PortableForkSource, options: F
             if (sync.encryption !== owner || getRuntimeAccountSelection() !== account) {
                 throw new Error('portable-context-owner-changed');
             }
+            if (options.existingTargetSessionId || options.sideChat?.launchRequestId) {
+                validateExistingTargetWorker({
+                    targetSession: storage.getState().sessions[targetId],
+                    targetAgent,
+                    machineId: source.machineId,
+                    directory: targetDirectory,
+                    expectedCodexAccountProfileId: options.expectedCodexAccountProfileId,
+                    magpieModel: options.magpieModel,
+                    sideChat: options.sideChat,
+                });
+            }
+            await confirmTargetPermissionPolicy(targetId);
             await stampInitialSideChatMetadata(targetId);
             applyInheritedModes(targetId);
             const spawnedTargetId = targetId;
@@ -270,6 +336,18 @@ export async function forkPortableSession(source: PortableForkSource, options: F
         if (!await ensureSessionHydratedWithRetry(targetId)) return { type: 'error', errorCode: 'session-hydration-failed',
             errorMessage: 'session-hydration-failed', sessionId: targetId };
         assertAccountRuntime();
+        if (options.existingTargetSessionId || options.sideChat?.launchRequestId) {
+            validateExistingTargetWorker({
+                targetSession: storage.getState().sessions[targetId],
+                targetAgent,
+                machineId: source.machineId,
+                directory: targetDirectory,
+                expectedCodexAccountProfileId: options.expectedCodexAccountProfileId,
+                magpieModel: options.magpieModel,
+                sideChat: options.sideChat,
+            });
+        }
+        await confirmTargetPermissionPolicy(targetId);
         // Stamp sideChat metadata immediately after hydration so a failed context attach
         // never leaks an unattached child as a top-level sidebar chat.
         await stampInitialSideChatMetadata(targetId);

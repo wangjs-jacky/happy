@@ -16,6 +16,7 @@ import { resolveMessageModeMeta } from './messageMeta';
 import type { StagedMessage } from './messageStagingQueue';
 import type { AttachmentPreview } from './attachmentTypes';
 import { formatBringBackDisplayPrefix, formatBringBackLiteralPrefix } from '@/components/sideChat/bringBackDraft';
+import { recordBringBackRetiredReceipts } from '@/components/sideChat/bringBackReceipts';
 
 const BRING_BACK_PROMPT_INTRO = 'The following snippets were brought back from side chats as context for this request:';
 
@@ -80,7 +81,8 @@ export const messageStagingQueue = createMessageStagingQueue({
         const { draftText, fileReference } = message;
         const draftDisplay = draftText === '' && fileReference ? '@ ' + fileReference.path.split('/').pop() : draftText;
         const displayText = message.displayText ?? draftDisplay ?? (withReview ? message.text : undefined);
-        const literalContextPrefix = formatBringBackLiteralPrefix(message.bringBackSnippets, BRING_BACK_PROMPT_INTRO);
+        const bringBackPrefix = formatBringBackLiteralPrefix(message.bringBackSnippets, BRING_BACK_PROMPT_INTRO);
+        const literalContextPrefix = [bringBackPrefix, message.literalAnnotationPrefix].filter(Boolean).join('\n\n') || undefined;
         const literalDisplayPrefix = formatBringBackDisplayPrefix(message.bringBackSnippets);
         const receipt = await sync.sendMessage(message.sessionId, modelText, {
             source: 'chat', attachments: message.attachments, modeMeta: message.modeMeta,
@@ -120,7 +122,8 @@ export const messageStagingQueue = createMessageStagingQueue({
         }));
         if (!accountRuntimeCurrent() || sync.getCredentials() !== credentials) throw new Error('Account changed');
         const baseText = canvasReviewModelText(message);
-        const literalContextPrefix = formatBringBackLiteralPrefix(message.bringBackSnippets, BRING_BACK_PROMPT_INTRO);
+        const bringBackPrefix = formatBringBackLiteralPrefix(message.bringBackSnippets, BRING_BACK_PROMPT_INTRO);
+        const literalContextPrefix = [bringBackPrefix, message.literalAnnotationPrefix].filter(Boolean).join('\n\n');
         const steerText = literalContextPrefix
             ? (baseText.trim() ? `${literalContextPrefix}\n\n${baseText}` : literalContextPrefix)
             : baseText;
@@ -159,7 +162,7 @@ export async function clearMessageStagingQueue() {
     await clearMessageStagingStorage();
 }
 
-export type ConversationSwitchDraft = Pick<StagedMessage, 'draftText' | 'displayText' | 'annotations' | 'annotationReview' | 'bringBackSnippets' | 'fileReference'>
+export type ConversationSwitchDraft = Pick<StagedMessage, 'draftText' | 'displayText' | 'annotations' | 'annotationReview' | 'literalAnnotationPrefix' | 'bringBackSnippets' | 'fileReference'>
     & { prompt: string; images?: AttachmentPreview[] };
 
 function manualRecoveryOwner() {
@@ -218,6 +221,7 @@ export async function preserveConversationSwitchDraft(sessionId: string, submiss
     const original = JSON.parse(JSON.stringify({ id, sessionId, text: submission.prompt,
         draftText: submission.draftText ?? submission.prompt, displayText: submission.displayText,
         annotations: submission.annotations, annotationReview: submission.annotationReview,
+        literalAnnotationPrefix: submission.literalAnnotationPrefix,
         bringBackSnippets: submission.bringBackSnippets,
         fileReference: submission.fileReference, attachments: submission.images,
         modeMeta: resolveMessageModeMeta(session, state.settings),
@@ -247,7 +251,7 @@ export async function preserveConversationSwitchDraft(sessionId: string, submiss
     return Object.freeze({ sessionId, rootSessionId, ...manualRecoveryReceipt(id, namespace, assertOwner) });
 }
 
-export async function stageSessionMessage(sessionId: string, text: string, attachments?: AttachmentPreview[], delivery: 'queue' | 'steer' = 'queue', context?: Pick<StagedMessage, 'draftText' | 'displayText' | 'annotations' | 'annotationReview' | 'bringBackSnippets' | 'fileReference'>) {
+export async function stageSessionMessage(sessionId: string, text: string, attachments?: AttachmentPreview[], delivery: 'queue' | 'steer' = 'queue', context?: Pick<StagedMessage, 'draftText' | 'displayText' | 'annotations' | 'annotationReview' | 'literalAnnotationPrefix' | 'bringBackSnippets' | 'fileReference'>) {
     const state = storage.getState();
     const session = state.sessions[sessionId];
     if (!session || !accountRuntimeCurrent()) throw new Error('Session unavailable');
@@ -263,7 +267,7 @@ export async function stageSessionMessage(sessionId: string, text: string, attac
             if (await runtime.appendPendingConversationSubmission(sessionId, { prompt: text, images: attachments, ...context }, resolveMessageModeMeta(session, state.settings))) return;
         }
     }
-    const slashCommand = text.trimStart().startsWith('/');
+    const slashCommand = !context?.literalAnnotationPrefix && !context?.bringBackSnippets?.length && text.trimStart().startsWith('/');
     const discussing = state.localSettings?.sessionDiscussionModes?.[sessionId] === true;
     const resolvedModes = resolveMessageModeMeta(session, state.settings);
     const modeMeta = discussing ? discussionModeMeta(resolvedModes, session.metadata?.flavor) : resolvedModes;
@@ -305,7 +309,7 @@ export async function stageSessionMessage(sessionId: string, text: string, attac
             if (generation !== stagingGeneration || !accountRuntimeCurrent() || !storage.getState().sessions[sessionId]) throw new Error('Session unavailable');
             if (roleContext && (!roleContext.isCurrent() || storage.getState().sessions[sessionId]?.metadata?.machineId !== roleContext.machineId)) throw new Error('Role configuration target changed');
             await messageStagingQueue.enqueue({
-                id, sessionId, text: submittedText, draftText: submittedContext?.draftText, displayText: submittedContext?.displayText, annotations: submittedContext?.annotations, annotationReview: submittedContext?.annotationReview, bringBackSnippets: submittedContext?.bringBackSnippets, fileReference: submittedContext?.fileReference,
+                id, sessionId, text: submittedText, draftText: submittedContext?.draftText, displayText: submittedContext?.displayText, annotations: submittedContext?.annotations, annotationReview: submittedContext?.annotationReview, literalAnnotationPrefix: submittedContext?.literalAnnotationPrefix, bringBackSnippets: submittedContext?.bringBackSnippets, fileReference: submittedContext?.fileReference,
                 attachments: persisted,
                 modeMeta,
             });
@@ -313,8 +317,14 @@ export async function stageSessionMessage(sessionId: string, text: string, attac
             await deleteStagedAttachments(namespace, persisted ?? []).catch(() => {});
             throw error;
         }
-        // The message and its attachments are already durable. A failed
-        // handoff receipt can repeat context, but must not undo accepted work.
+        // The message and its attachments are already durable. Record bring-back
+        // retirement receipts immediately so reload cannot resurrect accepted pills (R2-P1-9).
+        if (submittedContext?.bringBackSnippets?.length) {
+            recordBringBackRetiredReceipts(
+                submittedContext.bringBackSnippets.map(snippet => ({ id: snippet.id, revision: snippet.revision })),
+            );
+        }
+        // A failed handoff receipt can repeat context, but must not undo accepted work.
         try { roleContext?.commit(); } catch { /* Leave the handoff pending. */ }
         if (delivery === 'steer') await messageStagingQueue.steer(id);
     })();

@@ -773,6 +773,26 @@ describe('ApiMachineClient socket reconnection', () => {
         }));
     });
 
+    it('deduplicates retried spawn-happy-session calls by launchRequestId and rejects mismatched config (R2-P1-1)', async () => {
+        const spawnSession = vi.fn().mockResolvedValue({ type: 'success', sessionId: 'side-dedup-1' });
+        const client = new ApiMachineClient('fake-token', makeMachine());
+        client.setRPCHandlers({ spawnSession, stopSession: vi.fn(), requestShutdown: vi.fn() });
+        const handler = rpcHandlers.get('spawn-happy-session')!;
+        const baseParams = { directory: '/repo', agent: 'codex', launchRequestId: 'launch-req-1' };
+
+        await expect(handler(baseParams)).resolves.toEqual({ type: 'success', sessionId: 'side-dedup-1' });
+        // Retry after lost response returns the exact same sessionId without spawning again
+        await expect(handler(baseParams)).resolves.toEqual({ type: 'success', sessionId: 'side-dedup-1' });
+        expect(spawnSession).toHaveBeenCalledTimes(1);
+
+        // Retrying the same launchRequestId with a different agent must fail closed
+        await expect(handler({ ...baseParams, agent: 'claude' })).resolves.toEqual({
+            type: 'error',
+            errorMessage: 'Launch request configuration mismatch',
+        });
+        expect(spawnSession).toHaveBeenCalledTimes(1);
+    });
+
     it('does not log an absolute directory when approval is required', async () => {
         const spawnSession = vi.fn().mockResolvedValue({
             type: 'requestToApproveDirectoryCreation',
