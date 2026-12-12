@@ -110,20 +110,19 @@ export class SDKToLogConverter {
 
         switch (sdkMessage.type) {
             case 'user': {
-                const userMsg = sdkMessage as SDKUserMessage
-                // The SDK marks context-only injections (e.g. Skill tool
-                // feeding the skill body back into the conversation) as
-                // `isSynthetic: true` in memory; on disk claude writes the
-                // equivalent flag as `isMeta`. The downstream mapper and
-                // happy-app both already short-circuit on `isMeta`, so
-                // forward the same signal whichever shape we received.
-                const meta = (userMsg as any).isSynthetic === true || (userMsg as any).isMeta === true
+                const userMsg: SDKUserMessage & { isMeta?: boolean } = sdkMessage
+                const { isSynthetic, isMeta, shouldQuery, priority, origin, tool_use_result } = userMsg
                 logMessage = {
                     ...baseFields,
                     type: 'user',
-                    message: userMsg.message as any,
+                    message: { ...userMsg.message },
                     ...(userMsg.parent_tool_use_id ? { parent_tool_use_id: userMsg.parent_tool_use_id } : {}),
-                    ...(meta ? { isMeta: true } : {}),
+                    ...(isSynthetic === undefined ? {} : { isSynthetic }),
+                    ...(isSynthetic === true || isMeta === true ? { isMeta: true } : {}),
+                    ...(shouldQuery === undefined ? {} : { shouldQuery }),
+                    ...(priority === undefined ? {} : { priority }),
+                    ...(origin === undefined ? {} : { origin }),
+                    ...(tool_use_result === undefined ? {} : { tool_use_result }),
                 }
 
                 // Check if this is a tool result and add mode if available
@@ -136,8 +135,6 @@ export class SDKToLogConverter {
                             }
                         }
                     }
-                } else if (typeof userMsg.message.content === 'string') {
-                    // Simple string content, no tool result
                 }
                 break
             }

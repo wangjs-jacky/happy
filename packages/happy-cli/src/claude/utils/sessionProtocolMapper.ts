@@ -420,14 +420,22 @@ function ensureTurnForSubagent(
     return ensureTurn(state, envelopes);
 }
 
+type ClaudeToolResultBlock = {
+    type: 'tool_result';
+    tool_use_id: string;
+    content?: unknown;
+    is_error?: boolean;
+};
+
+function isToolResultBlock(block: { type?: unknown; tool_use_id?: unknown } | null | undefined): block is ClaudeToolResultBlock {
+    return block?.type === 'tool_result' && typeof block.tool_use_id === 'string' && block.tool_use_id.length > 0;
+}
+
 function findToolResultLifecycleTurn(
     state: ClaudeSessionProtocolState,
-    blocks: Array<{ type?: unknown; tool_use_id?: unknown }>,
+    toolResults: ClaudeToolResultBlock[],
 ): string | undefined {
-    for (const block of blocks) {
-        if (block.type !== 'tool_result' || typeof block.tool_use_id !== 'string') {
-            continue;
-        }
+    for (const block of toolResults) {
         const sessionSubagent = getSessionSubagentIdForProviderSubagent(state, block.tool_use_id);
         if (!sessionSubagent) {
             continue;
@@ -605,26 +613,16 @@ function mapClaudeLogMessageToSessionEnvelopesInternal(
     }
 
     if (message.type === 'user') {
-        // SDK-injected synthetic user messages (e.g. the Skill tool feeds
-        // the skill prompt back to Claude as a 'user' message with
-        // isMeta=true so the model sees it but the human shouldn't).
-        // Without this skip the prompt body — easily 10–20k characters —
-        // gets emitted as an agent-text envelope and lands in the chat as
-        // a wall of text.
-        if (message.isMeta) {
-            return {
-                currentTurnId: state.currentTurnId,
-                envelopes,
-            };
-        }
-        if (typeof message.message.content === 'string') {
+        const { content } = message.message;
+        const isInternal = message.isMeta === true || message.isSynthetic === true;
+        if (!isInternal && typeof content === 'string') {
             if (message.isSidechain) {
                 const turnId = ensureTurnForSubagent(state, subagent, envelopes);
                 maybeEmitSubagentStart(state, turnId, subagent, envelopes);
-                envelopes.push(createEnvelope('agent', { t: 'text', text: message.message.content }, { turn: turnId, subagent, claudeUuid }));
+                envelopes.push(createEnvelope('agent', { t: 'text', text: content }, { turn: turnId, subagent, claudeUuid }));
             } else {
                 closeTurn(state, 'completed', envelopes);
-                envelopes.push(createEnvelope('user', { t: 'text', text: message.message.content }, { claudeUuid }));
+                envelopes.push(createEnvelope('user', { t: 'text', text: content }, { claudeUuid }));
             }
 
             return {
@@ -633,21 +631,26 @@ function mapClaudeLogMessageToSessionEnvelopesInternal(
             };
         }
 
-        const blocks = Array.isArray(message.message.content) ? message.message.content : [];
-        if (blocks.length === 0) {
+        const blocks = Array.isArray(content) ? content : [];
+        const toolResults = blocks.filter(isToolResultBlock);
+        // A synthetic message can report a tool result alongside model-only Skill instructions.
+        const visibleBlocks = isInternal ? toolResults : blocks;
+        if (visibleBlocks.length === 0) {
             return {
                 currentTurnId: state.currentTurnId,
                 envelopes,
             };
         }
 
-        const lifecycleTurn = findToolResultLifecycleTurn(state, blocks);
+        // The structured payload is scoped to the message, so only use it for an unambiguous result.
+        const details = toolResults.length === 1 ? message.toolUseResult ?? message.tool_use_result : undefined;
+        const lifecycleTurn = findToolResultLifecycleTurn(state, toolResults);
         const turnId = state.currentTurnId ?? lifecycleTurn ?? ensureTurn(state, envelopes);
         if (message.isSidechain) {
             maybeEmitSubagentStart(state, turnId, subagent, envelopes);
         }
-        for (const block of blocks) {
-            if (block.type === 'tool_result' && typeof block.tool_use_id === 'string' && block.tool_use_id.length > 0) {
+        for (const block of visibleBlocks) {
+            if (isToolResultBlock(block)) {
                 const sessionSubagentForToolResult = getSessionSubagentIdForProviderSubagent(state, block.tool_use_id);
                 const subagentStatus: SessionTurnEndStatus = block.is_error === true ? 'failed' : 'completed';
                 if (!message.isSidechain) {
@@ -662,7 +665,6 @@ function mapClaudeLogMessageToSessionEnvelopesInternal(
                         maybeEmitSubagentStop(state, turnId, sessionSubagentForToolResult, envelopes, subagentStatus);
                     }
                 }
-                const details = (message as RawJSONLines & { toolUseResult?: unknown }).toolUseResult;
                 const result = details && typeof details === 'object' ? details as Record<string, unknown> : {};
                 const rawExitCode = result.exitCode ?? result.exit_code;
                 const exitCode = typeof rawExitCode === 'number' && Number.isInteger(rawExitCode) ? rawExitCode : undefined;
@@ -684,7 +686,7 @@ function mapClaudeLogMessageToSessionEnvelopesInternal(
                 continue;
             }
 
-            if (block.type === 'text' && typeof block.text === 'string' && block.text.trim().length > 0) {
+            if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim().length > 0) {
                 envelopes.push(createEnvelope('agent', { t: 'text', text: block.text }, { turn: turnId, subagent, claudeUuid }));
             }
         }

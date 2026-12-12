@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ApiSessionClient } from './apiSession';
+import { SDKToLogConverter } from '@/claude/utils/sdkToLogConverter';
 import { applyCodexReconnectUpdate } from '@/codex/reconnectMetadata';
 import { ApiClient } from './api';
 import { createWorkerSessionStartupLifecycleFromEnvironment, WorkerSessionStartupLifecycle } from './sessionStartupTrace';
@@ -955,6 +956,49 @@ describe('ApiSessionClient v3 messages API migration', () => {
         expect(secondPayload).toEqual(firstPayload);
         expect((client as any).pendingOutbox).toHaveLength(0);
         expect((client as any).lastSeq).toBe(0);
+    });
+
+    it('sends the SDK Skill result without sending its internal prompt', async () => {
+        const client = new ApiSessionClient('fake-token', session);
+        const converter = new SDKToLogConverter({ sessionId: 'claude-session', cwd: '/test', gitBranch: 'main' });
+        mockAxiosPost.mockResolvedValue({ data: { messages: [] } });
+
+        const skillResult = converter.convert({
+            type: 'user',
+            parent_tool_use_id: null,
+            isSynthetic: true,
+            tool_use_result: { exitCode: 0 },
+            message: {
+                role: 'user',
+                content: [
+                    { type: 'tool_result', tool_use_id: 'skill-call', content: 'Launching skill' },
+                    { type: 'text', text: 'Internal Skill instructions' },
+                ],
+            },
+        });
+        client.acceptClaudeInput(['accepted-input']);
+        client.sendClaudeSessionMessage({
+            type: 'assistant',
+            uuid: 'skill-start',
+            message: {
+                content: [{ type: 'tool_use', id: 'skill-call', name: 'Skill', input: { skill: 'example' } }],
+            },
+        });
+        client.sendClaudeSessionMessage(skillResult!);
+        client.closeClaudeSessionTurn();
+
+        await waitForCheck(() => {
+            const sent = mockAxiosPost.mock.calls.flatMap(([, payload]) => payload.messages);
+            const decrypted = sent.map(({ content }) => decrypt(
+                session.encryptionKey, session.encryptionVariant, decodeBase64(content),
+            ));
+            expect(decrypted).toMatchObject([
+                { content: { ev: { t: 'turn-start' } } },
+                { content: { ev: { t: 'tool-call-start', call: 'skill-call', name: 'Skill' } } },
+                { content: { ev: { t: 'tool-call-end', call: 'skill-call', output: 'Launching skill', status: 'completed', exitCode: 0 } } },
+                { content: { ev: { t: 'turn-end', status: 'completed' } } },
+            ]);
+        });
     });
 
     it('sends claude user text as modern session envelope', async () => {

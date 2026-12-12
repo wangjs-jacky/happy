@@ -406,6 +406,67 @@ describe('mapClaudeLogMessageToSessionEnvelopes', () => {
         expect(result.currentTurnId).toBe('turn-1');
         expect(result.envelopes).toHaveLength(0);
     });
+
+    it('finishes a tool in a meta message with mixed content and keeps its other blocks private', () => {
+        const result = mapClaudeLogMessageToSessionEnvelopes({
+            type: 'user',
+            uuid: 'synthetic-tool-result',
+            isMeta: true,
+            toolUseResult: { stdout: 'full output', exitCode: 17 },
+            message: {
+                role: 'user',
+                content: [
+                    { type: 'text', text: 'Internal Skill instructions' },
+                    { type: 'tool_result', tool_use_id: 'tool-1', content: 'full output' },
+                ],
+            },
+        }, { currentTurnId: 'turn-1' });
+
+        expect(result.envelopes).toEqual([
+            expect.objectContaining({
+                ev: expect.objectContaining({
+                    t: 'tool-call-end',
+                    call: 'tool-1',
+                    output: 'full output',
+                    status: 'failed',
+                    exitCode: 17,
+                }),
+            }),
+        ]);
+    });
+
+    it('does not treat a synthetic string with a structured payload as a user prompt', () => {
+        const result = mapClaudeLogMessageToSessionEnvelopes({
+            type: 'user',
+            uuid: 'synthetic-text',
+            isSynthetic: true,
+            tool_use_result: { exitCode: 17 },
+            message: { content: 'Internal Claude context' },
+        }, { currentTurnId: 'turn-1' });
+
+        expect(result).toEqual({ currentTurnId: 'turn-1', envelopes: [] });
+    });
+
+    it('does not apply a message-level result to multiple tools', () => {
+        const result = mapClaudeLogMessageToSessionEnvelopes({
+            type: 'user',
+            uuid: 'meta-multiple-results',
+            isMeta: true,
+            toolUseResult: { exitCode: 17 },
+            message: {
+                content: [
+                    { type: 'tool_result', tool_use_id: 'tool-1', content: 'failed output', is_error: true },
+                    { type: 'tool_result', tool_use_id: 'tool-2', content: 'successful output' },
+                ],
+            },
+        }, { currentTurnId: 'turn-1' });
+
+        expect(result.envelopes.map(({ ev }) => ev)).toMatchObject([
+            { t: 'tool-call-end', call: 'tool-1', status: 'failed', output: 'failed output' },
+            { t: 'tool-call-end', call: 'tool-2', status: 'completed', output: 'successful output' },
+        ]);
+        expect(result.envelopes.every(({ ev }) => !Object.hasOwn(ev, 'exitCode'))).toBe(true);
+    });
 });
 
 describe('closeClaudeTurnWithStatus', () => {
