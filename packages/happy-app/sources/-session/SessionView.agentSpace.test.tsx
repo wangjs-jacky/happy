@@ -716,7 +716,7 @@ describe('SessionView Agent-space boundary', () => {
     });
 
     it('allocates the main desktop workspace to a film while preserving the mounted conversation and panel preferences', async () => {
-        mocks.isDataReady = true; mocks.platformOS = 'web'; mocks.isTablet = true; mocks.windowWidth = 1600;
+        mocks.isDataReady = true; mocks.platformOS = 'web'; mocks.isTablet = true; mocks.windowWidth = 2320;
         mocks.sessionMessages = [{ kind: 'agent-text', id: 'message-one', localId: null, createdAt: 1, text: 'Keep this conversation' }];
         const workspace = { ...syntheticWorkspace(), motionProjectRequest: undefined as any,
             closeMotionProject: vi.fn(), setChatWidth: vi.fn() };
@@ -727,25 +727,32 @@ describe('SessionView Agent-space boundary', () => {
         const chat = renderer.root.findByType('ChatList'), composer = renderer.root.findByType('MessageComposer');
         workspace.motionProjectRequest = { id: 1, sessionId: 'session-1', projectPath: '/elsewhere/film' };
         await act(async () => renderer.update(render()));
+        await act(async () => renderer.root.findByProps({ testID: 'desktop-workspace-row' }).props.onLayout({ nativeEvent: { layout: { width: 1897 } } }));
+        const chatStyles = () => [renderer.root.findByProps({ testID: 'desktop-workspace-main' }).props.style].flat(Infinity).filter(Boolean);
+        expect(chatStyles()).toContainEqual(expect.objectContaining({ width: 430 }));
         const stage = renderer.root.findByProps({ testID: 'desktop-motion-workbench-panel' });
         expect([stage.props.style].flat(Infinity)).toContainEqual(expect.objectContaining({ flex: 1, minWidth: 0 }));
         expect(renderer.root.findByProps({ testID: 'desktop-right-panel-motion' }).findAllByType('MotionWorkbench')).toHaveLength(0);
         expect(renderer.root.findAllByProps({ testID: 'desktop-right-panel-toggle-button' })).toHaveLength(0);
-        await act(async () => renderer.root.findByType('FileWorkspaceResizeHandle').props.onWidthChange(460));
-        expect([renderer.root.findByProps({ testID: 'desktop-workspace-main' }).props.style].flat(Infinity)).toContainEqual(expect.objectContaining({ width: 460 }));
+        expect(renderer.root.findByType('FileWorkspaceResizeHandle').props.maximumWidth).toBe(1407);
+        await act(async () => renderer.root.findByType('FileWorkspaceResizeHandle').props.onWidthChange(1407));
+        expect(chatStyles()).toContainEqual(expect.objectContaining({ width: 1407 }));
         expect(workspace.setChatWidth).not.toHaveBeenCalled(); expect(workspace.chatWidth).toBe(500);
         const studio = renderer.root.findByType('MotionWorkbench');
         await act(async () => renderer.root.findByProps({ testID: 'desktop-motion-toggle-chat' }).props.onPress());
-        const chatStyles = [renderer.root.findByProps({ testID: 'desktop-workspace-main' }).props.style].flat(Infinity).filter(Boolean);
-        expect(chatStyles).toContainEqual({ display: 'none' });
+        expect(chatStyles()).toContainEqual({ display: 'none' });
         expect(renderer.root.findByType('MotionWorkbench')).toBe(studio);
         await act(async () => renderer.root.findByProps({ testID: 'desktop-motion-toggle-chat' }).props.onPress());
-        expect([renderer.root.findByProps({ testID: 'desktop-workspace-main' }).props.style].flat(Infinity).filter(Boolean)).not.toContainEqual({ display: 'none' });
+        expect(chatStyles()).not.toContainEqual({ display: 'none' });
+        expect(chatStyles()).toContainEqual(expect.objectContaining({ width: 1407 }));
         await act(async () => studio.props.onClose());
         await act(async () => renderer.update(render()));
         expect(renderer.root.findByType('ChatList')).toBe(chat); expect(renderer.root.findByType('MessageComposer')).toBe(composer);
         expect(mocks.setDesktopRightPanelCollapsed).not.toHaveBeenCalled(); expect(mocks.clearDraft).not.toHaveBeenCalled();
         expect(mocks.stageSessionMessage).not.toHaveBeenCalled();
+        workspace.motionProjectRequest = { id: 2, sessionId: 'session-1', projectPath: '/elsewhere/film' };
+        await act(async () => renderer.update(render()));
+        expect(chatStyles()).toContainEqual(expect.objectContaining({ width: 430 }));
         act(() => renderer.unmount());
     });
 
@@ -776,6 +783,9 @@ describe('SessionView Agent-space boundary', () => {
         const main = () => [renderer.root.findByProps({ testID: 'desktop-workspace-main' }).props.style].flat(Infinity).filter(Boolean);
         expect(main()).not.toContainEqual({ display: 'none' });
         expect(main()).toContainEqual(expect.objectContaining({ width: 486, minWidth: 310 }));
+        expect(renderer.root.findByType('FileWorkspaceResizeHandle').props.maximumWidth).toBe(750);
+        await act(async () => renderer.root.findByType('FileWorkspaceResizeHandle').props.onWidthChange(750));
+        expect(main()).toContainEqual(expect.objectContaining({ width: 750, minWidth: 310 }));
         expect(renderer.root.findAllByType('FileWorkspace')).toHaveLength(0);
         expect(workspace.maximized).toBe(true); expect(workspace.chatWidth).toBe(1200);
         await act(async () => renderer.root.findByType('MotionWorkbench').props.onClose());

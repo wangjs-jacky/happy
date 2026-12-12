@@ -957,6 +957,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         Math.max(0, (workspaceRowWidth || windowWidth - (desktopLeftSidebarVisible ? desktopLeftSidebarWidth : 0)) - (showDesktopRightPanel ? rightPanelWidth : 0)),
         motionChatWidth ?? (fileWorkspace?.chatWidthCustomized ? fileWorkspace.chatWidth : 430),
         motionChatCollapsed,
+        motionChatWidth !== undefined,
     );
     const workspaceChatWidth = desktopMotionWorkspace ? motionLayout.chatWidth : getWorkspaceChatWidth(fileWorkspace?.chatWidth ?? 430, workspaceRowWidth, showDesktopRightPanel ? rightPanelWidth : 0);
     const workspaceChatMaximumWidth = desktopMotionWorkspace ? motionLayout.chatMaximumWidth : getWorkspaceChatMaximumWidth(workspaceRowWidth, showDesktopRightPanel ? rightPanelWidth : 0);
