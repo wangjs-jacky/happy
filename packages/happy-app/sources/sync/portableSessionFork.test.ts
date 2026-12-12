@@ -277,6 +277,40 @@ describe('independent portable session fork', () => {
         clearPortableForkRuntime('target');
         releaseRead();
     });
+
+    it('supports cross-agent portable fork with sideChat metadata and prevents leaking incompatible source model slugs', async () => {
+        const { forkPortableSession } = await import('./portableSessionFork');
+        const sideChat = { version: 1 as const, parentSessionId: 'source', originTitle: 'RPC 排查' };
+        const result = await forkPortableSession(source, {
+            targetAgent: 'codex',
+            targetModelMode: 'gpt-6.2-sol',
+            targetEffortLevel: 'medium',
+            sideChat,
+        });
+        expect(result).toEqual({ type: 'success', sessionId: 'target' });
+        expect(m.spawn).toHaveBeenCalledWith(expect.objectContaining({ agent: 'codex', directory: '/project' }));
+        expect(m.sessions.target.metadata.sideChat).toEqual(sideChat);
+        expect(m.sessions.target.metadata.portableFork).toBe(1);
+        expect(m.sessions.target.metadata.parentSessionId).toBe('source');
+        expect(m.updateSessionModelMode).toHaveBeenCalledWith('target', 'gpt-6.2-sol');
+        expect(m.updateSessionEffortLevel).toHaveBeenCalledWith('target', 'medium');
+        // Side chats default to clean UI without seeding one-shot handoff archive
+        expect(consumeCommittedForkArchive({
+            targetSessionId: 'target',
+            descriptor: m.sessions.target.metadata.portableContext,
+            sourceSessionId: 'source',
+            owner: undefined,
+        })).toBeNull();
+    });
+
+    it('resets model/effort to null when cross-agent fork omits explicit target model overrides', async () => {
+        const { forkPortableSession } = await import('./portableSessionFork');
+        const result = await forkPortableSession(source, { targetAgent: 'codex' });
+        expect(result).toEqual({ type: 'success', sessionId: 'target' });
+        expect(m.updateSessionModelMode).toHaveBeenCalledWith('target', null);
+        expect(m.updateSessionEffortLevel).toHaveBeenCalledWith('target', null);
+        expect(m.updateSessionFastMode).toHaveBeenCalledWith('target', false);
+    });
 });
 afterEach(() => {
     resetPortableForkRuntime();

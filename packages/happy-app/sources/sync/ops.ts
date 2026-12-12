@@ -1,7 +1,7 @@
 import { AntigravityModelCatalogSchema, type AntigravityModelCatalog } from '@slopus/happy-wire';
 import { z } from 'zod';
 import { asyncQuestionResponseSchema, type AsyncQuestionAction, type AsyncQuestionResponse } from '@slopus/happy-wire';
-import { PortableContextHeadSchema, type PortableContextHead, ConversationPrepareRequestSchema, ConversationPrepareResponseSchema } from '@slopus/happy-wire';
+import { PortableContextHeadSchema, type PortableContextHead, ConversationPrepareRequestSchema, ConversationPrepareResponseSchema, type SideChatMetadata } from '@slopus/happy-wire';
 import { CodexMagpieCatalogSchema, type CodexMagpieCatalog, ClaudeModelCatalogSchema, type ClaudeModelCatalog } from '@slopus/happy-wire';
 /**
  * Session operations for remote procedure calls
@@ -1347,6 +1347,16 @@ export type ForkOptions = {
     retainSelectedTurn?: boolean;
     /** Continue the fork in a different validated working directory. */
     targetDirectory?: string;
+    /** Optional target agent override for cross-agent portable forks (e.g., AGY -> Codex). */
+    targetAgent?: 'claude' | 'codex' | 'gemini' | 'antigravity' | 'opencode';
+    /** Explicit target model/effort overrides when spawning on a different agent. */
+    targetModelMode?: string | null;
+    targetEffortLevel?: string | null;
+    targetFastMode?: boolean;
+    /** Optional side-chat linkage metadata written onto the forked session. */
+    sideChat?: SideChatMetadata;
+    /** Override whether to seed the one-shot UI handoff archive (side chats default to clean UI). */
+    seedUiHandoff?: boolean;
     /** Navigate as soon as the target session hydrates and attach portable history in the background. */
     instant?: boolean;
 };

@@ -3,13 +3,13 @@ import { isMachineOnline } from '@/utils/machineUtils';
 import { storage } from './storage';
 import type { Metadata } from './storageTypes';
 import { sync } from './sync';
-import { machineSpawnNewSession, type ForkOptions, type SpawnSessionResult } from './ops';
+import { machineSpawnNewSession, sessionUpdateMetadata, type ForkOptions, type SpawnSessionResult } from './ops';
 import { ensureSessionHydratedWithRetry } from './ensureSessionHydratedWithRetry';
 import { attachSessionContinuationContext, prepareSessionContinuationContext } from './sessionContextHandoff';
 import { assertPortableContextSourceScope, type PortableForkBoundary } from './portableContext';
-import { buildInstantForkPreviewMessages, registerPendingPortableFork } from './portableForkRuntime';
+import { buildInstantForkPreviewMessages, registerPendingPortableFork, type PortableForkAgent } from './portableForkRuntime';
 
-type PortableForkSource = { kind: 'gemini' | 'antigravity'; sessionId: string; machineId: string; directory: string };
+export type PortableForkSource = { kind: PortableForkAgent; sessionId: string; machineId: string; directory: string };
 
 function collectCachedSourceLineage(sessionId: string): { ids: string[]; incomplete: boolean } {
     const sessions = storage.getState().sessions;
@@ -66,13 +66,17 @@ export async function forkPortableSession(source: PortableForkSource, options: F
         const owner = sync.encryption;
         const account = getRuntimeAccountSelection();
         const original = storage.getState().sessions[source.sessionId];
+        const targetAgent: PortableForkAgent = options.targetAgent ?? source.kind;
+        const sameAgent = targetAgent === source.kind;
+        const shouldSeedUiHandoff = options.seedUiHandoff ?? !options.sideChat;
         const assertSource = () => {
             assertAccountRuntime();
             if (sync.encryption !== owner || getRuntimeAccountSelection() !== account) {
                 throw new Error('portable-context-owner-changed');
             }
             const state = storage.getState(), metadata = state.sessions[source.sessionId]?.metadata;
-            if (!metadata || metadata.flavor !== source.kind || metadata.machineId !== source.machineId
+            const resolvedFlavor = metadata?.flavor ?? 'claude';
+            if (!metadata || resolvedFlavor !== source.kind || metadata.machineId !== source.machineId
                 || metadata.path !== source.directory) throw new Error('portable-fork-source-changed');
             assertPortableContextSourceScope(metadata);
             if (!state.machines[source.machineId] || !isMachineOnline(state.machines[source.machineId])) throw new Error('portable-fork-machine-offline');
@@ -94,22 +98,46 @@ export async function forkPortableSession(source: PortableForkSource, options: F
         };
         const applyInheritedModes = (sessionId: string) => {
             const current = storage.getState();
-            current.updateSessionPermissionMode(sessionId, original.permissionMode ?? null);
-            current.updateSessionModelMode(sessionId, original.modelMode ?? null);
-            current.updateSessionEffortLevel(sessionId, original.effortLevel ?? null);
-            current.updateSessionFastMode(sessionId, original.fastMode ?? false);
+            current.updateSessionPermissionMode(sessionId, original?.permissionMode ?? null);
+            if (sameAgent) {
+                current.updateSessionModelMode(sessionId, options.targetModelMode !== undefined ? options.targetModelMode : (original?.modelMode ?? null));
+                current.updateSessionEffortLevel(sessionId, options.targetEffortLevel !== undefined ? options.targetEffortLevel : (original?.effortLevel ?? null));
+                current.updateSessionFastMode(sessionId, options.targetFastMode !== undefined ? options.targetFastMode : (original?.fastMode ?? false));
+            } else {
+                // Never carry incompatible model/effort slugs across different coding agents.
+                current.updateSessionModelMode(sessionId, options.targetModelMode ?? null);
+                current.updateSessionEffortLevel(sessionId, options.targetEffortLevel ?? null);
+                current.updateSessionFastMode(sessionId, options.targetFastMode ?? false);
+            }
+        };
+        const stampInitialSideChatMetadata = async (sessionId: string) => {
+            if (!options.sideChat) return;
+            const live = storage.getState().sessions[sessionId];
+            if (!live?.metadata) return;
+            const updated = await sessionUpdateMetadata(sessionId, live.metadata, live.metadataVersion, metadata => ({
+                ...metadata,
+                parentSessionId: source.sessionId,
+                sideChat: options.sideChat,
+            }));
+            assertAccountRuntime();
+            const current = storage.getState().sessions[sessionId];
+            if (current && current.metadataVersion <= updated.version) {
+                storage.getState().applySessions([{ ...current, metadata: updated.metadata, metadataVersion: updated.version }]);
+            }
         };
         if (options.instant) {
             const lineage = collectCachedSourceLineage(source.sessionId);
             const loadedMessages = storage.getState().sessionMessages?.[source.sessionId]?.messages ?? [];
             const minAfterSeq = original?.metadata?.portableContextBoundary?.afterSeq ?? 0;
-            const previewMessages = buildInstantForkPreviewMessages(
-                loadedMessages,
-                boundary,
-                messageId => sync.getMessageWireSeq(source.sessionId, messageId),
-                messageId => sync.getMessageWireBlockKey(source.sessionId, messageId),
-                minAfterSeq,
-            );
+            const previewMessages = shouldSeedUiHandoff
+                ? buildInstantForkPreviewMessages(
+                    loadedMessages,
+                    boundary,
+                    messageId => sync.getMessageWireSeq(source.sessionId, messageId),
+                    messageId => sync.getMessageWireBlockKey(source.sessionId, messageId),
+                    minAfterSeq,
+                )
+                : [];
             const preparePromise = prepareSessionContinuationContext(
                 source.sessionId,
                 boundary ? { boundary } : undefined,
@@ -118,7 +146,7 @@ export async function forkPortableSession(source: PortableForkSource, options: F
             const spawned = await machineSpawnNewSession({
                 machineId: source.machineId,
                 directory: options.targetDirectory ?? source.directory,
-                agent: source.kind,
+                agent: targetAgent,
                 approvedNewDirectoryCreation: false,
             });
             if (spawned.type !== 'success') return spawned;
@@ -135,6 +163,7 @@ export async function forkPortableSession(source: PortableForkSource, options: F
             if (sync.encryption !== owner || getRuntimeAccountSelection() !== account) {
                 throw new Error('portable-context-owner-changed');
             }
+            await stampInitialSideChatMetadata(targetId);
             applyInheritedModes(targetId);
             const spawnedTargetId = targetId;
             const isRuntimeOwned = () => {
@@ -146,7 +175,7 @@ export async function forkPortableSession(source: PortableForkSource, options: F
                 sourceSessionId: source.sessionId,
                 sourceLineageIds: lineage.ids,
                 lineageIncomplete: lineage.incomplete,
-                agent: source.kind,
+                agent: targetAgent,
                 previewMessages,
                 isCurrent: isRuntimeOwned,
                 runAttempt: async (isAttemptCurrent, attempt) => {
@@ -165,8 +194,9 @@ export async function forkPortableSession(source: PortableForkSource, options: F
                     assertSource();
                     await attachSessionContinuationContext(spawnedTargetId, source.sessionId, prepared, {
                         portableFork: portableForkMeta,
+                        sideChat: options.sideChat,
                         assertCurrent: assertAttemptCurrent,
-                        seedUiHandoff: true,
+                        seedUiHandoff: shouldSeedUiHandoff,
                     });
                     assertAttemptCurrent();
                     prepared.assertCurrent();
@@ -181,7 +211,7 @@ export async function forkPortableSession(source: PortableForkSource, options: F
         prepared.assertCurrent();
         assertSource();
         const spawned = await machineSpawnNewSession({ machineId: source.machineId,
-            directory: options.targetDirectory ?? source.directory, agent: source.kind, approvedNewDirectoryCreation: false });
+            directory: options.targetDirectory ?? source.directory, agent: targetAgent, approvedNewDirectoryCreation: false });
         if (spawned.type !== 'success') return spawned;
         targetId = spawned.sessionId;
         if (!await ensureSessionHydratedWithRetry(targetId)) return { type: 'error', errorCode: 'session-hydration-failed',
@@ -189,7 +219,8 @@ export async function forkPortableSession(source: PortableForkSource, options: F
         assertAccountRuntime();
         await attachSessionContinuationContext(targetId, source.sessionId, prepared, {
             portableFork: portableForkMeta,
-            seedUiHandoff: true,
+            sideChat: options.sideChat,
+            seedUiHandoff: shouldSeedUiHandoff,
         });
         prepared.assertCurrent();
         applyInheritedModes(targetId);

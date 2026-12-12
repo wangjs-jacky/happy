@@ -6,6 +6,15 @@ const MAX_HANDOFF_ARCHIVES = 4;
 const MAX_HANDOFF_BYTES = 16 * 1024 * 1024;
 const MAX_PREVIEW_MESSAGES = 200;
 
+export type PortableForkAgent = 'claude' | 'codex' | 'gemini' | 'antigravity' | 'opencode';
+
+const SUPPORTED_PORTABLE_FORK_AGENTS = new Set<PortableForkAgent>(['claude', 'codex', 'gemini', 'antigravity', 'opencode']);
+
+export function resolvePortableForkAgent(flavor: string | null | undefined): PortableForkAgent | null {
+    const normalized = (flavor ?? 'claude').trim().toLowerCase();
+    return SUPPORTED_PORTABLE_FORK_AGENTS.has(normalized as PortableForkAgent) ? (normalized as PortableForkAgent) : null;
+}
+
 export type PendingPortableForkStatus = 'preparing' | 'failed';
 
 export type PendingPortableForkSnapshot = {
@@ -13,7 +22,7 @@ export type PendingPortableForkSnapshot = {
     readonly sourceSessionId: string;
     readonly sourceLineageIds: readonly string[];
     readonly lineageIncomplete: boolean;
-    readonly agent: 'gemini' | 'antigravity';
+    readonly agent: PortableForkAgent;
     readonly status: PendingPortableForkStatus;
     readonly errorMessage: string | null;
     readonly previewMessages: readonly Message[];
@@ -78,7 +87,7 @@ export function registerPendingPortableFork(input: {
     sourceSessionId: string;
     sourceLineageIds: readonly string[];
     lineageIncomplete?: boolean;
-    agent: 'gemini' | 'antigravity';
+    agent: PortableForkAgent;
     previewMessages: readonly Message[];
     isCurrent: () => boolean;
     runAttempt: (isAttemptCurrent: () => boolean, attempt: number) => Promise<void>;

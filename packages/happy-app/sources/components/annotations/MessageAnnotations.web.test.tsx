@@ -22,6 +22,8 @@ vi.mock('./annotationRuntime', async () => {
 });
 import { AnnotationComposer, AnnotatableMessage, AnnotatableFile, prepareAnnotatedMessage, restoreAnnotatedMessage, FileAnnotationPanel, FileAnnotationControls } from './MessageAnnotations.web';
 import { annotationDraftStore } from './annotationRuntime';
+import { recordTransferredAnnotations, resetTransferredAnnotationsForTest } from './annotationTransferTracker';
+import { SideChatHostContext } from '../sideChat/SideChatHostContext';
 import { fileAnnotationSourceId } from './annotationDraft';
 import { FileWorkspaceContext } from '../fileWorkspace/context';
 import { FileWorkspaceController } from '../fileWorkspace/controller';
@@ -290,4 +292,72 @@ it.each(['changed', 'dirty', 'error'])('reports an unlocatable %s file without d
     expect(document.querySelector('[role=alert]')!.textContent).toBe('原文已变化或无法定位，原批注仍保留。');
     expect(document.querySelector('[data-testid=annotation-editor]')).toBeNull();
     expect(annotationDraftStore.getSnapshot(sessionId)).toEqual([item]);
+});
+
+describe('side-chat draggable annotation pills and transferred indicators', () => {
+    afterEach(() => {
+        resetTransferredAnnotationsForTest();
+    });
+
+    it('supports multi-selecting numbered pills and moving them via click fallback', () => {
+        const sessionId = `side-move-${++session}`;
+        const first = annotationDraftStore.add(sessionId, { messageId: 'reply', quote: '第一段', anchorText: '第一段', start: 0, end: 3 }, '先解释');
+        const second = annotationDraftStore.add(sessionId, { messageId: 'reply', quote: '第二段', anchorText: '第二段', start: 3, end: 6 }, '再修复');
+        const onMove = vi.fn();
+
+        act(() => root.render(<AnnotationComposer sessionId={sessionId} onMoveAnnotationsToSideChat={onMove} />));
+        const pills = [...document.querySelectorAll('[data-testid=annotation-drag-pill]')] as HTMLButtonElement[];
+        expect(pills.map(el => el.textContent)).toEqual(['#1', '#2']);
+        expect(document.querySelector('[data-testid=annotation-move-to-side-chat]')).toBeNull();
+
+        act(() => pills[0].click());
+        act(() => pills[1].click());
+        const moveButton = document.querySelector('[data-testid=annotation-move-to-side-chat]') as HTMLButtonElement;
+        expect(moveButton).not.toBeNull();
+        expect(moveButton.textContent).toContain('(2)');
+
+        act(() => moveButton.click());
+        expect(onMove).toHaveBeenCalledWith([first.id, second.id]);
+    });
+
+    it('shows clickable muted transferred badges on parent messages that focus the target side chat tab', () => {
+        const sessionId = `side-transferred-${++session}`;
+        const moved = {
+            id: 'moved-1',
+            messageId: 'reply',
+            quote: '应用版本',
+            anchorText: '应用版本',
+            start: 0,
+            end: 4,
+            comment: '解释一下',
+            revision: 0,
+        };
+        recordTransferredAnnotations(sessionId, [{
+            annotation: moved,
+            number: 3,
+            targetKey: 'draft-1',
+            targetTitle: '解释原理',
+            tabId: 'tab-3',
+        }]);
+        const focusSideChatTab = vi.fn();
+
+        act(() => root.render(
+            <SideChatHostContext.Provider value={{
+                parentSessionId: sessionId,
+                moveAnnotationsToSideChat: vi.fn(),
+                focusSideChatTab,
+                openSideChatPanel: vi.fn(),
+            }}>
+                <AnnotatableMessage sessionId={sessionId} messageId="reply" enabled>
+                    <p>应用<strong>版本</strong>说明代码。</p>
+                </AnnotatableMessage>
+            </SideChatHostContext.Provider>,
+        ));
+
+        const transferredBadge = document.querySelector('[data-testid=annotation-transferred-badge]') as HTMLButtonElement;
+        expect(transferredBadge).not.toBeNull();
+        expect(transferredBadge.textContent).toBe('✓3');
+        act(() => transferredBadge.click());
+        expect(focusSideChatTab).toHaveBeenCalledWith('tab-3');
+    });
 });

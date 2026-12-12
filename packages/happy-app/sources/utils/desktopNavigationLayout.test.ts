@@ -15,6 +15,7 @@ import {
     getPersistentHeaderContentInset,
     getPersistentNavigationControlsWidth,
     getDesktopWorkspacePanelWidths,
+    getWideDesktopRightPanelMaxWidth,
     isDesktopRightPanelRoute,
     PERSISTENT_NAVIGATION_DESKTOP_CONTROLS_WIDTH,
     supportsDesktopComposerModeSelector,
@@ -296,5 +297,28 @@ describe('desktopNavigationLayout', () => {
             buttonCount: 4,
             targetHitSlop: 8,
         })).toBe(210);
+    });
+
+    it('allows wider right-panel resize when Side Chat mode supplies rightMaxWidth while preserving main min width', () => {
+        const wideMax = getWideDesktopRightPanelMaxWidth(1440);
+        expect(wideMax).toBeGreaterThan(DESKTOP_RIGHT_PANEL_MAX_WIDTH);
+        expect(getDesktopPanelResizeWidth({
+            desiredWidth: 900,
+            oppositePanelVisible: false,
+            oppositePanelWidth: 0,
+            rightMaxWidth: wideMax,
+            side: 'right',
+            windowWidth: 1440,
+        })).toBe(wideMax);
+        const widths = getDesktopWorkspacePanelWidths({
+            leftVisible: false,
+            requestedLeftWidth: 320,
+            requestedRightWidth: wideMax,
+            rightMaxWidth: wideMax,
+            rightVisible: true,
+            windowWidth: 1440,
+        });
+        expect(widths.right).toBe(wideMax);
+        expect(widths.main).toBeGreaterThanOrEqual(DESKTOP_MAIN_MIN_WIDTH);
     });
 });

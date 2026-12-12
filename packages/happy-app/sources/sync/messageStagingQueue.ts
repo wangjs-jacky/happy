@@ -1,6 +1,7 @@
 import { DISCUSSION_INSTRUCTIONS } from './discussionMode';
 import type { MessageAnnotation } from '@/components/annotations/annotationDraft';
 import type { AnnotationReview } from '@/components/annotations/annotationMessage';
+import type { BringBackSnippet } from '@/components/sideChat/bringBackDraft';
 import type { AttachmentPreview } from './attachmentTypes';
 import type { MessageModeMeta } from './messageMeta';
 
@@ -22,6 +23,7 @@ export type StagedMessage = {
     manualRecovery?: { kind: 'conversation-switch'; rootSessionId: string; accepted?: true };
     annotations?: readonly MessageAnnotation[];
     annotationReview?: AnnotationReview;
+    bringBackSnippets?: readonly BringBackSnippet[];
     fileReference?: import('@/components/fileWorkspace/context').FileReference;
     attachments?: AttachmentPreview[];
     modeMeta: MessageModeMeta;

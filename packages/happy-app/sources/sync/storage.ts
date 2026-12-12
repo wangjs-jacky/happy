@@ -100,6 +100,9 @@ export interface SessionRowData {
     name: string;
     subtitle: string;
     application?: Metadata['application'];
+    sideChat?: Metadata['sideChat'];
+    /** Count of unpromoted ephemeral side chats attached to this parent row. */
+    sideChatCount?: number;
     avatarId: string;
     flavor: string | null;
     state: SessionState;
@@ -130,6 +133,7 @@ export function buildSessionRowData(session: ConversationSessionProjection, unre
         id: session.id,
         ...(session.executionSessionId ? { executionSessionId: session.executionSessionId } : {}),
         application: session.metadata?.application,
+        ...(session.metadata?.sideChat ? { sideChat: session.metadata.sideChat } : {}),
         name: getSessionName(session),
         subtitle: getSessionSubtitle(session),
         avatarId: getSessionAvatarId(session),

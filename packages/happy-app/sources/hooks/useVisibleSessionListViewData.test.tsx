@@ -53,4 +53,22 @@ describe('useVisibleSessionListViewData', () => {
         ]);
         act(() => renderer.unmount());
     });
+
+    it('hides unpromoted side chats while projecting sideChatCount onto parent and reveals promoted side chats', () => {
+        fixtures.data = [
+            { type: 'active-sessions', sessions: [
+                { id: 'parent-1', active: true, archived: false },
+                { id: 'sc-1', active: true, archived: false, sideChat: { version: 1, parentSessionId: 'parent-1' } },
+                { id: 'sc-2', active: true, archived: false, sideChat: { version: 1, parentSessionId: 'parent-1' } },
+                { id: 'sc-promoted', active: true, archived: false, sideChat: { version: 1, parentSessionId: 'parent-1', promotedAt: 1797000000000 } },
+            ] },
+        ];
+
+        const renderer = renderVisibleRows();
+        const rows = (renderer.root.findByType(View).props.value as any)[0].sessions;
+        expect(rows.map((r: any) => r.id)).toEqual(['parent-1', 'sc-promoted']);
+        expect(rows[0].sideChatCount).toBe(2);
+        expect(rows[1].sideChatCount).toBeUndefined();
+        act(() => renderer.unmount());
+    });
 });

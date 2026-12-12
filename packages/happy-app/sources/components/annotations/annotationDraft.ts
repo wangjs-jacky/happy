@@ -95,6 +95,32 @@ export function createAnnotationDraftStore(deps: {
         remove(sessionId: string, id: string) {
             commit(sessionId, getSnapshot(sessionId).filter(a => a.id !== id));
         },
+        /** Atomically move selected annotations from one session/draft key to another.
+         * Persists destination before source so a write error never drops drafts. */
+        transfer(fromSessionId: string, toSessionId: string, ids: readonly string[]): readonly MessageAnnotation[] {
+            if (!current()) throw new Error('Account changed; reload required');
+            if (!ids.length || fromSessionId === toSessionId) return EMPTY_ANNOTATIONS;
+            const idSet = new Set(ids);
+            const fromItems = getSnapshot(fromSessionId);
+            const moving = fromItems.filter(a => idSet.has(a.id));
+            if (!moving.length) return EMPTY_ANNOTATIONS;
+            const remaining = fromItems.filter(a => !idSet.has(a.id));
+            const toItems = getSnapshot(toSessionId);
+            const existingToIds = new Set(toItems.map(a => a.id));
+            const nextToItems = [...toItems, ...moving.filter(a => !existingToIds.has(a.id))];
+            deps.write(toSessionId, JSON.stringify({ version: 1, items: nextToItems }));
+            try {
+                deps.write(fromSessionId, JSON.stringify({ version: 1, items: remaining }));
+            } catch (error) {
+                // Roll back destination persistence best-effort so annotations are never duplicated on reload.
+                try { deps.write(toSessionId, JSON.stringify({ version: 1, items: toItems })); } catch { /* best-effort rollback */ }
+                throw error;
+            }
+            sessions.set(toSessionId, nextToItems);
+            sessions.set(fromSessionId, remaining);
+            listeners.forEach(listener => listener());
+            return moving;
+        },
         restore(sessionId: string, submitted: readonly MessageAnnotation[]) {
             if (!submitted.every(isAnnotation)) throw new Error('Invalid annotations');
             const items = getSnapshot(sessionId);

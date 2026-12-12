@@ -1,5 +1,5 @@
 import { digestStringAsync, CryptoDigestAlgorithm, randomUUID } from 'expo-crypto';
-import { PortableContextArchiveSchema, PortableContextDescriptorSchema, type PortableContextArchive, type PortableContextDescriptor, type PortableContextHead } from '@slopus/happy-wire';
+import { PortableContextArchiveSchema, PortableContextDescriptorSchema, type PortableContextArchive, type PortableContextDescriptor, type PortableContextHead, type SideChatMetadata } from '@slopus/happy-wire';
 import { assertAccountRuntime, getRuntimeAccountSelection } from '@/auth/accountRuntime';
 import { storage } from './storage';
 import { sync } from './sync';
@@ -294,6 +294,7 @@ async function awaitPortableContextCapability(id: string, assertCurrent: () => v
 export async function attachSessionContinuationContext(targetId: string, sourceId: string, prepared: PreparedSessionContinuationContext,
     options?: {
         portableFork?: { forkedFromMessageId?: string };
+        sideChat?: SideChatMetadata;
         assertCurrent?: () => void;
         seedUiHandoff?: boolean;
     }): Promise<{ archive: PortableContextArchive; descriptor: PortableContextDescriptor }> {
@@ -375,6 +376,7 @@ export async function attachSessionContinuationContext(targetId: string, sourceI
             if (metadata.portableContextBoundary) throw new Error('portable-context-target-changed');
             return { ...metadata, continuationOfSessionId: sourceId, continuationContext: prepared.context, portableContext: descriptor,
                 portableContextAttachmentsRetained: { snapshotId: descriptor.id, sha256: descriptor.sha256 },
+                ...(options?.sideChat ? { sideChat: metadata.sideChat ?? options.sideChat } : {}),
                 ...(options?.portableFork ? { portableFork: 1 as const, parentSessionId: sourceId,
                     ...(options.portableFork.forkedFromMessageId ? { forkedFromMessageId: options.portableFork.forkedFromMessageId } : {}) } : {}) };
         });

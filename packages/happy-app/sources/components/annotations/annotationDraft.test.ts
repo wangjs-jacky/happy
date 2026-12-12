@@ -78,6 +78,35 @@ describe('annotation draft ownership and submission', () => {
         expect(formatAnnotatedMessage('', store.getSnapshot('a'), labels)).not.toBe('');
         expect(formatAnnotatedMessage(' /status ', [], labels)).toBe(' /status ');
     });
+
+    it('transfers selected annotations atomically between sessions and rolls back destination if source write fails', () => {
+        const disk = new Map<string, string>();
+        let id = 0;
+        let failKey: string | null = null;
+        const store = createAnnotationDraftStore({
+            read: key => disk.get(key),
+            write: (key, value) => {
+                if (failKey === key) throw new Error('disk full');
+                disk.set(key, value);
+            },
+            newId: () => `ann-${++id}`,
+        });
+        const a1 = store.add('main', selection, 'explain 1');
+        const a2 = store.add('main', { ...selection, messageId: 'reply-b' }, 'explain 2');
+        const a3 = store.add('main', { ...selection, messageId: 'reply-c' }, 'fix 3');
+
+        const moved = store.transfer('main', 'side-1', [a1.id, a2.id]);
+        expect(moved.map(item => item.id)).toEqual([a1.id, a2.id]);
+        expect(store.getSnapshot('main').map(item => item.id)).toEqual([a3.id]);
+        expect(store.getSnapshot('side-1').map(item => item.id)).toEqual([a1.id, a2.id]);
+
+        // Simulate source write failure during transfer -> destination rolled back cleanly
+        failKey = 'main';
+        expect(() => store.transfer('main', 'side-1', [a3.id])).toThrow('disk full');
+        expect(store.getSnapshot('main').map(item => item.id)).toEqual([a3.id]);
+        expect(store.getSnapshot('side-1').map(item => item.id)).toEqual([a1.id, a2.id]);
+        expect(JSON.parse(disk.get('side-1')!).items.map((item: any) => item.id)).toEqual([a1.id, a2.id]);
+    });
 });
 
 describe('workspace file annotations', () => {
