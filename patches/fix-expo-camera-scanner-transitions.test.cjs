@@ -66,6 +66,19 @@ const unpatchedCameraModule = `struct ScannerContext {
   }
 `;
 
+const unpatchedAndroidCameraModule = `    AsyncFunction("launchScanner") { settings: BarcodeSettings, promise: Promise ->
+        val scanner = GmsBarcodeScanning.getClient(reactContext, options)
+        scanner.startScan()
+        scanner.startScan()
+          .addOnSuccessListener { barcode ->
+            sendEvent("onModernBarcodeScanned", barcode)
+            promise.resolve()
+          }
+          .addOnCanceledListener {
+            promise.reject(CameraExceptions.BarcodeScanningCancelledException())
+          }
+    }`;
+
 function extractScannerModuleFunctions(source) {
     const start = source.indexOf('    AsyncFunction("launchScanner")');
     const end = source.indexOf('\n\n  @available(iOS 16.0, *)', start);
@@ -149,22 +162,54 @@ function downgradeToPreviousDismissalSafePatch(latestPatch) {
 
 function writeExpoCameraInstallation(
     repositoryRoot,
-    { nodeModulesPath = 'node_modules', source = unpatchedCameraModule, version = '55.0.10' } = {},
+    {
+        androidSource = unpatchedAndroidCameraModule,
+        nodeModulesPath = 'node_modules',
+        source = unpatchedCameraModule,
+        version = '55.0.10',
+    } = {},
 ) {
     const packageRoot = path.join(repositoryRoot, nodeModulesPath, 'expo-camera');
     const sourcePath = path.join(packageRoot, 'ios', 'CameraViewModule.swift');
+    const androidSourcePath = path.join(
+        packageRoot,
+        'android',
+        'src',
+        'main',
+        'java',
+        'expo',
+        'modules',
+        'camera',
+        'CameraViewModule.kt',
+    );
     fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
+    fs.mkdirSync(path.dirname(androidSourcePath), { recursive: true });
     fs.writeFileSync(path.join(packageRoot, 'package.json'), JSON.stringify({ version }));
     fs.writeFileSync(sourcePath, source);
-    return sourcePath;
+    fs.writeFileSync(androidSourcePath, androidSource);
+    return { androidSourcePath, sourcePath };
 }
 
 function createExpoCameraFixture(t, options = {}) {
     const repositoryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paws-expo-camera-patch-'));
-    const sourcePath = writeExpoCameraInstallation(repositoryRoot, options);
+    const { androidSourcePath, sourcePath } = writeExpoCameraInstallation(repositoryRoot, options);
     t.after(() => fs.rmSync(repositoryRoot, { recursive: true, force: true }));
-    return { repositoryRoot, sourcePath };
+    return { androidSourcePath, repositoryRoot, sourcePath };
 }
+
+test('starts the Android Google scanner once so a closed scan can be launched again', (t) => {
+    const fixture = createExpoCameraFixture(t);
+
+    applyExpoCameraScannerTransitionPatch({
+        repositoryRoot: fixture.repositoryRoot,
+        log: null,
+        warn: null,
+    });
+
+    const patched = fs.readFileSync(fixture.androidSourcePath, 'utf8');
+    assert.equal((patched.match(/scanner\.startScan\(\)/g) ?? []).length, 1);
+    assert.match(patched, /scanner\.startScan\(\)\s+\.addOnSuccessListener/);
+});
 
 test('makes Expo Camera scanner promises settle from UIKit transition completions', (t) => {
     const fixture = createExpoCameraFixture(t);
@@ -176,7 +221,7 @@ test('makes Expo Camera scanner promises settle from UIKit transition completion
     });
     const patched = fs.readFileSync(fixture.sourcePath, 'utf8');
 
-    assert.deepEqual(result, { found: 1, patched: 1 });
+    assert.deepEqual(result, { found: 1, patched: 2 });
     assert.match(patched, /try await launchScanner\(with: options\)/);
     assert.match(patched, /try await dismissScanner\(\)/);
     assert.match(patched, /private func launchScanner\(with options: VisionScannerOptions\?\) async throws/);
@@ -386,7 +431,7 @@ test('validates every Expo Camera installation before writing either one', (t) =
         'private func dismissScanner() {',
         'private func dismissScanner(animated: Bool) {',
     );
-    const appSourcePath = writeExpoCameraInstallation(fixture.repositoryRoot, {
+    const { sourcePath: appSourcePath } = writeExpoCameraInstallation(fixture.repositoryRoot, {
         nodeModulesPath: path.join('packages', 'happy-app', 'node_modules'),
         source: appSource,
     });
