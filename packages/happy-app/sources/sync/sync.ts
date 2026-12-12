@@ -22,7 +22,15 @@ import Constants from 'expo-constants';
 import { refreshNativeUpdateStatus } from './nativeUpdate';
 import type { PluginCatalogResponse } from '@slopus/happy-wire';
 import { SessionStreamEnvelopeSchema, ConversationWriteGuardSchema, type ConversationWriteGuard } from '@slopus/happy-wire';
-import { sessionTextStream } from './sessionTextStream';
+import {
+    activateSecondarySessionTextStream,
+    clearSecondarySessionTextStreams,
+    deactivateSecondarySessionTextStream,
+    interruptAllSessionTextStreams,
+    observeDurableSessionTextStream,
+    receiveSessionTextStream,
+    sessionTextStream,
+} from './sessionTextStream';
 import { apiSocket, getCurrentAppState, getHappyClientId } from '@/sync/apiSocket';
 import { notifyUnreadMessage } from '@/sync/webTabTitle';
 import { playWebSessionEventSound, startWebSoundAlerts } from '@/sync/webSoundAlerts';
@@ -400,6 +408,10 @@ type SendMessageOptions = {
     /** Fence a route-independent submission against logout or server changes. */
     isCurrent?: () => boolean;
     displayText?: string;
+    /** Literal user-approved context (e.g. side-chat bring-back pills) appended strictly AFTER composer reference resolution. */
+    literalContextPrefix?: string;
+    /** Literal display prefix matching `literalContextPrefix`, combined with visible message / annotation review. */
+    literalDisplayPrefix?: string;
     annotationReview?: import('@/components/annotations/annotationMessage').AnnotationReview;
     editedFromMessageId?: string;
     source?: MessageSentSource;
@@ -735,6 +747,7 @@ class Sync {
     async create(credentials: AuthCredentials, encryption: Encryption) {
         this.sessionRouteOwnership.resetEntryPosition();
         sessionTextStream.activate(null);
+        clearSecondarySessionTextStreams();
         this.credentials = credentials;
         this.resetPortableContextSegmentCache(encryption);
         this.encryption = encryption;
@@ -758,6 +771,7 @@ class Sync {
     async restore(credentials: AuthCredentials, encryption: Encryption) {
         this.sessionRouteOwnership.resetEntryPosition();
         sessionTextStream.activate(null);
+        clearSecondarySessionTextStreams();
         // NOTE: No awaiting anything here, we're restoring from a disk (ie app restarted)
         // Purchases sync is invalidated in #init() and will complete asynchronously
         this.credentials = credentials;
@@ -865,6 +879,7 @@ class Sync {
 
     public resetLocalHistory = async (): Promise<void> => {
         sessionTextStream.activate(null);
+        clearSecondarySessionTextStreams();
         this.historyPrefetch.stop();
         clearSessionWarmCache();
         const clearing = clearLocalHistoryCaches();
@@ -1065,7 +1080,7 @@ class Sync {
             hasMoreNewer: window.hasMoreNewer, isLoadingNewer: false, isAtLatest: window.isAtLatest,
             latestVerifiedOwnerEpoch: null,
         } } }));
-        sessionTextStream.observeDurable(id, normalized);
+        observeDurableSessionTextStream(id, normalized);
         this.recordRoutePageCommit(operation, window.newestSeq ?? 0);
         return true;
     };
@@ -2594,6 +2609,21 @@ class Sync {
             if (annotationReview) annotationReview = { ...annotationReview, text: composerReferenceDisplay(parseComposerDraft(annotationReview.text).text, parsed.references) };
             text = prepared.text;
         }
+        const resolvedBaseDisplayText = displayText ?? text;
+        if (options?.literalContextPrefix) {
+            text = text.trim() ? `${options.literalContextPrefix}\n\n${text}` : options.literalContextPrefix;
+        }
+        if (options?.literalDisplayPrefix) {
+            const baseDisplay = resolvedBaseDisplayText.trim();
+            displayText = baseDisplay ? `${options.literalDisplayPrefix}\n\n${baseDisplay}` : options.literalDisplayPrefix;
+            if (annotationReview) {
+                const reviewText = annotationReview.text.trim();
+                annotationReview = {
+                    ...annotationReview,
+                    text: reviewText ? `${options.literalDisplayPrefix}\n\n${reviewText}` : options.literalDisplayPrefix,
+                };
+            }
+        }
         const contextSource = session.metadata?.continuationOfSessionId;
         const savedContext = session.metadata?.continuationContext;
         const contextIdentity = (metadata: Metadata | null | undefined, includeContextValue: boolean) => JSON.stringify([
@@ -3628,6 +3658,25 @@ class Sync {
             }
         });
         return true;
+    }
+
+    /**
+     * Secondary read/stream subscription for split-pane embedded Side Chats.
+     * Hydrates the session and keeps its live text stream active without stealing
+     * primary route ownership, prefetch, or `currentViewingSessionId` from the main chat.
+     */
+    public openSecondarySession = async (sessionId: string): Promise<'ready' | 'not-found'> => {
+        activateSecondarySessionTextStream(sessionId);
+        this.retainSessionMessageCache(sessionId);
+        const found = await this.ensureSessionHydrated(sessionId);
+        if (!found) return 'not-found';
+        await this.ensureMessagesLoaded(sessionId);
+        this.onSessionVisible(sessionId, { loadMessages: false });
+        return 'ready';
+    }
+
+    public leaveSecondarySession = (sessionId: string): void => {
+        deactivateSecondarySessionTextStream(sessionId);
     }
 
     public openSession = (sessionId: string, owner = this.beginSessionRoute(sessionId), options: { retry?: boolean; initialPosition?: 'latest' } = {}): SessionOpenPromise => {
@@ -5487,7 +5536,7 @@ class Sync {
         const credentials = this.credentials;
         const encryption = this.encryption.getSessionEncryption(sid);
         if (!route || route.phase !== 'interactive' || route.sessionId !== sid || !encryption) return;
-        await sessionTextStream.receive(parsed.data, value => encryption.decryptRaw(value), () =>
+        await receiveSessionTextStream(parsed.data, value => encryption.decryptRaw(value), () =>
             this.credentials === credentials && this.sessionRouteOwnership.owns(route)
             && this.sessionRouteOwnership.current()?.phase === 'interactive'
             && this.encryption.getSessionEncryption(sid) === encryption);
@@ -5500,7 +5549,7 @@ class Sync {
         apiSocket.onMessage('session-stream', this.handleSessionTextStream);
         this.stopTextStreamStatus?.();
         this.stopTextStreamStatus = apiSocket.onStatusChange(status => {
-            if (status !== 'connected') sessionTextStream.interrupt();
+            if (status !== 'connected') interruptAllSessionTextStreams();
         });
 
         // Subscribe to connection state changes
@@ -5659,7 +5708,7 @@ class Sync {
                         // This receipt will not be projected while reading old
                         // history, and may fall outside the next latest window.
                         // Retire its preview now so it cannot reappear on jump.
-                        if (lastMessage) sessionTextStream.observeDurable(sid, [lastMessage]);
+                        if (lastMessage) observeDurableSessionTextStream(sid, [lastMessage]);
                         storage.setState(state => ({ sessionMessages: { ...state.sessionMessages,
                             [sid]: { ...state.sessionMessages[sid], hasMoreNewer: true, isAtLatest: false },
                         } }));
@@ -5677,7 +5726,7 @@ class Sync {
                         // Duplicate or out-of-order delivery. The cache already
                         // owns this sequence, so neither history nor Git needs
                         // to be refreshed.
-                        if (lastMessage) sessionTextStream.observeDurable(updateData.body.sid, [lastMessage]);
+                        if (lastMessage) observeDurableSessionTextStream(updateData.body.sid, [lastMessage]);
                     } else if (lastMessage && currentLastSeq !== null && incomingSeq === currentLastSeq + 1) {
                         // Inspect tool ownership before replay can evict the tool
                         // row, and preserve the live refresh on compaction returns.
@@ -5709,7 +5758,7 @@ class Sync {
                                     }
                                     // The receipt is persisted/server-reloadable, so do not
                                     // grow memory or replay a stale tail over the reader.
-                                    sessionTextStream.observeDurable(sid, [durableMessage]);
+                                    observeDurableSessionTextStream(sid, [durableMessage]);
                                     return true;
                                 };
                                 if (deferToNavigation()) return;
@@ -5742,7 +5791,7 @@ class Sync {
                                 // Compaction can retain an older reading anchor
                                 // instead of projecting this completion record.
                                 if (!bounded?.messages.some(message => message.seq === incomingSeq)) {
-                                    sessionTextStream.observeDurable(sid, [lastMessage]);
+                                    observeDurableSessionTextStream(sid, [lastMessage]);
                                 }
                                 return;
                             }
@@ -6262,7 +6311,7 @@ class Sync {
 
     private applyMessages = (sessionId: string, messages: NormalizedMessage[], latestAppliedSeq?: number) => {
         const result = storage.getState().applyMessages(sessionId, messages, latestAppliedSeq);
-        sessionTextStream.observeDurable(sessionId, messages);
+        observeDurableSessionTextStream(sessionId, messages);
         const hasCompletedTurn = messages.some((message) => (
             message.role === 'event'
             && message.content.type === 'ready'

@@ -197,7 +197,7 @@ export function useSessionAgentComposer(args: SessionAgentComposerArgs): Session
             try { const prepared = relay ? { prompt: replyRelayInstruction(relay.reply), displayText: t('session.replyRelayPrompt'), draftText: t('session.replyRelayPrompt') } : args.readSubmission(); submission = prepared instanceof Promise ? await prepared : prepared; }
             catch (error) { Modal.alert(t('common.error'), error instanceof Error ? error.message : String(error)); return false; }
             const attachments = submission.images ?? [];
-            if (continueInCurrentConversation && !submission.prompt.trim() && !attachments.length) return false;
+            if (continueInCurrentConversation && !submission.prompt.trim() && !attachments.length && !submission.bringBackSnippets?.length) return false;
             const supportsAttachments = supportsAgentAttachments(target, attachments);
             if (attachments.length && !supportsAttachments) {
                 Modal.alert(t('imageUpload.notSupportedTitle'), t('imageUpload.notSupportedMessage'));
@@ -234,6 +234,8 @@ export function useSessionAgentComposer(args: SessionAgentComposerArgs): Session
                 ...(targetUseMagpie ? { magpieModel: targetSelection.modelMode, expectedCodexAccountProfileId: null }
                     : target === 'codex' ? { expectedCodexAccountProfileId: accountProfile } : {}),
                 prompt: submission.prompt, displayText: submission.displayText, images: submission.images, continuationSourceSessionId: session.id,
+                ...(submission.annotationReview ? { annotationReview: submission.annotationReview } : {}),
+                ...(submission.bringBackSnippets?.length ? { bringBackSnippets: submission.bringBackSnippets } : {}),
                 ...(submission.fileReference?.motion ? { motionReference: submission.fileReference } : {}),
                 ...(continueInCurrentConversation ? { continueInCurrentConversation: true } : {}),
             };

@@ -1,7 +1,13 @@
 import { create } from 'zustand';
+import { v4 as uuid } from 'uuid';
 import { getActiveAccountKey } from '@/auth/accountRuntime';
 import { resolvePortableForkAgent, type PortableForkAgent } from '@/sync/portableForkRuntime';
 import type { Session } from '@/sync/storageTypes';
+import {
+    loadPersistedSideChatDrafts,
+    savePersistedSideChatDrafts,
+    type PersistedSideChatDraft,
+} from './sideChatDraftPersistence';
 
 function resolveSideChatSessionTitle(session: Session): string {
     const summary = session.metadata?.summary?.text?.trim();
@@ -28,14 +34,21 @@ export type SideChatDraftTab = {
     id: string;
     kind: 'sidechat-draft';
     draftKey: string;
+    launchRequestId: string;
     title: string;
     agent: PortableForkAgent;
     modelMode: string | null;
     effortLevel: string | null;
     fastMode: boolean;
+    expectedCodexAccountProfileId?: string | null;
+    magpieModel?: string | null;
+    targetPermissionMode?: string | null;
     draftText: string;
+    pendingTargetSessionId: string | null;
+    spawnOutcomeUnknown: boolean;
     materializing: boolean;
     error: string | null;
+    createdAt: number;
 };
 
 export type SideChatSessionTab = {
@@ -58,6 +71,7 @@ export type SideChatParentWorkspace = {
     maximized: boolean;
     hydratedPersistedIds: string[];
     seenLiveIds: string[];
+    restoredDrafts: boolean;
 };
 
 export type SideChatDraftDefaults = {
@@ -65,6 +79,9 @@ export type SideChatDraftDefaults = {
     modelMode?: string | null;
     effortLevel?: string | null;
     fastMode?: boolean;
+    expectedCodexAccountProfileId?: string | null;
+    magpieModel?: string | null;
+    targetPermissionMode?: string | null;
     title: string;
 };
 
@@ -72,25 +89,42 @@ type SideChatWorkspaceStoreState = {
     accountKey: string | null;
     workspaces: Record<string, SideChatParentWorkspace>;
     ensureAccount: () => void;
-    syncPersistedSideChats: (parentSessionId: string, sessions: readonly Session[], launcherTitle: string) => void;
-    openLauncher: (parentSessionId: string, launcherTitle: string) => string;
-    openNewDraft: (parentSessionId: string, defaults: SideChatDraftDefaults) => SideChatDraftTab;
-    openSessionTab: (parentSessionId: string, session: Session) => SideChatSessionTab;
-    openLinkedTab: (parentSessionId: string, linkedTitle: string) => string;
-    setActiveTab: (parentSessionId: string, tabId: string) => void;
-    updateDraft: (parentSessionId: string, tabId: string, patch: Partial<Pick<SideChatDraftTab, 'title' | 'agent' | 'modelMode' | 'effortLevel' | 'fastMode' | 'draftText' | 'materializing' | 'error'>>) => void;
-    promoteDraftToSession: (parentSessionId: string, tabId: string, sessionId: string, title: string, agent: PortableForkAgent) => void;
-    closeTab: (parentSessionId: string, tabId: string, launcherTitle: string) => { closedDraftKey?: string; closedSessionId?: string };
-    setMaximized: (parentSessionId: string, maximized: boolean) => void;
-    toggleMaximized: (parentSessionId: string) => void;
-    getOrCreateAnnotationTarget: (parentSessionId: string, defaults: SideChatDraftDefaults) => { tabId: string; targetKey: string; targetTitle: string };
+    syncPersistedSideChats: (parentRootId: string, sessions: readonly Session[], launcherTitle: string) => void;
+    openLauncher: (parentRootId: string, launcherTitle: string) => string;
+    openNewDraft: (parentRootId: string, defaults: SideChatDraftDefaults) => SideChatDraftTab;
+    openSessionTab: (parentRootId: string, session: Session) => SideChatSessionTab;
+    openLinkedTab: (parentRootId: string, linkedTitle: string) => string;
+    setActiveTab: (parentRootId: string, tabId: string) => void;
+    updateDraft: (
+        parentRootId: string,
+        tabId: string,
+        patch: Partial<Pick<
+            SideChatDraftTab,
+            | 'title'
+            | 'agent'
+            | 'modelMode'
+            | 'effortLevel'
+            | 'fastMode'
+            | 'expectedCodexAccountProfileId'
+            | 'magpieModel'
+            | 'targetPermissionMode'
+            | 'draftText'
+            | 'pendingTargetSessionId'
+            | 'spawnOutcomeUnknown'
+            | 'materializing'
+            | 'error'
+        >>,
+    ) => void;
+    promoteDraftToSession: (parentRootId: string, tabId: string, sessionId: string, title: string, agent: PortableForkAgent) => string;
+    closeTab: (parentRootId: string, tabId: string, launcherTitle: string) => { closedDraftKey?: string; closedSessionId?: string };
+    setMaximized: (parentRootId: string, maximized: boolean) => void;
+    toggleMaximized: (parentRootId: string) => void;
+    getOrCreateAnnotationTarget: (parentRootId: string, defaults: SideChatDraftDefaults) => { tabId: string; targetKey: string; targetTitle: string };
     resetForTest: () => void;
 };
 
-let nextTabSequence = 0;
 function makeTabId(prefix: string): string {
-    nextTabSequence += 1;
-    return `${prefix}-${nextTabSequence}`;
+    return `${prefix}-${uuid()}`;
 }
 
 function emptyWorkspace(): SideChatParentWorkspace {
@@ -100,6 +134,54 @@ function emptyWorkspace(): SideChatParentWorkspace {
         maximized: false,
         hydratedPersistedIds: [],
         seenLiveIds: [],
+        restoredDrafts: false,
+    };
+}
+
+function toPersistedDrafts(parentRootId: string, tabs: readonly SideChatTab[]): PersistedSideChatDraft[] {
+    return tabs
+        .filter((tab): tab is SideChatDraftTab => tab.kind === 'sidechat-draft')
+        .map(tab => ({
+            version: 1 as const,
+            id: tab.id,
+            parentRootId,
+            draftKey: tab.draftKey,
+            launchRequestId: tab.launchRequestId,
+            title: tab.title,
+            agent: tab.agent,
+            modelMode: tab.modelMode,
+            effortLevel: tab.effortLevel,
+            fastMode: tab.fastMode,
+            ...(tab.expectedCodexAccountProfileId !== undefined ? { expectedCodexAccountProfileId: tab.expectedCodexAccountProfileId } : {}),
+            ...(tab.magpieModel !== undefined ? { magpieModel: tab.magpieModel } : {}),
+            ...(tab.targetPermissionMode !== undefined ? { targetPermissionMode: tab.targetPermissionMode } : {}),
+            draftText: tab.draftText,
+            pendingTargetSessionId: tab.pendingTargetSessionId,
+            ...(tab.spawnOutcomeUnknown ? { spawnOutcomeUnknown: true } : {}),
+            createdAt: tab.createdAt,
+        }));
+}
+
+function fromPersistedDraft(draft: PersistedSideChatDraft): SideChatDraftTab {
+    return {
+        id: draft.id,
+        kind: 'sidechat-draft',
+        draftKey: draft.draftKey,
+        launchRequestId: draft.launchRequestId,
+        title: draft.title,
+        agent: draft.agent,
+        modelMode: draft.modelMode,
+        effortLevel: draft.effortLevel,
+        fastMode: draft.fastMode,
+        expectedCodexAccountProfileId: draft.expectedCodexAccountProfileId,
+        magpieModel: draft.magpieModel,
+        targetPermissionMode: draft.targetPermissionMode,
+        draftText: draft.draftText,
+        pendingTargetSessionId: draft.pendingTargetSessionId,
+        spawnOutcomeUnknown: Boolean(draft.spawnOutcomeUnknown),
+        materializing: false,
+        error: null,
+        createdAt: draft.createdAt,
     };
 }
 
@@ -122,37 +204,79 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
         }
     },
 
-    syncPersistedSideChats: (parentSessionId, sessions, launcherTitle) => {
+    syncPersistedSideChats: (parentRootId, sessions, launcherTitle) => {
         set((state) => {
             const { accountKey, workspaces } = resolveAccountWorkspaces(state);
-            const current = workspaces[parentSessionId] ?? emptyWorkspace();
+            const current = workspaces[parentRootId] ?? emptyWorkspace();
             const liveMap = new Map(sessions.map(session => [session.id, session]));
             const hydrated = new Set(current.hydratedPersistedIds);
             const seenLive = new Set(current.seenLiveIds);
             for (const session of sessions) seenLive.add(session.id);
 
-            let tabs = current.tabs
-                // Keep freshly promoted tabs alive until they hydrate; only evict tabs
-                // that were previously observed live and later archived/deleted.
+            let tabs: SideChatTab[] = [...current.tabs];
+            let restoredDrafts = current.restoredDrafts;
+            if (!restoredDrafts) {
+                restoredDrafts = true;
+                const persisted = loadPersistedSideChatDrafts(parentRootId);
+                const existingIds = new Set(tabs.map(tab => tab.id));
+                const existingKeys = new Set(tabs.filter((t): t is SideChatDraftTab => t.kind === 'sidechat-draft').map(t => t.draftKey));
+                for (const draft of persisted) {
+                    if (existingIds.has(draft.id) || existingKeys.has(draft.draftKey)) continue;
+                    tabs.push(fromPersistedDraft(draft));
+                }
+            }
+
+            // Reconcile any draft whose pending launchRequestId or pendingTargetSessionId already landed live.
+            const liveByLaunchId = new Map<string, Session>();
+            for (const session of sessions) {
+                const reqId = session.metadata?.sideChat?.launchRequestId;
+                if (reqId) liveByLaunchId.set(reqId, session);
+            }
+
+            tabs = tabs
                 .filter(tab => tab.kind !== 'sidechat-session' || liveMap.has(tab.sessionId) || !seenLive.has(tab.sessionId))
                 .map(tab => {
-                    if (tab.kind !== 'sidechat-session') return tab;
-                    const session = liveMap.get(tab.sessionId);
-                    if (!session) return tab;
-                    const nextTitle = resolveSideChatSessionTitle(session);
-                    const nextAgent = resolvePortableForkAgent(session.metadata?.flavor) ?? tab.agent;
-                    if (nextTitle === tab.title && nextAgent === tab.agent) return tab;
-                    return { ...tab, title: nextTitle, agent: nextAgent };
+                    if (tab.kind === 'sidechat-session') {
+                        const session = liveMap.get(tab.sessionId);
+                        if (!session) return tab;
+                        const nextTitle = resolveSideChatSessionTitle(session);
+                        const nextAgent = resolvePortableForkAgent(session.metadata?.flavor) ?? tab.agent;
+                        if (nextTitle === tab.title && nextAgent === tab.agent) return tab;
+                        return { ...tab, title: nextTitle, agent: nextAgent };
+                    }
+                    if (tab.kind === 'sidechat-draft' && tab.spawnOutcomeUnknown && !tab.pendingTargetSessionId) {
+                        const matched = liveByLaunchId.get(tab.launchRequestId);
+                        if (matched) {
+                            return { ...tab, pendingTargetSessionId: matched.id, spawnOutcomeUnknown: false };
+                        }
+                    }
+                    return tab;
                 });
 
             const existingSessionIds = new Set(
                 tabs.filter((tab): tab is SideChatSessionTab => tab.kind === 'sidechat-session').map(tab => tab.sessionId),
             );
+            const draftClaimedSessionIds = new Set(
+                tabs
+                    .filter((tab): tab is SideChatDraftTab => tab.kind === 'sidechat-draft')
+                    .map(tab => tab.pendingTargetSessionId)
+                    .filter((id): id is string => Boolean(id)),
+            );
+            const draftClaimedLaunchIds = new Set(
+                tabs
+                    .filter((tab): tab is SideChatDraftTab => tab.kind === 'sidechat-draft')
+                    .map(tab => tab.launchRequestId),
+            );
 
-            // Only auto-open unpromoted persisted side chats that have not already been
-            // hydrated (and potentially closed by the user) in this workspace lifecycle.
+            // Auto-open unpromoted persisted side chats that have not already been hydrated or claimed by an in-flight draft.
             for (const session of sessions) {
-                if (existingSessionIds.has(session.id) || hydrated.has(session.id)) continue;
+                const launchId = session.metadata?.sideChat?.launchRequestId;
+                if (
+                    existingSessionIds.has(session.id)
+                    || hydrated.has(session.id)
+                    || draftClaimedSessionIds.has(session.id)
+                    || (launchId && draftClaimedLaunchIds.has(launchId))
+                ) continue;
                 hydrated.add(session.id);
                 if (session.metadata?.sideChat?.promotedAt !== undefined) continue;
                 tabs.push({
@@ -174,7 +298,8 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             const nextSeenLive = [...seenLive];
 
             const unchanged = accountKey === state.accountKey
-                && workspaces[parentSessionId] !== undefined
+                && workspaces[parentRootId] !== undefined
+                && restoredDrafts === current.restoredDrafts
                 && activeTabId === current.activeTabId
                 && nextHydrated.length === current.hydratedPersistedIds.length
                 && nextSeenLive.length === current.seenLiveIds.length
@@ -187,23 +312,24 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 accountKey,
                 workspaces: {
                     ...workspaces,
-                    [parentSessionId]: {
+                    [parentRootId]: {
                         ...current,
                         tabs,
                         activeTabId,
                         hydratedPersistedIds: nextHydrated,
                         seenLiveIds: nextSeenLive,
+                        restoredDrafts,
                     },
                 },
             };
         });
     },
 
-    openLauncher: (parentSessionId, launcherTitle) => {
+    openLauncher: (parentRootId, launcherTitle) => {
         let resultId = '';
         set((state) => {
             const { accountKey, workspaces } = resolveAccountWorkspaces(state);
-            const current = workspaces[parentSessionId] ?? emptyWorkspace();
+            const current = workspaces[parentRootId] ?? emptyWorkspace();
             const existing = current.tabs.find(tab => tab.kind === 'launcher');
             if (existing) {
                 resultId = existing.id;
@@ -211,7 +337,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                     accountKey,
                     workspaces: {
                         ...workspaces,
-                        [parentSessionId]: { ...current, activeTabId: existing.id },
+                        [parentRootId]: { ...current, activeTabId: existing.id },
                     },
                 };
             }
@@ -221,7 +347,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 accountKey,
                 workspaces: {
                     ...workspaces,
-                    [parentSessionId]: {
+                    [parentRootId]: {
                         ...current,
                         tabs: [...current.tabs, tab],
                         activeTabId: tab.id,
@@ -232,32 +358,41 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
         return resultId;
     },
 
-    openNewDraft: (parentSessionId, defaults) => {
+    openNewDraft: (parentRootId, defaults) => {
         const id = makeTabId('draft');
         const draftTab: SideChatDraftTab = {
             id,
             kind: 'sidechat-draft',
-            draftKey: `sidechat-draft:${parentSessionId}:${id}`,
+            draftKey: `sidechat-draft:${parentRootId}:${id}`,
+            launchRequestId: uuid(),
             title: defaults.title,
             agent: defaults.agent,
             modelMode: defaults.modelMode ?? null,
             effortLevel: defaults.effortLevel ?? null,
             fastMode: defaults.fastMode ?? false,
+            expectedCodexAccountProfileId: defaults.expectedCodexAccountProfileId,
+            magpieModel: defaults.magpieModel,
+            targetPermissionMode: defaults.targetPermissionMode,
             draftText: '',
+            pendingTargetSessionId: null,
+            spawnOutcomeUnknown: false,
             materializing: false,
             error: null,
+            createdAt: Date.now(),
         };
         set((state) => {
             const { accountKey, workspaces } = resolveAccountWorkspaces(state);
-            const current = workspaces[parentSessionId] ?? emptyWorkspace();
+            const current = workspaces[parentRootId] ?? emptyWorkspace();
             const baseTabs = current.tabs.filter(tab => tab.kind !== 'launcher');
+            const nextTabs = [...baseTabs, draftTab];
+            savePersistedSideChatDrafts(parentRootId, toPersistedDrafts(parentRootId, nextTabs));
             return {
                 accountKey,
                 workspaces: {
                     ...workspaces,
-                    [parentSessionId]: {
+                    [parentRootId]: {
                         ...current,
-                        tabs: [...baseTabs, draftTab],
+                        tabs: nextTabs,
                         activeTabId: draftTab.id,
                     },
                 },
@@ -266,11 +401,11 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
         return draftTab;
     },
 
-    openSessionTab: (parentSessionId, session) => {
+    openSessionTab: (parentRootId, session) => {
         let resultTab: SideChatSessionTab | null = null;
         set((state) => {
             const { accountKey, workspaces } = resolveAccountWorkspaces(state);
-            const current = workspaces[parentSessionId] ?? emptyWorkspace();
+            const current = workspaces[parentRootId] ?? emptyWorkspace();
             const existing = current.tabs.find(
                 (tab): tab is SideChatSessionTab => tab.kind === 'sidechat-session' && tab.sessionId === session.id,
             );
@@ -280,7 +415,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                     accountKey,
                     workspaces: {
                         ...workspaces,
-                        [parentSessionId]: { ...current, activeTabId: existing.id },
+                        [parentRootId]: { ...current, activeTabId: existing.id },
                     },
                 };
             }
@@ -300,7 +435,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 accountKey,
                 workspaces: {
                     ...workspaces,
-                    [parentSessionId]: {
+                    [parentRootId]: {
                         ...current,
                         tabs: [...baseTabs, tab],
                         activeTabId: tab.id,
@@ -312,11 +447,11 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
         return resultTab!;
     },
 
-    openLinkedTab: (parentSessionId, linkedTitle) => {
+    openLinkedTab: (parentRootId, linkedTitle) => {
         let resultId = '';
         set((state) => {
             const { accountKey, workspaces } = resolveAccountWorkspaces(state);
-            const current = workspaces[parentSessionId] ?? emptyWorkspace();
+            const current = workspaces[parentRootId] ?? emptyWorkspace();
             const existing = current.tabs.find(tab => tab.kind === 'linked');
             if (existing) {
                 resultId = existing.id;
@@ -324,7 +459,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                     accountKey,
                     workspaces: {
                         ...workspaces,
-                        [parentSessionId]: { ...current, activeTabId: existing.id },
+                        [parentRootId]: { ...current, activeTabId: existing.id },
                     },
                 };
             }
@@ -335,7 +470,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 accountKey,
                 workspaces: {
                     ...workspaces,
-                    [parentSessionId]: {
+                    [parentRootId]: {
                         ...current,
                         tabs: [...baseTabs, tab],
                         activeTabId: tab.id,
@@ -346,83 +481,112 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
         return resultId;
     },
 
-    setActiveTab: (parentSessionId, tabId) => {
+    setActiveTab: (parentRootId, tabId) => {
         set((state) => {
             const { accountKey, workspaces } = resolveAccountWorkspaces(state);
-            const current = workspaces[parentSessionId];
+            const current = workspaces[parentRootId];
             if (!current || !current.tabs.some(tab => tab.id === tabId)) return state;
             return {
                 accountKey,
                 workspaces: {
                     ...workspaces,
-                    [parentSessionId]: { ...current, activeTabId: tabId },
+                    [parentRootId]: { ...current, activeTabId: tabId },
                 },
             };
         });
     },
 
-    updateDraft: (parentSessionId, tabId, patch) => {
+    updateDraft: (parentRootId, tabId, patch) => {
         set((state) => {
             const { accountKey, workspaces } = resolveAccountWorkspaces(state);
-            const current = workspaces[parentSessionId];
+            const current = workspaces[parentRootId];
             if (!current) return state;
+            let changed = false;
             const nextTabs = current.tabs.map(tab => {
                 if (tab.id !== tabId || tab.kind !== 'sidechat-draft') return tab;
+                changed = true;
                 return { ...tab, ...patch };
             });
+            if (!changed) return state;
+            savePersistedSideChatDrafts(parentRootId, toPersistedDrafts(parentRootId, nextTabs));
             return {
                 accountKey,
                 workspaces: {
                     ...workspaces,
-                    [parentSessionId]: { ...current, tabs: nextTabs },
+                    [parentRootId]: { ...current, tabs: nextTabs },
                 },
             };
         });
     },
 
-    promoteDraftToSession: (parentSessionId, tabId, sessionId, title, agent) => {
+    promoteDraftToSession: (parentRootId, tabId, sessionId, title, agent) => {
+        const nextTabId = `sc-session-${sessionId}`;
         set((state) => {
             const { accountKey, workspaces } = resolveAccountWorkspaces(state);
-            const current = workspaces[parentSessionId];
+            const current = workspaces[parentRootId];
             if (!current) return state;
-            const nextTabId = `sc-session-${sessionId}`;
-            const nextTabs: SideChatTab[] = current.tabs.map(tab => {
-                if (tab.id !== tabId) return tab;
-                return {
+            // Coalesce any auto-opened tab for the same sessionId atomically so we never render duplicate keys.
+            const nextTabs: SideChatTab[] = [];
+            let inserted = false;
+            for (const tab of current.tabs) {
+                if (tab.kind === 'sidechat-session' && tab.sessionId === sessionId) {
+                    continue;
+                }
+                if (tab.id === tabId) {
+                    nextTabs.push({
+                        id: nextTabId,
+                        kind: 'sidechat-session',
+                        sessionId,
+                        title,
+                        agent,
+                    });
+                    inserted = true;
+                } else {
+                    nextTabs.push(tab);
+                }
+            }
+            if (!inserted) {
+                nextTabs.push({
                     id: nextTabId,
                     kind: 'sidechat-session',
                     sessionId,
                     title,
                     agent,
-                };
-            });
+                });
+            }
             const hydrated = current.hydratedPersistedIds.includes(sessionId)
                 ? current.hydratedPersistedIds
                 : [...current.hydratedPersistedIds, sessionId];
+            const activeTabId = current.activeTabId === tabId || current.activeTabId === nextTabId
+                ? nextTabId
+                : current.activeTabId;
+            savePersistedSideChatDrafts(parentRootId, toPersistedDrafts(parentRootId, nextTabs));
             return {
                 accountKey,
                 workspaces: {
                     ...workspaces,
-                    [parentSessionId]: {
+                    [parentRootId]: {
                         ...current,
                         tabs: nextTabs,
-                        activeTabId: current.activeTabId === tabId ? nextTabId : current.activeTabId,
+                        activeTabId,
                         hydratedPersistedIds: hydrated,
                     },
                 },
             };
         });
+        return nextTabId;
     },
 
-    closeTab: (parentSessionId, tabId, launcherTitle) => {
+    closeTab: (parentRootId, tabId, launcherTitle) => {
         let closedDraftKey: string | undefined;
         let closedSessionId: string | undefined;
         set((state) => {
             const { accountKey, workspaces } = resolveAccountWorkspaces(state);
-            const current = workspaces[parentSessionId];
+            const current = workspaces[parentRootId];
             if (!current) return state;
-            const target = current.tabs.find(tab => tab.id === tabId);
-            if (!target) return state;
+            const targetIndex = current.tabs.findIndex(tab => tab.id === tabId);
+            if (targetIndex < 0) return state;
+            const target = current.tabs[targetIndex];
             if (target.kind === 'sidechat-draft') closedDraftKey = target.draftKey;
             if (target.kind === 'sidechat-session') closedSessionId = target.sessionId;
             const remaining = current.tabs.filter(tab => tab.id !== tabId);
@@ -430,13 +594,16 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 ? remaining
                 : [{ id: makeTabId('launcher'), kind: 'launcher', title: launcherTitle }];
             const nextActive = current.activeTabId === tabId
-                ? nextTabs[Math.max(0, Math.min(current.tabs.findIndex(tab => tab.id === tabId) - 1, nextTabs.length - 1))].id
+                ? nextTabs[Math.max(0, Math.min(targetIndex - 1, nextTabs.length - 1))].id
                 : current.activeTabId;
+            if (target.kind === 'sidechat-draft') {
+                savePersistedSideChatDrafts(parentRootId, toPersistedDrafts(parentRootId, nextTabs));
+            }
             return {
                 accountKey,
                 workspaces: {
                     ...workspaces,
-                    [parentSessionId]: {
+                    [parentRootId]: {
                         ...current,
                         tabs: nextTabs,
                         activeTabId: nextActive,
@@ -448,52 +615,52 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
         return { closedDraftKey, closedSessionId };
     },
 
-    setMaximized: (parentSessionId, maximized) => {
+    setMaximized: (parentRootId, maximized) => {
         set((state) => {
             const { accountKey, workspaces } = resolveAccountWorkspaces(state);
-            const current = workspaces[parentSessionId] ?? emptyWorkspace();
+            const current = workspaces[parentRootId] ?? emptyWorkspace();
             if (current.maximized === maximized) return state;
             return {
                 accountKey,
                 workspaces: {
                     ...workspaces,
-                    [parentSessionId]: { ...current, maximized },
+                    [parentRootId]: { ...current, maximized },
                 },
             };
         });
     },
 
-    toggleMaximized: (parentSessionId) => {
-        const current = get().workspaces[parentSessionId];
-        get().setMaximized(parentSessionId, !(current?.maximized ?? false));
+    toggleMaximized: (parentRootId) => {
+        const current = get().workspaces[parentRootId];
+        get().setMaximized(parentRootId, !(current?.maximized ?? false));
     },
 
-    getOrCreateAnnotationTarget: (parentSessionId, defaults) => {
+    getOrCreateAnnotationTarget: (parentRootId, defaults) => {
         get().ensureAccount();
-        const current = get().workspaces[parentSessionId];
+        const current = get().workspaces[parentRootId];
         const activeTab = current?.tabs.find(tab => tab.id === current.activeTabId);
-        if (activeTab?.kind === 'sidechat-draft') {
+        // Never drop into a draft that is actively materializing its first turn!
+        if (activeTab?.kind === 'sidechat-draft' && !activeTab.materializing) {
             return { tabId: activeTab.id, targetKey: activeTab.draftKey, targetTitle: activeTab.title };
         }
         if (activeTab?.kind === 'sidechat-session') {
             return { tabId: activeTab.id, targetKey: activeTab.sessionId, targetTitle: activeTab.title };
         }
-        const existingDraft = current?.tabs.find((tab): tab is SideChatDraftTab => tab.kind === 'sidechat-draft');
+        const existingDraft = current?.tabs.find((tab): tab is SideChatDraftTab => tab.kind === 'sidechat-draft' && !tab.materializing);
         if (existingDraft) {
-            get().setActiveTab(parentSessionId, existingDraft.id);
+            get().setActiveTab(parentRootId, existingDraft.id);
             return { tabId: existingDraft.id, targetKey: existingDraft.draftKey, targetTitle: existingDraft.title };
         }
         const existingSession = current?.tabs.find((tab): tab is SideChatSessionTab => tab.kind === 'sidechat-session');
         if (existingSession) {
-            get().setActiveTab(parentSessionId, existingSession.id);
+            get().setActiveTab(parentRootId, existingSession.id);
             return { tabId: existingSession.id, targetKey: existingSession.sessionId, targetTitle: existingSession.title };
         }
-        const created = get().openNewDraft(parentSessionId, defaults);
+        const created = get().openNewDraft(parentRootId, defaults);
         return { tabId: created.id, targetKey: created.draftKey, targetTitle: created.title };
     },
 
     resetForTest: () => {
-        nextTabSequence = 0;
         set({ accountKey: null, workspaces: {} });
     },
 }));

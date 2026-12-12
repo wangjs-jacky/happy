@@ -12,6 +12,7 @@ export const SideChatMetadataSchema = z.object({
     parentSessionId: identifier,
     originTitle: z.string().max(200).optional(),
     originMessageId: identifier.optional(),
+    launchRequestId: identifier.optional(),
     promotedAt: z.number().int().positive().optional(),
 }).strict();
 

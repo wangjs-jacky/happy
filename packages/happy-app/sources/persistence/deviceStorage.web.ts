@@ -85,6 +85,29 @@ export async function flushDeviceStorageWrites(store?: MMKV) {
     const error = [...failed].find(([key]) => matches(key)); if (error) throw error[1].error;
 }
 export async function writeDeviceStorage(store: MMKV, key: string, value: string) { store.set(key, value); await flushDeviceStorageWrites(store); }
+export async function writeDeviceStorageBatch(store: MMKV, entries: ReadonlyArray<{ key: string; value: string }>): Promise<void> {
+    if (entries.length === 0) return;
+    if (isPublicStorage()) {
+        for (const entry of entries) store.set(entry.key, entry.value);
+        return;
+    }
+    const fullEntries = entries.map(entry => {
+        if (entry.key.includes('\\')) throw new Error('Invalid storage key');
+        return { key: `${store.id}\\${entry.key}`, value: String(entry.value) };
+    });
+    const keys = new Set(fullEntries.map(entry => entry.key));
+    // Wait for any earlier in-flight writes on these exact keys before starting the atomic batch.
+    await Promise.all([...pending].filter(([key]) => keys.has(key)).map(([, promise]) => promise));
+    for (const key of keys) {
+        const priorError = failed.get(key);
+        if (priorError) throw priorError.error;
+    }
+    await currentDatabase().writeBatch(fullEntries);
+    for (const key of keys) {
+        optimistic.delete(key);
+        failed.delete(key);
+    }
+}
 export async function retryWebStorageWrites() {
     const writes = [...failed].filter(([, record]) => !(record.error instanceof StorageConflictError));
     await Promise.all(writes.map(([key, record]) => persist(key, record.value)));

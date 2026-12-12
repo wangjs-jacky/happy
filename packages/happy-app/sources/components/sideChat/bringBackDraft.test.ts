@@ -66,4 +66,50 @@ describe('bringBackDraft', () => {
         expect(store.getSnapshot('parent-1')).toEqual([]);
         expect(() => store.remove('parent-1', 'bb-1')).toThrow('Account runtime changed');
     });
+
+    it('rejects empty snippet bodies, updates text and variant atomically, and retires submitted snippets even if persistence throws', () => {
+        const db = new Map<string, string>();
+        let failWrite = false;
+        let seq = 0;
+        const store = createBringBackDraftStore({
+            read: id => db.get(id),
+            write: (id, value) => {
+                if (failWrite) throw new Error('disk full');
+                db.set(id, value);
+            },
+            newId: () => `bb-${++seq}`,
+            now: () => 2000 + seq,
+        });
+
+        // Empty body rejected (R1-P2-4)
+        expect(() => store.add('parent-1', {
+            sourceSessionId: 'side-1',
+            sourceTitle: '空结论',
+            kind: 'single-reply',
+            variants: { balanced: '   ', compact: '', detailed: '\n' },
+        })).toThrow();
+
+        // Atomic text + variant update (R1-P2-6)
+        const item = store.add('parent-1', {
+            sourceSessionId: 'side-1',
+            sourceTitle: '摘要',
+            kind: 'summary',
+            variants: { balanced: 'balanced body', compact: 'compact body', detailed: 'detailed body' },
+        });
+        expect(item.variant).toBe('balanced');
+        store.updateText('parent-1', item.id, 'custom compact edit', 'compact');
+        const updated = store.getSnapshot('parent-1')[0];
+        expect(updated.variant).toBe('compact');
+        expect(updated.text).toBe('custom compact edit');
+        expect(updated.revision).toBe(1);
+
+        // Cleanup persistence failure still retires accepted snippets in memory and notifies listeners (R1-P1-10)
+        const submitted = store.getSnapshot('parent-1');
+        let notifications = 0;
+        store.subscribe(() => { notifications++; });
+        failWrite = true;
+        expect(() => store.clearSubmitted('parent-1', submitted)).toThrow('disk full');
+        expect(store.getSnapshot('parent-1')).toEqual([]);
+        expect(notifications).toBe(1);
+    });
 });

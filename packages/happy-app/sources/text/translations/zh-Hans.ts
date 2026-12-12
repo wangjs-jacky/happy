@@ -1054,6 +1054,12 @@ export const zhHans: TranslationStructure = {
         switchAgent: '切换 Agent 与模型',
         send: '发送',
         close: '关闭',
+        unsavedChanges: '有未保存的修改',
+        discardChanges: '放弃修改',
+        transferFailed: '移动批注失败，原有草稿已原样保留。',
+        loadingLatestFailed: '无法拉取侧聊最新消息，已取消过时摘要。',
+        codexAccountLoading: '正在校验 Codex 账号绑定…',
+        permissionPolicyRequired: '当前会话为只读权限，目标 Agent 无法自动沿用同等只读约束，请先确认权限策略或保持原 Agent。',
     },
 
     directoryPicker: {

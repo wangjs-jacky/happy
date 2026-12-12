@@ -8,6 +8,7 @@ export type TransferredAnnotationRecord = {
     targetKey: string;
     targetTitle: string;
     tabId: string;
+    targetSessionId?: string;
 };
 
 const EMPTY_TRANSFERRED: readonly TransferredAnnotationRecord[] = Object.freeze([]);
@@ -64,6 +65,8 @@ export function rebindTransferredTarget(
     parentSessionId: string,
     oldTargetKey: string,
     newTargetKey: string,
+    newTabId: string,
+    newSessionId: string,
     newTitle?: string,
 ): void {
     ensureAccountScope();
@@ -76,6 +79,8 @@ export function rebindTransferredTarget(
         return {
             ...entry,
             targetKey: newTargetKey,
+            tabId: newTabId,
+            targetSessionId: newSessionId,
             targetTitle: newTitle ?? entry.targetTitle,
         };
     });

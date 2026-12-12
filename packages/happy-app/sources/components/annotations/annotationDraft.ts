@@ -48,12 +48,14 @@ export function isAnnotation(value: unknown): value is MessageAnnotation {
 export function createAnnotationDraftStore(deps: {
     read: (sessionId: string) => string | undefined;
     write: (sessionId: string, value: string) => void;
+    writeBatch?: (entries: ReadonlyArray<{ sessionId: string; value: string }>) => Promise<void>;
     newId: () => string;
     isCurrent?: () => boolean;
 }) {
     const sessions = new Map<string, readonly MessageAnnotation[]>();
     const listeners = new Set<() => void>();
     const current = () => deps.isCurrent?.() !== false;
+    let transferTail: Promise<unknown> = Promise.resolve();
     const getSnapshot = (sessionId: string): readonly MessageAnnotation[] => {
         if (!current()) return EMPTY_ANNOTATIONS;
         if (!sessions.has(sessionId)) {
@@ -120,6 +122,61 @@ export function createAnnotationDraftStore(deps: {
             sessions.set(fromSessionId, remaining);
             listeners.forEach(listener => listener());
             return moving;
+        },
+        /**
+         * Durably moves annotations across two keys inside a single atomic storage batch.
+         * Listeners and in-memory snapshots update ONLY after the atomic commit resolves.
+         */
+        transferAtomic(fromSessionId: string, toSessionId: string, ids: readonly string[]): Promise<readonly MessageAnnotation[]> {
+            const run = async (): Promise<readonly MessageAnnotation[]> => {
+                if (!current()) throw new Error('Account changed; reload required');
+                if (!ids.length || fromSessionId === toSessionId) return EMPTY_ANNOTATIONS;
+                const idSet = new Set(ids);
+                const fromItems = getSnapshot(fromSessionId);
+                const moving = fromItems.filter(a => idSet.has(a.id));
+                if (!moving.length) return EMPTY_ANNOTATIONS;
+                const remaining = fromItems.filter(a => !idSet.has(a.id));
+                const toItems = getSnapshot(toSessionId);
+                const existingToIds = new Set(toItems.map(a => a.id));
+                const nextToItems = [...toItems, ...moving.filter(a => !existingToIds.has(a.id))];
+                const toPayload = JSON.stringify({ version: 1, items: nextToItems });
+                const fromPayload = JSON.stringify({ version: 1, items: remaining });
+
+                if (deps.writeBatch) {
+                    await deps.writeBatch([
+                        { sessionId: toSessionId, value: toPayload },
+                        { sessionId: fromSessionId, value: fromPayload },
+                    ]);
+                    if (!current()) throw new Error('Account changed; reload required');
+                    // Re-check that neither key mutated while awaiting the transaction; if untouched, publish.
+                    if (getSnapshot(fromSessionId) === fromItems && getSnapshot(toSessionId) === toItems) {
+                        sessions.set(toSessionId, nextToItems);
+                        sessions.set(fromSessionId, remaining);
+                    } else {
+                        // Reload authoritative cache from storage on next read.
+                        sessions.delete(toSessionId);
+                        sessions.delete(fromSessionId);
+                    }
+                    listeners.forEach(listener => listener());
+                    return moving;
+                }
+
+                // Synchronous fallback when no async batch backend is injected (e.g. native / sync tests).
+                deps.write(toSessionId, toPayload);
+                try {
+                    deps.write(fromSessionId, fromPayload);
+                } catch (error) {
+                    try { deps.write(toSessionId, JSON.stringify({ version: 1, items: toItems })); } catch { /* best-effort rollback */ }
+                    throw error;
+                }
+                sessions.set(toSessionId, nextToItems);
+                sessions.set(fromSessionId, remaining);
+                listeners.forEach(listener => listener());
+                return moving;
+            };
+            const op = transferTail.then(run, run);
+            transferTail = op.catch(() => {});
+            return op;
         },
         restore(sessionId: string, submitted: readonly MessageAnnotation[]) {
             if (!submitted.every(isAnnotation)) throw new Error('Invalid annotations');

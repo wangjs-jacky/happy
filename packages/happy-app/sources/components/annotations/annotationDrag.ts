@@ -5,24 +5,11 @@ export type AnnotationDragPayload = {
     numbers: readonly number[];
 };
 
-export function registerAnnotationDraggable(_options: {
-    element: HTMLElement;
-    getPayload: () => AnnotationDragPayload | null;
-    onDragStart?: (payload: AnnotationDragPayload) => void;
-    onDrop?: () => void;
-}): () => void {
-    return () => {};
-}
-
-export function registerAnnotationDropTarget(_options: {
-    element: HTMLElement;
-    targetKey: string;
-    onDragEnter?: (payload: AnnotationDragPayload) => void;
-    onDragLeave?: () => void;
-    onDrop: (payload: AnnotationDragPayload) => void;
-}): () => void {
-    return () => {};
-}
+export type AnnotationDragPreviewColors = {
+    background: string;
+    color: string;
+    borderColor?: string;
+};
 
 export function subscribeAnnotationDragActive(_listener: () => void): () => void {
     return () => {};
@@ -30,4 +17,25 @@ export function subscribeAnnotationDragActive(_listener: () => void): () => void
 
 export function getActiveAnnotationDrag(): AnnotationDragPayload | null {
     return null;
+}
+
+export function registerAnnotationDraggable(_args: {
+    element: HTMLElement;
+    getPayload: () => AnnotationDragPayload | null;
+    getPreviewColors?: () => AnnotationDragPreviewColors;
+    onDragStart?: (payload: AnnotationDragPayload) => void;
+    onDrop?: () => void;
+}): () => void {
+    return () => {};
+}
+
+export function registerAnnotationDropTarget(_args: {
+    element: HTMLElement;
+    targetKey: string;
+    canDrop?: (payload: AnnotationDragPayload) => boolean;
+    onDragEnter?: (payload: AnnotationDragPayload) => void;
+    onDragLeave?: () => void;
+    onDrop: (payload: AnnotationDragPayload) => void;
+}): () => void {
+    return () => {};
 }

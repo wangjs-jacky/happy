@@ -18,6 +18,14 @@ export function transferMessageAnnotations(_fromSessionId: string, _toSessionId:
     return EMPTY_ANNOTATIONS;
 }
 
+export async function transferMessageAnnotationsAtomic(_fromSessionId: string, _toSessionId: string, _ids: readonly string[]): Promise<readonly MessageAnnotation[]> {
+    return EMPTY_ANNOTATIONS;
+}
+
+export function formatAnnotatedMessageFromSnapshot(_sessionId: string, text: string, _snapshot: readonly MessageAnnotation[]) {
+    return { text, displayText: text, annotations: EMPTY_ANNOTATIONS, annotationReview: undefined as AnnotationReview | undefined, commit: () => {} };
+}
+
 export function getMessageAnnotationsSnapshot(_sessionId: string): readonly MessageAnnotation[] {
     return EMPTY_ANNOTATIONS;
 }

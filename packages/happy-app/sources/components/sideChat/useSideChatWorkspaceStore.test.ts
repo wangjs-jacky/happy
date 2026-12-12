@@ -1,10 +1,21 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Session } from '@/sync/storageTypes';
 
-const accountState = vi.hoisted(() => ({ key: 'acct-a' as string | null }));
+const accountState = vi.hoisted(() => ({
+    key: 'acct-a' as string | null,
+    persisted: new Map<string, any[]>(),
+}));
 
 vi.mock('@/auth/accountRuntime', () => ({
     getActiveAccountKey: () => accountState.key,
+}));
+vi.mock('./sideChatDraftPersistence', () => ({
+    loadPersistedSideChatDrafts: (parentRootId: string) => accountState.persisted.get(`${accountState.key}:${parentRootId}`) ?? [],
+    savePersistedSideChatDrafts: (parentRootId: string, drafts: any[]) => {
+        const key = `${accountState.key}:${parentRootId}`;
+        if (drafts.length === 0) accountState.persisted.delete(key);
+        else accountState.persisted.set(key, JSON.parse(JSON.stringify(drafts)));
+    },
 }));
 
 import { useSideChatWorkspaceStore } from './useSideChatWorkspaceStore';
@@ -40,6 +51,7 @@ function makeSideSession(id: string, parentSessionId: string, promotedAt?: numbe
 describe('useSideChatWorkspaceStore', () => {
     beforeEach(() => {
         accountState.key = 'acct-a';
+        accountState.persisted.clear();
         useSideChatWorkspaceStore.getState().resetForTest();
     });
 
@@ -116,5 +128,61 @@ describe('useSideChatWorkspaceStore', () => {
         // Session later archived/removed -> tab is evicted cleanly
         store.syncPersistedSideChats('parent-1', [], '打开面板');
         expect(useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs[0].kind).toBe('launcher');
+    });
+
+    it('persists durable UUID drafts across reload without reusing keys (R1-P0-3)', () => {
+        const store = useSideChatWorkspaceStore.getState();
+        const draft = store.openNewDraft('parent-1', { agent: 'codex', title: '侧聊' });
+        store.updateDraft('parent-1', draft.id, { draftText: '未发送的草稿内容' });
+        const originalDraftKey = draft.draftKey;
+        const originalDraftId = draft.id;
+
+        // Simulate reload: reset in-memory store while persistence remains
+        store.resetForTest();
+        store.syncPersistedSideChats('parent-1', [], '打开面板');
+        const restoredTabs = useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs;
+        expect(restoredTabs).toHaveLength(1);
+        expect(restoredTabs[0]).toMatchObject({
+            kind: 'sidechat-draft',
+            id: originalDraftId,
+            draftKey: originalDraftKey,
+            draftText: '未发送的草稿内容',
+        });
+
+        // Creating a second draft gets a distinct UUID key, never reusing the first key
+        const second = store.openNewDraft('parent-1', { agent: 'claude', title: '侧聊 2' });
+        expect(second.draftKey).not.toBe(originalDraftKey);
+        expect(second.id).not.toBe(originalDraftId);
+    });
+
+    it('coalesces duplicate tabs atomically on draft promotion and preserves slot & selection (R1-P1-3)', () => {
+        const store = useSideChatWorkspaceStore.getState();
+        const draft = store.openNewDraft('parent-1', { agent: 'codex', title: '草稿 1' });
+        const other = store.openNewDraft('parent-1', { agent: 'claude', title: '草稿 2' });
+        // Simulate hydration auto-opening sc-session-s-race BEFORE promoteDraftToSession runs
+        store.syncPersistedSideChats('parent-1', [makeSideSession('s-race', 'parent-1')], '打开面板');
+        expect(useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs.map(t => t.id)).toContain('sc-session-s-race');
+
+        // Keep user focused on 'other' while draft promotes
+        store.setActiveTab('parent-1', other.id);
+        const promotedId = store.promoteDraftToSession('parent-1', draft.id, 's-race', '竞争侧聊', 'codex');
+        expect(promotedId).toBe('sc-session-s-race');
+
+        const ws = useSideChatWorkspaceStore.getState().workspaces['parent-1'];
+        const matching = ws.tabs.filter(t => t.kind === 'sidechat-session' && t.sessionId === 's-race');
+        expect(matching).toHaveLength(1);
+        // Preserves draft's original slot (index 0) and user's active tab ('other')
+        expect(ws.tabs[0].id).toBe('sc-session-s-race');
+        expect(ws.activeTabId).toBe(other.id);
+    });
+
+    it('skips a materializing draft when resolving getOrCreateAnnotationTarget (R1-P1-4)', () => {
+        const store = useSideChatWorkspaceStore.getState();
+        const busyDraft = store.openNewDraft('parent-1', { agent: 'codex', title: '发送中草稿' });
+        store.updateDraft('parent-1', busyDraft.id, { materializing: true });
+
+        const target = store.getOrCreateAnnotationTarget('parent-1', { agent: 'codex', title: '新草稿' });
+        expect(target.tabId).not.toBe(busyDraft.id);
+        expect(target.targetKey).not.toBe(busyDraft.draftKey);
     });
 });

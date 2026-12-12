@@ -170,7 +170,13 @@ export function projectConversationSessions(sessions: SessionMap): ConversationS
             createdAt: root.createdAt,
             lastMessageAt: active.lastMessageAt ?? root.lastMessageAt,
             lastUserMessageAt: active.lastUserMessageAt ?? root.lastUserMessageAt,
-            metadata: active.metadata ? { ...active.metadata, summary: root.metadata?.summary } : null,
+            metadata: active.metadata
+                ? {
+                    ...active.metadata,
+                    summary: root.metadata?.summary,
+                    ...(root.metadata?.sideChat ? { sideChat: root.metadata.sideChat } : {}),
+                }
+                : null,
         });
     }
     return result;

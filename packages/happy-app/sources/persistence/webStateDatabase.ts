@@ -179,6 +179,104 @@ export class WebStateDatabase {
         this.tail = operation.catch(() => {});
         return operation;
     }
+    /** Atomically commits multiple non-cache records inside a single revision-checked IndexedDB transaction. */
+    writeBatch(entries: ReadonlyArray<{ key: string; value: string | null }>): Promise<void> {
+        const deduped = new Map<string, string | null>();
+        for (const entry of entries) deduped.set(entry.key, entry.value);
+        const items = [...deduped.entries()].map(([key, value]) => ({ key, value }));
+        if (items.length === 0) return Promise.resolve();
+        const apply = async () => {
+            for (const { key } of items) {
+                if (this.revokedAccounts.has(this.accountEpochKey(key))) {
+                    throw new StorageConflictError('Account storage was cleared; reload required');
+                }
+            }
+            let conflicted = false;
+            const changed = new Map<string, Row>();
+            const tx = this.connection().transaction(['records', 'conflicts'], 'readwrite');
+            const done = complete(tx);
+            const store = tx.objectStore('records');
+            const checks = items.map(({ key, value }) => {
+                const epochKey = this.epochKey(key);
+                const accountKey = this.accountEpochKey(key);
+                const recordEpochKey = `@record-epoch:${key}`;
+                return {
+                    key,
+                    value,
+                    expected: this.rows.get(key)?.revision ?? 0,
+                    expectedEpoch: this.rows.get(epochKey)?.revision ?? 0,
+                    expectedAccountEpoch: this.rows.get(accountKey)?.revision ?? 0,
+                    expectedRecordEpoch: this.rows.get(recordEpochKey)?.revision ?? 0,
+                    epochReq: store.get(epochKey),
+                    accountEpochReq: store.get(accountKey),
+                    recordEpochReq: store.get(recordEpochKey),
+                    rowReq: store.get(key),
+                };
+            });
+            let remaining = checks.length;
+            const finalize = () => {
+                if (--remaining > 0) return;
+                for (const check of checks) {
+                    if (
+                        (check.epochReq.result?.revision ?? 0) !== check.expectedEpoch
+                        || (check.accountEpochReq.result?.revision ?? 0) !== check.expectedAccountEpoch
+                        || (check.recordEpochReq.result?.revision ?? 0) !== check.expectedRecordEpoch
+                    ) {
+                        conflicted = true;
+                        return;
+                    }
+                    const currentRevision = check.rowReq.result?.revision ?? 0;
+                    if (check.rowReq.result?.value !== check.value && currentRevision !== check.expected) {
+                        conflicted = true;
+                        for (const entry of checks) {
+                            tx.objectStore('conflicts').put({
+                                key: `${entry.key}:${Date.now()}:${Math.random()}`,
+                                sourceKey: entry.key,
+                                value: entry.value,
+                            });
+                        }
+                        return;
+                    }
+                }
+                const now = Date.now();
+                for (const check of checks) {
+                    if (check.rowReq.result?.value === check.value) {
+                        if (check.rowReq.result) changed.set(check.key, check.rowReq.result);
+                        continue;
+                    }
+                    const row: Row = {
+                        key: check.key,
+                        value: check.value,
+                        revision: check.expected + 1,
+                        bytes: bytes(check.value),
+                        touchedAt: now,
+                        cache: isRebuildableWebKey(check.key),
+                    };
+                    store.put(row);
+                    changed.set(check.key, row);
+                }
+            };
+            for (const check of checks) {
+                check.rowReq.onsuccess = finalize;
+            }
+            await done;
+            if (conflicted) {
+                throw new StorageConflictError('Another tab changed one of these records. Local content is retained for recovery.');
+            }
+            for (const [changedKey, committed] of changed) {
+                this.rows.set(changedKey, committed);
+            }
+        };
+        const operation = this.tail.then(async () => {
+            try { await apply(); } catch (error) {
+                if (!(error instanceof Error) || error.name !== 'QuotaExceededError') throw error;
+                await this.clearCaches();
+                await apply();
+            }
+        });
+        this.tail = operation.catch(() => {});
+        return operation;
+    }
     clearOptionalCaches(): Promise<void> {
         const operation = this.tail.then(() => this.clearCaches());
         this.tail = operation.catch(() => {}); return operation;

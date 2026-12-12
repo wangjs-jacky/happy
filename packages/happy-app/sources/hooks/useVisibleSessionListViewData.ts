@@ -29,11 +29,15 @@ export function useVisibleSessionListViewData(): SessionListViewItem[] | null {
             const sessions = item.sessions
                 .filter(row => !isApplicationSession(row) && !isUnpromotedSideChat(row))
                 .map(row => {
-                    const byId = sideChatCounts.get(row.id) ?? 0;
-                    const byExec = row.executionSessionId && row.executionSessionId !== row.id
-                        ? (sideChatCounts.get(row.executionSessionId) ?? 0)
-                        : 0;
-                    const total = byId + byExec;
+                    const memberIds = new Set<string>([
+                        row.id,
+                        ...(row.executionSessionId ? [row.executionSessionId] : []),
+                        ...(row.conversationSessionIds ?? []),
+                    ]);
+                    let total = 0;
+                    for (const memberId of memberIds) {
+                        total += sideChatCounts.get(memberId) ?? 0;
+                    }
                     return total > 0 ? { ...row, sideChatCount: total } : row;
                 });
             return sessions.length ? [{ ...item, sessions }] : [];

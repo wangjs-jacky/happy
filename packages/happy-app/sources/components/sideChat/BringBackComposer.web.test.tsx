@@ -99,14 +99,36 @@ describe('BringBackComposer.web', () => {
         act(() => (document.querySelector('[data-testid=bring-back-editor-save]') as HTMLButtonElement).click());
         expect(document.querySelector('[data-testid=bring-back-editor]')).toBeNull();
         expect(bringBackDraftStore.getSnapshot(sessionId)[0].text).toBe('手工微调后的结论');
+        // Persists chosen variant together with customized text (R1-P2-6)
+        expect(bringBackDraftStore.getSnapshot(sessionId)[0].variant).toBe('compact');
         expect(document.activeElement).toBe(editButton);
 
-        // Re-open and verify Escape dismisses & restores focus
+        // Re-open and verify Compact variant is still selected and clean Escape dismisses & restores focus
         act(() => editButton.click());
         expect(document.querySelector('[data-testid=bring-back-editor]')).not.toBeNull();
+        expect((document.querySelector('[data-testid=bring-back-variant-compact]') as HTMLButtonElement).getAttribute('aria-pressed')).toBe('true');
+
+        // Escape during IME composition must NOT close the editor (R1-P1-11)
+        act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true })));
+        expect(document.querySelector('[data-testid=bring-back-editor]')).not.toBeNull();
+
         act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
         expect(document.querySelector('[data-testid=bring-back-editor]')).toBeNull();
         expect(document.activeElement).toBe(editButton);
+
+        // Dirty edit + outside click shows explicit Save/Discard guard instead of silently discarding (R1-P1-11)
+        act(() => editButton.click());
+        const dirtyTextarea = document.querySelector('[data-testid=bring-back-textarea]') as HTMLTextAreaElement;
+        act(() => {
+            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(dirtyTextarea, '尚未保存的新改法');
+            dirtyTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        act(() => document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })));
+        expect(document.querySelector('[data-testid=bring-back-editor]')).not.toBeNull();
+        expect(document.querySelector('[data-testid=bring-back-dirty-guard]')).not.toBeNull();
+        act(() => (document.querySelector('[data-testid=bring-back-dirty-save]') as HTMLButtonElement).click());
+        expect(document.querySelector('[data-testid=bring-back-editor]')).toBeNull();
+        expect(bringBackDraftStore.getSnapshot(sessionId)[0].text).toBe('尚未保存的新改法');
 
         // Remove pill -> renders null again
         act(() => (document.querySelector('[data-testid=bring-back-remove]') as HTMLButtonElement).click());

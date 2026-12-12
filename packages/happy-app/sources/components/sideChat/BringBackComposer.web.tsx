@@ -29,13 +29,23 @@ function BringBackEditorPopover({
     const c = theme.colors;
     const popoverRef = React.useRef<HTMLDivElement>(null);
     const textareaRef = React.useRef<HTMLTextAreaElement>(null);
+    const composingRef = React.useRef(false);
     const [text, setText] = React.useState(snippet.text);
     const [variant, setVariant] = React.useState<BringBackVariant>(snippet.variant);
+    const [dirtyPrompt, setDirtyPrompt] = React.useState<'keyboard' | 'pointer' | null>(null);
     const [position, setPosition] = React.useState<{ left: number; top: number }>({ left: 16, top: 16 });
+
+    const isDirty = text.trim() !== snippet.text.trim() || variant !== snippet.variant;
+    const dirtyRef = React.useRef(isDirty);
+    dirtyRef.current = isDirty;
 
     React.useEffect(() => {
         textareaRef.current?.focus({ preventScroll: true });
     }, []);
+
+    React.useEffect(() => {
+        if (!isDirty && dirtyPrompt) setDirtyPrompt(null);
+    }, [dirtyPrompt, isDirty]);
 
     React.useLayoutEffect(() => {
         let frame: number | undefined;
@@ -73,20 +83,33 @@ function BringBackEditorPopover({
             window.removeEventListener('resize', schedule);
             window.removeEventListener('scroll', schedule, true);
         };
-    }, [anchorEl, onClose]);
+    }, [anchorEl, dirtyPrompt, onClose]);
 
     useWebPopoverDismiss({
         enabled: true,
         isInside: (target) =>
             Boolean(popoverRef.current?.contains(target) || anchorEl.contains(target)),
-        onDismiss: () => onClose(false),
+        onDismiss: () => {
+            // Never silently drop dirty edits on outside click (e.g. clicking Send);
+            // ask the user to explicitly Save or Discard.
+            if (dirtyRef.current) {
+                setDirtyPrompt('pointer');
+                return;
+            }
+            onClose(false);
+        },
     });
 
     React.useEffect(() => {
         const onKeyDown = (event: KeyboardEvent) => {
+            if (event.isComposing || composingRef.current || event.keyCode === 229) return;
             if (event.key === 'Escape') {
                 event.preventDefault();
                 event.stopPropagation();
+                if (dirtyRef.current) {
+                    setDirtyPrompt('keyboard');
+                    return;
+                }
                 onClose(true);
             }
         };
@@ -99,19 +122,15 @@ function BringBackEditorPopover({
         setText(snippet.variants[nextVariant]);
     };
 
-    const handleSave = () => {
+    const handleSave = (restoreFocus: boolean) => {
         const trimmed = text.trim();
         if (!trimmed) {
             bringBackDraftStore.remove(sessionId, snippet.id);
-            onClose(true);
+            onClose(restoreFocus);
             return;
         }
-        if (variant !== snippet.variant && trimmed === snippet.variants[variant].trim()) {
-            bringBackDraftStore.selectVariant(sessionId, snippet.id, variant);
-        } else {
-            bringBackDraftStore.updateText(sessionId, snippet.id, trimmed);
-        }
-        onClose(true);
+        bringBackDraftStore.updateText(sessionId, snippet.id, trimmed, variant);
+        onClose(restoreFocus);
     };
 
     const handleRemove = () => {
@@ -154,7 +173,10 @@ function BringBackEditorPopover({
                 <button
                     type="button"
                     aria-label={t('common.cancel')}
-                    onClick={() => onClose(true)}
+                    onClick={() => {
+                        if (isDirty) setDirtyPrompt('keyboard');
+                        else onClose(true);
+                    }}
                     style={{
                         border: 0,
                         background: 'transparent',
@@ -177,12 +199,15 @@ function BringBackEditorPopover({
                 data-testid="bring-back-textarea"
                 aria-label={snippet.sourceTitle}
                 value={text}
+                onCompositionStart={() => { composingRef.current = true; }}
+                onCompositionEnd={() => { composingRef.current = false; }}
                 onChange={event => setText(event.target.value)}
                 onKeyDown={event => {
                     event.stopPropagation();
+                    if (event.nativeEvent.isComposing || composingRef.current || event.keyCode === 229) return;
                     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
                         event.preventDefault();
-                        handleSave();
+                        handleSave(true);
                     }
                 }}
                 style={{
@@ -240,6 +265,59 @@ function BringBackEditorPopover({
                     {t('sideChat.bringBackDetailed')}
                 </button>
             </div>
+            {dirtyPrompt && (
+                <div
+                    data-testid="bring-back-dirty-guard"
+                    role="alert"
+                    style={{
+                        marginTop: 10,
+                        padding: '8px 10px',
+                        borderRadius: 10,
+                        border: `1px solid ${c.accent}`,
+                        background: c.surfaceSelected,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        fontSize: 12,
+                    }}
+                >
+                    <span style={{ flex: 1, color: c.text }}>{t('sideChat.unsavedChanges')}</span>
+                    <button
+                        type="button"
+                        data-testid="bring-back-dirty-discard"
+                        onClick={() => onClose(dirtyPrompt === 'keyboard')}
+                        style={{
+                            border: 0,
+                            background: 'transparent',
+                            color: c.textDestructive,
+                            cursor: 'pointer',
+                            font: 'inherit',
+                            fontSize: 12,
+                            padding: '4px 6px',
+                        }}
+                    >
+                        {t('sideChat.discardChanges')}
+                    </button>
+                    <button
+                        type="button"
+                        data-testid="bring-back-dirty-save"
+                        onClick={() => handleSave(dirtyPrompt === 'keyboard')}
+                        style={{
+                            border: 0,
+                            background: c.button.primary.background,
+                            color: c.button.primary.tint,
+                            borderRadius: 6,
+                            cursor: 'pointer',
+                            font: 'inherit',
+                            fontSize: 12,
+                            fontWeight: 600,
+                            padding: '4px 10px',
+                        }}
+                    >
+                        {t('common.save')}
+                    </button>
+                </div>
+            )}
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12, paddingTop: 10, borderTop: `1px solid ${c.divider}` }}>
                 <button
                     type="button"
@@ -261,7 +339,10 @@ function BringBackEditorPopover({
                 <span style={{ flex: 1 }} />
                 <button
                     type="button"
-                    onClick={() => onClose(true)}
+                    onClick={() => {
+                        if (isDirty) setDirtyPrompt('keyboard');
+                        else onClose(true);
+                    }}
                     style={{
                         border: 0,
                         background: 'transparent',
@@ -278,7 +359,7 @@ function BringBackEditorPopover({
                 <button
                     type="button"
                     data-testid="bring-back-editor-save"
-                    onClick={handleSave}
+                    onClick={() => handleSave(true)}
                     style={{
                         border: 0,
                         background: c.button.primary.background,

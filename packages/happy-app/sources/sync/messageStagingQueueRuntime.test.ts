@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
     prepare: vi.fn(),
     activeAccount: true,
 }));
-vi.mock('@/auth/accountRuntime', () => ({ accountRuntimeCurrent: () => mocks.activeAccount }));
+vi.mock('@/auth/accountRuntime', () => ({ accountRuntimeCurrent: () => mocks.activeAccount, getActiveAccountKey: () => 'account-a' }));
 vi.mock('@/utils/sessionUtils', () => ({ resolveSessionState: (session: any) => ({
     state: session.agentState?.turnStatus?.status ?? 'idle', isConnected: session.presence === 'online',
 }) }));
@@ -195,5 +195,67 @@ describe('wired selected-reference delivery', () => {
         await messageStagingQueue.steer('ref-steer');
         expect(mocks.prepare).toHaveBeenCalledOnce();
         expect(vi.mocked(sessionSteer).mock.calls.map(call => call[1].text)).toEqual(['FROZEN SOURCE', 'FROZEN SOURCE']);
+    });
+
+    it('never resolves quoted conversation references inside bring-back snippets and round-trips snippets in switch recovery (R1-P0-4, R1-P1-9, R1-P2-3)', async () => {
+        const { serializeComposerDraft } = await import('./composerReferences');
+        const { preserveConversationSwitchDraft, copyConversationSwitchDraftRecovery } = await import('./messageStagingQueueRuntime');
+        mocks.activeAccount = true;
+        mocks.send.mockClear();
+        mocks.prepare.mockReset();
+        mocks.state = {
+            socketStatus: 'connected',
+            applyPendingMessageSessions: () => {},
+            settings: {},
+            sessions: {
+                parent: { id: 'parent', presence: 'online', metadata: {}, agentState: { turnStatus: { status: 'idle' } } },
+            },
+        };
+        messageStagingQueue.clear();
+
+        const poisonedQuote = serializeComposerDraft('Quoted reply text', [{ kind: 'session', id: 'private-other-session', title: 'Private Secret' }]);
+        const snippet = {
+            id: 'bb-1',
+            sourceSessionId: 'side-1',
+            sourceTitle: '摘要 · 排查',
+            sourceAgentLabel: 'Codex',
+            kind: 'single-reply' as const,
+            variant: 'balanced' as const,
+            variants: { balanced: poisonedQuote, compact: poisonedQuote, detailed: poisonedQuote },
+            text: poisonedQuote,
+            createdAt: 1000,
+            revision: 0,
+        };
+        const annotationReview = {
+            version: 1 as const,
+            items: [{ id: 'a1', messageId: 'm1', quote: 'Quoted', comment: 'Fix this' }],
+            text: 'Apply now',
+        };
+
+        // 1. Send with poisoned bring-back snippet + annotationReview: prepareComposerMessage must NOT be called!
+        await stageSessionMessage('parent', 'Apply now', undefined, 'queue', {
+            draftText: 'Apply now',
+            displayText: 'Apply now',
+            annotationReview,
+            bringBackSnippets: [snippet],
+        });
+        await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(1));
+        expect(mocks.prepare).not.toHaveBeenCalled();
+        expect(mocks.send).toHaveBeenLastCalledWith('parent', 'Apply now', expect.objectContaining({
+            annotationReview,
+            literalContextPrefix: expect.stringContaining(poisonedQuote),
+            literalDisplayPrefix: expect.stringContaining('摘要 · 排查'),
+        }));
+
+        // 2. Pill-only durable switch recovery preserves bringBackSnippets across Take Back (R1-P1-9)
+        const preserved = await preserveConversationSwitchDraft('parent', {
+            prompt: '',
+            draftText: '',
+            bringBackSnippets: [snippet],
+        });
+        await preserved.failed();
+        const recovered = copyConversationSwitchDraftRecovery(preserved.id);
+        expect(recovered?.message.bringBackSnippets).toEqual([snippet]);
+        expect(recovered?.message.draftText).toBe('');
     });
 });

@@ -67,6 +67,22 @@ function extractDetailedLines(text: string): string[] {
         .filter(Boolean);
 }
 
+function stripCodeFencesKeepContent(raw: string): string {
+    return raw
+        .replace(/<!--\s*happy:system-prompt:start\s*-->[\s\S]*?<!--\s*happy:system-prompt:end\s*-->/g, '')
+        .replace(/^```[^\n]*\n?/gm, '')
+        .replace(/\n?```$/gm, '')
+        .replace(/\r\n/g, '\n')
+        .trim();
+}
+
+function firstMeaningfulFallback(raw: string, maxChars: number): string {
+    const literal = stripCodeFencesKeepContent(raw);
+    if (!literal) return '';
+    const firstLine = literal.split('\n').map(line => line.trim()).find(Boolean) ?? literal;
+    return truncate(firstLine, maxChars);
+}
+
 /**
  * Builds editable balanced / compact / detailed summary variants from a side chat transcript.
  * Returns null when the transcript contains no user or non-thinking assistant text.
@@ -93,11 +109,29 @@ export function buildSideChatSummaryVariants(messages: readonly Message[]): Brin
     const latestAgentPoints = extractSentences(latestAgent);
     const primarySource = latestAgentPoints.length > 0 ? latestAgentPoints : allAgentPoints;
 
-    // Compact: single concise sentence
-    const compactRaw = primarySource[0] ?? cleanLine(stripMarkdownNoise(userTexts.at(-1) ?? ''));
+    // Detailed: preserves concrete technical lines, paths, identifiers, code, and latest full steps
+    const detailedParts: string[] = [];
+    if (userTexts.length > 0) {
+        const firstQuestion = truncate(cleanLine(stripMarkdownNoise(userTexts[0])) || firstMeaningfulFallback(userTexts[0], 180), 180);
+        if (firstQuestion) detailedParts.push(`Q: ${firstQuestion}`);
+    }
+    const recentReplies = agentTexts.slice(-2);
+    for (const reply of recentReplies) {
+        const lines = extractDetailedLines(reply).slice(0, 12);
+        if (lines.length > 0) detailedParts.push(lines.join('\n'));
+    }
+    const detailedFallbackSource = latestAgent || userTexts.at(-1) || '';
+    const detailed = truncate(detailedParts.join('\n\n') || stripCodeFencesKeepContent(detailedFallbackSource), 1400);
+    if (!detailed) return null;
+
+    // Compact: single concise sentence (falls back to literal/code line when reply is code-only)
+    const compactRaw = primarySource[0]
+        || cleanLine(stripMarkdownNoise(userTexts.at(-1) ?? ''))
+        || firstMeaningfulFallback(latestAgent || userTexts.at(-1) || '', 180)
+        || firstMeaningfulFallback(detailed, 180);
     const compact = truncate(compactRaw, 180);
 
-    // Balanced: 3-5 concise bullets combining latest takeaways
+    // Balanced: 3-5 concise bullets combining latest takeaways, falling back to literal content if code-only
     const balancedBullets: string[] = [];
     const seen = new Set<string>();
     const pushUnique = (line: string) => {
@@ -122,23 +156,11 @@ export function buildSideChatSummaryVariants(messages: readonly Message[]): Brin
         }
     }
     const balanced = truncate(
-        balancedBullets.length > 0 ? balancedBullets.join('\n') : compact,
+        balancedBullets.length > 0 ? balancedBullets.join('\n') : (truncate(stripCodeFencesKeepContent(latestAgent), 640) || compact || detailed),
         640,
     );
 
-    // Detailed: preserves concrete technical lines, paths, identifiers, and latest full steps
-    const detailedParts: string[] = [];
-    if (userTexts.length > 0) {
-        const firstQuestion = truncate(cleanLine(stripMarkdownNoise(userTexts[0])), 180);
-        if (firstQuestion) detailedParts.push(`Q: ${firstQuestion}`);
-    }
-    const recentReplies = agentTexts.slice(-2);
-    for (const reply of recentReplies) {
-        const lines = extractDetailedLines(reply).slice(0, 12);
-        if (lines.length > 0) detailedParts.push(lines.join('\n'));
-    }
-    const detailed = truncate(detailedParts.join('\n\n') || balanced, 1400);
-
+    if (!balanced.trim() || !compact.trim() || !detailed.trim()) return null;
     return { balanced, compact, detailed };
 }
 
@@ -146,11 +168,14 @@ export function buildSideChatSummaryVariants(messages: readonly Message[]): Brin
 export function buildSingleReplyVariants(replyText: string): BringBackVariants | null {
     const trimmed = replyText.trim();
     if (!trimmed) return null;
+    const detailed = truncate(extractDetailedLines(trimmed).join('\n'), 1400);
+    if (!detailed) return null;
     const points = extractSentences(trimmed);
-    const compact = truncate(points[0] ?? cleanLine(stripMarkdownNoise(trimmed)), 180);
+    const literalFallback = truncate(stripCodeFencesKeepContent(trimmed), 640) || truncate(detailed, 640);
+    const compact = truncate(points[0] || cleanLine(stripMarkdownNoise(trimmed)) || firstMeaningfulFallback(trimmed, 180), 180) || truncate(literalFallback, 180);
     const balanced = points.length > 1
         ? truncate(points.slice(0, 4).map(point => `• ${truncate(point, 160)}`).join('\n'), 640)
-        : truncate(stripMarkdownNoise(trimmed), 640);
-    const detailed = truncate(extractDetailedLines(trimmed).join('\n'), 1400);
+        : truncate(stripMarkdownNoise(trimmed), 640) || literalFallback;
+    if (!balanced.trim() || !compact.trim() || !detailed.trim()) return null;
     return { balanced, compact, detailed };
 }

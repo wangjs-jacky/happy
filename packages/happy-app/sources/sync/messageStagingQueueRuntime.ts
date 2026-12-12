@@ -15,6 +15,9 @@ import { sessionSteer } from './ops';
 import { resolveMessageModeMeta } from './messageMeta';
 import type { StagedMessage } from './messageStagingQueue';
 import type { AttachmentPreview } from './attachmentTypes';
+import { formatBringBackDisplayPrefix, formatBringBackLiteralPrefix } from '@/components/sideChat/bringBackDraft';
+
+const BRING_BACK_PROMPT_INTRO = 'The following snippets were brought back from side chats as context for this request:';
 
 function canvasReviewModelText(message: StagedMessage): string {
     if ((message.draftText ?? message.text).trimStart().startsWith('/') || message.text.trimStart().startsWith('/')) return message.text;
@@ -77,10 +80,14 @@ export const messageStagingQueue = createMessageStagingQueue({
         const { draftText, fileReference } = message;
         const draftDisplay = draftText === '' && fileReference ? '@ ' + fileReference.path.split('/').pop() : draftText;
         const displayText = message.displayText ?? draftDisplay ?? (withReview ? message.text : undefined);
+        const literalContextPrefix = formatBringBackLiteralPrefix(message.bringBackSnippets, BRING_BACK_PROMPT_INTRO);
+        const literalDisplayPrefix = formatBringBackDisplayPrefix(message.bringBackSnippets);
         const receipt = await sync.sendMessage(message.sessionId, modelText, {
             source: 'chat', attachments: message.attachments, modeMeta: message.modeMeta,
             deferSending: true,
             ...(message.annotationReview ? { annotationReview: message.annotationReview } : {}),
+            ...(literalContextPrefix ? { literalContextPrefix } : {}),
+            ...(literalDisplayPrefix ? { literalDisplayPrefix } : {}),
             // sendMessage omits empty display strings. Keep attachment-only
             // review instructions out of the visible conversation as well.
             ...(displayText !== undefined ? { displayText: withReview && !displayText ? ' ' : displayText } : {}),
@@ -112,7 +119,12 @@ export const messageStagingQueue = createMessageStagingQueue({
             return { data, mimeType: attachment.mimeType, name: attachment.name };
         }));
         if (!accountRuntimeCurrent() || sync.getCredentials() !== credentials) throw new Error('Account changed');
-        return sessionSteer(message.sessionId, { text: canvasReviewModelText(message), expectedTurnId, clientMessageId: message.id, images });
+        const baseText = canvasReviewModelText(message);
+        const literalContextPrefix = formatBringBackLiteralPrefix(message.bringBackSnippets, BRING_BACK_PROMPT_INTRO);
+        const steerText = literalContextPrefix
+            ? (baseText.trim() ? `${literalContextPrefix}\n\n${baseText}` : literalContextPrefix)
+            : baseText;
+        return sessionSteer(message.sessionId, { text: steerText, expectedTurnId, clientMessageId: message.id, images });
     },
 });
 
@@ -147,7 +159,7 @@ export async function clearMessageStagingQueue() {
     await clearMessageStagingStorage();
 }
 
-export type ConversationSwitchDraft = Pick<StagedMessage, 'draftText' | 'displayText' | 'annotations' | 'annotationReview' | 'fileReference'>
+export type ConversationSwitchDraft = Pick<StagedMessage, 'draftText' | 'displayText' | 'annotations' | 'annotationReview' | 'bringBackSnippets' | 'fileReference'>
     & { prompt: string; images?: AttachmentPreview[] };
 
 function manualRecoveryOwner() {
@@ -206,6 +218,7 @@ export async function preserveConversationSwitchDraft(sessionId: string, submiss
     const original = JSON.parse(JSON.stringify({ id, sessionId, text: submission.prompt,
         draftText: submission.draftText ?? submission.prompt, displayText: submission.displayText,
         annotations: submission.annotations, annotationReview: submission.annotationReview,
+        bringBackSnippets: submission.bringBackSnippets,
         fileReference: submission.fileReference, attachments: submission.images,
         modeMeta: resolveMessageModeMeta(session, state.settings),
         manualRecovery: { kind: 'conversation-switch', rootSessionId },

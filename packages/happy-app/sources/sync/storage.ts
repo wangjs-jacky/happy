@@ -97,6 +97,7 @@ export interface SessionRowData {
     id: string;
     /** Actual worker behind a stable logical chat row. */
     executionSessionId?: string;
+    conversationSessionIds?: readonly string[];
     name: string;
     subtitle: string;
     application?: Metadata['application'];
@@ -132,6 +133,7 @@ export function buildSessionRowData(session: ConversationSessionProjection, unre
     return {
         id: session.id,
         ...(session.executionSessionId ? { executionSessionId: session.executionSessionId } : {}),
+        ...(session.conversationSessionIds ? { conversationSessionIds: session.conversationSessionIds } : {}),
         application: session.metadata?.application,
         ...(session.metadata?.sideChat ? { sideChat: session.metadata.sideChat } : {}),
         name: getSessionName(session),

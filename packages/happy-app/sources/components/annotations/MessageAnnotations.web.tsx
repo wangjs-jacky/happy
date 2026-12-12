@@ -270,6 +270,9 @@ function DraggableComposerPill({
     const payloadRef = React.useRef(getDragPayload);
     payloadRef.current = getDragPayload;
 
+    const colorsRef = React.useRef({ background: c.button.primary.background, color: c.button.primary.tint, borderColor: c.divider });
+    colorsRef.current = { background: c.button.primary.background, color: c.button.primary.tint, borderColor: c.divider };
+
     React.useEffect(() => {
         const el = ref.current;
         if (!el) return;
@@ -285,6 +288,7 @@ function DraggableComposerPill({
                     numbers,
                 };
             },
+            getPreviewColors: () => colorsRef.current,
         });
     }, [sessionId]);
 
@@ -469,6 +473,7 @@ function DraggableAnnotationBadge({
     sessionId,
     badge,
     file,
+    previewColors,
     style,
     onMouseEnter,
     onFocus,
@@ -477,12 +482,15 @@ function DraggableAnnotationBadge({
     sessionId: string;
     badge: { id: string; top: number; left: number; number: number };
     file?: FileAnnotationSourceProps['file'];
+    previewColors: { background: string; color: string; borderColor?: string };
     style: React.CSSProperties;
     onMouseEnter: () => void;
     onFocus: () => void;
     onClick: (event: React.MouseEvent<HTMLButtonElement>) => void;
 }) {
     const ref = React.useRef<HTMLButtonElement>(null);
+    const colorsRef = React.useRef(previewColors);
+    colorsRef.current = previewColors;
 
     React.useEffect(() => {
         const el = ref.current;
@@ -495,6 +503,7 @@ function DraggableAnnotationBadge({
                 annotationIds: [badge.id],
                 numbers: [badge.number],
             }),
+            getPreviewColors: () => colorsRef.current,
         });
     }, [sessionId, badge.id, badge.number, file]);
 
@@ -519,12 +528,15 @@ function DraggableAnnotationBadge({
 function AnnotationSource({ sessionId, messageId, file, children }: Omit<AnnotationSourceProps, 'enabled'> & { sessionId: string; file?: FileAnnotationSourceProps['file'] }) {
     const items = useMessageAnnotations(sessionId);
     const annotations = React.useMemo(() => items.filter(a => a.messageId === messageId), [items, messageId]);
-    const allTransferred = useTransferredAnnotations(file ? undefined : sessionId);
+    const sideChatHost = useSideChatHost();
+    const transferOwnerId = sideChatHost?.parentSessionId === sessionId
+        ? (sideChatHost.parentRootSessionId ?? sessionId)
+        : sessionId;
+    const allTransferred = useTransferredAnnotations(file ? undefined : transferOwnerId);
     const transferredForMessage = React.useMemo(
         () => (file ? [] : allTransferred.filter(entry => entry.annotation.messageId === messageId)),
         [allTransferred, file, messageId],
     );
-    const sideChatHost = useSideChatHost();
     const moveToSideChat = !file && sideChatHost?.parentSessionId === sessionId ? sideChatHost.moveAnnotationsToSideChat : undefined;
     const ui = useFileAnnotationUi(sessionId);
     const marking = !!file && ui.marking;
@@ -539,7 +551,7 @@ function AnnotationSource({ sessionId, messageId, file, children }: Omit<Annotat
     const [hover, setHover] = React.useState<Box | null>(null);
     const [activeBox, setActiveBox] = React.useState<Box | null>(null);
     const [badges, setBadges] = React.useState<Array<{ id: string; top: number; left: number; number: number }>>([]);
-    const [transferredBadges, setTransferredBadges] = React.useState<Array<{ id: string; top: number; number: number; targetTitle: string; tabId: string }>>([]);
+    const [transferredBadges, setTransferredBadges] = React.useState<Array<{ id: string; top: number; number: number; targetTitle: string; tabId: string; targetSessionId?: string }>>([]);
     const request = React.useSyncExternalStore(subscribeEditor, getEditor, () => null);
     const editedItem = !file && request?.focus && request.focus === root.current ? editingItem(sessionId, annotations, request) : undefined;
     const pending = request?.sessionId === sessionId && request.selection?.messageId === messageId ? request.selection : null;
@@ -575,6 +587,7 @@ function AnnotationSource({ sessionId, messageId, file, children }: Omit<Annotat
                     top: rect.bottom - 24 - base.top,
                     targetTitle: entry.targetTitle,
                     tabId: entry.tabId,
+                    targetSessionId: entry.targetSessionId,
                 });
             }
             if (pending) {
@@ -710,6 +723,7 @@ function AnnotationSource({ sessionId, messageId, file, children }: Omit<Annotat
                 sessionId={sessionId}
                 badge={badge}
                 file={file}
+                previewColors={{ background: c.button.primary.background, color: c.button.primary.tint, borderColor: c.divider }}
                 onMouseEnter={() => { if (file && !editRequest) fileAnnotationUi.update(sessionId, { activeId: badge.id }); }}
                 onFocus={() => { if (file && !editRequest) fileAnnotationUi.update(sessionId, { activeId: badge.id }); }}
                 onClick={event => {
@@ -726,7 +740,7 @@ function AnnotationSource({ sessionId, messageId, file, children }: Omit<Annotat
                 data-testid="annotation-transferred-badge"
                 aria-label={t('messageAnnotations.movedToSideChat', { title: badge.targetTitle })}
                 title={t('messageAnnotations.movedToSideChat', { title: badge.targetTitle })}
-                onClick={() => sideChatHost?.focusSideChatTab(badge.tabId)}
+                onClick={() => sideChatHost?.focusSideChatTab(badge.tabId, badge.targetSessionId)}
                 style={{
                     ...button,
                     position: 'absolute',
@@ -771,11 +785,13 @@ export function restoreAnnotatedMessage(sessionId: string, annotations: readonly
 export function transferMessageAnnotations(fromSessionId: string, toSessionId: string, ids: readonly string[]): readonly MessageAnnotation[] {
     return annotationDraftStore.transfer(fromSessionId, toSessionId, ids);
 }
+export function transferMessageAnnotationsAtomic(fromSessionId: string, toSessionId: string, ids: readonly string[]): Promise<readonly MessageAnnotation[]> {
+    return annotationDraftStore.transferAtomic(fromSessionId, toSessionId, ids);
+}
 export function getMessageAnnotationsSnapshot(sessionId: string): readonly MessageAnnotation[] {
     return annotationDraftStore.getSnapshot(sessionId);
 }
-export function prepareAnnotatedMessage(sessionId: string, text: string) {
-    const snapshot = annotationDraftStore.getSnapshot(sessionId);
+export function formatAnnotatedMessageFromSnapshot(sessionId: string, text: string, snapshot: readonly MessageAnnotation[]) {
     const labels = { intro: t('messageAnnotations.promptIntro'), annotation: t('messageAnnotations.annotation'), quote: t('messageAnnotations.selectedText'), comment: t('messageAnnotations.yourComment'), explain: t('messageAnnotations.explain'), additional: t('messageAnnotations.additional'), fileInstructions: t('messageAnnotations.fileInstructions'), fileReview: t('messageAnnotations.fileReview') };
     return {
         text: formatAnnotatedMessage(text, snapshot, labels),
@@ -784,4 +800,7 @@ export function prepareAnnotatedMessage(sessionId: string, text: string) {
         annotationReview: createAnnotationReview(text, snapshot, labels),
         commit: () => annotationDraftStore.clearSubmitted(sessionId, snapshot),
     };
+}
+export function prepareAnnotatedMessage(sessionId: string, text: string) {
+    return formatAnnotatedMessageFromSnapshot(sessionId, text, annotationDraftStore.getSnapshot(sessionId));
 }

@@ -30,7 +30,7 @@ function isVariants(value: unknown): value is BringBackVariants {
     return typeof v.balanced === 'string' && typeof v.compact === 'string' && typeof v.detailed === 'string';
 }
 
-function isBringBackSnippet(value: unknown): value is BringBackSnippet {
+export function isBringBackSnippet(value: unknown): value is BringBackSnippet {
     if (!value || typeof value !== 'object') return false;
     const s = value as Partial<BringBackSnippet>;
     return typeof s.id === 'string'
@@ -99,13 +99,15 @@ export function createBringBackDraftStore(deps: {
         add(sessionId: string, input: NewBringBackSnippetInput): BringBackSnippet {
             guard();
             const variant = input.variant ?? 'balanced';
+            const selectedBody = input.variants[variant]?.trim();
+            if (!selectedBody) throw new Error('Empty bring-back snippet');
             const item: BringBackSnippet = {
                 id: deps.newId(),
                 sourceSessionId: input.sourceSessionId,
                 sourceTitle: input.sourceTitle,
                 ...(input.sourceAgentLabel ? { sourceAgentLabel: input.sourceAgentLabel } : {}),
                 kind: input.kind,
-                text: input.variants[variant],
+                text: selectedBody,
                 variant,
                 variants: input.variants,
                 createdAt: now(),
@@ -114,16 +116,18 @@ export function createBringBackDraftStore(deps: {
             save(sessionId, [...load(sessionId), item]);
             return item;
         },
-        updateText(sessionId: string, id: string, text: string): void {
+        updateText(sessionId: string, id: string, text: string, variant?: BringBackVariant): void {
             guard();
             const list = load(sessionId);
             const index = list.findIndex(item => item.id === id);
             if (index < 0) return;
             const current = list[index];
             const trimmed = text.trim();
-            if (!trimmed || trimmed === current.text) return;
+            if (!trimmed) return;
+            const nextVariant = variant ?? current.variant;
+            if (trimmed === current.text && nextVariant === current.variant) return;
             const next = [...list];
-            next[index] = { ...current, text: trimmed, revision: current.revision + 1 };
+            next[index] = { ...current, text: trimmed, variant: nextVariant, revision: current.revision + 1 };
             save(sessionId, next);
         },
         selectVariant(sessionId: string, id: string, variant: BringBackVariant): void {
@@ -132,7 +136,8 @@ export function createBringBackDraftStore(deps: {
             const index = list.findIndex(item => item.id === id);
             if (index < 0) return;
             const current = list[index];
-            const nextText = current.variants[variant];
+            const nextText = current.variants[variant]?.trim();
+            if (!nextText) return;
             const next = [...list];
             next[index] = {
                 ...current,
@@ -150,7 +155,22 @@ export function createBringBackDraftStore(deps: {
             guard();
             if (submitted.length === 0) return;
             const versions = new Map(submitted.map(item => [item.id, item.revision]));
-            save(sessionId, load(sessionId).filter(item => versions.get(item.id) !== item.revision));
+            const current = load(sessionId);
+            const remaining = current.filter(item => versions.get(item.id) !== item.revision);
+            if (remaining.length === current.length) return;
+            // The message has already been accepted by the queue. Retire submitted
+            // revisions in memory even if durable cleanup fails, so a subsequent send
+            // can never silently re-attach the already-accepted snippet.
+            try {
+                save(sessionId, remaining);
+            } catch (error) {
+                if (!deps.isCurrent || deps.isCurrent()) {
+                    const next = remaining.length ? remaining : EMPTY_BRING_BACK_SNIPPETS;
+                    cache.set(sessionId, next);
+                    notify();
+                }
+                throw error;
+            }
         },
         restore(sessionId: string, restored: readonly BringBackSnippet[]): void {
             guard();
@@ -163,26 +183,43 @@ export function createBringBackDraftStore(deps: {
     };
 }
 
-export function formatBringBackMessage(
-    text: string,
-    snippets: readonly BringBackSnippet[],
+export function formatBringBackLiteralPrefix(
+    snippets: readonly BringBackSnippet[] | undefined,
     intro: string,
-): { text: string; displayText: string } {
-    if (snippets.length === 0) {
-        return { text, displayText: text };
-    }
-    const blocks = snippets.map((snippet, index) => {
+): string | undefined {
+    const valid = (snippets ?? []).filter(snippet => snippet.text.trim().length > 0);
+    if (valid.length === 0) return undefined;
+    const blocks = valid.map((snippet, index) => {
         const meta = snippet.sourceAgentLabel
             ? `${snippet.sourceTitle} (${snippet.sourceAgentLabel})`
             : snippet.sourceTitle;
         return `[${index + 1}] ${meta}\n${snippet.text.trim()}`;
     });
-    const header = `${intro}\n\n${blocks.join('\n\n')}`;
-    const trimmed = text.trim();
-    const modelText = trimmed ? `${header}\n\n${trimmed}` : header;
-    const compactDisplayRefs = snippets
+    return `${intro}\n\n${blocks.join('\n\n')}`;
+}
+
+export function formatBringBackDisplayPrefix(
+    snippets: readonly BringBackSnippet[] | undefined,
+): string | undefined {
+    const valid = (snippets ?? []).filter(snippet => snippet.text.trim().length > 0);
+    if (valid.length === 0) return undefined;
+    return valid
         .map(snippet => `📎 ${snippet.sourceTitle}\n${snippet.text.trim()}`)
         .join('\n\n');
-    const displayText = trimmed ? `${compactDisplayRefs}\n\n${trimmed}` : compactDisplayRefs;
+}
+
+export function formatBringBackMessage(
+    text: string,
+    snippets: readonly BringBackSnippet[],
+    intro: string,
+): { text: string; displayText: string } {
+    const literalPrefix = formatBringBackLiteralPrefix(snippets, intro);
+    const displayPrefix = formatBringBackDisplayPrefix(snippets);
+    if (!literalPrefix || !displayPrefix) {
+        return { text, displayText: text };
+    }
+    const trimmed = text.trim();
+    const modelText = trimmed ? `${literalPrefix}\n\n${trimmed}` : literalPrefix;
+    const displayText = trimmed ? `${displayPrefix}\n\n${trimmed}` : displayPrefix;
     return { text: modelText, displayText };
 }

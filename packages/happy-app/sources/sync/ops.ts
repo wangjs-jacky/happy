@@ -1349,10 +1349,16 @@ export type ForkOptions = {
     targetDirectory?: string;
     /** Optional target agent override for cross-agent portable forks (e.g., AGY -> Codex). */
     targetAgent?: 'claude' | 'codex' | 'gemini' | 'antigravity' | 'opencode';
-    /** Explicit target model/effort overrides when spawning on a different agent. */
+    /** Explicit target model/effort/permission overrides when spawning on a different agent. */
     targetModelMode?: string | null;
     targetEffortLevel?: string | null;
     targetFastMode?: boolean;
+    targetPermissionMode?: string | null;
+    /** Codex account binding & Magpie connection pins to prevent silent profile drift. */
+    expectedCodexAccountProfileId?: string | null;
+    magpieModel?: string | null;
+    /** Resume hydration/attachment against an already-spawned target session instead of spawning a duplicate worker. */
+    existingTargetSessionId?: string;
     /** Optional side-chat linkage metadata written onto the forked session. */
     sideChat?: SideChatMetadata;
     /** Override whether to seed the one-shot UI handoff archive (side chats default to clean UI). */

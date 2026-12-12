@@ -61,4 +61,27 @@ describe('summarizeSideChat', () => {
         expect(variants!.balanced).toContain('• First conclusion.');
         expect(variants!.detailed).toContain('`ops.ts`');
     });
+
+    it('falls back to literal code lines instead of returning empty variants for code-only replies (R1-P2-4)', () => {
+        const codeReply = [
+            '```ts',
+            'export function chunkRead(path: string) {',
+            '    return readFileChunk(path, 256 * 1024);',
+            '}',
+            '```',
+        ].join('\n');
+        const single = buildSingleReplyVariants(codeReply);
+        expect(single).not.toBeNull();
+        expect(single!.compact.trim().length).toBeGreaterThan(0);
+        expect(single!.balanced.trim().length).toBeGreaterThan(0);
+        expect(single!.detailed.trim().length).toBeGreaterThan(0);
+        expect(single!.balanced).toContain('readFileChunk');
+
+        const fromTranscript = buildSideChatSummaryVariants([
+            { kind: 'agent-text', id: 'code-only', localId: null, createdAt: 1, text: codeReply },
+        ]);
+        expect(fromTranscript).not.toBeNull();
+        expect(fromTranscript!.compact.trim().length).toBeGreaterThan(0);
+        expect(fromTranscript!.balanced).toContain('chunkRead');
+    });
 });

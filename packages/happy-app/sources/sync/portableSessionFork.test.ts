@@ -311,6 +311,75 @@ describe('independent portable session fork', () => {
         expect(m.updateSessionEffortLevel).toHaveBeenCalledWith('target', null);
         expect(m.updateSessionFastMode).toHaveBeenCalledWith('target', false);
     });
+
+    it('preserves restrictive read-only permissions across agents and fails closed when target cannot enforce read-only (R1-P1-6)', async () => {
+        const { resolveForkPermissionMode, forkPortableSession } = await import('./portableSessionFork');
+        expect(resolveForkPermissionMode({ sourceAgent: 'codex', targetAgent: 'claude', sourcePermissionMode: 'read-only' })).toBe('plan');
+        expect(resolveForkPermissionMode({ sourceAgent: 'claude', targetAgent: 'codex', sourcePermissionMode: 'plan' })).toBe('read-only');
+        expect(() => resolveForkPermissionMode({ sourceAgent: 'codex', targetAgent: 'opencode', sourcePermissionMode: 'read-only' }))
+            .toThrow('portable-fork-permission-policy-required');
+        expect(resolveForkPermissionMode({ sourceAgent: 'codex', targetAgent: 'opencode', sourcePermissionMode: 'read-only', explicitTargetPermissionMode: 'default' })).toBe('default');
+
+        // Codex read-only parent forked into Claude applies 'plan', not raw 'read-only'
+        m.sessions.source.metadata.flavor = 'codex';
+        m.sessions.source.permissionMode = 'read-only';
+        const res = await forkPortableSession({ ...source, kind: 'codex' }, { targetAgent: 'claude' });
+        expect(res).toEqual({ type: 'success', sessionId: 'target' });
+        expect(m.updateSessionPermissionMode).toHaveBeenCalledWith('target', 'plan');
+
+        // Codex read-only parent forked into OpenCode without explicit targetPermissionMode fails before spawn
+        m.spawn.mockClear();
+        const blocked = await forkPortableSession({ ...source, kind: 'codex' }, { targetAgent: 'opencode' });
+        expect(blocked).toMatchObject({ type: 'error', errorMessage: 'portable-fork-permission-policy-required' });
+        expect(m.spawn).not.toHaveBeenCalled();
+    });
+
+    it('reuses existingTargetSessionId without spawning twice, passes Codex/Magpie binding, and stamps sideChat before upload (R1-P1-2, R1-P1-5)', async () => {
+        const { forkPortableSession } = await import('./portableSessionFork');
+        const sideChat = { version: 1 as const, parentSessionId: 'source', launchRequestId: 'launch-1' };
+
+        // Native Codex forwards expectedCodexAccountProfileId and stamps sideChat before context upload
+        m.corruptCommit = true;
+        const first = await forkPortableSession(source, {
+            targetAgent: 'codex',
+            expectedCodexAccountProfileId: 'prof-A',
+            sideChat,
+        });
+        expect(first).toMatchObject({ type: 'error', sessionId: 'target' });
+        expect(m.spawn).toHaveBeenCalledTimes(1);
+        expect(m.spawn).toHaveBeenCalledWith(expect.objectContaining({
+            agent: 'codex',
+            expectedCodexAccountProfileId: 'prof-A',
+        }));
+        // sideChat metadata MUST already be stamped on target even though context upload failed (prevents leaking to main sidebar)
+        expect(m.sessions.target.metadata.sideChat).toEqual(sideChat);
+
+        // Retry with existingTargetSessionId must NOT call spawn again
+        m.corruptCommit = false;
+        const retry = await forkPortableSession(source, {
+            targetAgent: 'codex',
+            existingTargetSessionId: 'target',
+            expectedCodexAccountProfileId: 'prof-A',
+            sideChat,
+        });
+        expect(retry).toEqual({ type: 'success', sessionId: 'target' });
+        expect(m.spawn).toHaveBeenCalledTimes(1);
+        expect(m.sessions.target.metadata.portableFork).toBe(1);
+
+        // Magpie Codex passes magpieModel and explicitly clears expectedCodexAccountProfileId to null
+        m.spawn.mockClear();
+        const magpieRes = await forkPortableSession(source, {
+            targetAgent: 'codex',
+            magpieModel: 'magpie-pro',
+            sideChat,
+        });
+        expect(magpieRes).toEqual({ type: 'success', sessionId: 'target' });
+        expect(m.spawn).toHaveBeenCalledWith(expect.objectContaining({
+            agent: 'codex',
+            magpieModel: 'magpie-pro',
+            expectedCodexAccountProfileId: null,
+        }));
+    });
 });
 afterEach(() => {
     resetPortableForkRuntime();

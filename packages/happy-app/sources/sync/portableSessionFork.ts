@@ -1,5 +1,6 @@
 import { assertAccountRuntime, getRuntimeAccountSelection } from '@/auth/accountRuntime';
 import { isMachineOnline } from '@/utils/machineUtils';
+import { getAgentPermissionModeForTaskLevel, getTaskPermissionLevelForAgentMode } from '@/utils/taskPermissionModes';
 import { storage } from './storage';
 import type { Metadata } from './storageTypes';
 import { sync } from './sync';
@@ -57,6 +58,43 @@ export async function listPortableForkPoints(sessionId: string): Promise<{ id: s
         .map(item => ({ id: `seq:${item.seq}`, text: item.text, timestamp: 0 }));
 }
 
+/**
+ * Resolves the child session's permission mode when forking across coding agents.
+ * Never silently weakens a restrictive (`read-only` / `plan`) policy into a write-capable mode.
+ */
+export function resolveForkPermissionMode(args: {
+    sourceAgent: PortableForkAgent;
+    targetAgent: PortableForkAgent;
+    sourcePermissionMode: string | null | undefined;
+    explicitTargetPermissionMode?: string | null;
+}): string | null {
+    const { sourceAgent, targetAgent, sourcePermissionMode, explicitTargetPermissionMode } = args;
+    if (explicitTargetPermissionMode !== undefined) {
+        return explicitTargetPermissionMode;
+    }
+    if (!sourcePermissionMode) return null;
+    if (sourceAgent === targetAgent) return sourcePermissionMode;
+
+    if (sourcePermissionMode === 'read-only' || sourcePermissionMode === 'plan') {
+        if (targetAgent === 'codex') return 'read-only';
+        if (targetAgent === 'claude' || targetAgent === 'antigravity') return 'plan';
+        throw new Error('portable-fork-permission-policy-required');
+    }
+
+    const level = getTaskPermissionLevelForAgentMode(sourceAgent, sourcePermissionMode);
+    if (!level) {
+        return getAgentPermissionModeForTaskLevel(targetAgent, 'confirm') ?? null;
+    }
+    if (level === 'automatic') {
+        return getAgentPermissionModeForTaskLevel(targetAgent, 'automatic')
+            ?? getAgentPermissionModeForTaskLevel(targetAgent, 'confirm')
+            ?? null;
+    }
+    return getAgentPermissionModeForTaskLevel(targetAgent, level)
+        ?? getAgentPermissionModeForTaskLevel(targetAgent, 'confirm')
+        ?? null;
+}
+
 /** A new provider session receives a verified immutable prefix, with no writes
  * to the parent or its logical conversation authority and no provider resume. */
 export async function forkPortableSession(source: PortableForkSource, options: ForkOptions = {}): Promise<SpawnSessionResult> {
@@ -96,9 +134,15 @@ export async function forkPortableSession(source: PortableForkSource, options: F
         const portableForkMeta = {
             ...(options.cutAfterMessageId ? { forkedFromMessageId: options.forkedFromMessageId ?? options.cutAfterMessageId } : {}),
         };
+        const resolvedPermissionMode = resolveForkPermissionMode({
+            sourceAgent: source.kind,
+            targetAgent,
+            sourcePermissionMode: original?.permissionMode,
+            explicitTargetPermissionMode: options.targetPermissionMode,
+        });
         const applyInheritedModes = (sessionId: string) => {
             const current = storage.getState();
-            current.updateSessionPermissionMode(sessionId, original?.permissionMode ?? null);
+            current.updateSessionPermissionMode(sessionId, resolvedPermissionMode);
             if (sameAgent) {
                 current.updateSessionModelMode(sessionId, options.targetModelMode !== undefined ? options.targetModelMode : (original?.modelMode ?? null));
                 current.updateSessionEffortLevel(sessionId, options.targetEffortLevel !== undefined ? options.targetEffortLevel : (original?.effortLevel ?? null));
@@ -110,6 +154,17 @@ export async function forkPortableSession(source: PortableForkSource, options: F
                 current.updateSessionFastMode(sessionId, options.targetFastMode ?? false);
             }
         };
+        const buildSpawnOptions = () => ({
+            machineId: source.machineId,
+            directory: options.targetDirectory ?? source.directory,
+            agent: targetAgent,
+            approvedNewDirectoryCreation: false,
+            ...(targetAgent === 'codex' && options.magpieModel
+                ? { magpieModel: options.magpieModel, expectedCodexAccountProfileId: null as null }
+                : targetAgent === 'codex' && options.expectedCodexAccountProfileId !== undefined
+                    ? { expectedCodexAccountProfileId: options.expectedCodexAccountProfileId }
+                    : {}),
+        });
         const stampInitialSideChatMetadata = async (sessionId: string) => {
             if (!options.sideChat) return;
             const live = storage.getState().sessions[sessionId];
@@ -143,12 +198,9 @@ export async function forkPortableSession(source: PortableForkSource, options: F
                 boundary ? { boundary } : undefined,
             );
             void preparePromise.catch(() => {});
-            const spawned = await machineSpawnNewSession({
-                machineId: source.machineId,
-                directory: options.targetDirectory ?? source.directory,
-                agent: targetAgent,
-                approvedNewDirectoryCreation: false,
-            });
+            const spawned = options.existingTargetSessionId
+                ? ({ type: 'success' as const, sessionId: options.existingTargetSessionId })
+                : await machineSpawnNewSession(buildSpawnOptions());
             if (spawned.type !== 'success') return spawned;
             targetId = spawned.sessionId;
             if (!await ensureSessionHydratedWithRetry(targetId)) {
@@ -210,13 +262,17 @@ export async function forkPortableSession(source: PortableForkSource, options: F
         );
         prepared.assertCurrent();
         assertSource();
-        const spawned = await machineSpawnNewSession({ machineId: source.machineId,
-            directory: options.targetDirectory ?? source.directory, agent: targetAgent, approvedNewDirectoryCreation: false });
+        const spawned = options.existingTargetSessionId
+            ? ({ type: 'success' as const, sessionId: options.existingTargetSessionId })
+            : await machineSpawnNewSession(buildSpawnOptions());
         if (spawned.type !== 'success') return spawned;
         targetId = spawned.sessionId;
         if (!await ensureSessionHydratedWithRetry(targetId)) return { type: 'error', errorCode: 'session-hydration-failed',
             errorMessage: 'session-hydration-failed', sessionId: targetId };
         assertAccountRuntime();
+        // Stamp sideChat metadata immediately after hydration so a failed context attach
+        // never leaks an unattached child as a top-level sidebar chat.
+        await stampInitialSideChatMetadata(targetId);
         await attachSessionContinuationContext(targetId, source.sessionId, prepared, {
             portableFork: portableForkMeta,
             sideChat: options.sideChat,

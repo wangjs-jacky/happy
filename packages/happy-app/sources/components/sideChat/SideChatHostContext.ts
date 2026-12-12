@@ -2,8 +2,9 @@ import * as React from 'react';
 
 export type SideChatHostContextValue = {
     parentSessionId: string;
+    parentRootSessionId?: string;
     moveAnnotationsToSideChat: (ids: string[]) => void;
-    focusSideChatTab: (tabId: string) => void;
+    focusSideChatTab: (tabId: string, targetSessionId?: string) => void;
     openSideChatPanel: () => void;
 };
 

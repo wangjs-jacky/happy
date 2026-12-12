@@ -3,7 +3,7 @@ import { getSideChatMetadata, isSideChatSession, isUnpromotedSideChat, SideChatM
 
 describe('sideChat metadata schema', () => {
     it('validates minimal and promoted sideChat metadata', () => {
-        const unpromoted = { version: 1, parentSessionId: 'parent-1', originTitle: 'RPC 排查' };
+        const unpromoted = { version: 1, parentSessionId: 'parent-1', originTitle: 'RPC 排查', launchRequestId: 'req-123' };
         expect(SideChatMetadataSchema.safeParse(unpromoted).success).toBe(true);
         expect(isSideChatSession({ sideChat: unpromoted })).toBe(true);
         expect(isUnpromotedSideChat({ sideChat: unpromoted })).toBe(true);

@@ -107,6 +107,70 @@ describe('annotation draft ownership and submission', () => {
         expect(store.getSnapshot('side-1').map(item => item.id)).toEqual([a1.id, a2.id]);
         expect(JSON.parse(disk.get('side-1')!).items.map((item: any) => item.id)).toEqual([a1.id, a2.id]);
     });
+
+    it('commits transferAtomic via a single durable writeBatch and notifies listeners only after commit resolves', async () => {
+        const disk = new Map<string, string>();
+        let id = 0;
+        let failBatch = false;
+        let releaseBatch: (() => void) | null = null;
+        let batchCalls = 0;
+        const store = createAnnotationDraftStore({
+            read: key => disk.get(key),
+            write: (key, value) => { disk.set(key, value); },
+            writeBatch: async (entries) => {
+                batchCalls++;
+                if (releaseBatch !== null) {
+                    await new Promise<void>(resolve => { releaseBatch = resolve; });
+                }
+                if (failBatch) throw new Error('idb transaction aborted');
+                for (const entry of entries) disk.set(entry.sessionId, entry.value);
+            },
+            newId: () => `ann-${++id}`,
+        });
+        const a1 = store.add('main', selection, 'explain 1');
+        const a2 = store.add('main', { ...selection, messageId: 'reply-b' }, 'explain 2');
+
+        let listenerCalls = 0;
+        store.subscribe(() => { listenerCalls++; });
+
+        // Failed atomic batch must leave both cache and disk completely untouched and fire 0 notifications
+        failBatch = true;
+        await expect(store.transferAtomic('main', 'side-1', [a1.id])).rejects.toThrow('idb transaction aborted');
+        expect(batchCalls).toBe(1);
+        expect(listenerCalls).toBe(0);
+        expect(store.getSnapshot('main').map(item => item.id)).toEqual([a1.id, a2.id]);
+        expect(store.getSnapshot('side-1')).toEqual([]);
+        expect(disk.get('side-1')).toBeUndefined();
+
+        // Pending atomic batch must NOT mutate cache or fire listeners before commit resolves
+        failBatch = false;
+        let resolvePending!: () => void;
+        releaseBatch = () => {};
+        const pendingStore = createAnnotationDraftStore({
+            read: key => disk.get(key),
+            write: (key, value) => { disk.set(key, value); },
+            writeBatch: async (entries) => {
+                await new Promise<void>(resolve => { resolvePending = resolve; });
+                for (const entry of entries) disk.set(entry.sessionId, entry.value);
+            },
+            newId: () => `ann-${++id}`,
+        });
+        let pendingNotifications = 0;
+        pendingStore.subscribe(() => { pendingNotifications++; });
+        const transferPromise = pendingStore.transferAtomic('main', 'side-1', [a1.id]);
+        await Promise.resolve();
+        expect(pendingNotifications).toBe(0);
+        expect(pendingStore.getSnapshot('main').map(item => item.id)).toEqual([a1.id, a2.id]);
+        expect(pendingStore.getSnapshot('side-1')).toEqual([]);
+
+        resolvePending();
+        const moved = await transferPromise;
+        expect(moved.map(item => item.id)).toEqual([a1.id]);
+        expect(pendingNotifications).toBe(1);
+        expect(pendingStore.getSnapshot('main').map(item => item.id)).toEqual([a2.id]);
+        expect(pendingStore.getSnapshot('side-1').map(item => item.id)).toEqual([a1.id]);
+        expect(JSON.parse(disk.get('side-1')!).items.map((item: any) => item.id)).toEqual([a1.id]);
+    });
 });
 
 describe('workspace file annotations', () => {

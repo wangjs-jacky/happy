@@ -1,8 +1,8 @@
 import { draggable, dropTargetForElements, type ElementDragPayload } from '@atlaskit/pragmatic-drag-and-drop/adapter/element-adapter';
 import { setCustomNativeDragPreview } from '@atlaskit/pragmatic-drag-and-drop/element/set-custom-native-drag-preview';
-import type { AnnotationDragPayload } from './annotationDrag';
+import type { AnnotationDragPayload, AnnotationDragPreviewColors } from './annotationDrag';
 
-export type { AnnotationDragPayload };
+export type { AnnotationDragPayload, AnnotationDragPreviewColors };
 
 let activeDrag: AnnotationDragPayload | null = null;
 const dragListeners = new Set<() => void>();
@@ -40,11 +40,13 @@ function readAnnotationDragPayload(source: ElementDragPayload): AnnotationDragPa
 export function registerAnnotationDraggable({
     element,
     getPayload,
+    getPreviewColors,
     onDragStart,
     onDrop,
 }: {
     element: HTMLElement;
     getPayload: () => AnnotationDragPayload | null;
+    getPreviewColors?: () => AnnotationDragPreviewColors;
     onDragStart?: (payload: AnnotationDragPayload) => void;
     onDrop?: () => void;
 }): () => void {
@@ -58,6 +60,7 @@ export function registerAnnotationDraggable({
         onGenerateDragPreview: ({ nativeSetDragImage, source }) => {
             const payload = readAnnotationDragPayload(source);
             if (!payload) return;
+            const colors = getPreviewColors?.();
             setCustomNativeDragPreview({
                 nativeSetDragImage,
                 render: ({ container }) => {
@@ -66,11 +69,15 @@ export function registerAnnotationDraggable({
                     badge.textContent = payload.annotationIds.length > 1
                         ? `${payload.annotationIds.length} · ${nums}`
                         : (nums || '#');
+                    const forcedColors = typeof window !== 'undefined'
+                        && typeof window.matchMedia === 'function'
+                        && window.matchMedia('(forced-colors: active)').matches;
                     Object.assign(badge.style, {
                         padding: '6px 12px',
                         borderRadius: '999px',
-                        background: 'CanvasText',
-                        color: 'Canvas',
+                        background: forcedColors ? 'Canvas' : (colors?.background ?? 'CanvasText'),
+                        color: forcedColors ? 'CanvasText' : (colors?.color ?? 'Canvas'),
+                        border: `1px solid ${forcedColors ? 'CanvasText' : (colors?.borderColor ?? 'transparent')}`,
                         fontSize: '12px',
                         fontWeight: '600',
                         fontFamily: 'inherit',
@@ -96,12 +103,14 @@ export function registerAnnotationDraggable({
 export function registerAnnotationDropTarget({
     element,
     targetKey,
+    canDrop,
     onDragEnter,
     onDragLeave,
     onDrop,
 }: {
     element: HTMLElement;
     targetKey: string;
+    canDrop?: (payload: AnnotationDragPayload) => boolean;
     onDragEnter?: (payload: AnnotationDragPayload) => void;
     onDragLeave?: () => void;
     onDrop: (payload: AnnotationDragPayload) => void;
@@ -110,7 +119,8 @@ export function registerAnnotationDropTarget({
         element,
         canDrop: ({ source }) => {
             const payload = readAnnotationDragPayload(source);
-            return payload !== null && payload.sourceSessionId !== targetKey;
+            if (!payload || payload.sourceSessionId === targetKey) return false;
+            return canDrop ? canDrop(payload) : true;
         },
         getDropEffect: () => 'move',
         onDragEnter: ({ source }) => {
@@ -124,7 +134,7 @@ export function registerAnnotationDropTarget({
             const payload = readAnnotationDragPayload(source);
             setActiveDrag(null);
             onDragLeave?.();
-            if (payload && payload.sourceSessionId !== targetKey) {
+            if (payload && payload.sourceSessionId !== targetKey && (!canDrop || canDrop(payload))) {
                 onDrop(payload);
             }
         },

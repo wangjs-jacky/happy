@@ -5,6 +5,10 @@ export function flushDeviceStorageWrites(_store?: MMKV): Promise<void> { return 
 export function writeDeviceStorage(store: MMKV, key: string, value: string): Promise<void> {
     store.set(key, value); return flushDeviceStorageWrites(store);
 }
+export function writeDeviceStorageBatch(store: MMKV, entries: ReadonlyArray<{ key: string; value: string }>): Promise<void> {
+    for (const entry of entries) store.set(entry.key, entry.value);
+    return flushDeviceStorageWrites(store);
+}
 
 export async function listDeviceStorageIds(_prefix: string, _suffix: string): Promise<string[]> { return []; }
 export async function purgeAccountDeviceStorage(_scope: string): Promise<void> {}

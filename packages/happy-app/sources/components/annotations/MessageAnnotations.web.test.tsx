@@ -320,8 +320,10 @@ describe('side-chat draggable annotation pills and transferred indicators', () =
         expect(onMove).toHaveBeenCalledWith([first.id, second.id]);
     });
 
-    it('shows clickable muted transferred badges on parent messages that focus the target side chat tab', () => {
-        const sessionId = `side-transferred-${++session}`;
+    it('shows clickable muted transferred badges on parent messages that rebind and pass targetSessionId on click (R1-P2-1)', async () => {
+        const { rebindTransferredTarget } = await import('./annotationTransferTracker');
+        const rootId = `side-root-${++session}`;
+        const execId = `side-exec-${++session}`;
         const moved = {
             id: 'moved-1',
             messageId: 'reply',
@@ -332,23 +334,25 @@ describe('side-chat draggable annotation pills and transferred indicators', () =
             comment: '解释一下',
             revision: 0,
         };
-        recordTransferredAnnotations(sessionId, [{
+        recordTransferredAnnotations(rootId, [{
             annotation: moved,
             number: 3,
             targetKey: 'draft-1',
             targetTitle: '解释原理',
-            tabId: 'tab-3',
+            tabId: 'tab-draft-3',
         }]);
+        rebindTransferredTarget(rootId, 'draft-1', 'side-live-99', 'sc-session-side-live-99', 'side-live-99', '解释原理');
         const focusSideChatTab = vi.fn();
 
         act(() => root.render(
             <SideChatHostContext.Provider value={{
-                parentSessionId: sessionId,
+                parentSessionId: execId,
+                parentRootSessionId: rootId,
                 moveAnnotationsToSideChat: vi.fn(),
                 focusSideChatTab,
                 openSideChatPanel: vi.fn(),
             }}>
-                <AnnotatableMessage sessionId={sessionId} messageId="reply" enabled>
+                <AnnotatableMessage sessionId={execId} messageId="reply" enabled>
                     <p>应用<strong>版本</strong>说明代码。</p>
                 </AnnotatableMessage>
             </SideChatHostContext.Provider>,
@@ -358,6 +362,6 @@ describe('side-chat draggable annotation pills and transferred indicators', () =
         expect(transferredBadge).not.toBeNull();
         expect(transferredBadge.textContent).toBe('✓3');
         act(() => transferredBadge.click());
-        expect(focusSideChatTab).toHaveBeenCalledWith('tab-3');
+        expect(focusSideChatTab).toHaveBeenCalledWith('sc-session-side-live-99', 'side-live-99');
     });
 });
