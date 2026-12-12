@@ -761,11 +761,17 @@ describe('persisted delegation session recovery', () => {
         runtime.dispose();
     });
 
-    it('allows isolated worktree child directory when expectedDirectory matches, and mounts+verifies frozen parent history before posting turn 1', async () => {
-        const f = await fixture();
-        f.childMetadata.path = '/project--paws-task1';
-        f.childMetadata.portableContextProtocol = 1;
-        f.options.expectedDirectory = '/project--paws-task1';
+    it('binds machineClient receiver on callSessionRpc, verifies workspace binding, mounts+verifies frozen parent history, and persists attachedHistory only after ACK', async () => {
+        vi.spyOn(process, 'kill').mockReturnValue(true);
+        vi.mocked(axios.post).mockReset().mockResolvedValue({ status: 200, data: {} });
+        mocks.waitForReady.mockReset().mockResolvedValue(undefined);
+        const parentTracked: TrackedSession = { happySessionId: 'parent', pid: 111, startedBy: 'daemon',
+            encryption: { encryptionKey: new Uint8Array(32).fill(1), encryptionVariant: 'legacy', seq: 0, metadataVersion: 1, agentStateVersion: 1 } };
+        const childTracked: TrackedSession = { happySessionId: 'child', pid: 222, startedBy: 'daemon',
+            encryption: { encryptionKey: new Uint8Array(32).fill(2), encryptionVariant: 'legacy', seq: 0, metadataVersion: 1, agentStateVersion: 1 } };
+        const parentMetadata = { path: '/project', flavor: 'codex', machineId: 'machine', hostPid: 111 } as Metadata;
+        const childMetadata = { path: '/project--paws-task1', flavor: 'antigravity', machineId: 'machine', hostPid: 222,
+            parentSessionId: 'parent', delegatedTask: { taskId: 'task-one', parentSessionId: 'parent' }, portableContextProtocol: 1 } as Metadata;
         const archive = {
             snapshot: {
                 version: 1 as const,
@@ -779,60 +785,75 @@ describe('persisted delegation session recovery', () => {
         };
         const { createHash } = await import('node:crypto');
         const sha = createHash('sha256').update(JSON.stringify(archive)).digest('hex');
-        f.options.attachedHistory = { archive, sha256: sha };
-        f.rpc.mockImplementation((async (_id: string, _enc: unknown, method: string, body: unknown) => {
-            if (method === 'delegation-prepare') return { ...f.prepare };
-            if (method === 'portable-context-upload') {
-                const req = body as { action: string };
-                if (req.action === 'append') return { success: true };
-                return {
-                    success: true,
-                    descriptor: {
-                        version: 1,
-                        id: archive.snapshot.id,
-                        sha256: sha,
-                        rootSessionId: 'parent',
-                        sourceSessionId: 'parent',
-                        heads: archive.snapshot.heads,
-                    },
-                };
-            }
-            if (method === 'portable-context-verify') {
-                return { verified: true, snapshotId: archive.snapshot.id, sha256: sha, total: 1 };
-            }
-            return { success: true };
-        }) as typeof f.rpc extends { mockImplementation(fn: infer F): unknown } ? F : never);
 
-        await f.deps.send('child', 'Run in worktree', localId, f.options);
-        const rpcMethods = f.rpc.mock.calls.map(call => call[2]);
-        expect(rpcMethods).toEqual(['delegation-prepare', 'portable-context-upload', 'portable-context-upload', 'portable-context-verify']);
+        // Use a real class instance that inspects `this.socket` inside callSessionRpc —
+        // passing callSessionRpc unbound would immediately throw TypeError!
+        const rpcCalls: string[] = [];
+        let failVerify = false;
+        class StatefulMachineClient {
+            private readonly socket = { connected: true };
+            isConnected() { return this.socket.connected; }
+            async callSessionRpc<T>(_id: string, _enc: unknown, method: string, body: unknown): Promise<T> {
+                if (!this.socket?.connected) throw new Error('Unbound receiver lost socket');
+                rpcCalls.push(method);
+                if (method === 'delegation-prepare') return { model: 'native-neon', effort: 'high' } as T;
+                if (method === 'portable-context-upload') {
+                    const req = body as { action: string };
+                    if (req.action === 'append') return { success: true } as T;
+                    return {
+                        success: true,
+                        descriptor: {
+                            version: 1, id: archive.snapshot.id, sha256: sha,
+                            rootSessionId: 'parent', sourceSessionId: 'parent', heads: archive.snapshot.heads,
+                        },
+                    } as T;
+                }
+                if (method === 'portable-context-verify') {
+                    if (failVerify) throw new Error('thread_read probe failed');
+                    return { verified: true, snapshotId: archive.snapshot.id, sha256: sha, total: 1 } as T;
+                }
+                return { success: true } as T;
+            }
+        }
+
+        const verifyWorkspace = vi.fn(async () => {});
+        const coordinator = {} as Awaited<ReturnType<typeof createDelegationService>>;
+        mocks.createService.mockResolvedValue(coordinator);
+        await createDaemonDelegationRuntime({
+            directory: '/private-test/delegation', machineId: 'machine', serverUrl: 'https://relay.test', token: 'relay-test-token',
+            verifyWorkspace,
+            api: { createCodexSessionGrant: vi.fn(async () => ({ grant: 'g' })) },
+            machineClient: new StatefulMachineClient() as unknown as Pick<ApiMachineClient, 'callSessionRpc' | 'isConnected'>,
+            findSession: id => id === 'parent' ? parentTracked : id === 'child' ? childTracked : undefined,
+            fetchSnapshot: async id => id === 'parent' ? { metadata: parentMetadata, agentState: null } : { metadata: childMetadata, agentState: null },
+            spawn: vi.fn(async () => ({ type: 'success' as const, sessionId: 'child' })),
+            retainRecoveredSession: vi.fn(),
+        });
+        const deps = (mocks.createService.mock.calls.at(-1)![0] as Parameters<typeof createDelegationService>[0]).deps;
+        const persistAttachedHistory = vi.fn(async () => {});
+        const workspace = { mode: 'worktree' as const, directory: '/project--paws-task1', sourceDirectory: '/project', worktreeRoot: '/project--paws-task1', branch: 'paws/task-1', baseCommit: 'abcdef1' };
+        const sendOptions: DelegationSendOptions = {
+            agent: 'antigravity', permissionMode: 'yolo', model: 'Neon', effort: 'high',
+            expectedDirectory: workspace.directory, workspace,
+            attachedHistory: { archive, sha256: sha },
+            delegation: binding,
+            persistPrepared: vi.fn(async () => {}),
+            persistAttachedHistory,
+            assertCurrent: vi.fn(async () => {}),
+        };
+
+        await deps.send('child', 'Run in worktree', localId, sendOptions);
+        expect(verifyWorkspace).toHaveBeenCalledWith({ workspace, actualDirectory: workspace.directory, expectBranch: true });
+        expect(rpcCalls).toEqual(['delegation-prepare', 'portable-context-upload', 'portable-context-upload', 'portable-context-verify']);
+        expect(persistAttachedHistory).toHaveBeenCalledWith(expect.objectContaining({ snapshotId: archive.snapshot.id, sha256: sha, itemCount: 1 }));
         expect(axios.post).toHaveBeenCalledTimes(1);
 
-        // If verification fails, never post turn 1.
+        // If verification fails, never persist attachedHistory and never post turn 1.
         vi.mocked(axios.post).mockClear();
-        f.rpc.mockImplementation((async (_id: string, _enc: unknown, method: string, body: unknown) => {
-            if (method === 'delegation-prepare') return { ...f.prepare };
-            if (method === 'portable-context-upload') {
-                const req = body as { action: string };
-                if (req.action === 'append') return { success: true };
-                return {
-                    success: true,
-                    descriptor: {
-                        version: 1,
-                        id: archive.snapshot.id,
-                        sha256: sha,
-                        rootSessionId: 'parent',
-                        sourceSessionId: 'parent',
-                        heads: archive.snapshot.heads,
-                    },
-                };
-            }
-            if (method === 'portable-context-verify') {
-                throw new Error('thread_read probe failed');
-            }
-            return { success: true };
-        }) as typeof f.rpc extends { mockImplementation(fn: infer F): unknown } ? F : never);
-        await expect(f.deps.send('child', 'Run in worktree', localId, f.options)).rejects.toMatchObject({ notDispatched: true });
+        persistAttachedHistory.mockClear();
+        failVerify = true;
+        await expect(deps.send('child', 'Run in worktree', localId, sendOptions)).rejects.toMatchObject({ notDispatched: true });
+        expect(persistAttachedHistory).not.toHaveBeenCalled();
         expect(axios.post).not.toHaveBeenCalled();
     });
 });

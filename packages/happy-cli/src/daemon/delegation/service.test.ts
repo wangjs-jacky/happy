@@ -673,9 +673,9 @@ describe('persistent delegation coordinator', () => {
         expect((await f.service.handle({ action: 'read', parentSessionId: f.parent.id, taskId: response.taskId! })).task?.status).toBe(cancelRequested ? 'cancelled' : 'completed');
     });
 
-    it('provisions isolated worktree, mounts frozen parent history + deterministic map, reuses bound worktree on revision, and fails loudly on mount error', async () => {
+    it('provisions isolated worktree, mounts frozen parent history + deterministic map, persists attachedHistory per version only after ACK, and forces fresh worker when revision requests new snapshot', async () => {
         const f = await fixture();
-        const cleanup = vi.fn(async () => {});
+        const cleanupWorkspace = vi.fn(async () => {});
         const workspace = {
             mode: 'worktree' as const,
             directory: '/project--paws-wt/packages/app',
@@ -684,24 +684,27 @@ describe('persistent delegation coordinator', () => {
             branch: 'paws/task-1234',
             baseCommit: 'abcdef1234567',
         };
-        const archive = {
+        const makeArchive = (id: string, seq: number, text: string) => ({
             snapshot: {
                 version: 1 as const,
-                id: '33333333-3333-4333-8333-333333333333',
+                id,
                 rootSessionId: f.parent.id,
                 sourceSessionId: f.parent.id,
-                heads: [{ sessionId: f.parent.id, afterSeq: 0, throughSeq: 5 }],
-                items: [{ id: `${f.parent.id}/2/0`, sourceSessionId: f.parent.id, seq: 2, role: 'user' as const, text: 'Keep Tab untouched' }],
+                heads: [{ sessionId: f.parent.id, afterSeq: 0, throughSeq: seq }],
+                items: [{ id: `${f.parent.id}/${seq}/0`, sourceSessionId: f.parent.id, seq, role: 'user' as const, text }],
             },
             blobKeys: {},
-        };
-        const sha = 'b'.repeat(64);
-        f.deps.prepareWorkspace = vi.fn(async () => ({ workspace, cleanup }));
+        });
+        const archive1 = makeArchive('33333333-3333-4333-8333-333333333333', 2, 'Keep Tab untouched');
+        const sha1 = 'b'.repeat(64);
+        f.deps.prepareWorkspace = vi.fn(async () => ({ workspace, created: true }));
+        f.deps.cleanupWorkspace = cleanupWorkspace;
         f.deps.prepareAttachedHistory = vi.fn(async () => ({
-            archive,
-            sha256: sha,
-            summary: { snapshotId: archive.snapshot.id, sha256: sha, sourceSessionId: f.parent.id, itemCount: 1, attachmentCount: 0 },
+            archive: archive1,
+            sha256: sha1,
+            summary: { snapshotId: archive1.snapshot.id, sha256: sha1, sourceSessionId: f.parent.id, itemCount: 1, attachmentCount: 0 },
             previewText: '--- Deterministic Context Map ---\nPinned key references:\n- Keep Tab untouched',
+            parentId: f.parent.id,
         }));
 
         const started = await f.service.handle({
@@ -720,39 +723,83 @@ describe('persistent delegation coordinator', () => {
         expect(started.success).toBe(true);
         const sent = await f.nextSent(0);
         expect(f.deps.prepareWorkspace).toHaveBeenCalledTimes(1);
-        expect(f.deps.spawn).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.anything(), { directory: workspace.directory });
-        expect(f.deps.prepareAttachedHistory).toHaveBeenCalledWith(expect.objectContaining({ id: f.parent.id }), { pinnedItemIds: [`${f.parent.id}/2/0`] });
+        expect(f.deps.spawn).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.anything(), {
+            directory: workspace.directory,
+            workspace,
+            expectInitialBranch: true,
+        });
+        expect(f.deps.prepareAttachedHistory).toHaveBeenCalledWith(
+            expect.objectContaining({ id: f.parent.id }),
+            expect.objectContaining({ pinnedItemIds: [`${f.parent.id}/2/0`], assertCurrent: expect.any(Function) }),
+        );
         expect(sent.options.expectedDirectory).toBe(workspace.directory);
-        expect(sent.options.attachedHistory).toEqual({ archive, sha256: sha });
+        expect(sent.options.workspace).toEqual(workspace);
+        expect(sent.options.attachedHistory).toEqual({ archive: archive1, sha256: sha1 });
         expect(sent.prompt).toContain('Workspace isolation: You are running in a dedicated Git worktree');
         expect(sent.prompt).toContain('Deterministic Context Map');
 
         finish(sent, 'Done in worktree');
         const completed = await f.service.handle({ action: 'read', parentSessionId: f.parent.id, protocolVersion: 3, taskId: started.taskId! });
         expect(completed.task?.workspace).toEqual(workspace);
-        expect(completed.task?.attachedHistory).toMatchObject({ snapshotId: archive.snapshot.id, sha256: sha });
+        expect(completed.task?.attachedHistory).toMatchObject({ snapshotId: archive1.snapshot.id, sha256: sha1 });
+        expect(completed.task?.history[0].attachedHistory).toMatchObject({ snapshotId: archive1.snapshot.id, sha256: sha1 });
 
-        // Kill first child so revision spawns fresh worker, verifying it reuses the exact bound worktree without provisioning a second one.
-        f.alive.delete(sent.child);
-        await f.service.workerExited(sent.child);
-        const rev = await f.service.handle({
+        // Revision 2 WITHOUT attachParentHistory reuses live child-1 and does NOT leak v1's attachedHistory onto v2.
+        const rev2 = await f.service.handle({
             action: 'start',
             parentSessionId: f.parent.id,
             protocolVersion: 3,
-            requestId: 'phase1-rev2',
+            requestId: 'phase1-rev2-reuse',
             intent: 'explicit',
             taskId: started.taskId!,
-            prompt: 'Address review comment',
+            prompt: 'Quick follow-up on live child',
             wait: false,
         });
-        expect(rev.success).toBe(true);
+        expect(rev2.success).toBe(true);
         const sent2 = await f.nextSent(1);
-        expect(f.deps.prepareWorkspace).toHaveBeenCalledTimes(1);
-        expect(f.deps.spawn).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), expect.anything(), { directory: workspace.directory });
-        expect(sent2.options.expectedDirectory).toBe(workspace.directory);
-        expect(cleanup).not.toHaveBeenCalled();
+        expect(sent2.child).toBe(sent.child);
+        finish(sent2, 'Follow-up done');
+        const completed2 = await f.service.handle({ action: 'read', parentSessionId: f.parent.id, protocolVersion: 3, taskId: started.taskId! });
+        expect(completed2.task?.attachedHistory).toBeUndefined();
+        expect(completed2.task?.history[0].attachedHistory).toBeDefined();
+        expect(completed2.task?.history[1].attachedHistory).toBeUndefined();
 
-        // Explicit failure when freezing parent history fails: never silently sends turn 1 without history.
+        // Revision 3 WITH attachParentHistory=true on a STILL-ALIVE child must NOT silently ignore attachParentHistory:
+        // it spawns a fresh child in the same bound worktree and mounts the new frozen snapshot!
+        const archive3 = makeArchive('55555555-5555-4555-8555-555555555555', 8, 'New decision');
+        const sha3 = 'c'.repeat(64);
+        f.deps.prepareAttachedHistory = vi.fn(async () => ({
+            archive: archive3,
+            sha256: sha3,
+            summary: { snapshotId: archive3.snapshot.id, sha256: sha3, sourceSessionId: f.parent.id, itemCount: 1, attachmentCount: 0 },
+            previewText: '--- Deterministic Context Map ---\nNew decision',
+            parentId: f.parent.id,
+        }));
+        const rev3 = await f.service.handle({
+            action: 'start',
+            parentSessionId: f.parent.id,
+            protocolVersion: 3,
+            requestId: 'phase1-rev3-fresh-history',
+            intent: 'explicit',
+            taskId: started.taskId!,
+            prompt: 'Re-run with newly frozen parent context',
+            attachParentHistory: true,
+            wait: false,
+        });
+        expect(rev3.success).toBe(true);
+        const sent3 = await f.nextSent(2);
+        expect(sent3.child).not.toBe(sent.child);
+        expect(f.deps.prepareWorkspace).toHaveBeenCalledTimes(1);
+        expect(f.deps.spawn).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), expect.anything(), {
+            directory: workspace.directory,
+            workspace,
+            expectInitialBranch: false,
+        });
+        expect(sent3.options.attachedHistory).toEqual({ archive: archive3, sha256: sha3 });
+        expect(cleanupWorkspace).not.toHaveBeenCalled();
+
+        // Explicit failure when freezing parent history fails: never silently sends turn 1, never persists fake attachedHistory, and reclaims unused worktree.
+        f.deps.prepareWorkspace = vi.fn(async () => ({ workspace, created: true }));
         f.deps.prepareAttachedHistory = vi.fn(async () => { throw new Error('Parent archive corrupted'); });
         const failed = await f.service.handle({
             action: 'start',
@@ -763,27 +810,29 @@ describe('persistent delegation coordinator', () => {
             route: { agent: 'codex' },
             prompt: 'Should fail loudly without sending',
             attachParentHistory: true,
+            workspaceIsolation: 'worktree',
             wait: true,
         });
         expect(failed.task?.status).toBe('failed');
         expect(failed.task?.error).toContain('Parent archive corrupted');
-        expect(f.sent).toHaveLength(2);
+        expect(failed.task?.attachedHistory).toBeUndefined();
+        expect(cleanupWorkspace).toHaveBeenCalledWith(workspace);
+        expect(f.sent).toHaveLength(3);
     });
 
-    it('cleans up newly provisioned worktree if spawn fails before dispatch', async () => {
+    it('reclaims newly provisioned worktree on pre-dispatch spawn failure and on unsent restart recovery', async () => {
         const f = await fixture();
-        const cleanup = vi.fn(async () => {});
-        f.deps.prepareWorkspace = vi.fn(async () => ({
-            workspace: {
-                mode: 'worktree' as const,
-                directory: '/project--paws-fail',
-                sourceDirectory: '/project',
-                worktreeRoot: '/project--paws-fail',
-                branch: 'paws/task-fail',
-                baseCommit: '1234567',
-            },
-            cleanup,
-        }));
+        const cleanupWorkspace = vi.fn(async () => {});
+        const workspace = {
+            mode: 'worktree' as const,
+            directory: '/project--paws-fail',
+            sourceDirectory: '/project',
+            worktreeRoot: '/project--paws-fail',
+            branch: 'paws/task-fail',
+            baseCommit: '1234567',
+        };
+        f.deps.prepareWorkspace = vi.fn(async () => ({ workspace, created: true }));
+        f.deps.cleanupWorkspace = cleanupWorkspace;
         vi.mocked(f.deps.spawn).mockRejectedValueOnce(new DelegationDeliveryError('Spawn preflight rejected', true));
 
         const res = await f.service.handle({
@@ -798,7 +847,10 @@ describe('persistent delegation coordinator', () => {
             wait: true,
         });
         expect(res.task?.status).toBe('failed');
-        expect(cleanup).toHaveBeenCalledTimes(1);
-        expect(res.task?.workspace).toBeUndefined();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(cleanupWorkspace).toHaveBeenCalledTimes(1);
+        expect(cleanupWorkspace).toHaveBeenCalledWith(workspace);
+        const reloaded = await f.service.handle({ action: 'read', parentSessionId: f.parent.id, protocolVersion: 3, taskId: res.taskId! });
+        expect(reloaded.task?.workspace).toBeUndefined();
     });
 });

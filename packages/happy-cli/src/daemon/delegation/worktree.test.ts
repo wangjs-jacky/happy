@@ -3,7 +3,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { cleanupUnusedDelegatedWorktree, provisionDelegatedWorkspace } from './worktree';
+import {
+    cleanupUnusedDelegatedWorktree,
+    provisionDelegatedWorkspace,
+    verifyDelegatedWorkspaceBinding,
+} from './worktree';
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -12,10 +16,10 @@ afterEach(() => {
     }
 });
 
-function createTempGitRepo(): { baseDir: string; repoDir: string; subdir: string; headCommit: string } {
+function createTempGitRepo(name = 'demo-repo'): { baseDir: string; repoDir: string; subdir: string; headCommit: string } {
     const baseDir = mkdtempSync(join(tmpdir(), 'paws-wt-test-'));
     tempDirs.push(baseDir);
-    const repoDir = join(baseDir, 'demo-repo');
+    const repoDir = join(baseDir, name);
     const subdir = join(repoDir, 'packages', 'app');
     mkdirSync(subdir, { recursive: true });
     execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir });
@@ -30,8 +34,8 @@ function createTempGitRepo(): { baseDir: string; repoDir: string; subdir: string
 }
 
 describe('delegated workspace isolation (Git worktree + auto detection)', () => {
-    it('creates an isolated sibling Git worktree on a new branch, preserves monorepo subdirectory, and cleans up cleanly', async () => {
-        const { repoDir, subdir, headCommit } = createTempGitRepo();
+    it('creates an isolated sibling Git worktree, verifies binding, protects dirty worktrees on cleanup, and safely reclaims clean ones', async () => {
+        const { subdir, headCommit } = createTempGitRepo();
         const provisioned = await provisionDelegatedWorkspace({
             taskId: '1234abcd-0000-4000-8000-000000000001',
             sourceDirectory: subdir,
@@ -45,19 +49,39 @@ describe('delegated workspace isolation (Git worktree + auto detection)', () => 
         expect(provisioned.workspace.directory).toBe(join(provisioned.workspace.worktreeRoot!, 'packages', 'app'));
         expect(existsSync(join(provisioned.workspace.directory, 'index.ts'))).toBe(true);
 
-        // Editing inside the isolated worktree leaves the parent working tree untouched.
+        // Verify canonical path + Git repository + branch binding.
+        await expect(verifyDelegatedWorkspaceBinding({
+            workspace: provisioned.workspace,
+            actualDirectory: provisioned.workspace.directory,
+            expectBranch: true,
+        })).resolves.toBeUndefined();
+
+        // Spoofed/mismatched directory must be rejected.
+        await expect(verifyDelegatedWorkspaceBinding({
+            workspace: provisioned.workspace,
+            actualDirectory: subdir,
+            expectBranch: true,
+        })).rejects.toThrow(/canonical directory does not match/);
+
+        // Editing inside the isolated worktree leaves parent untouched AND blocks unsafe cleanup.
         writeFileSync(join(provisioned.workspace.directory, 'index.ts'), 'export const v = 2;\n');
         expect(readFileSync(join(subdir, 'index.ts'), 'utf8')).toBe('export const v = 1;\n');
+        expect(await cleanupUnusedDelegatedWorktree({ workspace: provisioned.workspace })).toEqual({ removed: false, reason: 'dirty' });
+        expect(existsSync(provisioned.workspace.worktreeRoot!)).toBe(true);
 
-        await cleanupUnusedDelegatedWorktree({
-            worktreeRoot: provisioned.workspace.worktreeRoot!,
-            sourceDirectory: repoDir,
-            branch: provisioned.workspace.branch,
-        });
+        // Committing inside the worktree also blocks unsafe cleanup.
+        execFileSync('git', ['add', '.'], { cwd: provisioned.workspace.worktreeRoot! });
+        execFileSync('git', ['commit', '-m', 'child edit'], { cwd: provisioned.workspace.worktreeRoot! });
+        expect(await cleanupUnusedDelegatedWorktree({ workspace: provisioned.workspace })).toEqual({ removed: false, reason: 'has-commits' });
+        expect(existsSync(provisioned.workspace.worktreeRoot!)).toBe(true);
+
+        // Resetting back to baseCommit makes safe cleanup succeed without --force/-D.
+        execFileSync('git', ['reset', '--hard', headCommit], { cwd: provisioned.workspace.worktreeRoot! });
+        expect(await cleanupUnusedDelegatedWorktree({ workspace: provisioned.workspace })).toEqual({ removed: true });
         expect(existsSync(provisioned.workspace.worktreeRoot!)).toBe(false);
     });
 
-    it('resolves isolation="auto" to worktree inside a Git repo and to shared inside a non-Git directory', async () => {
+    it('resolves isolation="auto" to worktree inside a Git repo and to shared inside a confirmed non-Git directory, while failing on real git/path errors', async () => {
         const { repoDir } = createTempGitRepo();
         const gitResult = await provisionDelegatedWorkspace({
             taskId: 'aaaa1111-0000-4000-8000-000000000002',
@@ -66,11 +90,7 @@ describe('delegated workspace isolation (Git worktree + auto detection)', () => 
         });
         expect(gitResult.workspace.mode).toBe('worktree');
         expect(gitResult.createdWorktreeRoot).toBeTruthy();
-        await cleanupUnusedDelegatedWorktree({
-            worktreeRoot: gitResult.createdWorktreeRoot!,
-            sourceDirectory: repoDir,
-            branch: gitResult.workspace.branch,
-        });
+        expect(await cleanupUnusedDelegatedWorktree({ workspace: gitResult.workspace })).toEqual({ removed: true });
 
         const plainDir = mkdtempSync(join(tmpdir(), 'paws-plain-dir-'));
         tempDirs.push(plainDir);
@@ -85,6 +105,13 @@ describe('delegated workspace isolation (Git worktree + auto detection)', () => 
             sourceDirectory: plainDir,
         });
         expect(plainResult.createdWorktreeRoot).toBeUndefined();
+
+        // Missing directory produces a non-"not a git repository" error and must NOT silently fall back to shared.
+        await expect(provisionDelegatedWorkspace({
+            taskId: 'eeee5555-0000-4000-8000-000000000006',
+            sourceDirectory: join(plainDir, 'does-not-exist'),
+            isolation: 'auto',
+        })).rejects.toThrow(/Failed to inspect Git repository/);
     });
 
     it('fails explicitly when isolation="worktree" is requested on a non-Git directory or empty unborn repo', async () => {

@@ -2327,4 +2327,62 @@ describe('ApiSessionClient v3 messages API migration', () => {
         expect(await client2.updateMetadataAndVerify(m => ({ ...m, hostPid: 7777 }), { timeoutMs: 200 })).toBe(true);
         await client2.close();
     });
+
+    it('verifies uploaded portable context through real portable-context-verify RPC and publishes metadata.portableContext', async () => {
+        const { createHash } = await import('node:crypto');
+        const base = makeSession();
+        const session = {
+            ...base,
+            id: `verify-session-${Date.now()}`,
+            metadata: { ...base.metadata, hostPid: process.pid },
+        };
+        const client = new ApiSessionClient('fake-token', session);
+        mockSocket.connected = true;
+        let metaVersion = session.metadataVersion;
+        mockSocket.emitWithAck.mockImplementation(async (event: string, payload: { metadata?: string; clientRequestId?: string }) => {
+            if (event === 'update-metadata') {
+                metaVersion += 1;
+                return { result: 'success', version: metaVersion, metadata: payload.metadata, clientRequestId: payload.clientRequestId };
+            }
+            return { result: 'success' };
+        });
+
+        const invokeRpc = async (method: string, params: unknown) => {
+            const calls = (client.rpcHandlerManager.registerHandler as unknown as ReturnType<typeof vi.fn>).mock.calls;
+            const entry = [...calls].reverse().find((call: unknown[]) => call[0] === method);
+            if (!entry || typeof entry[1] !== 'function') throw new Error(`RPC handler ${method} not registered`);
+            return await entry[1](params);
+        };
+
+        const archive = {
+            snapshot: {
+                version: 1 as const,
+                id: '66666666-6666-4666-8666-666666666666',
+                rootSessionId: 'parent-x',
+                sourceSessionId: 'parent-x',
+                heads: [{ sessionId: 'parent-x', afterSeq: 0, throughSeq: 1 }],
+                items: [{ id: 'parent-x/1/0', sourceSessionId: 'parent-x', seq: 1, role: 'user' as const, text: 'Frozen user intent' }],
+            },
+            blobKeys: {},
+        };
+        const raw = JSON.stringify(archive);
+        const sha = createHash('sha256').update(raw).digest('hex');
+
+        // Before enablePortableContext, verify must fail loudly.
+        await expect(invokeRpc('portable-context-verify', { snapshotId: archive.snapshot.id, sha256: sha })).rejects.toThrow(/not ready/i);
+
+        await client.enablePortableContext();
+        await invokeRpc('portable-context-upload', { action: 'append', snapshotId: archive.snapshot.id, index: 0, chunk: raw });
+        await invokeRpc('portable-context-upload', { action: 'commit', snapshotId: archive.snapshot.id, chunks: 1, sha256: sha });
+
+        // Wrong digest must fail.
+        await expect(invokeRpc('portable-context-verify', { snapshotId: archive.snapshot.id, sha256: '0'.repeat(64) })).rejects.toThrow(/does not match/);
+
+        // Matching digest runs live thread_read probe and publishes metadata.portableContext.
+        const verified = await invokeRpc('portable-context-verify', { snapshotId: archive.snapshot.id, sha256: sha });
+        expect(verified).toEqual({ verified: true, snapshotId: archive.snapshot.id, sha256: sha, total: 1 });
+        expect(client.getMetadata()?.portableContext).toMatchObject({ id: archive.snapshot.id, sha256: sha });
+
+        await client.close();
+    });
 });

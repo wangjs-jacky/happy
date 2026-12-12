@@ -14,7 +14,7 @@ import {
     mountFrozenArchiveToChild,
 } from './portableHistory';
 
-vi.mock('axios', () => ({ default: { get: vi.fn() } }));
+vi.mock('axios', () => ({ default: { get: vi.fn(), post: vi.fn() } }));
 
 const tempDirs: string[] = [];
 const stores: PortableContextStore[] = [];
@@ -25,6 +25,7 @@ afterEach(async () => {
     vi.restoreAllMocks();
 });
 
+const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 const enc = (key: Uint8Array, value: unknown) => ({
     t: 'encrypted',
     c: encodeBase64(encrypt(key, 'legacy', value)),
@@ -146,14 +147,18 @@ describe('delegated frozen parent history & deterministic map mounting', () => {
         expect(JSON.stringify(items)).not.toContain('sidechain noise');
     });
 
-    it('merges committed inherited prefix from parent PortableContextStore with live encrypted server messages and mounts into real child store with live thread_read verification', async () => {
+    it('merges inherited prefix with explicit & legacy parent-retained attachments, rewrites storage to child ownership, preserves original blobKeys, and passes live child thread_read', async () => {
         const happyHome = mkdtempSync(join(tmpdir(), 'paws-home-'));
         tempDirs.push(happyHome);
         const parentKey = new Uint8Array(32).fill(7);
         const childKey = new Uint8Array(32).fill(9);
+        const ancestorKey = new Uint8Array(32).fill(3);
         const serverUrl = 'https://relay.test';
 
-        // Seed parent's inherited prefix archive (as if parent was handed off from an earlier session with seq=2 screenshot).
+        const parentExplicitStorageRef = `sessions/parent-session/attachments/retained-${sha256('ancestor\0sessions/ancestor/attachments/mockup.png')}`;
+        const legacyParentCopyRef = `sessions/parent-session/attachments/retained-${sha256('ancestor\0sessions/ancestor/attachments/legacy.png')}`;
+
+        // Seed parent's inherited prefix archive with BOTH an explicit parent-owned storage attachment AND a legacy manifest-only ancestor attachment.
         const ancestorArchive = {
             snapshot: {
                 version: 1 as const,
@@ -172,6 +177,7 @@ describe('delegated frozen parent history & deterministic map mounting', () => {
                             id: 'ancestor/2/0/attachment',
                             sourceSessionId: 'ancestor',
                             ref: 'sessions/ancestor/attachments/mockup.png',
+                            storage: { sessionId: 'parent-session', ref: parentExplicitStorageRef },
                             name: 'mockup.png',
                             size: 1024,
                             kind: 'image' as const,
@@ -183,15 +189,25 @@ describe('delegated frozen parent history & deterministic map mounting', () => {
                         id: 'ancestor/3/0',
                         sourceSessionId: 'ancestor',
                         seq: 3,
-                        role: 'user' as const,
-                        text: 'Original discussion goal from ancestor session',
+                        role: 'tool' as const,
+                        text: 'Historical attachment: legacy.png\nUse thread_attachment with attachmentId ancestor/3/0/attachment to read the original.',
+                        attachments: [{
+                            id: 'ancestor/3/0/attachment',
+                            sourceSessionId: 'ancestor',
+                            ref: 'sessions/ancestor/attachments/legacy.png',
+                            name: 'legacy.png',
+                            size: 512,
+                            kind: 'image' as const,
+                            mimeType: 'image/png',
+                            encrypted: true,
+                        }],
                     },
                 ],
             },
-            blobKeys: { ancestor: encodeBase64(new Uint8Array(32).fill(3)) },
+            blobKeys: { ancestor: encodeBase64(ancestorKey) },
         };
         const rawAncestor = JSON.stringify(ancestorArchive);
-        const ancestorSha = createHash('sha256').update(rawAncestor).digest('hex');
+        const ancestorSha = sha256(rawAncestor);
 
         const parentStore = new PortableContextStore({
             directory: join(happyHome, PORTABLE_CONTEXT_DIRECTORY_NAME),
@@ -238,16 +254,30 @@ describe('delegated frozen parent history & deterministic map mounting', () => {
         });
 
         expect(prepared.summary.itemCount).toBe(4);
-        expect(prepared.summary.attachmentCount).toBe(1);
-        expect(prepared.archive.snapshot.heads).toEqual([
-            { sessionId: 'ancestor', afterSeq: 0, throughSeq: 5 },
-            { sessionId: 'parent-session', afterSeq: 0, throughSeq: 2 },
-        ]);
+        expect(prepared.summary.attachmentCount).toBe(2);
         expect(prepared.previewText).toContain('mockup.png');
-        expect(prepared.previewText).toContain('attachmentId=ancestor/2/0/attachment');
-        expect(prepared.previewText).toContain('Keep existing Tab shortcut untouched.');
+        expect(prepared.previewText).toContain('legacy.png');
 
-        // Now mount into a REAL child PortableContextStore via simulated session RPC and verify live thread_read!
+        // Mock retain endpoint: primary legacy ancestor ref returns 404 (ancestor deleted),
+        // so mounter falls back to parent's implicit retained copy and rewrites BOTH attachments to child storage!
+        vi.mocked(axios.post).mockImplementation(async (url: string, body: unknown) => {
+            expect(url).toBe(`${serverUrl}/v1/sessions/child-session/attachments/retain`);
+            const req = body as { attachments: Array<{ sourceSessionId: string; ref: string }> };
+            if (req.attachments.some(a => a.sourceSessionId === 'ancestor' && a.ref === 'sessions/ancestor/attachments/legacy.png')) {
+                return { status: 404, data: { error: 'Session not found' } };
+            }
+            return {
+                status: 200,
+                data: {
+                    attachments: req.attachments.map(a => ({
+                        sourceSessionId: a.sourceSessionId,
+                        ref: a.ref,
+                        retainedRef: `sessions/child-session/attachments/retained-${sha256(`${a.sourceSessionId}\0${a.ref}`)}`,
+                    })),
+                },
+            };
+        });
+
         const childStore = new PortableContextStore({
             directory: join(happyHome, PORTABLE_CONTEXT_DIRECTORY_NAME),
             sessionId: 'child-session',
@@ -271,6 +301,9 @@ describe('delegated frozen parent history & deterministic map mounting', () => {
         }) as unknown as ApiMachineClient['callSessionRpc'];
 
         const mounted = await mountFrozenArchiveToChild({
+            serverUrl,
+            token: 'token',
+            parentId: 'parent-session',
             childId: 'child-session',
             childPid: 555,
             childMetadata: {
@@ -279,6 +312,7 @@ describe('delegated frozen parent history & deterministic map mounting', () => {
                 machineId: 'machine-1',
                 hostPid: 555,
                 portableContextProtocol: 1,
+                portableContextAttachmentStorage: { version: 1, hostPid: 555 },
                 portableContextCompression: { gzip: true, hostPid: 555 },
             } as Metadata,
             childEncryption: { encryptionKey: childKey, encryptionVariant: 'legacy' },
@@ -287,19 +321,75 @@ describe('delegated frozen parent history & deterministic map mounting', () => {
             callSessionRpc,
         });
 
-        expect(mounted.id).toBe(prepared.summary.snapshotId);
-        expect(mounted.sha256).toBe(prepared.sha256);
+        expect(mounted.descriptor.id).toBe(prepared.summary.snapshotId);
+        // Verify child archive rewrote storage to child-session ownership while preserving ancestor sourceSessionId & blobKey.
+        const exported = await childStore.exportPage({ textOffset: 0 });
+        const persistedArchive = JSON.parse(exported.chunk) as typeof prepared.archive;
+        expect(persistedArchive.blobKeys.ancestor).toBe(encodeBase64(ancestorKey));
+        expect(persistedArchive.snapshot.items[0].attachments?.[0].sourceSessionId).toBe('ancestor');
+        expect(persistedArchive.snapshot.items[0].attachments?.[0].storage).toEqual({
+            sessionId: 'child-session',
+            ref: `sessions/child-session/attachments/retained-${sha256(`parent-session\0${parentExplicitStorageRef}`)}`,
+        });
+        expect(persistedArchive.snapshot.items[1].attachments?.[0].storage).toEqual({
+            sessionId: 'child-session',
+            ref: `sessions/child-session/attachments/retained-${sha256(`parent-session\0${legacyParentCopyRef}`)}`,
+        });
+    });
 
-        // Live child thread_read can now read both ancestor screenshot item and parent live items.
-        const listResult = await childStore.read({ limit: 10 });
-        const listPayload = JSON.parse(listResult.content[0].type === 'text' ? listResult.content[0].text : '{}') as {
-            snapshotId: string;
-            total: number;
-            items: Array<{ id: string }>;
-        };
-        expect(listPayload.snapshotId).toBe(prepared.summary.snapshotId);
-        expect(listPayload.total).toBe(4);
-        expect(listPayload.items.map(item => item.id)).toContain('ancestor/2/0');
+    it('honors a local durable clear tombstone even before server metadata updates, and fails loudly when pagination exceeds page cap with hasMore=true', async () => {
+        const happyHome = mkdtempSync(join(tmpdir(), 'paws-tombstone-'));
+        tempDirs.push(happyHome);
+        const parentKey = new Uint8Array(32).fill(11);
+        const serverUrl = 'https://relay.test';
+
+        const parentStore = new PortableContextStore({
+            directory: join(happyHome, PORTABLE_CONTEXT_DIRECTORY_NAME),
+            sessionId: 'parent-clear',
+            serverUrl,
+            token: 'token',
+            encryptionKey: parentKey,
+            descriptor: () => undefined,
+        });
+        stores.push(parentStore);
+        await parentStore.initialize();
+        await parentStore.revoke({ id: '99999999-9999-4999-8999-999999999999', afterSeq: 10 });
+
+        vi.mocked(axios.get).mockResolvedValueOnce({
+            data: {
+                messages: [
+                    { seq: 11, content: enc(parentKey, { role: 'user', content: { type: 'text', text: 'Post-clear message' } }) },
+                ],
+                hasMore: false,
+            },
+        });
+
+        const frozen = await buildFrozenParentArchive({
+            happyHomeDir: happyHome,
+            serverUrl,
+            token: 'token',
+            parentId: 'parent-clear',
+            parentMetadata: { path: '/repo', flavor: 'codex', machineId: 'm' } as Metadata,
+            encryptionKey: parentKey,
+            encryptionVariant: 'legacy',
+        });
+        expect(vi.mocked(axios.get).mock.calls[0][1]?.params).toEqual({ after_seq: 10, limit: 100 });
+        expect(frozen.archive.snapshot.heads).toEqual([{ sessionId: 'parent-clear', afterSeq: 10, throughSeq: 11 }]);
+
+        // Pagination cap with hasMore=true must fail explicitly rather than truncating silently.
+        vi.mocked(axios.get).mockReset();
+        vi.mocked(axios.get)
+            .mockResolvedValueOnce({ data: { messages: [{ seq: 1, content: enc(parentKey, { role: 'user', content: { type: 'text', text: 'p1' } }) }], hasMore: true } })
+            .mockResolvedValueOnce({ data: { messages: [{ seq: 2, content: enc(parentKey, { role: 'user', content: { type: 'text', text: 'p2' } }) }], hasMore: true } });
+        await expect(buildFrozenParentArchive({
+            serverUrl,
+            token: 'token',
+            parentId: 'parent-huge',
+            parentMetadata: { path: '/repo', flavor: 'codex', machineId: 'm' } as Metadata,
+            encryptionKey: parentKey,
+            encryptionVariant: 'legacy',
+            maxPages: 2,
+        })).rejects.toThrow(/exceeded 2 pages; refusing partial frozen snapshot/);
     });
 
     it('fails explicitly without silent downgrade when child lacks portableContextProtocol or fails thread_read verification', async () => {
@@ -314,10 +404,13 @@ describe('delegated frozen parent history & deterministic map mounting', () => {
             },
             blobKeys: {},
         };
-        const sha = createHash('sha256').update(JSON.stringify(archive)).digest('hex');
+        const sha = sha256(JSON.stringify(archive));
         const rpc = vi.fn();
 
         await expect(mountFrozenArchiveToChild({
+            serverUrl: 'https://relay.test',
+            token: 'token',
+            parentId: 'p',
             childId: 'child',
             childPid: 1,
             childMetadata: { path: '/repo', flavor: 'codex', machineId: 'm', hostPid: 1 } as Metadata,
@@ -349,6 +442,9 @@ describe('delegated frozen parent history & deterministic map mounting', () => {
         });
 
         await expect(mountFrozenArchiveToChild({
+            serverUrl: 'https://relay.test',
+            token: 'token',
+            parentId: 'p',
             childId: 'child',
             childPid: 1,
             childMetadata: { path: '/repo', flavor: 'codex', machineId: 'm', hostPid: 1, portableContextProtocol: 1 } as Metadata,

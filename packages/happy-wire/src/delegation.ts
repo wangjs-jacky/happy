@@ -101,8 +101,6 @@ export const DelegatedTaskSummarySchema = z.object({
     error: z.string().max(4_000).optional(),
     resultAvailable: z.boolean(),
     cancelRequested: z.boolean().optional(),
-    workspace: DelegatedTaskWorkspaceSchema.optional(),
-    attachedHistory: DelegatedTaskAttachedHistorySchema.optional(),
 }).strict();
 export type DelegatedTaskSummary = z.infer<typeof DelegatedTaskSummarySchema>;
 /** Keep legacy metadata envelopes readable by clients whose known fields require these values. */
@@ -128,11 +126,14 @@ export const DelegatedTaskVersionSchema = z.object({
     finishedAt: timestamp.optional(),
     error: z.string().max(4_000).optional(),
     result: DelegatedTaskResultSchema.optional(),
+    attachedHistory: DelegatedTaskAttachedHistorySchema.optional(),
 }).strict();
 export type DelegatedTaskVersion = z.infer<typeof DelegatedTaskVersionSchema>;
 export const DelegatedTaskSchema = DelegatedTaskSummarySchema.extend({
     prompt,
     context: context.optional(),
+    workspace: DelegatedTaskWorkspaceSchema.optional(),
+    attachedHistory: DelegatedTaskAttachedHistorySchema.optional(),
     history: z.array(DelegatedTaskVersionSchema).max(100),
     result: DelegatedTaskResultSchema.optional(),
 });

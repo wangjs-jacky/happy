@@ -11,6 +11,7 @@ import {
     type DelegatedTaskAttachedHistory,
     type PortableContextArchive,
     type PortableContextAttachment,
+    type PortableContextBoundary,
     type PortableContextDescriptor,
     type PortableContextHead,
     type PortableContextItem,
@@ -21,8 +22,10 @@ import type { Metadata } from '@/api/types';
 import { PORTABLE_CONTEXT_DIRECTORY_NAME, PortableContextStore } from '@/continuation/portableContextStore';
 
 export const DELEGATED_HISTORY_PREVIEW_BYTES = 24_000;
+export const MAX_FREEZE_HISTORY_PAGES = 500;
 const UPLOAD_CHUNK_CHARS = 48_000;
 const MIN_COMPRESSED_UPLOAD_CHARS = 48_000;
+const RETAIN_BATCH_SIZE = 100;
 const EXPLICIT_RUNTIME_FAILURE = /\b(?:error|failed|failure|aborted|interrupted|cancelled|canceled|could not|unable to|exited unexpectedly|crashed)\b|失败|错误|中断|取消|异常退出/i;
 const SAFE_ATTACHMENT_FILENAME = /^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/;
 
@@ -33,12 +36,21 @@ const verifyReplySchema = z.object({
     total: z.number().int().nonnegative(),
 }).strict();
 
+const retainResponseSchema = z.object({
+    attachments: z.array(z.object({
+        sourceSessionId: z.string().min(1),
+        ref: z.string().min(1),
+        retainedRef: z.string().min(1),
+    })),
+});
+
 const sha256Hex = (text: string): string => createHash('sha256').update(text).digest('hex');
 const stringify = (value: unknown): string => typeof value === 'string' ? value : JSON.stringify(value ?? null);
 const cleanUserText = (text: string): string => text
     .replace(/<!-- happy:system-prompt:start -->[\s\S]*?<!-- happy:system-prompt:end -->/g, '')
     .replace(/<!-- happy:paws-origin:[^>]*-->/g, '')
     .trim();
+const attachmentLocatorKey = (sessionId: string, ref: string): string => JSON.stringify([sessionId, ref]);
 
 export interface DecryptedSessionRow {
     seq: number;
@@ -50,6 +62,7 @@ export interface PreparedDelegatedHistory {
     sha256: string;
     summary: DelegatedTaskAttachedHistory;
     previewText: string;
+    parentId: string;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -354,34 +367,43 @@ export function buildPortableItemsFromDecryptedRows(sessionId: string, rows: rea
             }
         }
     }
-    return out;
+
+    // Filter private reasoning tool calls even if start and end appeared out of order.
+    return out
+        .filter(item => !item.nativeToolCallId || !privateToolIds.has(item.nativeToolCallId))
+        .sort((a, b) => a.seq - b.seq || a.id.localeCompare(b.id, undefined, { numeric: true }));
 }
 
-async function readInheritedParentArchive(options: {
+async function inspectParentPortableStore(options: {
     happyHomeDir: string;
     parentId: string;
     serverUrl: string;
     token: string;
     encryptionKey: Uint8Array;
     metadata: Metadata;
-}): Promise<PortableContextArchive | undefined> {
-    if (!options.metadata.portableContext || options.metadata.portableContextBoundary) {
-        return undefined;
-    }
-    const expected = PortableContextDescriptorSchema.parse(options.metadata.portableContext);
-    let savedBoundary: Metadata['portableContextBoundary'];
+}): Promise<{ inherited?: PortableContextArchive; savedBoundary?: PortableContextBoundary }> {
+    let savedBoundary: PortableContextBoundary | undefined;
     const store = new PortableContextStore({
         directory: join(options.happyHomeDir, PORTABLE_CONTEXT_DIRECTORY_NAME),
         sessionId: options.parentId,
         serverUrl: options.serverUrl,
         token: options.token,
         encryptionKey: options.encryptionKey,
-        descriptor: () => expected,
+        descriptor: () => options.metadata.portableContext,
         boundary: () => options.metadata.portableContextBoundary ?? savedBoundary,
     });
     try {
         await store.initialize();
         savedBoundary = store.getSavedBoundary();
+        const published = store.getPublishedDescriptor();
+        // Durable local clear tombstone takes precedence even before server metadata reflects it.
+        if (options.metadata.portableContextBoundary || (savedBoundary && !published)) {
+            return { savedBoundary };
+        }
+        if (!options.metadata.portableContext) {
+            return { savedBoundary };
+        }
+        const expected = PortableContextDescriptorSchema.parse(options.metadata.portableContext);
         const chunks: string[] = [];
         let offset = 0;
         let encoding: 'gzip-base64' | undefined;
@@ -403,7 +425,10 @@ async function readInheritedParentArchive(options: {
         if (sha256Hex(raw) !== expected.sha256) {
             throw new Error('Parent inherited portable history digest mismatch');
         }
-        return PortableContextArchiveSchema.parse(JSON.parse(raw));
+        return {
+            inherited: PortableContextArchiveSchema.parse(JSON.parse(raw)),
+            savedBoundary,
+        };
     } finally {
         await store.dispose();
     }
@@ -416,11 +441,16 @@ async function fetchDecryptedParentRows(options: {
     encryptionKey: Uint8Array;
     encryptionVariant: 'legacy' | 'dataKey';
     afterSeq: number;
+    maxPages?: number;
+    assertCurrent?: () => Promise<void> | void;
 }): Promise<{ rows: DecryptedSessionRow[]; throughSeq: number }> {
     const rows: DecryptedSessionRow[] = [];
+    const maxPages = options.maxPages ?? MAX_FREEZE_HISTORY_PAGES;
     let cursor = options.afterSeq;
     let maxSeq = options.afterSeq;
-    for (let page = 0; page < 200; page += 1) {
+    let completed = false;
+    for (let page = 0; page < maxPages; page += 1) {
+        await options.assertCurrent?.();
         const response = await axios.get<{
             messages?: Array<{ seq: number; content?: { t?: string; c?: string } }>;
             hasMore?: boolean;
@@ -430,11 +460,25 @@ async function fetchDecryptedParentRows(options: {
             timeout: 30_000,
             maxRedirects: 0,
         });
-        const messages = Array.isArray(response.data?.messages) ? response.data.messages : [];
-        if (messages.length === 0) break;
+        await options.assertCurrent?.();
+        const messages = response.data?.messages;
+        if (!Array.isArray(messages)) {
+            throw new Error('Parent session history returned malformed message page');
+        }
+        const hasMore = response.data?.hasMore === true;
+        if (messages.length === 0) {
+            if (hasMore) {
+                throw new Error('Parent session pagination stalled with empty page while hasMore=true');
+            }
+            completed = true;
+            break;
+        }
+        let pageMax = cursor;
         for (const message of messages) {
-            if (!Number.isSafeInteger(message.seq) || message.seq <= cursor) continue;
-            if (message.seq > maxSeq) maxSeq = message.seq;
+            if (!Number.isSafeInteger(message.seq) || message.seq <= cursor) {
+                throw new Error(`Parent session pagination returned invalid or non-monotonic sequence ${String(message.seq)}`);
+            }
+            if (message.seq > pageMax) pageMax = message.seq;
             if (message.content?.t !== 'encrypted' || typeof message.content.c !== 'string') {
                 throw new Error(`Parent session message seq=${message.seq} is not encrypted`);
             }
@@ -444,16 +488,27 @@ async function fetchDecryptedParentRows(options: {
             }
             rows.push({ seq: message.seq, content: decrypted });
         }
-        if (maxSeq === cursor || (!response.data?.hasMore && messages.length < 100)) break;
-        cursor = maxSeq;
+        if (pageMax <= cursor) {
+            throw new Error('Parent session pagination did not advance');
+        }
+        maxSeq = pageMax;
+        cursor = pageMax;
+        if (!hasMore && (response.data?.hasMore === false || messages.length < 100)) {
+            completed = true;
+            break;
+        }
+    }
+    if (!completed) {
+        throw new Error(`Parent session history exceeded ${maxPages} pages; refusing partial frozen snapshot`);
     }
     return { rows, throughSeq: maxSeq };
 }
 
 /**
  * Freeze a complete, immutable PortableContextArchive from a live parent session
- * (merging any already-committed inherited prefix + live encrypted messages)
- * and generate the zero-LLM deterministic context map preview.
+ * (merging any already-committed inherited prefix + live encrypted messages while
+ * honoring durable clear tombstones and pagination completeness) and generate
+ * the zero-LLM deterministic context map preview.
  */
 export async function buildFrozenParentArchive(options: {
     happyHomeDir?: string;
@@ -465,9 +520,12 @@ export async function buildFrozenParentArchive(options: {
     encryptionVariant: 'legacy' | 'dataKey';
     pinnedItemIds?: readonly string[];
     previewByteCap?: number;
+    maxPages?: number;
+    assertCurrent?: () => Promise<void> | void;
 }): Promise<PreparedDelegatedHistory> {
-    const inherited = options.happyHomeDir
-        ? await readInheritedParentArchive({
+    await options.assertCurrent?.();
+    const storeState = options.happyHomeDir
+        ? await inspectParentPortableStore({
             happyHomeDir: options.happyHomeDir,
             parentId: options.parentId,
             serverUrl: options.serverUrl,
@@ -475,13 +533,17 @@ export async function buildFrozenParentArchive(options: {
             encryptionKey: options.encryptionKey,
             metadata: options.parentMetadata,
         })
-        : undefined;
+        : {};
 
     if (!options.happyHomeDir && options.parentMetadata.portableContext && !options.parentMetadata.portableContextBoundary) {
         throw new Error('Cannot freeze parent history: inherited portable history directory is unavailable');
     }
 
-    const afterSeq = options.parentMetadata.portableContextBoundary?.afterSeq ?? 0;
+    const inherited = storeState.inherited;
+    const afterSeq = Math.max(
+        options.parentMetadata.portableContextBoundary?.afterSeq ?? 0,
+        storeState.savedBoundary?.afterSeq ?? 0,
+    );
     const { rows, throughSeq } = await fetchDecryptedParentRows({
         serverUrl: options.serverUrl,
         token: options.token,
@@ -489,8 +551,26 @@ export async function buildFrozenParentArchive(options: {
         encryptionKey: options.encryptionKey,
         encryptionVariant: options.encryptionVariant,
         afterSeq,
+        maxPages: options.maxPages,
+        assertCurrent: options.assertCurrent,
     });
     const liveItems = buildPortableItemsFromDecryptedRows(options.parentId, rows);
+
+    // Re-check local tombstone and parent authority after reading all pages.
+    await options.assertCurrent?.();
+    if (options.happyHomeDir) {
+        const postStoreState = await inspectParentPortableStore({
+            happyHomeDir: options.happyHomeDir,
+            parentId: options.parentId,
+            serverUrl: options.serverUrl,
+            token: options.token,
+            encryptionKey: options.encryptionKey,
+            metadata: options.parentMetadata,
+        });
+        if (JSON.stringify(postStoreState.savedBoundary ?? null) !== JSON.stringify(storeState.savedBoundary ?? null)) {
+            throw new Error('Parent portable history boundary changed while freezing');
+        }
+    }
 
     const inheritedHeads = (inherited?.snapshot.heads ?? []).filter(head => head.sessionId !== options.parentId);
     const heads: PortableContextHead[] = [
@@ -541,15 +621,167 @@ export async function buildFrozenParentArchive(options: {
             attachmentCount,
         },
         previewText,
+        parentId: options.parentId,
     };
 }
 
+async function retainAttachmentBatch(options: {
+    serverUrl: string;
+    token: string;
+    targetSessionId: string;
+    batch: Array<{ sourceSessionId: string; ref: string }>;
+    assertCurrent?: () => Promise<void> | void;
+}): Promise<{ ok: true; retained: Map<string, string> } | { ok: false; status: number }> {
+    await options.assertCurrent?.();
+    const response = await axios.post(
+        `${options.serverUrl}/v1/sessions/${encodeURIComponent(options.targetSessionId)}/attachments/retain`,
+        { attachments: options.batch },
+        {
+            headers: {
+                Authorization: `Bearer ${options.token}`,
+                'Content-Type': 'application/json',
+            },
+            timeout: 30_000,
+            maxRedirects: 0,
+            validateStatus: () => true,
+        },
+    );
+    await options.assertCurrent?.();
+    if (response.status < 200 || response.status >= 300) {
+        return { ok: false, status: response.status };
+    }
+    const parsed = retainResponseSchema.safeParse(response.data);
+    if (!parsed.success || parsed.data.attachments.length !== options.batch.length) {
+        throw new Error('Delegated attachment retention receipt was malformed or incomplete');
+    }
+    const retained = new Map<string, string>();
+    for (let i = 0; i < options.batch.length; i += 1) {
+        const input = options.batch[i];
+        const output = parsed.data.attachments[i];
+        const expectedRef = `sessions/${options.targetSessionId}/attachments/retained-${sha256Hex(`${input.sourceSessionId}\0${input.ref}`)}`;
+        if (output.sourceSessionId !== input.sourceSessionId || output.ref !== input.ref || output.retainedRef !== expectedRef) {
+            throw new Error('Delegated attachment retention receipt mismatch');
+        }
+        retained.set(attachmentLocatorKey(input.sourceSessionId, input.ref), expectedRef);
+    }
+    return { ok: true, retained };
+}
+
 /**
- * Upload, commit, and explicitly verify via live thread_read probe that a delegated
- * child worker can read the frozen parent snapshot before turn 1 is dispatched.
- * Fails loudly on any mismatch or capability gap; never silently degrades.
+ * Retain every attachment under the child session's ownership so child thread_attachment
+ * reads target-owned ciphertext while preserving original sourceSessionId and blobKeys.
+ */
+export async function retainArchiveAttachmentsForChild(options: {
+    serverUrl: string;
+    token: string;
+    childId: string;
+    parentId: string;
+    archive: PortableContextArchive;
+    assertCurrent?: () => Promise<void> | void;
+}): Promise<{ archive: PortableContextArchive; sha256: string }> {
+    const strictPending = new Map<string, { sourceSessionId: string; ref: string }>();
+    const legacyFallbacks = new Map<string, { primary: { sourceSessionId: string; ref: string }; parentCopy: { sourceSessionId: string; ref: string } }>();
+
+    for (const item of options.archive.snapshot.items) {
+        for (const attachment of item.attachments ?? []) {
+            const locator = attachment.storage ?? { sessionId: attachment.sourceSessionId, ref: attachment.ref };
+            if (locator.sessionId === options.childId) continue;
+            const key = attachmentLocatorKey(locator.sessionId, locator.ref);
+            if (!attachment.storage && attachment.sourceSessionId !== options.parentId) {
+                legacyFallbacks.set(key, {
+                    primary: { sourceSessionId: attachment.sourceSessionId, ref: attachment.ref },
+                    parentCopy: {
+                        sourceSessionId: options.parentId,
+                        ref: `sessions/${options.parentId}/attachments/retained-${sha256Hex(`${attachment.sourceSessionId}\0${attachment.ref}`)}`,
+                    },
+                });
+            } else {
+                strictPending.set(key, { sourceSessionId: locator.sessionId, ref: locator.ref });
+            }
+        }
+    }
+
+    if (!strictPending.size && !legacyFallbacks.size) {
+        return { archive: options.archive, sha256: sha256Hex(JSON.stringify(options.archive)) };
+    }
+
+    const retainedByLocator = new Map<string, string>();
+
+    // Retain strict/explicit-storage attachments in batches of 100.
+    const strictEntries = [...strictPending.values()];
+    for (let offset = 0; offset < strictEntries.length; offset += RETAIN_BATCH_SIZE) {
+        const batch = strictEntries.slice(offset, offset + RETAIN_BATCH_SIZE);
+        const result = await retainAttachmentBatch({
+            serverUrl: options.serverUrl,
+            token: options.token,
+            targetSessionId: options.childId,
+            batch,
+            assertCurrent: options.assertCurrent,
+        });
+        if (!result.ok) {
+            throw new Error(`Failed to retain delegated history attachments for child session (HTTP ${result.status})`);
+        }
+        for (const [k, v] of result.retained) retainedByLocator.set(k, v);
+    }
+
+    // Retain legacy manifest-only ancestor attachments, falling back to parent's implicit retained copy on 404.
+    for (const [key, entry] of legacyFallbacks) {
+        const primaryResult = await retainAttachmentBatch({
+            serverUrl: options.serverUrl,
+            token: options.token,
+            targetSessionId: options.childId,
+            batch: [entry.primary],
+            assertCurrent: options.assertCurrent,
+        });
+        if (primaryResult.ok) {
+            retainedByLocator.set(key, primaryResult.retained.get(key)!);
+            continue;
+        }
+        if (primaryResult.status !== 404) {
+            throw new Error(`Failed to retain legacy delegated attachment (HTTP ${primaryResult.status})`);
+        }
+        const fallbackResult = await retainAttachmentBatch({
+            serverUrl: options.serverUrl,
+            token: options.token,
+            targetSessionId: options.childId,
+            batch: [entry.parentCopy],
+            assertCurrent: options.assertCurrent,
+        });
+        if (!fallbackResult.ok) {
+            throw new Error(`Failed to retain legacy delegated attachment from parent retained copy (HTTP ${fallbackResult.status})`);
+        }
+        const fallbackKey = attachmentLocatorKey(entry.parentCopy.sourceSessionId, entry.parentCopy.ref);
+        retainedByLocator.set(key, fallbackResult.retained.get(fallbackKey)!);
+    }
+
+    const rewritten = PortableContextArchiveSchema.parse({
+        ...options.archive,
+        snapshot: {
+            ...options.archive.snapshot,
+            items: options.archive.snapshot.items.map(item => ({
+                ...item,
+                ...(item.attachments ? {
+                    attachments: item.attachments.map(attachment => {
+                        const locator = attachment.storage ?? { sessionId: attachment.sourceSessionId, ref: attachment.ref };
+                        const retainedRef = retainedByLocator.get(attachmentLocatorKey(locator.sessionId, locator.ref));
+                        return retainedRef ? { ...attachment, storage: { sessionId: options.childId, ref: retainedRef } } : attachment;
+                    }),
+                } : {}),
+            })),
+        },
+    });
+    return { archive: rewritten, sha256: sha256Hex(JSON.stringify(rewritten)) };
+}
+
+/**
+ * Retain attachments for target ownership, upload, commit, and explicitly verify via live
+ * thread_read probe that a delegated child worker can read the frozen parent snapshot before
+ * turn 1 is dispatched. Fails loudly on any mismatch or capability gap; never silently degrades.
  */
 export async function mountFrozenArchiveToChild(options: {
+    serverUrl: string;
+    token: string;
+    parentId: string;
     childId: string;
     childPid: number;
     childMetadata: Metadata;
@@ -557,15 +789,38 @@ export async function mountFrozenArchiveToChild(options: {
     archive: PortableContextArchive;
     sha256: string;
     callSessionRpc: ApiMachineClient['callSessionRpc'];
-}): Promise<PortableContextDescriptor> {
+    assertCurrent?: () => Promise<void> | void;
+}): Promise<{ descriptor: PortableContextDescriptor; sha256: string }> {
+    await options.assertCurrent?.();
     if (options.childMetadata.portableContextProtocol !== 1) {
         throw new Error('Delegated worker does not advertise portableContextProtocol=1; cannot mount frozen history');
     }
-    const raw = JSON.stringify(options.archive);
-    if (sha256Hex(raw) !== options.sha256) {
+    const rawOriginal = JSON.stringify(options.archive);
+    if (sha256Hex(rawOriginal) !== options.sha256) {
         throw new Error('Frozen parent archive digest mismatch before upload');
     }
 
+    const hasAttachments = options.archive.snapshot.items.some(item => (item.attachments?.length ?? 0) > 0);
+    let archiveToUpload = options.archive;
+    let uploadSha256 = options.sha256;
+    if (hasAttachments) {
+        if (options.childMetadata.portableContextAttachmentStorage?.version !== 1
+            || options.childMetadata.portableContextAttachmentStorage.hostPid !== options.childPid) {
+            throw new Error('Delegated worker does not advertise portableContextAttachmentStorage=1; cannot mount attachments safely');
+        }
+        const retained = await retainArchiveAttachmentsForChild({
+            serverUrl: options.serverUrl,
+            token: options.token,
+            childId: options.childId,
+            parentId: options.parentId,
+            archive: options.archive,
+            assertCurrent: options.assertCurrent,
+        });
+        archiveToUpload = retained.archive;
+        uploadSha256 = retained.sha256;
+    }
+
+    const raw = JSON.stringify(archiveToUpload);
     let payload = raw;
     let encoding: 'gzip-base64' | undefined;
     const supportsGzip = options.childMetadata.portableContextCompression?.gzip === true
@@ -578,9 +833,10 @@ export async function mountFrozenArchiveToChild(options: {
         }
     }
 
-    const snapshotId = options.archive.snapshot.id;
+    const snapshotId = archiveToUpload.snapshot.id;
     const chunkCount = Math.max(1, Math.ceil(payload.length / UPLOAD_CHUNK_CHARS));
     for (let index = 0; index < chunkCount; index += 1) {
+        await options.assertCurrent?.();
         const chunk = payload.slice(index * UPLOAD_CHUNK_CHARS, (index + 1) * UPLOAD_CHUNK_CHARS);
         const reply = await options.callSessionRpc<{ success?: boolean }>(
             options.childId,
@@ -594,6 +850,7 @@ export async function mountFrozenArchiveToChild(options: {
         }
     }
 
+    await options.assertCurrent?.();
     const committed = await options.callSessionRpc<{ success?: boolean; descriptor?: unknown }>(
         options.childId,
         options.childEncryption,
@@ -602,7 +859,7 @@ export async function mountFrozenArchiveToChild(options: {
             action: 'commit',
             snapshotId,
             chunks: chunkCount,
-            sha256: options.sha256,
+            sha256: uploadSha256,
             ...(encoding ? { encoding } : {}),
         },
         30_000,
@@ -612,30 +869,31 @@ export async function mountFrozenArchiveToChild(options: {
         !committed?.success
         || !parsedDescriptor.success
         || parsedDescriptor.data.id !== snapshotId
-        || parsedDescriptor.data.sha256 !== options.sha256
-        || parsedDescriptor.data.rootSessionId !== options.archive.snapshot.rootSessionId
-        || parsedDescriptor.data.sourceSessionId !== options.archive.snapshot.sourceSessionId
-        || !sameHistoryHeads(parsedDescriptor.data.heads, options.archive.snapshot.heads)
+        || parsedDescriptor.data.sha256 !== uploadSha256
+        || parsedDescriptor.data.rootSessionId !== archiveToUpload.snapshot.rootSessionId
+        || parsedDescriptor.data.sourceSessionId !== archiveToUpload.snapshot.sourceSessionId
+        || !sameHistoryHeads(parsedDescriptor.data.heads, archiveToUpload.snapshot.heads)
     ) {
         throw new Error('Delegated worker did not confirm committed portable history descriptor');
     }
 
+    await options.assertCurrent?.();
     const verifiedRaw = await options.callSessionRpc(
         options.childId,
         options.childEncryption,
         'portable-context-verify',
-        { snapshotId, sha256: options.sha256 },
+        { snapshotId, sha256: uploadSha256 },
         30_000,
     );
     const verified = verifyReplySchema.safeParse(verifiedRaw);
     if (
         !verified.success
         || verified.data.snapshotId !== snapshotId
-        || verified.data.sha256 !== options.sha256
-        || verified.data.total !== options.archive.snapshot.items.length
+        || verified.data.sha256 !== uploadSha256
+        || verified.data.total !== archiveToUpload.snapshot.items.length
     ) {
         throw new Error('Delegated worker failed live thread_read verification for mounted history');
     }
 
-    return parsedDescriptor.data;
+    return { descriptor: parsedDescriptor.data, sha256: uploadSha256 };
 }

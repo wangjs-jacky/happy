@@ -168,4 +168,49 @@ describe('buildPortableContextPreview deterministic map', () => {
         expect(preview).toContain('beta');
         expect(preview).toContain('gamma');
     });
+
+    it('extracts root-level filenames, distinguishes native-covered pins, and keeps map end marker & tiny byteCap intact', () => {
+        const items: PortableContextItem[] = [
+            { id: 'root/1/0', sourceSessionId: 'root', seq: 1, role: 'user', text: 'Already in native context' },
+            {
+                id: 'root/2/0',
+                sourceSessionId: 'root',
+                seq: 2,
+                role: 'tool',
+                text: 'Historical tool call c1: edit_file\n{"Path":"README.md"}',
+            },
+            {
+                id: 'root/3/0',
+                sourceSessionId: 'root',
+                seq: 3,
+                role: 'tool',
+                text: 'Historical tool call c2: read_file\n{"path":"Dockerfile"}',
+            },
+            { id: 'root/4/0', sourceSessionId: 'root', seq: 4, role: 'user', text: 'Latest turn' },
+        ];
+        const files = extractTouchedWorkspaceFiles(items);
+        expect(files).toEqual([
+            { path: 'README.md', operation: 'write', seq: 2 },
+            { path: 'Dockerfile', operation: 'read', seq: 3 },
+        ]);
+
+        const coveredPreview = buildPortableContextPreview(
+            makeSnapshot(items),
+            [{ sessionId: 'root', afterSeq: 0, throughSeq: 1 }],
+            4000,
+            { pinnedItemIds: ['root/1/0'] },
+        );
+        expect(coveredPreview).toContain('[seq=1; role=user; already-in-native-context] itemId=root/1/0');
+        expect(coveredPreview).not.toContain('[not-in-snapshot] itemId=root/1/0');
+        expect(coveredPreview).toContain('--- End Context Map ---');
+
+        // Tight map budget must never slice mid-line or drop End Context Map marker.
+        for (const cap of [200, 900, 1400]) {
+            const tight = buildPortableContextPreview(makeSnapshot(items), [], cap, { pinnedItemIds: ['root/1/0'] });
+            expect(new TextEncoder().encode(tight).length).toBeLessThanOrEqual(cap);
+            if (tight.includes('--- Deterministic Context Map ---')) {
+                expect(tight).toContain('--- End Context Map ---');
+            }
+        }
+    });
 });

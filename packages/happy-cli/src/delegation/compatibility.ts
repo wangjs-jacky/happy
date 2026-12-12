@@ -7,7 +7,7 @@ import {
 export function projectDelegationSnapshotV1(roles: DelegationRole[], tasks: DelegatedTaskSummary[]) {
     return {
         roles: roles.filter(role => role.model !== undefined).map(role => DelegationRoleV1Schema.parse(role)),
-        tasks: tasks.filter(task => task.roleId !== undefined && task.model !== undefined).map(({ workspace: _workspace, attachedHistory: _attachedHistory, ...task }) => DelegatedTaskSummaryV1Schema.parse(task)),
+        tasks: tasks.filter(task => task.roleId !== undefined && task.model !== undefined).map(task => DelegatedTaskSummaryV1Schema.parse(task)),
     };
 }
 
@@ -23,7 +23,10 @@ export function projectDelegationResponseV1(response: DelegationResponse): Deleg
         ...(response.task ? {
             task: (() => {
                 const { workspace: _workspace, attachedHistory: _attachedHistory, ...task } = response.task;
-                return { ...task, history: task.history.map(({ intent: _intent, ...version }) => version) };
+                return {
+                    ...task,
+                    history: task.history.map(({ intent: _intent, attachedHistory: _versionHistory, ...version }) => version),
+                };
             })(),
         } : {}),
     };

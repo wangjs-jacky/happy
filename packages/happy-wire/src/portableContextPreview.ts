@@ -49,13 +49,18 @@ function collapseWhitespace(text: string): string {
     return text.replace(/\s+/g, ' ').trim();
 }
 
+const ROOT_EXTENSIONLESS_FILES = new Set(['Dockerfile', 'Makefile', 'LICENSE', 'Procfile', 'Gemfile', 'Rakefile', 'Brewfile', 'Jenkinsfile']);
+
 function looksLikeWorkspacePath(value: string): boolean {
     const trimmed = value.trim();
     if (!trimmed || trimmed.length > 512 || /[\r\n\0]/.test(trimmed)) return false;
     if (/^[a-zA-Z]+:\/\//.test(trimmed)) return false;
     if (trimmed.startsWith('/') || trimmed.startsWith('./') || trimmed.startsWith('../')) return true;
-    // Relative repo path containing at least one directory separator and an extension or typical path segment.
-    return /^[a-zA-Z0-9._@+-]+(?:\/[a-zA-Z0-9._@+-]+)+$/.test(trimmed);
+    // Relative repo path containing at least one directory separator.
+    if (/^[a-zA-Z0-9._@+-]+(?:\/[a-zA-Z0-9._@+-]+)+$/.test(trimmed)) return true;
+    // Root-level filename with an extension (e.g. README.md, package.json) or well-known build file.
+    if (/^\.?[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)+$/.test(trimmed)) return true;
+    return ROOT_EXTENSIONLESS_FILES.has(trimmed);
 }
 
 function extractPathsFromObject(value: unknown, out: string[], depth = 0): void {
@@ -165,25 +170,44 @@ function summarizeOmittedItemLine(item: PortableContextItem, maxLineBytes: numbe
     return truncateUtf8(line, maxLineBytes);
 }
 
+const MAP_HEADER = '--- Deterministic Context Map ---';
+const MAP_FOOTER = '--- End Context Map ---';
+const MAP_WRAPPER_BYTES = byteLength(`${MAP_HEADER}\n\n${MAP_FOOTER}`);
+
 function buildDeterministicContextMap(
+    allSnapshotItems: readonly PortableContextItem[],
     eligible: readonly PortableContextItem[],
     selected: ReadonlySet<number>,
     pinnedIds: ReadonlySet<string>,
     maxBytes: number,
 ): string {
-    if (maxBytes < 120) return '';
+    const innerBudget = maxBytes - MAP_WRAPPER_BYTES;
+    if (innerBudget < 80) return '';
     const sections: string[] = [];
     let used = 0;
 
     const pushSection = (header: string, lines: string[]): void => {
         if (!lines.length) return;
+        const separatorBytes = sections.length > 0 ? 2 : 0;
+        const headerBytes = byteLength(header);
+        if (used + separatorBytes + headerBytes >= innerBudget) return;
         const blockLines: string[] = [header];
-        let blockBytes = byteLength(header) + 1;
-        if (used + blockBytes + 2 > maxBytes) return;
+        let blockBytes = headerBytes;
         let added = 0;
-        for (const line of lines) {
-            const cost = byteLength(line) + 1;
-            if (used + blockBytes + cost + 2 > maxBytes) break;
+        for (let i = 0; i < lines.length; i += 1) {
+            const line = lines[i];
+            const cost = 1 + byteLength(line);
+            const remainingAfter = lines.length - (i + 1);
+            const reserveMore = remainingAfter > 0 ? 1 + byteLength(`  ... (+${remainingAfter} more via thread_read)`) : 0;
+            if (used + separatorBytes + blockBytes + cost + reserveMore > innerBudget) {
+                // Still add the item if it's the final item and fits without a "more" line.
+                if (remainingAfter === 0 && used + separatorBytes + blockBytes + cost <= innerBudget) {
+                    blockLines.push(line);
+                    blockBytes += cost;
+                    added += 1;
+                }
+                break;
+            }
             blockLines.push(line);
             blockBytes += cost;
             added += 1;
@@ -192,13 +216,14 @@ function buildDeterministicContextMap(
             const remaining = lines.length - added;
             if (remaining > 0) {
                 const more = `  ... (+${remaining} more via thread_read)`;
-                if (used + blockBytes + byteLength(more) + 2 <= maxBytes) {
+                const moreCost = 1 + byteLength(more);
+                if (used + separatorBytes + blockBytes + moreCost <= innerBudget) {
                     blockLines.push(more);
-                    blockBytes += byteLength(more) + 1;
+                    blockBytes += moreCost;
                 }
             }
             sections.push(blockLines.join('\n'));
-            used += blockBytes + 2;
+            used += separatorBytes + blockBytes;
         }
     };
 
@@ -224,17 +249,23 @@ function buildDeterministicContextMap(
         pushSection('Attachments manifest (call thread_attachment with exact attachmentId):', lines);
     }
 
-    // 2. Pinned evidence references (explicitly anchored decisions/screenshots).
+    // 2. Pinned evidence references (distinguish included, omitted, native-covered, and missing).
     if (pinnedIds.size > 0) {
         const pinnedLines: string[] = [];
-        const byId = new Map(eligible.map((item, idx) => [item.id, { item, idx }]));
+        const eligibleById = new Map(eligible.map((item, idx) => [item.id, { item, idx }]));
+        const allById = new Map(allSnapshotItems.map(item => [item.id, item]));
         for (const id of pinnedIds) {
-            const found = byId.get(id);
-            if (!found) {
-                pinnedLines.push(`- [not-in-snapshot] itemId=${id}`);
+            const foundEligible = eligibleById.get(id);
+            if (foundEligible) {
+                const state = selected.has(foundEligible.idx) ? 'included-below' : 'omitted-read-via-thread_read';
+                pinnedLines.push(`- [seq=${foundEligible.item.seq}; role=${foundEligible.item.role}; ${state}] itemId=${id}`);
+                continue;
+            }
+            const foundCovered = allById.get(id);
+            if (foundCovered) {
+                pinnedLines.push(`- [seq=${foundCovered.seq}; role=${foundCovered.role}; already-in-native-context] itemId=${id}`);
             } else {
-                const state = selected.has(found.idx) ? 'included-below' : 'omitted-read-via-thread_read';
-                pinnedLines.push(`- [seq=${found.item.seq}; role=${found.item.role}; ${state}] itemId=${id}`);
+                pinnedLines.push(`- [not-in-snapshot] itemId=${id}`);
             }
         }
         pushSection('Pinned key references:', pinnedLines);
@@ -259,7 +290,7 @@ function buildDeterministicContextMap(
         else omittedPrimary.push(item);
     }
     if (omittedPrimary.length > 0 || omittedTools.length > 0) {
-        const maxLineBytes = Math.min(480, Math.max(140, Math.floor(maxBytes / 3)));
+        const maxLineBytes = Math.min(480, Math.max(140, Math.floor(innerBudget / 3)));
         const lines = [
             ...omittedPrimary.map(item => `- ${summarizeOmittedItemLine(item, maxLineBytes)}`),
             ...omittedTools.map(item => `- ${summarizeOmittedItemLine(item, Math.min(200, maxLineBytes))}`),
@@ -268,8 +299,7 @@ function buildDeterministicContextMap(
     }
 
     if (!sections.length) return '';
-    const content = `--- Deterministic Context Map ---\n${sections.join('\n\n')}\n--- End Context Map ---`;
-    return byteLength(content) <= maxBytes ? content : truncateUtf8(content, maxBytes);
+    return `${MAP_HEADER}\n${sections.join('\n\n')}\n${MAP_FOOTER}`;
 }
 
 /**
@@ -343,11 +373,12 @@ export function buildPortableContextPreview(
     // Build deterministic map using whatever budget remains up to mapCap so total strictly fits byteCap.
     const unusedBytes = Math.max(0, byteCap - byteLength(baseWithoutMap) - 2);
     const effectiveMapCap = Math.min(requestedMapCap, unusedBytes);
-    const map = buildDeterministicContextMap(eligible, selected, pinnedIds, effectiveMapCap);
+    const map = buildDeterministicContextMap(snapshot.items, eligible, selected, pinnedIds, effectiveMapCap);
 
-    if (!map) return baseWithoutMap;
+    if (!map) return byteLength(baseWithoutMap) <= byteCap ? baseWithoutMap : truncateUtf8(baseWithoutMap, byteCap);
     const combined = text
         ? `${preamble}\n${summaryLine}\n\n${map}\n\n${text}`
         : `${preamble}\n${summaryLine}\n\n${map}`;
-    return byteLength(combined) <= byteCap ? combined : baseWithoutMap;
+    if (byteLength(combined) <= byteCap) return combined;
+    return byteLength(baseWithoutMap) <= byteCap ? baseWithoutMap : truncateUtf8(baseWithoutMap, byteCap);
 }

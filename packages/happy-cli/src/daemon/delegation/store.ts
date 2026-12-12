@@ -4,9 +4,9 @@ import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import {
     DelegationRoleSchema, DelegatedTaskSummarySchema, DelegatedTaskVersionSchema,
-    DelegatedTaskWorkspaceSchema, DelegatedTaskAttachedHistorySchema, DelegationWorkspaceIsolationSchema,
+    DelegatedTaskWorkspaceSchema, DelegationWorkspaceIsolationSchema,
     type DelegationRole, type DelegatedTaskVersion, type DelegatedTaskWorkspace,
-    type DelegatedTaskAttachedHistory, type DelegationWorkspaceIsolation,
+    type DelegationWorkspaceIsolation,
 } from '@slopus/happy-wire';
 import { logger } from '@/ui/logger';
 
@@ -34,7 +34,7 @@ export interface StoredDelegationTask {
     childSessionId?: string;
     workspaceIsolation?: DelegationWorkspaceIsolation;
     workspace?: DelegatedTaskWorkspace;
-    attachedHistory?: DelegatedTaskAttachedHistory;
+    workspaceCreatedByTask?: boolean;
     nonce: string;
     createdAt: number;
     versions: StoredDelegationVersion[];
@@ -60,7 +60,7 @@ const storedTaskSchema = DelegatedTaskSummarySchema.pick({ id: true, parentSessi
     temporaryRoute: z.boolean().optional(),
     workspaceIsolation: DelegationWorkspaceIsolationSchema.optional(),
     workspace: DelegatedTaskWorkspaceSchema.optional(),
-    attachedHistory: DelegatedTaskAttachedHistorySchema.optional(),
+    workspaceCreatedByTask: z.boolean().optional(),
     nonce: z.string().regex(/^[a-f0-9]{64}$/),
     createdAt: DelegationRoleSchema.shape.createdAt,
     versions: z.array(storedVersionSchema).min(1).max(100),
@@ -116,6 +116,7 @@ export function publicDelegationVersion(value: StoredDelegationVersion): Delegat
         ...(value.intent && value.intent !== 'legacy-explicit' ? { intent: value.intent } : {}), prompt: value.prompt, context: value.context,
         status: value.status, startedAt: value.startedAt, updatedAt: value.updatedAt,
         finishedAt: value.finishedAt, error: value.error, result: value.result,
+        ...(value.attachedHistory ? { attachedHistory: value.attachedHistory } : {}),
     });
 }
 export function createDelegationStore(directory: string) {

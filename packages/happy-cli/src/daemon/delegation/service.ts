@@ -4,7 +4,7 @@ import {
     DelegationRequestSchema, DelegatedTaskSchema, DelegationRoleSchema, MachineDelegationRolesRequestSchema, isDelegatedTaskSettled,
     type DelegationRequest, type DelegationResponse, type DelegationRole, type DelegatedTask,
     type DelegatedTaskStatus, type DelegatedTaskSummary, type AgentRolesInput, type MachineDelegationRolesRequest,
-    type DelegatedTaskWorkspace, type DelegationWorkspaceIsolation, type PortableContextArchive,
+    type DelegatedTaskWorkspace, type DelegatedTaskAttachedHistory, type DelegationWorkspaceIsolation, type PortableContextArchive,
 } from '@slopus/happy-wire';
 import { createDelegationStore, delegationInputHash, publicDelegationVersion, type StoredDelegationTask, type StoredDelegationVersion } from './store';
 import { DELEGATION_REPORTER_ENV, DELEGATION_RESULT_TEXT_LIMIT, delegationLocalId, readDelegationReport, readDelegationReports, writeDelegationBinding,
@@ -39,11 +39,15 @@ export interface DelegationSendOptions {
     effort?: string;
     /** Exact expected working directory bound to this delegated task (parent dir or isolated worktree). */
     expectedDirectory?: string;
+    /** Bound workspace descriptor for canonical path and Git worktree verification. */
+    workspace?: DelegatedTaskWorkspace;
     /** Frozen parent archive that must be uploaded, committed, and verified via thread_read before turn 1. */
     attachedHistory?: { archive: PortableContextArchive; sha256: string };
     delegation: DelegationMessageBinding;
     /** Durably retain the native ACK before any task input can be enqueued. */
     persistPrepared(configuration: { model: string; effort?: string }): Promise<void>;
+    /** Durably retain verified attached history summary after live thread_read confirmation. */
+    persistAttachedHistory?(summary: DelegatedTaskAttachedHistory): Promise<void>;
     /** Call after backend/model preparation, immediately before enqueuing input. */
     assertCurrent(): Promise<void>;
 }
@@ -51,14 +55,18 @@ export interface DelegationDependencies {
     resolveParent(id: string, options?: { inspection: true }): Promise<DelegationParent>;
     prepareWorkspace?(parent: DelegationParent, taskId: string, isolation: DelegationWorkspaceIsolation): Promise<{
         workspace: DelegatedTaskWorkspace;
-        cleanup?: () => Promise<void>;
+        created?: boolean;
     }>;
-    prepareAttachedHistory?(parent: DelegationParent, options?: { pinnedItemIds?: readonly string[] }): Promise<PreparedDelegatedHistory>;
+    cleanupWorkspace?(workspace: DelegatedTaskWorkspace): Promise<void>;
+    prepareAttachedHistory?(parent: DelegationParent, options?: {
+        pinnedItemIds?: readonly string[];
+        assertCurrent?: () => Promise<void>;
+    }): Promise<PreparedDelegatedHistory>;
     spawn(
         parent: DelegationParent,
         role: DelegationRole,
         environment: Record<string, string>,
-        options?: { directory?: string },
+        options?: { directory?: string; workspace?: DelegatedTaskWorkspace; expectInitialBranch?: boolean },
     ): Promise<string | { sessionId: string; model?: string; effort?: string }>;
     send(childSessionId: string, prompt: string, localId: string, options: DelegationSendOptions): Promise<void | { model: string; effort?: string }>;
     cancel(childSessionId: string, expectedTurnId?: string, binding?: DelegationMessageBinding): Promise<void | { queuedCancelled?: boolean }>;
@@ -154,14 +162,14 @@ export async function createDelegationService(options: {
             finishedAt: version.finishedAt, error: version.error, resultAvailable: Boolean(version.result),
             cancelRequested: version.cancelRequested,
             ...(task.workspace ? { workspace: task.workspace } : {}),
-            ...(task.attachedHistory ? { attachedHistory: task.attachedHistory } : {}),
+            ...(version.attachedHistory ? { attachedHistory: version.attachedHistory } : {}),
             prompt: version.prompt, context: version.context,
             history: task.versions.map(publicDelegationVersion), result: version.result,
         });
     }
     function summaries(parentId: string): DelegatedTaskSummary[] {
         return [...tasks.values()].filter(task => task.parentSessionId === parentId).sort((a, b) => a.createdAt - b.createdAt).slice(-100).map(task => {
-            const { prompt: _prompt, context: _context, history: _history, result: _result, ...summary } = view(task);
+            const { prompt: _prompt, context: _context, history: _history, result: _result, workspace: _workspace, attachedHistory: _attachedHistory, ...summary } = view(task);
             return summary;
         });
     }
@@ -430,6 +438,24 @@ export async function createDelegationService(options: {
     watcher.on('error', () => { /* Explicit reads still inspect the protected journal; never create a polling fallback. */ });
     // One startup scan recovers completed reports before examining live workers.
     for (const report of readDelegationReports(store.journalDirectory)) await serialize(() => applyReport(report));
+    async function reclaimUnusedWorkspace(task: StoredDelegationTask): Promise<void> {
+        if (!task.workspaceCreatedByTask || task.workspace?.mode !== 'worktree' || !deps.cleanupWorkspace) return;
+        if (task.versions.some(item => item.phase === 'sent')) return;
+        const workspace = clone(task.workspace);
+        try {
+            await deps.cleanupWorkspace(workspace);
+        } catch {
+            return;
+        }
+        await serialize(() => {
+            if (disposed || task.versions.some(item => item.phase === 'sent')) return;
+            if (task.workspace?.directory === workspace.directory) {
+                delete task.workspace;
+                delete task.workspaceCreatedByTask;
+                save(task);
+            }
+        });
+    }
     await serialize(async () => {
         for (const task of tasks.values()) {
             const version = latest(task);
@@ -443,6 +469,11 @@ export async function createDelegationService(options: {
             }
         }
     });
+    for (const task of tasks.values()) {
+        if (task.workspaceCreatedByTask && task.workspace?.mode === 'worktree' && !task.versions.some(item => item.phase === 'sent') && ['failed', 'cancelled', 'interrupted'].includes(latest(task).status)) {
+            void reclaimUnusedWorkspace(task);
+        }
+    }
     for (const task of tasks.values()) {
         void requestCancellation(task, latest(task));
         for (const version of task.versions) {
@@ -507,6 +538,7 @@ export async function createDelegationService(options: {
         const sendToChild = async (isReused: boolean) => {
             await assertCurrent();
             let preparedHistory: PreparedDelegatedHistory | undefined;
+            let attachedHistoryPersisted = false;
             if (!isReused && version.attachParentHistory) {
                 if (!deps.prepareAttachedHistory) {
                     throw new DelegationDeliveryError('Parent history mounting is unavailable in this daemon runtime', true);
@@ -514,6 +546,7 @@ export async function createDelegationService(options: {
                 try {
                     preparedHistory = await deps.prepareAttachedHistory(parent, {
                         ...(version.pinnedItemIds?.length ? { pinnedItemIds: version.pinnedItemIds } : {}),
+                        assertCurrent,
                     });
                 } catch (error) {
                     throw error instanceof DelegationDeliveryError
@@ -522,13 +555,20 @@ export async function createDelegationService(options: {
                 }
                 await assertCurrent();
             }
+            const persistAttachedHistory: NonNullable<DelegationSendOptions['persistAttachedHistory']> = async summary => {
+                await assertCurrent();
+                await serialize(() => {
+                    assertActive();
+                    version.attachedHistory = summary;
+                    save(task);
+                    attachedHistoryPersisted = true;
+                });
+            };
             await serialize(() => {
                 assertActive();
                 version.phase = 'sending';
-                if (preparedHistory) task.attachedHistory = preparedHistory.summary;
                 save(task);
                 saveBinding(task, version);
-                if (preparedHistory) notify(task, version);
             });
             const requestBinding = binding(task, version);
             const workspaceNotice = !isReused && task.workspace?.mode === 'worktree'
@@ -553,8 +593,8 @@ export async function createDelegationService(options: {
                 permissionMode: parent.permissionMode,
                 appendSystemPrompt: context?.appendSystemPrompt ?? parent.appendSystemPrompt,
                 model: task.role.model, effort: task.role.effort,
-                ...(task.workspace ? { expectedDirectory: task.workspace.directory } : {}),
-                ...(preparedHistory ? { attachedHistory: { archive: preparedHistory.archive, sha256: preparedHistory.sha256 } } : {}),
+                ...(task.workspace ? { expectedDirectory: task.workspace.directory, workspace: task.workspace } : {}),
+                ...(preparedHistory ? { attachedHistory: { archive: preparedHistory.archive, sha256: preparedHistory.sha256 }, persistAttachedHistory } : {}),
                 delegation: requestBinding, persistPrepared, assertCurrent,
             });
             await serialize(() => {
@@ -562,6 +602,7 @@ export async function createDelegationService(options: {
                 // Legacy dependency implementations may only return their ACK. The
                 // native runtime already persisted its ACK before HTTP delivery.
                 if (!preparedPersisted && latest(task) === version && resolved?.model) { task.role.model = resolved.model; task.role.effort = resolved.effort; }
+                if (preparedHistory && !attachedHistoryPersisted) version.attachedHistory = preparedHistory.summary;
                 version.phase = 'sent'; version.updatedAt = Date.now(); save(task); notify(task, version);
             });
         };
@@ -603,13 +644,12 @@ export async function createDelegationService(options: {
                 }
             }
             if (!version.childSessionId) {
-                let cleanupUnusedWorkspace: (() => Promise<void>) | undefined;
                 if (!task.workspace && task.workspaceIsolation && task.workspaceIsolation !== 'shared') {
                     await assertParentCurrent(false);
                     if (!deps.prepareWorkspace) {
                         throw new DelegationDeliveryError('Isolated worktree provisioning is unavailable in this daemon runtime', true);
                     }
-                    let provisioned: { workspace: DelegatedTaskWorkspace; cleanup?: () => Promise<void> };
+                    let provisioned: { workspace: DelegatedTaskWorkspace; created?: boolean };
                     try {
                         provisioned = await deps.prepareWorkspace(parent, task.id, task.workspaceIsolation);
                     } catch (error) {
@@ -617,38 +657,31 @@ export async function createDelegationService(options: {
                             ? error
                             : new DelegationDeliveryError(error instanceof Error ? error.message : 'Delegated workspace could not be provisioned', true);
                     }
-                    cleanupUnusedWorkspace = provisioned.cleanup;
                     try {
                         await assertParentCurrent(false);
                         await serialize(() => {
                             assertVersionActive(false);
                             task.workspace = provisioned.workspace;
+                            if (provisioned.created) task.workspaceCreatedByTask = true;
                             save(task);
                             notify(task, version);
                         });
                     } catch (error) {
-                        await cleanupUnusedWorkspace?.().catch(() => {});
+                        if (provisioned.created) {
+                            await deps.cleanupWorkspace?.(provisioned.workspace).catch(() => {});
+                        }
                         throw error;
                     }
                 }
                 await serialize(() => { assertActive(); version.phase = 'spawning'; save(task); });
                 const descriptor = { directory: store.journalDirectory, taskId: task.id, parentSessionId: task.parentSessionId, nonce: task.nonce };
-                let spawned: string | { sessionId: string; model?: string; effort?: string };
-                try {
-                    spawned = task.workspace
-                        ? await deps.spawn(parent, clone(task.role), { [DELEGATION_REPORTER_ENV]: JSON.stringify(descriptor) }, { directory: task.workspace.directory })
-                        : await deps.spawn(parent, clone(task.role), { [DELEGATION_REPORTER_ENV]: JSON.stringify(descriptor) });
-                } catch (spawnError) {
-                    if (cleanupUnusedWorkspace && (spawnError as { notDispatched?: boolean })?.notDispatched === true) {
-                        await cleanupUnusedWorkspace().catch(() => {});
-                        await serialize(() => {
-                            if (disposed || final(version.status)) return;
-                            delete task.workspace;
-                            save(task);
-                        });
-                    }
-                    throw spawnError;
-                }
+                const spawned = task.workspace
+                    ? await deps.spawn(parent, clone(task.role), { [DELEGATION_REPORTER_ENV]: JSON.stringify(descriptor) }, {
+                        directory: task.workspace.directory,
+                        workspace: task.workspace,
+                        expectInitialBranch: version.version === 1,
+                    })
+                    : await deps.spawn(parent, clone(task.role), { [DELEGATION_REPORTER_ENV]: JSON.stringify(descriptor) });
                 await serialize(() => {
                     if (disposed) throw new DelegationDeliveryError('Delegation coordinator is stopping');
                     version.childSessionId = typeof spawned === 'string' ? spawned : spawned.sessionId;
@@ -673,6 +706,7 @@ export async function createDelegationService(options: {
             }
             await sendToChild(false);
         } catch (error) {
+            let shouldReclaimWorkspace = false;
             await serialize(() => {
                 if (disposed || final(version.status)) return;
                 version.status = error instanceof DelegationCancelledBeforeDeliveryError ? 'cancelled'
@@ -685,6 +719,9 @@ export async function createDelegationService(options: {
                 emitSettled(task, version);
                 if (final(version.status)) {
                     if (version.phase !== 'sent') {
+                        if (task.workspaceCreatedByTask && !task.versions.some(item => item.phase === 'sent')) {
+                            shouldReclaimWorkspace = true;
+                        }
                         if (reusedChild && version.childSessionId && !exitedWorkers.has(version.childSessionId)) {
                             scheduleIdleRetirement(task, version);
                         } else {
@@ -695,6 +732,9 @@ export async function createDelegationService(options: {
                     }
                 }
             });
+            if (shouldReclaimWorkspace) {
+                await reclaimUnusedWorkspace(task);
+            }
         }
     }
     async function start(request: StartRequest, parent: DelegationParent, context?: { appendSystemPrompt?: string }): Promise<{ task: StoredDelegationTask; version: number }> {
@@ -737,8 +777,12 @@ export async function createDelegationService(options: {
                 const prevChildId = previousVersion.childSessionId;
                 // Cancel idle sleep before awaiting isChildAlive so an idle timeout cannot fire mid-check.
                 if (prevChildId) idleSleep.cancel(prevChildId);
+                // If this revision explicitly requests attaching a newly frozen parent snapshot,
+                // never silently reuse the existing child and ignore attachParentHistory; launch a fresh
+                // worker in the same bound workspace so the new snapshot is mounted and verified cleanly.
                 if (
                     prevChildId
+                    && request.attachParentHistory !== true
                     && previousVersion.status === 'completed'
                     && previousVersion.phase === 'sent'
                     && !previousVersion.retirementRequested

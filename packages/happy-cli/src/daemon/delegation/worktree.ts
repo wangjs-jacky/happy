@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { DelegatedTaskWorkspace, DelegationWorkspaceIsolation } from '@slopus/happy-wire';
 
@@ -12,6 +12,11 @@ export interface ProvisionedDelegatedWorkspace {
     createdWorktreeRoot?: string;
 }
 
+export interface CleanupDelegatedWorktreeResult {
+    removed: boolean;
+    reason?: 'not-worktree' | 'missing' | 'dirty' | 'has-commits' | 'error';
+}
+
 async function runGit(cwd: string, args: string[], timeoutMs = 15_000): Promise<string> {
     const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], {
         timeout: timeoutMs,
@@ -19,6 +24,14 @@ async function runGit(cwd: string, args: string[], timeoutMs = 15_000): Promise<
         env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
     });
     return stdout.trim();
+}
+
+function isNotGitRepositoryError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false;
+    const err = error as { code?: unknown; stderr?: unknown; message?: unknown };
+    const stderr = typeof err.stderr === 'string' ? err.stderr : '';
+    const message = typeof err.message === 'string' ? err.message : '';
+    return err.code === 128 && /not a git repository/i.test(`${stderr}\n${message}`);
 }
 
 function safeShortToken(taskId: string): string {
@@ -35,11 +48,18 @@ async function branchExists(repoRoot: string, branch: string): Promise<boolean> 
     }
 }
 
+async function resolveGitCommonDir(directory: string): Promise<string> {
+    const raw = await runGit(directory, ['rev-parse', '--git-common-dir']);
+    const absolute = isAbsolute(raw) ? raw : resolve(directory, raw);
+    return realpathSync(absolute);
+}
+
 /**
  * Provision the working directory for a delegated task:
  * - 'shared': reuse parent directory directly.
  * - 'worktree': require a Git repository and create an isolated sibling worktree on a new branch from HEAD.
- * - 'auto': automatically create an isolated worktree if inside a Git repository, or stay 'shared' for non-Git directories.
+ * - 'auto': automatically create an isolated worktree if inside a Git repository, or stay 'shared' ONLY when
+ *   git confirms the directory is not inside a Git repository (real git/filesystem errors fail loudly).
  */
 export async function provisionDelegatedWorkspace(options: {
     taskId: string;
@@ -63,7 +83,11 @@ export async function provisionDelegatedWorkspace(options: {
     let repoRoot: string | null = null;
     try {
         repoRoot = await runGit(sourceDirectory, ['rev-parse', '--show-toplevel']);
-    } catch {
+    } catch (error) {
+        if (!isNotGitRepositoryError(error)) {
+            const detail = error instanceof Error ? error.message : 'git probe failed';
+            throw new Error(`Failed to inspect Git repository for workspace isolation: ${detail}`);
+        }
         repoRoot = null;
     }
 
@@ -124,42 +148,105 @@ export async function provisionDelegatedWorkspace(options: {
         throw new Error(`Failed to create isolated Git worktree: ${message}`);
     }
 
-    const targetDirectory = subdir ? join(worktreeRoot, subdir) : worktreeRoot;
+    const canonicalWorktreeRoot = realpathSync(worktreeRoot);
+    const targetDirectory = subdir ? join(canonicalWorktreeRoot, subdir) : canonicalWorktreeRoot;
+    const workspace: DelegatedTaskWorkspace = {
+        mode: 'worktree',
+        directory: targetDirectory,
+        sourceDirectory: realSourceDir,
+        worktreeRoot: canonicalWorktreeRoot,
+        branch,
+        baseCommit,
+    };
     if (!existsSync(targetDirectory)) {
-        await cleanupUnusedDelegatedWorktree({ worktreeRoot, sourceDirectory: realRepoRoot, branch }).catch(() => {});
+        await cleanupUnusedDelegatedWorktree({ workspace }).catch(() => {});
         throw new Error(`Isolated Git worktree was created, but subdirectory "${subdir}" does not exist at HEAD ${baseCommit.slice(0, 12)}`);
     }
 
     return {
-        workspace: {
-            mode: 'worktree',
-            directory: targetDirectory,
-            sourceDirectory,
-            worktreeRoot,
-            branch,
-            baseCommit,
-        },
-        createdWorktreeRoot: worktreeRoot,
+        workspace,
+        createdWorktreeRoot: canonicalWorktreeRoot,
     };
 }
 
-/** Clean up a freshly provisioned worktree if worker spawn failed before any turn could run. */
-export async function cleanupUnusedDelegatedWorktree(options: {
-    worktreeRoot: string;
-    sourceDirectory: string;
-    branch?: string;
+/**
+ * Verify that an actual child directory matches the canonical bound workspace
+ * and (for worktree mode) belongs to the exact same Git repository and worktree root.
+ */
+export async function verifyDelegatedWorkspaceBinding(options: {
+    workspace: DelegatedTaskWorkspace;
+    actualDirectory: string;
+    expectBranch?: boolean;
 }): Promise<void> {
-    const { worktreeRoot, sourceDirectory, branch } = options;
-    try {
-        await runGit(sourceDirectory, ['worktree', 'remove', '--force', worktreeRoot], 15_000);
-    } catch {
-        // Best-effort cleanup only; never mask the original spawn error.
+    const { workspace, actualDirectory, expectBranch } = options;
+    if (!isAbsolute(actualDirectory) || !existsSync(actualDirectory) || !existsSync(workspace.directory)) {
+        throw new Error('Delegated workspace directory does not exist');
     }
-    if (branch) {
-        try {
-            await runGit(sourceDirectory, ['branch', '-D', branch], 10_000);
-        } catch {
-            // Best-effort cleanup only.
+    const canonicalActual = realpathSync(actualDirectory);
+    const canonicalExpected = realpathSync(workspace.directory);
+    if (canonicalActual !== canonicalExpected) {
+        throw new Error('Delegated worker canonical directory does not match bound workspace');
+    }
+    if (workspace.mode !== 'worktree') return;
+
+    if (!workspace.worktreeRoot || !existsSync(workspace.worktreeRoot) || !existsSync(workspace.sourceDirectory)) {
+        throw new Error('Delegated Git worktree binding metadata is incomplete or missing on disk');
+    }
+    const canonicalExpectedRoot = realpathSync(workspace.worktreeRoot);
+    const actualTopLevel = realpathSync(await runGit(canonicalActual, ['rev-parse', '--show-toplevel']));
+    if (actualTopLevel !== canonicalExpectedRoot) {
+        throw new Error('Delegated worker is not inside its bound Git worktree root');
+    }
+    const [actualCommonDir, sourceCommonDir] = await Promise.all([
+        resolveGitCommonDir(canonicalActual),
+        resolveGitCommonDir(workspace.sourceDirectory),
+    ]);
+    if (actualCommonDir !== sourceCommonDir) {
+        throw new Error('Delegated worktree does not belong to the parent Git repository');
+    }
+    if (expectBranch && workspace.branch) {
+        const currentBranch = await runGit(canonicalActual, ['rev-parse', '--abbrev-ref', 'HEAD']);
+        if (currentBranch !== workspace.branch) {
+            throw new Error(`Delegated worktree branch mismatch: expected ${workspace.branch}, observed ${currentBranch}`);
         }
+    }
+}
+
+/**
+ * Safely reclaim an unused task worktree ONLY if it is completely clean (zero untracked/modified files)
+ * and has no new commits beyond baseCommit. Never uses --force or branch -D so local work cannot be destroyed.
+ */
+export async function cleanupUnusedDelegatedWorktree(options: {
+    workspace: DelegatedTaskWorkspace;
+}): Promise<CleanupDelegatedWorktreeResult> {
+    const { workspace } = options;
+    if (workspace.mode !== 'worktree' || !workspace.worktreeRoot) {
+        return { removed: false, reason: 'not-worktree' };
+    }
+    if (!existsSync(workspace.worktreeRoot)) {
+        return { removed: false, reason: 'missing' };
+    }
+    try {
+        const porcelain = await runGit(workspace.worktreeRoot, ['status', '--porcelain'], 10_000);
+        if (porcelain.length > 0) {
+            return { removed: false, reason: 'dirty' };
+        }
+        if (workspace.baseCommit) {
+            const currentHead = await runGit(workspace.worktreeRoot, ['rev-parse', '--verify', 'HEAD'], 10_000);
+            if (currentHead !== workspace.baseCommit) {
+                return { removed: false, reason: 'has-commits' };
+            }
+        }
+        await runGit(workspace.sourceDirectory, ['worktree', 'remove', workspace.worktreeRoot], 15_000);
+        if (workspace.branch) {
+            try {
+                await runGit(workspace.sourceDirectory, ['branch', '-d', workspace.branch], 10_000);
+            } catch {
+                // Keep branch if git refuses safe delete.
+            }
+        }
+        return { removed: true };
+    } catch {
+        return { removed: false, reason: 'error' };
     }
 }
