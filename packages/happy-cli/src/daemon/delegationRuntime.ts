@@ -12,6 +12,8 @@ import type { IdleSleepManager } from './sessionMailbox/idleSleep';
 import { DelegationMessageBindingSchema, delegationLocalId, waitForDelegationReady } from './delegation/journal';
 import { delegationPermissionMode } from './delegationPermissions';
 import { projectDelegationSnapshotV1 } from '@/delegation/compatibility';
+import { cleanupUnusedDelegatedWorktree, provisionDelegatedWorkspace } from './delegation/worktree';
+import { buildFrozenParentArchive, mountFrozenArchiveToChild } from './delegation/portableHistory';
 
 const runtimeContextSchema = z.object({ agent: z.enum(['codex', 'antigravity']), permissionMode: z.string(),
     appendSystemPrompt: z.string().optional(), hostPid: z.number().int().positive(), lifecycleState: z.string().optional() });
@@ -26,6 +28,7 @@ const undelivered = (error: unknown, fallback: string) => error instanceof Deleg
 
 export async function createDaemonDelegationRuntime(input: {
     directory: string; machineId: string; serverUrl: string; token: string;
+    happyHomeDir?: string;
     api: Pick<ApiClient, 'createCodexSessionGrant'>; machineClient: Pick<ApiMachineClient, 'callSessionRpc' | 'isConnected'>
         & Partial<Pick<ApiMachineClient, 'compareAndSetSessionMetadata'>>;
     findSession(id: string): TrackedSession | undefined;
@@ -114,7 +117,47 @@ export async function createDaemonDelegationRuntime(input: {
                 delegationRoutes: metadata.capabilities?.delegationRoutes === 1,
                 ...(options?.inspection ? { inspectionOnly: true } : {}) };
         },
-        async spawn(parent, role, environment) {
+        async prepareWorkspace(parent, taskId, isolation) {
+            try {
+                const provisioned = await provisionDelegatedWorkspace({
+                    taskId,
+                    sourceDirectory: parent.directory,
+                    isolation,
+                });
+                return {
+                    workspace: provisioned.workspace,
+                    ...(provisioned.createdWorktreeRoot ? {
+                        cleanup: () => cleanupUnusedDelegatedWorktree({
+                            worktreeRoot: provisioned.createdWorktreeRoot!,
+                            sourceDirectory: parent.directory,
+                            branch: provisioned.workspace.branch,
+                        }),
+                    } : {}),
+                };
+            } catch (error) {
+                throw undelivered(error, 'Delegated workspace could not be provisioned');
+            }
+        },
+        async prepareAttachedHistory(parent, options) {
+            try {
+                const tracked = ownedSession(parent.id);
+                const snapshot = await input.fetchSnapshot(parent.id, tracked);
+                const parentMetadata = checkedSnapshot(tracked, snapshot);
+                return await buildFrozenParentArchive({
+                    happyHomeDir: input.happyHomeDir,
+                    serverUrl: input.serverUrl,
+                    token: input.token,
+                    parentId: parent.id,
+                    parentMetadata,
+                    encryptionKey: tracked.encryption.encryptionKey,
+                    encryptionVariant: tracked.encryption.encryptionVariant,
+                    pinnedItemIds: options?.pinnedItemIds,
+                });
+            } catch (error) {
+                throw undelivered(error, 'Parent conversation history could not be frozen');
+            }
+        },
+        async spawn(parent, role, environment, spawnOptions) {
             // Validate transfer before creating a process. Model selection occurs
             // after its reported session ID has been durably bound by the service.
             let grant: { grant: string } | undefined;
@@ -129,7 +172,8 @@ export async function createDaemonDelegationRuntime(input: {
                     }
                 }
             } catch (error) { throw undelivered(error, 'Delegation launch authorization was not confirmed'); }
-            const result = await input.spawn({ agent: role.agent, directory: parent.directory, parentSessionId: parent.id,
+            const targetDirectory = spawnOptions?.directory ?? parent.directory;
+            const result = await input.spawn({ agent: role.agent, directory: targetDirectory, parentSessionId: parent.id,
                 approvedNewDirectoryCreation: false, environmentVariables: environment,
                 ...(grant ? { codexSessionGrant: grant.grant } : {}),
                 ...(role.agent === 'codex' && parent.agent === 'codex' && parent.accountProfileId ? { expectedCodexAccountProfileId: parent.accountProfileId } : {}),
@@ -149,11 +193,12 @@ export async function createDaemonDelegationRuntime(input: {
                 const parentSnapshot = await input.fetchSnapshot(options.delegation.parentSessionId, parent);
                 if (child.recovered) await nativeContext(childId, child, snapshot);
                 if (parent.recovered) await nativeContext(options.delegation.parentSessionId, parent, parentSnapshot);
+                const expectedDirectory = options.expectedDirectory ?? parentSnapshot?.metadata.path;
                 if (!snapshot || !parentSnapshot || !['codex', 'antigravity'].includes(parentSnapshot.metadata.flavor ?? '')
                     || parentSnapshot.metadata.machineId !== input.machineId || parentSnapshot.metadata.hostPid !== parent.pid || archived(parentSnapshot.metadata)
                     || snapshot.metadata.flavor !== options.agent || snapshot.metadata.machineId !== input.machineId || snapshot.metadata.hostPid !== child.pid
                     || archived(snapshot.metadata) || snapshot.metadata.application || snapshot.metadata.sandbox?.enabled
-                    || snapshot.metadata.path !== parentSnapshot.metadata.path
+                    || snapshot.metadata.path !== expectedDirectory
                     || snapshot.metadata.delegatedTask?.taskId !== options.delegation.taskId
                     || snapshot.metadata.delegatedTask?.parentSessionId !== options.delegation.parentSessionId
                     || (options.agent === 'codex' && parentSnapshot.metadata.flavor === 'codex' && parentSnapshot.metadata.codexAccountProfileId
@@ -166,6 +211,24 @@ export async function createDaemonDelegationRuntime(input: {
                 assertSameWorker(childId, child);
                 prepared = preparedSchema.parse(await input.machineClient.callSessionRpc(childId, child.encryption, 'delegation-prepare',
                     { model: options.model, ...(options.effort ? { effort: options.effort } : {}), permissionMode: mode }, 30_000));
+                if (options.attachedHistory) {
+                    assertSameWorker(childId, child);
+                    let childMetadata = snapshot.metadata;
+                    if (childMetadata.portableContextProtocol !== 1) {
+                        const refreshed = await input.fetchSnapshot(childId, child);
+                        if (refreshed?.metadata) childMetadata = refreshed.metadata;
+                    }
+                    await mountFrozenArchiveToChild({
+                        childId,
+                        childPid: child.pid,
+                        childMetadata,
+                        childEncryption: child.encryption,
+                        archive: options.attachedHistory.archive,
+                        sha256: options.attachedHistory.sha256,
+                        callSessionRpc: input.machineClient.callSessionRpc,
+                    });
+                    assertSameWorker(childId, child);
+                }
             } catch (error) { throw undelivered(error, 'Model configuration was not confirmed'); }
             // The HTTP ACK can be lost even when the worker accepts and completes
             // this input. Retain the native codes before crossing that boundary.

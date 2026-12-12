@@ -760,4 +760,79 @@ describe('persisted delegation session recovery', () => {
         expect(response).toMatchObject({ success: false, error: expect.stringContaining('Recursive delegation is disabled') });
         runtime.dispose();
     });
+
+    it('allows isolated worktree child directory when expectedDirectory matches, and mounts+verifies frozen parent history before posting turn 1', async () => {
+        const f = await fixture();
+        f.childMetadata.path = '/project--paws-task1';
+        f.childMetadata.portableContextProtocol = 1;
+        f.options.expectedDirectory = '/project--paws-task1';
+        const archive = {
+            snapshot: {
+                version: 1 as const,
+                id: '44444444-4444-4444-8444-444444444444',
+                rootSessionId: 'parent',
+                sourceSessionId: 'parent',
+                heads: [{ sessionId: 'parent', afterSeq: 0, throughSeq: 2 }],
+                items: [{ id: 'parent/1/0', sourceSessionId: 'parent', seq: 1, role: 'user' as const, text: 'hello' }],
+            },
+            blobKeys: {},
+        };
+        const { createHash } = await import('node:crypto');
+        const sha = createHash('sha256').update(JSON.stringify(archive)).digest('hex');
+        f.options.attachedHistory = { archive, sha256: sha };
+        f.rpc.mockImplementation((async (_id: string, _enc: unknown, method: string, body: unknown) => {
+            if (method === 'delegation-prepare') return { ...f.prepare };
+            if (method === 'portable-context-upload') {
+                const req = body as { action: string };
+                if (req.action === 'append') return { success: true };
+                return {
+                    success: true,
+                    descriptor: {
+                        version: 1,
+                        id: archive.snapshot.id,
+                        sha256: sha,
+                        rootSessionId: 'parent',
+                        sourceSessionId: 'parent',
+                        heads: archive.snapshot.heads,
+                    },
+                };
+            }
+            if (method === 'portable-context-verify') {
+                return { verified: true, snapshotId: archive.snapshot.id, sha256: sha, total: 1 };
+            }
+            return { success: true };
+        }) as typeof f.rpc extends { mockImplementation(fn: infer F): unknown } ? F : never);
+
+        await f.deps.send('child', 'Run in worktree', localId, f.options);
+        const rpcMethods = f.rpc.mock.calls.map(call => call[2]);
+        expect(rpcMethods).toEqual(['delegation-prepare', 'portable-context-upload', 'portable-context-upload', 'portable-context-verify']);
+        expect(axios.post).toHaveBeenCalledTimes(1);
+
+        // If verification fails, never post turn 1.
+        vi.mocked(axios.post).mockClear();
+        f.rpc.mockImplementation((async (_id: string, _enc: unknown, method: string, body: unknown) => {
+            if (method === 'delegation-prepare') return { ...f.prepare };
+            if (method === 'portable-context-upload') {
+                const req = body as { action: string };
+                if (req.action === 'append') return { success: true };
+                return {
+                    success: true,
+                    descriptor: {
+                        version: 1,
+                        id: archive.snapshot.id,
+                        sha256: sha,
+                        rootSessionId: 'parent',
+                        sourceSessionId: 'parent',
+                        heads: archive.snapshot.heads,
+                    },
+                };
+            }
+            if (method === 'portable-context-verify') {
+                throw new Error('thread_read probe failed');
+            }
+            return { success: true };
+        }) as typeof f.rpc extends { mockImplementation(fn: infer F): unknown } ? F : never);
+        await expect(f.deps.send('child', 'Run in worktree', localId, f.options)).rejects.toMatchObject({ notDispatched: true });
+        expect(axios.post).not.toHaveBeenCalled();
+    });
 });

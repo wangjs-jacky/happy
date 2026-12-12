@@ -39,6 +39,11 @@ describe('delegation contracts', () => {
         expect(DelegateTaskToolInputSchema.safeParse({ ...start, roleId: 'writer' }).success).toBe(false);
         expect(DelegateTaskToolInputSchema.safeParse({ ...start, roleId: 'writer', intent: 'automatic' }).success).toBe(true);
         expect(DelegateTaskToolInputSchema.safeParse({ ...start, roleId: 'writer', intent: 'human-approved' }).success).toBe(false);
+        expect(DelegateTaskToolInputSchema.safeParse({ ...start, roleId: 'writer', intent: 'explicit', attachParentHistory: true, pinnedItemIds: ['root/2/0'], workspaceIsolation: 'auto' }).success).toBe(true);
+        expect(DelegateTaskToolInputSchema.safeParse({ ...start, roleId: 'writer', intent: 'automatic', attachParentHistory: true }).success).toBe(false);
+        expect(DelegateTaskToolInputSchema.safeParse({ ...start, roleId: 'writer', intent: 'automatic', workspaceIsolation: 'worktree' }).success).toBe(false);
+        expect(DelegateTaskToolInputSchema.safeParse({ ...start, roleId: 'writer', intent: 'explicit', pinnedItemIds: ['root/2/0'] }).success).toBe(false);
+        expect(DelegateTaskToolInputSchema.safeParse({ ...start, taskId: 'same-task', intent: 'explicit', workspaceIsolation: 'worktree' }).success).toBe(false);
     });
 
     it('separates create from stable-ID patch and defaults new roles to manual without requiring a parent', () => {

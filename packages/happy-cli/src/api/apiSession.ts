@@ -266,6 +266,30 @@ export class ApiSessionClient extends EventEmitter {
             if (!this.portableContextEnabled) throw new Error('Portable history tools are not ready');
             return this.portableContextStore.upload(input);
         });
+        this.rpcHandlerManager.registerHandler('portable-context-verify', async (input: unknown) => {
+            if (!this.portableContextEnabled) throw new Error('Portable history tools are not ready');
+            const request = z.object({
+                snapshotId: z.string().uuid(),
+                sha256: z.string().regex(/^[a-f0-9]{64}$/),
+            }).strict().parse(input);
+            const descriptor = this.portableContextStore.getPublishedDescriptor();
+            if (!descriptor || descriptor.id !== request.snapshotId || descriptor.sha256 !== request.sha256) {
+                throw new Error('Committed portable history descriptor does not match expected snapshot');
+            }
+            const probe = await this.portableContextStore.read({ limit: 1 });
+            const rawText = probe.content[0]?.type === 'text' ? probe.content[0].text : '';
+            let parsedProbe: { snapshotId?: unknown; total?: unknown };
+            try { parsedProbe = JSON.parse(rawText) as { snapshotId?: unknown; total?: unknown }; }
+            catch { throw new Error('Portable history thread_read verification returned invalid JSON'); }
+            if (parsedProbe.snapshotId !== request.snapshotId || typeof parsedProbe.total !== 'number') {
+                throw new Error('Portable history thread_read verification mismatch');
+            }
+            await this.updateMetadataAndAwait(metadata => ({ ...metadata, portableContext: descriptor }));
+            if (this.metadata?.portableContext?.id !== descriptor.id || this.metadata.portableContext.sha256 !== descriptor.sha256) {
+                throw new Error('Portable history metadata publication was not acknowledged');
+            }
+            return { verified: true as const, snapshotId: descriptor.id, sha256: descriptor.sha256, total: parsedProbe.total };
+        });
         this.artifactRuntime = createArtifactRuntime(artifactIdentity, this.metadata.machineId);
         this.rpcHandlerManager.registerHandler('delegation-publish', async (input: unknown) => {
             const schema = z.object({ roles: z.array(DelegationRoleSchema).max(100), tasks: z.array(DelegatedTaskSummarySchema).max(100) }).strict();
