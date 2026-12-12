@@ -6,6 +6,7 @@ import { v4 as uuid } from 'uuid';
 import { accountRuntimeCurrent, getActiveAccountKey } from '@/auth/accountRuntime';
 import { resolveSessionState } from '@/utils/sessionUtils';
 import { isArchivedLifecycleState } from '@/utils/sessionLifecycle';
+import { resolveConversationSessionId } from './conversationSession';
 import { createMessageStagingQueue, StagedAttachmentSaveError } from './messageStagingQueue';
 import { clearMessageStagingStorage, getMessageStagingNamespace, initializeMessageStagingPersistence, messageStagingPersistence } from './messageStagingQueuePersistence';
 import { deleteStagedAttachments, persistStagedAttachments, restoreStagedAttachments } from './stagedAttachmentStorage';
@@ -99,6 +100,16 @@ export const messageStagingQueue = createMessageStagingQueue({
         }
         const draft = parseComposerDraft(message.text);
         if (!draft.references.length) return undefined;
+        // Defense-in-depth for unversioned legacy rows: reject ambiguous mixed literal+chip
+        // payloads (multiple `<paws-context>` blocks or non-trailing markup) so the row is
+        // held for explicit review instead of expanding pasted private references (V2R3-P0-2).
+        if (message.referenceResolutionVersion !== 2) {
+            const tagMatches = message.text.match(/<paws-context>/g) ?? [];
+            const trimmedEnd = message.text.trimEnd();
+            if (tagMatches.length > 1 || !trimmedEnd.endsWith('</paws-context>')) {
+                throw new Error('Ambiguous legacy composer reference requires review');
+            }
+        }
         const credentials = sync.getCredentials();
         const prepared = await sync.prepareComposerMessage(message.text, () => accountRuntimeCurrent() && sync.getCredentials() === credentials);
         return {
@@ -297,7 +308,17 @@ export async function preserveConversationSwitchDraft(sessionId: string, submiss
     return Object.freeze({ sessionId, rootSessionId, ...manualRecoveryReceipt(id, namespace, assertOwner) });
 }
 
-export async function stageSessionMessage(sessionId: string, text: string, attachments?: AttachmentPreview[], delivery: 'queue' | 'steer' = 'queue', context?: Pick<StagedMessage, 'draftText' | 'displayText' | 'annotations' | 'annotationReview' | 'literalAnnotationPrefix' | 'literalDraft' | 'composerReferences' | 'bringBackSnippets' | 'fileReference'> & { submissionId?: string }) {
+export async function stageSessionMessage(
+    sessionId: string,
+    text: string,
+    attachments?: AttachmentPreview[],
+    delivery: 'queue' | 'steer' = 'queue',
+    context?: Pick<StagedMessage, 'draftText' | 'displayText' | 'annotations' | 'annotationReview' | 'literalAnnotationPrefix' | 'literalDraft' | 'composerReferences' | 'bringBackSnippets' | 'fileReference'> & {
+        submissionId?: string;
+        /** Synchronous target/policy/generation assertion checked immediately before durable enqueue (V2R3-P0-3, V2R3-P1-5). */
+        assertTargetCurrent?: () => void;
+    },
+) {
     const state = storage.getState();
     const session = state.sessions[sessionId];
     if (!session || !accountRuntimeCurrent()) throw new Error('Session unavailable');
@@ -352,10 +373,23 @@ export async function stageSessionMessage(sessionId: string, text: string, attac
         }
         const id = context?.submissionId?.trim() || uuid();
         try {
-            if (generation !== stagingGeneration || !accountRuntimeCurrent() || !storage.getState().sessions[sessionId]) throw new Error('Session unavailable');
-            if (roleContext && (!roleContext.isCurrent() || storage.getState().sessions[sessionId]?.metadata?.machineId !== roleContext.machineId)) throw new Error('Role configuration target changed');
+            const liveSessions = storage.getState().sessions;
+            const liveTarget = liveSessions[sessionId];
+            if (
+                generation !== stagingGeneration
+                || !accountRuntimeCurrent()
+                || !liveTarget
+                || isArchivedLifecycleState(liveTarget.metadata?.lifecycleState)
+                || Boolean(liveTarget.metadata?.conversationDeletePlan)
+                || (liveTarget.id === sessionId && resolveConversationSessionId(liveSessions, sessionId) !== sessionId)
+            ) {
+                throw new Error('Session unavailable');
+            }
+            if (roleContext && (!roleContext.isCurrent() || liveTarget.metadata?.machineId !== roleContext.machineId)) throw new Error('Role configuration target changed');
+            // Re-run caller's policy & worker-generation check right before durable queue commit (V2R3-P0-3, V2R3-P1-5).
+            context?.assertTargetCurrent?.();
             await messageStagingQueue.enqueue({
-                id, sessionId, text: submittedText, draftText: submittedContext?.draftText, displayText: submittedContext?.displayText, annotations: submittedContext?.annotations, annotationReview: submittedContext?.annotationReview, literalAnnotationPrefix: submittedContext?.literalAnnotationPrefix, literalDraft: submittedContext?.literalDraft, composerReferences: submittedContext?.composerReferences, bringBackSnippets: submittedContext?.bringBackSnippets, fileReference: submittedContext?.fileReference,
+                id, sessionId, text: submittedText, draftText: submittedContext?.draftText, displayText: submittedContext?.displayText, annotations: submittedContext?.annotations, annotationReview: submittedContext?.annotationReview, literalAnnotationPrefix: submittedContext?.literalAnnotationPrefix, literalDraft: submittedContext?.literalDraft, referenceResolutionVersion: 2, composerReferences: submittedContext?.composerReferences, bringBackSnippets: submittedContext?.bringBackSnippets, fileReference: submittedContext?.fileReference,
                 attachments: persisted,
                 modeMeta,
             });

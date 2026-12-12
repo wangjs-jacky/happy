@@ -384,4 +384,32 @@ describe('side-chat atomic transfer revalidation and stable annotation numbering
         expect(afterReturnMap.get(a1.id)).toBe(1);
         expect(afterReturnMap.get(a2.id)).toBe(2);
     });
+
+    it('uses unambiguous Annotation F1 and Annotation 1 headings for mixed file + message batches and round-trips legacy parser (V2R3-P2-4)', async () => {
+        const { parseLegacyAnnotationReview } = await import('./parseLegacyAnnotationReview');
+        const store = fixture().create();
+        const file = { path: '/workspace/docs/plan.md', hash: 'abc123' };
+        store.add('mixed', { ...selection, file, messageId: fileAnnotationSourceId(file), quote: 'File line' }, 'Check file');
+        store.add('mixed', { ...selection, messageId: 'reply-1', quote: 'Message line' }, 'Check reply');
+
+        const labels = {
+            intro: 'Please answer each annotation below using its selected passage as context.',
+            annotation: 'Annotation',
+            quote: 'Selected text',
+            comment: 'Your comment',
+            explain: 'Explain',
+            additional: 'Additional instructions',
+        };
+        const display = formatAnnotatedMessage('Summary', store.getSnapshot('mixed'), labels, false);
+        expect(display).toContain('Annotation F1\n');
+        expect(display).toContain('Annotation 1\n');
+        expect(display.match(/^Annotation 1$/gm)).toHaveLength(1);
+        expect(display.match(/^Annotation F1$/gm)).toHaveLength(1);
+
+        const recovered = parseLegacyAnnotationReview(display);
+        expect(recovered?.items).toHaveLength(2);
+        expect(recovered?.items[0]).toMatchObject({ filePath: 'docs/plan.md', quote: 'File line', comment: 'Check file' });
+        expect(recovered?.items[1]).toMatchObject({ quote: 'Message line', comment: 'Check reply' });
+        expect(recovered?.text).toBe('Summary');
+    });
 });

@@ -6,25 +6,55 @@ export type SideChatSubmittedAnnotationRef = {
 };
 
 /**
- * Immutable receipt binding a deterministic first-turn submission ID to the exact
- * text and annotation revisions that were accepted by the staging queue (V2R2-P1-2).
+ * Computes a deterministic compact hex digest + length fingerprint for submitted
+ * first-turn text so durable receipts never retain full raw prompt text on disk (V2R3-P2-7).
+ */
+export function hashSideChatSubmittedText(text: string): string {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < text.length; i += 1) {
+        const ch = text.charCodeAt(i);
+        h1 ^= ch;
+        h1 = Math.imul(h1, 0x01000193);
+        h2 ^= ch + i;
+        h2 = Math.imul(h2, 0x85ebca6b);
+    }
+    return `v2:${text.length}:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+/**
+ * Minimal immutable receipt binding a deterministic first-turn submission ID to a
+ * text digest and the exact submitted annotation revisions without keeping full
+ * prompt text beyond handoff (V2R2-P1-2, V2R3-P2-7).
  */
 export type SideChatFirstTurnReceipt = {
     version: 2;
     submissionId: string;
     targetSessionId: string;
-    submittedText: string;
+    /** Compact digest of submitted text (`hashSideChatSubmittedText`); preferred over raw text. */
+    submittedTextDigest: string;
+    /** Legacy v2 receipts created before V2R3-P2-7 may still carry raw submittedText. */
+    submittedText?: string;
     submittedAnnotations: SideChatSubmittedAnnotationRef[];
     acceptedAt: number;
 };
 
+export function doesSideChatReceiptMatchText(receipt: SideChatFirstTurnReceipt, text: string): boolean {
+    if (receipt.submittedTextDigest) {
+        return receipt.submittedTextDigest === hashSideChatSubmittedText(text);
+    }
+    return receipt.submittedText !== undefined ? receipt.submittedText === text : false;
+}
+
 export function isSideChatFirstTurnReceipt(value: unknown): value is SideChatFirstTurnReceipt {
     if (!value || typeof value !== 'object') return false;
     const r = value as Partial<SideChatFirstTurnReceipt>;
+    const hasTextProof = (typeof r.submittedTextDigest === 'string' && r.submittedTextDigest.length > 0)
+        || typeof r.submittedText === 'string';
     return r.version === 2
         && typeof r.submissionId === 'string' && r.submissionId.length > 0
         && typeof r.targetSessionId === 'string' && r.targetSessionId.length > 0
-        && typeof r.submittedText === 'string'
+        && hasTextProof
         && Array.isArray(r.submittedAnnotations)
         && r.submittedAnnotations.every(
             item => Boolean(item)

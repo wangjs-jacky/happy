@@ -11,7 +11,17 @@ export function writeDeviceStorageKey(store: MMKV, key: string, value: string | 
 export function writeDeviceStorage(store: MMKV, key: string, value: string): Promise<void> {
     store.set(key, value); return flushDeviceStorageWrites(store);
 }
-export function writeDeviceStorageBatch(store: MMKV, entries: ReadonlyArray<{ key: string; value: string }>): Promise<void> {
+export class BatchValidationAbortedError extends Error {
+    constructor(message = 'Batch validation aborted before commit') { super(message); this.name = 'BatchValidationAbortedError'; }
+}
+export function writeDeviceStorageBatch(
+    store: MMKV,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+    options?: { beforeCommit?: () => boolean },
+): Promise<void> {
+    if (options?.beforeCommit && !options.beforeCommit()) {
+        return Promise.reject(new BatchValidationAbortedError());
+    }
     for (const entry of entries) store.set(entry.key, entry.value);
     return flushDeviceStorageWrites(store);
 }

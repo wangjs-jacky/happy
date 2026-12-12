@@ -483,4 +483,39 @@ describe('MessageComposer unified context entry', () => {
         expect(renderer.root.findByType('ComposerReferenceChips').props.references).toEqual([picked]);
     });
 
+    it('preserves initialReferences without double-decoding and keeps NUL persistence envelopes off onChangeText (V2R3-P1-1, V2R3-P2-1)', () => {
+        const picked = { kind: 'session' as const, id: 'kept-session', title: 'Kept Chat' };
+        const onChangeText = vi.fn();
+        const onPersistedDraftChange = vi.fn();
+        const ref = React.createRef<any>();
+        act(() => {
+            renderer = TestRenderer.create(
+                <MessageComposer
+                    ref={ref}
+                    mode="session"
+                    initialValue="Question"
+                    initialReferences={[picked]}
+                    initialLiteralDraft={false}
+                    placeholder="Message"
+                    onSend={vi.fn()}
+                    onChangeText={onChangeText}
+                    onPersistedDraftChange={onPersistedDraftChange}
+                />,
+            );
+        });
+        // V2R3-P1-1: pre-decoded ordinary text + explicit chip survive mount intact
+        expect(renderer.root.findByType('ComposerReferenceChips').props.references).toEqual([picked]);
+        expect(ref.current.getSubmissionState().references).toEqual([picked]);
+
+        // V2R3-P2-1: typing literal `<paws-context>` NEVER emits NUL envelope on onChangeText
+        const literalWithTag = 'Explain <paws-context> syntax';
+        onChangeText.mockClear();
+        onPersistedDraftChange.mockClear();
+        type(literalWithTag);
+        expect(onChangeText).toHaveBeenLastCalledWith(literalWithTag);
+        expect(onChangeText.mock.calls.every(call => !String(call[0]).includes('\u0000'))).toBe(true);
+        expect(onPersistedDraftChange).toHaveBeenCalled();
+        expect(String(onPersistedDraftChange.mock.calls.at(-1)?.[0])).toContain('\u0000paws-literal-draft-v1:');
+    });
+
 });

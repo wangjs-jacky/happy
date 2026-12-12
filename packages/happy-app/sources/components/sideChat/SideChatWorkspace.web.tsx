@@ -8,9 +8,11 @@ import type { AgentTextMessage, Message } from '@/sync/typesMessage';
 import {
     isRestrictivePermissionMode,
     resolveEffectiveSourcePermissionMode,
+    resolveForkPermissionMode,
 } from '@/sync/portableForkRuntime';
 import { createConversationSessionResolver, getConversationSessionChain, resolveConversationSessionId } from '@/sync/conversationSession';
-import { encodePersistedComposerDraft } from '@/sync/composerReferences';
+import { decodePersistedComposerDraft, encodePersistedComposerDraft } from '@/sync/composerReferences';
+import { flushSessionDraftsStorage } from '@/sync/persistence';
 import { isSessionArchived } from '@/utils/sessionLifecycle';
 import {
     archiveSideChatSession,
@@ -23,10 +25,13 @@ import {
 import { messageStagingQueue, stageSessionMessage } from '@/sync/messageStagingQueueRuntime';
 import { runDraftExclusive, runDraftsExclusive } from './sideChatDraftLocks';
 import {
+    doesSideChatReceiptMatchText,
     flushPersistedSideChatDrafts,
     getSideChatFirstTurnReceipt,
+    hashSideChatSubmittedText,
     hasSideChatFirstTurnReceipt,
     recordSideChatFirstTurnReceipt,
+    retireSideChatFirstTurnReceipt,
     type SideChatFirstTurnReceipt,
 } from './sideChatDraftPersistence';
 import { getSessionName } from '@/utils/sessionUtils';
@@ -424,11 +429,12 @@ function SideChatDraftView({
             void onReturnAnnotationsToParent(tab.draftKey, annotationIds);
             return;
         }
-        const resolveCurrentParentExec = () => {
+        const resolveCurrentParentExec = (): string | null => {
             const sessions = storage.getState().sessions;
-            return sessions[parentRootSessionId]
-                ? (resolveConversationSessionId(sessions, parentRootSessionId) ?? parentExecutionSessionId)
-                : parentExecutionSessionId;
+            if (!sessions[parentRootSessionId]) return null;
+            // Require positive live resolution; never fall back to a retired execution prop
+            // while a successor pointer is unhydrated (V2R3-P1-7).
+            return resolveConversationSessionId(sessions, parentRootSessionId);
         };
         void (async () => {
             for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -491,28 +497,37 @@ function SideChatDraftView({
                     const preExistingReceipt = getSideChatFirstTurnReceipt(firstTurnSubmissionId) ?? liveTab.acceptedFirstTurn ?? null;
                     if (frozenText.trim().length === 0 && frozenAnnotations.length === 0 && !liveTab.firstTurnAccepted && !preExistingReceipt) return;
 
+                    // Publish materializing=true synchronously BEFORE any await (including legacy Codex
+                    // session refresh) so editing freezes immediately upon Send/Retry (V2R3-P1-10).
+                    updateDraft(parentRootSessionId, liveTab.id, {
+                        ...(frozenText !== liveTab.draftText ? { draftText: frozenText } : {}),
+                        materializing: true,
+                        error: null,
+                    });
+
                     const frozenAgent = liveTab.agent;
                     const frozenMagpieModel = liveTab.magpieModel ?? null;
+                    const wasPreSpawnUnlocked = !liveTab.pendingTargetSessionId && !liveTab.pendingTargetAttached && !liveTab.spawnOutcomeUnknown;
                     const selectionMatchesRender = liveTab.agent === tab.agent
                         && liveTab.modelMode === tab.modelMode
                         && liveTab.effortLevel === tab.effortLevel
                         && liveTab.fastMode === tab.fastMode
                         && (liveTab.magpieModel ?? null) === (tab.magpieModel ?? null);
-                    // Freeze the exact validated selector output matching the visible controls so
-                    // stale `'default'` / unsupported effort slugs or suppressed fastMode never leak (V2R2-P2-2).
-                    const frozenModelMode = selectionMatchesRender
-                        ? effectiveModelMode
-                        : (liveTab.modelMode && liveTab.modelMode !== 'default' ? liveTab.modelMode : null);
-                    const frozenEffortLevel = selectionMatchesRender
-                        ? effectiveEffortLevel
-                        : (liveTab.effortLevel && liveTab.effortLevel !== 'default' ? liveTab.effortLevel : null);
-                    const frozenFastMode = selectionMatchesRender
-                        ? effectiveFastMode
-                        : Boolean(liveTab.fastMode && effectiveFastMode);
+                    // On fresh unlocked launches freeze validated selector output (preserving explicit `'default'`
+                    // Automatic); on locked retries reuse the original frozen persisted launch snapshot instead
+                    // of recomputing from a changed live catalog (V2R2-P2-2, V2R3-P2-2, V2R3-P2-3).
+                    const frozenModelMode = wasPreSpawnUnlocked
+                        ? (selectionMatchesRender ? effectiveModelMode : liveTab.modelMode)
+                        : liveTab.modelMode;
+                    const frozenEffortLevel = wasPreSpawnUnlocked
+                        ? (selectionMatchesRender ? effectiveEffortLevel : liveTab.effortLevel)
+                        : liveTab.effortLevel;
+                    const frozenFastMode = wasPreSpawnUnlocked
+                        ? (selectionMatchesRender ? effectiveFastMode : Boolean(liveTab.fastMode && effectiveFastMode))
+                        : liveTab.fastMode;
 
                     let existingTargetId = liveTab.pendingTargetSessionId ?? undefined;
                     let newSessionId = existingTargetId ?? '';
-                    const wasPreSpawnUnlocked = !liveTab.pendingTargetSessionId && !liveTab.pendingTargetAttached && !liveTab.spawnOutcomeUnknown;
 
                     // Resolve Codex binding safely: unlocked launches capture `liveCodexProfile`;
                     // already-locked pre-fix drafts missing `expectedCodexAccountProfileId` NEVER fall back
@@ -588,7 +603,6 @@ function SideChatDraftView({
                     // BEFORE calling spawn so reload or binding changes mid-launch cannot alter identity
                     // (R3-P1-3, V2R1-P1-8, V2R1-P1-10, V2R2-P1-1, V2R2-P1-8).
                     updateDraft(parentRootSessionId, liveTab.id, {
-                        ...(frozenText !== liveTab.draftText ? { draftText: frozenText } : {}),
                         ...(wasPreSpawnUnlocked && frozenModelMode !== liveTab.modelMode ? { modelMode: frozenModelMode } : {}),
                         ...(wasPreSpawnUnlocked && frozenEffortLevel !== liveTab.effortLevel ? { effortLevel: frozenEffortLevel } : {}),
                         ...(wasPreSpawnUnlocked && frozenFastMode !== liveTab.fastMode ? { fastMode: frozenFastMode } : {}),
@@ -642,8 +656,15 @@ function SideChatDraftView({
                         );
                         const sessionsBeforeSpawn = storage.getState().sessions;
                         const currentParentExecBeforeSpawn = sessionsBeforeSpawn[parentRootSessionId]
-                            ? (resolveConversationSessionId(sessionsBeforeSpawn, parentRootSessionId) ?? parentExecutionSessionId)
-                            : parentExecutionSessionId;
+                            ? resolveConversationSessionId(sessionsBeforeSpawn, parentRootSessionId)
+                            : null;
+                        if (!currentParentExecBeforeSpawn) {
+                            updateDraft(parentRootSessionId, liveTab.id, {
+                                materializing: false,
+                                error: t('sideChat.startFailed'),
+                            });
+                            return;
+                        }
 
                         const spawned = await materializeSideChatSession({
                             parentRootSessionId,
@@ -704,47 +725,11 @@ function SideChatDraftView({
                         }
                     }
 
-                    // Re-read the LATEST parent policy and user confirmation choice and enforce them
-                    // on the attached worker right before first-turn staging on EVERY branch — fresh
-                    // launch, slow retry, AND already-attached retry (V2R1-P0-2, V2R2-P0-3, V2R2-P1-9).
+                    // 1. Check acceptance FIRST (before any permission mutation) so recovering an
+                    // already-accepted turn NEVER overwrites an independently tightened child policy (V2R3-P1-9).
                     const latestPostAttachTab = useSideChatWorkspaceStore.getState().workspaces[parentRootSessionId]?.tabs.find(
                         (entry): entry is SideChatDraftTab => entry.id === liveTab.id && entry.kind === 'sidechat-draft',
                     );
-                    const latestSessions = storage.getState().sessions;
-                    const latestParentExecId = latestSessions[parentRootSessionId]
-                        ? (resolveConversationSessionId(latestSessions, parentRootSessionId) ?? parentExecutionSessionId)
-                        : parentExecutionSessionId;
-                    const latestTargetPermission = latestPostAttachTab?.targetPermissionMode ?? frozenPermissionMode;
-                    const reconciled = await reconcileSideChatTargetPermissionPolicy({
-                        parentRootSessionId,
-                        sourceSessionId: latestParentExecId,
-                        targetSessionId: newSessionId,
-                        targetAgent: frozenAgent,
-                        targetPermissionMode: latestTargetPermission,
-                        expectedCodexAccountProfileId: frozenExpectedCodexProfile,
-                        magpieModel: frozenMagpieModel,
-                        launchRequestId: frozenLaunchRequestId,
-                    });
-                    if (!reconciled.ok) {
-                        const detail = reconciled.errorMessage === 'portable-fork-permission-policy-required'
-                            ? t('sideChat.permissionPolicyRequired')
-                            : (reconciled.errorMessage || t('sideChat.startFailed'));
-                        updateDraft(parentRootSessionId, liveTab.id, {
-                            materializing: false,
-                            error: detail,
-                        });
-                        return;
-                    }
-
-                    const snippetSeed = frozenText.trim() || frozenAnnotations[0]?.comment || frozenAnnotations[0]?.quote || t('sideChat.tabTitle');
-                    const derivedTitle = snippetSeed.replace(/\s+/g, ' ').slice(0, 32);
-                    const annotated = formatAnnotatedMessageFromSnapshot(liveTab.draftKey, frozenText, frozenAnnotations);
-
-                    // Reconcile strictly by our exact deterministic firstTurnSubmissionId (per-submission
-                    // durable receipt, staging queue ID, exact outbox localId, or transcript localId).
-                    // Pre-upgrade legacy attached drafts (`firstTurnProtocolVersion < 2`) with observed
-                    // activity stay pending for explicit reconciliation instead of replaying or discarding
-                    // (R3-P1-4, V2R1-P1-9, V2R2-P1-2, V2R2-P1-8).
                     const acceptedReceipt = getSideChatFirstTurnReceipt(firstTurnSubmissionId)
                         ?? latestPostAttachTab?.acceptedFirstTurn
                         ?? liveTab.acceptedFirstTurn
@@ -756,6 +741,11 @@ function SideChatDraftView({
                         || messageStagingQueue?.getSnapshot?.().messages.some(m => m.id === firstTurnSubmissionId)
                         || sync.hasPendingOutboxLocalId?.(newSessionId, firstTurnSubmissionId),
                     );
+                    let matchedTranscriptUserText: string | undefined;
+
+                    // 2. For attached retries without a local acceptance hit, load history FIRST
+                    // (before policy reconciliation) so a policy change during history loading is
+                    // enforced right before staging, and inspect complete history safely (V2R3-P0-3, V2R3-P1-4).
                     if (!alreadyAccepted && liveTab.pendingTargetAttached && existingTargetId && typeof sync.ensureMessagesLoaded === 'function') {
                         try {
                             await sync.ensureMessagesLoaded(newSessionId);
@@ -775,32 +765,126 @@ function SideChatDraftView({
                             return;
                         }
                         const existingMessages = msgBucket?.messages ?? [];
-                        const protocolVersion = latestPostAttachTab?.firstTurnProtocolVersion ?? liveTab.firstTurnProtocolVersion ?? 1;
-                        if (protocolVersion < 2) {
-                            const hasAmbiguousLegacyActivity = existingMessages.some(m => m.kind === 'user-text')
-                                || Boolean(sync.hasPendingOutboxMessagesForSession?.(newSessionId))
-                                || Boolean(messageStagingQueue?.getSnapshot?.().messages.some(m => m.sessionId === newSessionId));
-                            if (hasAmbiguousLegacyActivity) {
-                                updateDraft(parentRootSessionId, liveTab.id, {
-                                    materializing: false,
-                                    error: t('sideChat.startFailed'),
-                                });
-                                return;
-                            }
-                            updateDraft(parentRootSessionId, liveTab.id, { firstTurnProtocolVersion: 2 });
-                            try {
-                                await flushPersistedSideChatDrafts(parentRootSessionId);
-                            } catch {
+                        const historyIncomplete = Boolean(
+                            msgBucket?.hasMoreOlder
+                            || msgBucket?.hasMoreNewer
+                            || msgBucket?.isAtLatest === false,
+                        );
+                        // Check exact deterministic localId FIRST even on legacy/unversioned drafts (V2R3-P1-4).
+                        const exactTranscriptMatch = existingMessages.find(
+                            (m): m is Extract<Message, { kind: 'user-text' }> =>
+                                m.kind === 'user-text' && m.localId === firstTurnSubmissionId,
+                        );
+                        if (exactTranscriptMatch) {
+                            alreadyAccepted = true;
+                            matchedTranscriptUserText = exactTranscriptMatch.displayText ?? exactTranscriptMatch.text;
+                        } else {
+                            const protocolVersion = latestPostAttachTab?.firstTurnProtocolVersion ?? liveTab.firstTurnProtocolVersion ?? 1;
+                            if (protocolVersion < 2) {
+                                // Legacy unversioned draft: ANY observed message (including agent-only output
+                                // from a partial page), incomplete history, or pending outbox/staged items is
+                                // ambiguous and must hold rather than replay (V2R2-P1-8, V2R3-P1-4).
+                                const hasAmbiguousLegacyActivity = existingMessages.length > 0
+                                    || historyIncomplete
+                                    || Boolean(sync.hasPendingOutboxMessagesForSession?.(newSessionId))
+                                    || Boolean(messageStagingQueue?.getSnapshot?.().messages.some(m => m.sessionId === newSessionId));
+                                if (hasAmbiguousLegacyActivity) {
+                                    updateDraft(parentRootSessionId, liveTab.id, {
+                                        materializing: false,
+                                        error: t('sideChat.startFailed'),
+                                    });
+                                    return;
+                                }
+                                updateDraft(parentRootSessionId, liveTab.id, { firstTurnProtocolVersion: 2 });
+                                try {
+                                    await flushPersistedSideChatDrafts(parentRootSessionId);
+                                } catch {
+                                    updateDraft(parentRootSessionId, liveTab.id, {
+                                        materializing: false,
+                                        error: t('common.retry'),
+                                    });
+                                    return;
+                                }
+                            } else if (historyIncomplete) {
+                                // Incomplete history page cannot prove an older page does not hold our deterministic turn (V2R3-P1-4).
                                 updateDraft(parentRootSessionId, liveTab.id, {
                                     materializing: false,
                                     error: t('common.retry'),
                                 });
                                 return;
                             }
-                        } else if (existingMessages.some(m => m.kind === 'user-text' && m.localId === firstTurnSubmissionId)) {
-                            alreadyAccepted = true;
                         }
                     }
+
+                    // 3. Reconcile target identity & permission policy AFTER history finishes.
+                    // Already-accepted turns run a strictly READ-ONLY identity check; unsent turns
+                    // re-read the latest parent policy and user choice and enforce them right before staging (V2R3-P0-3, V2R3-P1-9).
+                    const latestPreStageTab = useSideChatWorkspaceStore.getState().workspaces[parentRootSessionId]?.tabs.find(
+                        (entry): entry is SideChatDraftTab => entry.id === liveTab.id && entry.kind === 'sidechat-draft',
+                    );
+                    const latestSessions = storage.getState().sessions;
+                    const latestParentExecId = latestSessions[parentRootSessionId]
+                        ? resolveConversationSessionId(latestSessions, parentRootSessionId)
+                        : null;
+                    if (!latestParentExecId) {
+                        updateDraft(parentRootSessionId, liveTab.id, {
+                            materializing: false,
+                            error: t('sideChat.startFailed'),
+                        });
+                        return;
+                    }
+                    const latestTargetPermission = latestPreStageTab?.targetPermissionMode ?? frozenPermissionMode;
+                    const reconciled = await reconcileSideChatTargetPermissionPolicy({
+                        parentRootSessionId,
+                        sourceSessionId: latestParentExecId,
+                        targetSessionId: newSessionId,
+                        targetAgent: frozenAgent,
+                        targetPermissionMode: latestTargetPermission,
+                        expectedCodexAccountProfileId: frozenExpectedCodexProfile,
+                        magpieModel: frozenMagpieModel,
+                        launchRequestId: frozenLaunchRequestId,
+                        readOnly: alreadyAccepted,
+                    });
+                    if (!reconciled.ok) {
+                        const detail = reconciled.errorMessage === 'portable-fork-permission-policy-required'
+                            ? t('sideChat.permissionPolicyRequired')
+                            : (reconciled.errorMessage || t('sideChat.startFailed'));
+                        updateDraft(parentRootSessionId, liveTab.id, {
+                            materializing: false,
+                            error: detail,
+                        });
+                        return;
+                    }
+
+                    const snippetSeed = frozenText.trim() || frozenAnnotations[0]?.comment || frozenAnnotations[0]?.quote || t('sideChat.tabTitle');
+                    const derivedTitle = snippetSeed.replace(/\s+/g, ' ').slice(0, 32);
+                    const annotated = formatAnnotatedMessageFromSnapshot(liveTab.draftKey, frozenText, frozenAnnotations);
+
+                    // Helper to merge & durably persist follow-up draft text into the promoted child
+                    // BEFORE retiring the source draft tab (V2R3-P1-3).
+                    const carryFollowUpTextDurably = async (followUpText: string): Promise<boolean> => {
+                        if (!followUpText.trim()) return true;
+                        const existingRaw = storage.getState().sessions[newSessionId]?.draft ?? '';
+                        const existingDecoded = decodePersistedComposerDraft(existingRaw);
+                        const mergedText = existingDecoded.text.trim()
+                            && existingDecoded.text.trim() !== followUpText.trim()
+                            ? `${existingDecoded.text}\n\n${followUpText}`
+                            : followUpText;
+                        storage.getState().updateSessionDraft(
+                            newSessionId,
+                            encodePersistedComposerDraft({
+                                text: mergedText,
+                                references: existingDecoded.references,
+                                literal: true,
+                            }),
+                        );
+                        try {
+                            await flushSessionDraftsStorage();
+                            return true;
+                        } catch {
+                            return false;
+                        }
+                    };
 
                     if (!alreadyAccepted) {
                         // SideChatDraftView disables composer reference picking: always mark literalDraft=true
@@ -808,6 +892,51 @@ function SideChatDraftView({
                         // literalAnnotationPrefix so neither initial send nor queued Edit can ever resolve
                         // private conversation references (R2-P0-4, V2R1-P0-1).
                         const stageHasLiteralQuotes = annotated.annotations.length > 0 || frozenText.includes('<paws-context');
+                        const expectedTargetMetaVersion = reconciled.targetMetadataVersion;
+                        const expectedReconciledPermission = reconciled.permissionMode;
+                        const assertTargetCurrent = () => {
+                            const snap = storage.getState();
+                            const target = snap.sessions[newSessionId];
+                            if (!target || isSessionArchived(target) || target.metadata?.conversationDeletePlan) {
+                                throw new Error('portable-fork-target-unavailable');
+                            }
+                            if (target.metadata?.sideChat?.preparing === true) {
+                                throw new Error('portable-fork-target-not-ready');
+                            }
+                            if (target.id === newSessionId && resolveConversationSessionId(snap.sessions, newSessionId) !== newSessionId) {
+                                throw new Error('portable-fork-target-retired');
+                            }
+                            if (expectedTargetMetaVersion !== undefined
+                                && target.metadataVersion !== undefined
+                                && target.metadataVersion !== expectedTargetMetaVersion) {
+                                throw new Error('portable-fork-target-changed');
+                            }
+                            const liveParentExec = snap.sessions[parentRootSessionId]
+                                ? resolveConversationSessionId(snap.sessions, parentRootSessionId)
+                                : null;
+                            const liveParent = liveParentExec ? snap.sessions[liveParentExec] : undefined;
+                            const liveSourceAgent = resolvePortableForkAgent(liveParent?.metadata?.flavor);
+                            if (!liveParent || !liveSourceAgent) {
+                                throw new Error('side-chat-source-unavailable');
+                            }
+                            const liveDraftNow = useSideChatWorkspaceStore.getState().workspaces[parentRootSessionId]?.tabs.find(
+                                (entry): entry is SideChatDraftTab => entry.id === liveTab.id && entry.kind === 'sidechat-draft',
+                            );
+                            const currentSourcePolicy = resolveEffectiveSourcePermissionMode(
+                                liveParent,
+                                snap.settings,
+                                snap.localSettings,
+                            );
+                            const currentResolvedPolicy = resolveForkPermissionMode({
+                                sourceAgent: liveSourceAgent,
+                                targetAgent: frozenAgent,
+                                sourcePermissionMode: currentSourcePolicy,
+                                explicitTargetPermissionMode: liveDraftNow?.targetPermissionMode ?? latestTargetPermission,
+                            });
+                            if (currentResolvedPolicy !== expectedReconciledPermission) {
+                                throw new Error('portable-fork-permission-policy-required');
+                            }
+                        };
                         try {
                             await stageSessionMessage(
                                 newSessionId,
@@ -823,6 +952,7 @@ function SideChatDraftView({
                                         annotations: annotated.annotations,
                                         annotationReview: annotated.annotationReview,
                                         literalAnnotationPrefix: annotated.text,
+                                        assertTargetCurrent,
                                     }
                                     : stageHasLiteralQuotes
                                         ? {
@@ -831,35 +961,40 @@ function SideChatDraftView({
                                             draftText: frozenText,
                                             displayText: frozenText,
                                             literalAnnotationPrefix: frozenText,
+                                            assertTargetCurrent,
                                         }
                                         : {
                                             submissionId: firstTurnSubmissionId,
                                             literalDraft: true,
+                                            assertTargetCurrent,
                                         },
                             );
-                        } catch {
+                        } catch (error) {
                             // Never retire/promote the draft if staging fails (R2-P1-3): keep pendingTargetSessionId,
                             // pendingTargetAttached=true, draftText, and draftKey annotations intact for an idempotent retry.
+                            const detail = error instanceof Error && error.message === 'portable-fork-permission-policy-required'
+                                ? t('sideChat.permissionPolicyRequired')
+                                : t('common.retry');
                             updateDraft(parentRootSessionId, liveTab.id, {
                                 materializing: false,
                                 pendingTargetSessionId: newSessionId,
                                 pendingTargetAttached: true,
-                                error: t('common.retry'),
+                                error: detail,
                             });
                             return;
                         }
-                        const immutableReceipt: SideChatFirstTurnReceipt = {
+                        const minimalReceipt: SideChatFirstTurnReceipt = {
                             version: 2,
                             submissionId: firstTurnSubmissionId,
                             targetSessionId: newSessionId,
-                            submittedText: frozenText,
+                            submittedTextDigest: hashSideChatSubmittedText(frozenText),
                             submittedAnnotations: frozenAnnotations.map(a => ({ id: a.id, revision: a.revision })),
                             acceptedAt: Date.now(),
                         };
-                        await recordSideChatFirstTurnReceipt(immutableReceipt).catch(() => {});
+                        await recordSideChatFirstTurnReceipt(minimalReceipt).catch(() => {});
                         updateDraft(parentRootSessionId, liveTab.id, {
                             firstTurnAccepted: true,
-                            acceptedFirstTurn: immutableReceipt,
+                            acceptedFirstTurn: minimalReceipt,
                         });
                         await flushPersistedSideChatDrafts(parentRootSessionId).catch(() => {});
 
@@ -870,9 +1005,10 @@ function SideChatDraftView({
                             // Submitted revisions are already retired in memory by clearSubmitted; do not re-restore.
                         }
                     } else {
-                        // Post-acceptance recovery: retire ONLY the exact revisions bound to the accepted
-                        // receipt and carry any newer/edited annotations or follow-up text into the promoted
-                        // live session so post-acceptance edits are never discarded (V2R2-P1-2).
+                        // Post-acceptance recovery: retire ONLY revisions proven submitted by an immutable
+                        // receipt or live queued row; keep any unmatched/edited annotations and follow-up text
+                        // as recoverable follow-ups on the live child before retiring the draft (V2R2-P1-2, V2R3-P1-2, V2R3-P1-3).
+                        const queuedMatch = messageStagingQueue?.getSnapshot?.().messages.find(m => m.id === firstTurnSubmissionId);
                         if (acceptedReceipt) {
                             const submittedRevs = new Map(acceptedReceipt.submittedAnnotations.map(item => [item.id, item.revision]));
                             const exactSubmitted = frozenAnnotations.filter(item => submittedRevs.get(item.id) === item.revision);
@@ -899,55 +1035,86 @@ function SideChatDraftView({
                                     return;
                                 }
                             }
-                            if (frozenText !== acceptedReceipt.submittedText && frozenText.trim().length > 0) {
-                                storage.getState().updateSessionDraft(
-                                    newSessionId,
-                                    encodePersistedComposerDraft({ text: frozenText, references: [], literal: true }),
-                                );
+                            if (!doesSideChatReceiptMatchText(acceptedReceipt, frozenText) && frozenText.trim().length > 0) {
+                                if (!await carryFollowUpTextDurably(frozenText)) {
+                                    updateDraft(parentRootSessionId, liveTab.id, {
+                                        materializing: false,
+                                        error: t('common.retry'),
+                                    });
+                                    return;
+                                }
                             }
-                        } else {
-                            // Recovery matched via staging/outbox/transcript without an immutable v2 snapshot:
-                            // preserve any remaining annotations safely by moving them to the live session if present
-                            // when the user edited the draft after acceptance, or retire exact queued annotations.
-                            const queuedMatch = messageStagingQueue?.getSnapshot?.().messages.find(m => m.id === firstTurnSubmissionId);
-                            if (queuedMatch?.annotations?.length) {
+                        } else if (queuedMatch) {
+                            if (queuedMatch.annotations?.length) {
                                 try {
                                     annotationDraftStore.clearSubmitted(liveTab.draftKey, queuedMatch.annotations);
                                 } catch { /* retired in memory */ }
                             }
                             const remainingUnsent = annotationDraftStore.getSnapshot(liveTab.draftKey);
                             if (remainingUnsent.length > 0) {
-                                if (queuedMatch) {
-                                    try {
-                                        await annotationDraftStore.transferAtomic(
-                                            liveTab.draftKey,
-                                            newSessionId,
-                                            remainingUnsent.map(item => item.id),
-                                        );
-                                    } catch {
-                                        updateDraft(parentRootSessionId, liveTab.id, {
-                                            materializing: false,
-                                            error: t('sideChat.transferFailed'),
-                                        });
-                                        return;
-                                    }
-                                } else {
-                                    try {
-                                        annotated.commit();
-                                    } catch { /* retired in memory */ }
+                                try {
+                                    await annotationDraftStore.transferAtomic(
+                                        liveTab.draftKey,
+                                        newSessionId,
+                                        remainingUnsent.map(item => item.id),
+                                    );
+                                } catch {
+                                    updateDraft(parentRootSessionId, liveTab.id, {
+                                        materializing: false,
+                                        error: t('sideChat.transferFailed'),
+                                    });
+                                    return;
                                 }
                             }
-                            if (queuedMatch && frozenText !== (queuedMatch.draftText ?? queuedMatch.text) && frozenText.trim().length > 0) {
-                                storage.getState().updateSessionDraft(
-                                    newSessionId,
-                                    encodePersistedComposerDraft({ text: frozenText, references: [], literal: true }),
-                                );
+                            if (frozenText !== (queuedMatch.draftText ?? queuedMatch.text) && frozenText.trim().length > 0) {
+                                if (!await carryFollowUpTextDurably(frozenText)) {
+                                    updateDraft(parentRootSessionId, liveTab.id, {
+                                        materializing: false,
+                                        error: t('common.retry'),
+                                    });
+                                    return;
+                                }
+                            }
+                        } else {
+                            // Acceptance was proved ONLY by ID (legacy receipt / outbox / transcript) without
+                            // an immutable revision snapshot: NEVER wipe current annotations or discard current
+                            // edited text — preserve unmatched annotations & text as follow-ups (V2R3-P1-2, V2R3-P1-3).
+                            const remainingUnsent = annotationDraftStore.getSnapshot(liveTab.draftKey);
+                            if (remainingUnsent.length > 0) {
+                                try {
+                                    await annotationDraftStore.transferAtomic(
+                                        liveTab.draftKey,
+                                        newSessionId,
+                                        remainingUnsent.map(item => item.id),
+                                    );
+                                } catch {
+                                    updateDraft(parentRootSessionId, liveTab.id, {
+                                        materializing: false,
+                                        error: t('sideChat.transferFailed'),
+                                    });
+                                    return;
+                                }
+                            }
+                            const textAlreadyProven = matchedTranscriptUserText !== undefined && matchedTranscriptUserText === frozenText;
+                            if (!textAlreadyProven && frozenText.trim().length > 0) {
+                                if (!await carryFollowUpTextDurably(frozenText)) {
+                                    updateDraft(parentRootSessionId, liveTab.id, {
+                                        materializing: false,
+                                        error: t('common.retry'),
+                                    });
+                                    return;
+                                }
                             }
                         }
                     }
 
                     const nextTabId = promoteDraftToSession(parentRootSessionId, liveTab.id, newSessionId, derivedTitle, frozenAgent);
                     rebindTransferredTarget(parentRootSessionId, liveTab.draftKey, newSessionId, nextTabId, newSessionId, derivedTitle);
+                    // Retire temporary per-submission receipt after durable handoff so completed first
+                    // turns never accumulate permanent prompt-recovery records (V2R3-P2-7).
+                    void flushPersistedSideChatDrafts(parentRootSessionId)
+                        .then(() => retireSideChatFirstTurnReceipt(firstTurnSubmissionId))
+                        .catch(() => {});
                 } finally {
                     materializingRef.current = false;
                 }
@@ -1027,9 +1194,9 @@ function SideChatDraftView({
             <div
                 data-testid="sidechat-draft-body-scroll"
                 style={{
-                    flex: '1 1 0',
-                    minHeight: 0,
-                    overflowY: 'auto',
+                    // Keep natural content height (`flex: '1 0 auto'`) inside the outer vertical
+                    // scroll container so very short panes never squeeze permission/retry controls to 0px (V2R3-P2-5).
+                    flex: '1 0 auto',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: 8,
@@ -1189,7 +1356,10 @@ function SideChatDraftView({
                             <button
                                 type="button"
                                 data-testid="sidechat-draft-reset-launch"
-                                onClick={() => resetDraftLaunch(parentRootSessionId, tab.id)}
+                                onClick={() => {
+                                    void retireSideChatFirstTurnReceipt(`sidechat-first-turn:${tab.launchRequestId}`).catch(() => {});
+                                    resetDraftLaunch(parentRootSessionId, tab.id);
+                                }}
                                 style={{
                                     border: `1px solid ${c.divider}`,
                                     borderRadius: 8,
@@ -1882,7 +2052,8 @@ export function SideChatWorkspace({
         for (const child of linked) {
             const activeExecId = resolver.resolveActive(child.id) ?? child.id;
             const chainIds = new Set<string>([child.id, activeExecId]);
-            const chain = getConversationSessionChain(record, child.id);
+            // O(1) lookup on the prebuilt resolver instead of rebuilding the account index per child (V2R3-P2-6).
+            const chain = resolver.getChain(child.id);
             if (chain) {
                 for (const memberId of chain) chainIds.add(memberId);
             }
@@ -1923,11 +2094,12 @@ export function SideChatWorkspace({
         options?: { tabIdForMaterializingGuard?: string },
     ): Promise<boolean> => {
         if (annotationIds.length === 0) return true;
-        const resolveCurrentParentExec = (): string => {
+        const resolveCurrentParentExec = (): string | null => {
             const sessions = storage.getState().sessions;
-            return sessions[parentRootSessionId]
-                ? (resolveConversationSessionId(sessions, parentRootSessionId) ?? parentExecutionSessionId)
-                : parentExecutionSessionId;
+            if (!sessions[parentRootSessionId]) return null;
+            // Require positive live resolution; never fall back to a retired execution prop
+            // when a successor pointer is not yet hydrated (V2R3-P1-7).
+            return resolveConversationSessionId(sessions, parentRootSessionId);
         };
         const isDraftAllowed = (): boolean => {
             if (!options?.tabIdForMaterializingGuard) return true;

@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
     codexError: null as string | null,
     codexReload: vi.fn(async () => true),
     magpieCatalog: null as any,
+    agentDefaults: {} as Record<string, any>,
 }));
 
 vi.mock('@/text', async () => {
@@ -31,7 +32,7 @@ vi.mock('@/sync/storage', () => ({
             magpieModelCatalog: Boolean(mocks.magpieCatalog),
         },
     }),
-    useSetting: (key: string) => key === 'agentDefaultOverrides' ? {} : ({ 'm-1': ['claude', 'codex', 'antigravity', 'opencode'] }),
+    useSetting: (key: string) => key === 'agentDefaultOverrides' ? mocks.agentDefaults : ({ 'm-1': ['claude', 'codex', 'antigravity', 'opencode'] }),
 }));
 vi.mock('@/hooks/useCodexAccounts', () => ({
     useCodexAccounts: () => ({
@@ -93,6 +94,7 @@ beforeEach(() => {
     mount = document.createElement('div');
     document.body.append(mount);
     root = createRoot(mount);
+    mocks.agentDefaults = {};
     mocks.sessions = [makeParentSession()];
     mocks.machineActive = true;
     mocks.codexProfile = 'codex-prof-1';
@@ -198,5 +200,48 @@ describe('useSideChatDraftModeSelector', () => {
         expect(latest.codexAccountError).toBe(true);
         expect(latest.codexProfileUnresolved).toBe(true);
         expect(latest.retryCodexAccounts).toBe(mocks.codexReload);
+    });
+
+    it('preserves explicit default (CLI Automatic) sentinel distinct from inherited defaults (V2R3-P2-2)', () => {
+        const parent = makeParentSession();
+        parent.metadata!.models = [
+            { code: 'gpt-6.3-astra', value: 'GPT-6.3 Astra', supportedEffortLevels: ['low', 'high'] },
+        ];
+        mocks.sessions = [parent];
+        mocks.agentDefaults = { codex: { modelMode: 'gpt-6.3-astra', effortLevel: 'high' } };
+        const onChange = vi.fn();
+        let latest!: ReturnType<typeof useSideChatDraftModeSelector>;
+
+        function Harness({ modelMode, effortLevel }: { modelMode: string | null; effortLevel: string | null }) {
+            latest = useSideChatDraftModeSelector({
+                parentSession: parent,
+                draftId: 'draft-default-sentinel',
+                agent: 'codex',
+                modelMode,
+                effortLevel,
+                fastMode: false,
+                expectedCodexAccountProfileId: 'codex-prof-1',
+                magpieModel: null,
+                launchLocked: false,
+                active: true,
+                onChange,
+            });
+            return null;
+        }
+
+        // Unconfigured draft inherits agentDefaultOverrides (gpt-6.3-astra / high)
+        act(() => root.render(<Harness modelMode={null} effortLevel={null} />));
+        expect(latest.effectiveModelMode).toBe('gpt-6.3-astra');
+        expect(latest.effectiveEffortLevel).toBe('high');
+
+        // Clicking Automatic emits explicit `'default'` instead of null
+        act(() => latest.modeSelector.onModelChange('default'));
+        expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ modelMode: 'default' }));
+
+        // Persisted `'default'` sentinel stays `'default'` and is NOT overwritten by agentDefaultOverrides
+        act(() => root.render(<Harness modelMode="default" effortLevel="default" />));
+        expect(latest.effectiveModelMode).toBe('default');
+        expect(latest.effectiveEffortLevel).toBe('default');
+        expect(latest.modeSelector.model?.key).toBe('default');
     });
 });

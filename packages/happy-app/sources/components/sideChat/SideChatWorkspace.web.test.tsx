@@ -22,11 +22,15 @@ const mocks = vi.hoisted(() => ({
     ensureMessagesLoaded: vi.fn(),
     refreshSessions: vi.fn(),
     flushDeviceStorageWrites: vi.fn<(...args: unknown[]) => Promise<void>>(async () => {}),
+    flushSessionDraftsStorage: vi.fn<() => Promise<void>>(async () => {}),
     flushPersistedSideChatDrafts: vi.fn(async (_parentRootId?: string) => {}),
     firstTurnReceipts: new Map<string, any>(),
     recordSideChatFirstTurnReceipt: vi.fn(async (receipt: any) => {
         const id = typeof receipt === 'string' ? receipt : receipt.submissionId;
         mocks.firstTurnReceipts.set(id, typeof receipt === 'string' ? null : receipt);
+    }),
+    retireSideChatFirstTurnReceipt: vi.fn(async (id: string) => {
+        mocks.firstTurnReceipts.delete(id);
     }),
     hasPendingOutboxLocalId: vi.fn<(...args: unknown[]) => boolean>(() => false),
     codexAccounts: {
@@ -58,12 +62,16 @@ vi.mock('@/persistence/deviceStorage', () => {
     return {
         MMKV: MockMMKV,
         flushDeviceStorageWrites: (...args: unknown[]) => mocks.flushDeviceStorageWrites(...args),
+        flushDeviceStorageKey: (...args: unknown[]) => mocks.flushDeviceStorageWrites(...args),
         writeDeviceStorage: async (store: MockMMKV, key: string, value: string) => {
             store.set(key, value);
             await mocks.flushDeviceStorageWrites(store);
         },
     };
 });
+vi.mock('@/sync/persistence', () => ({
+    flushSessionDraftsStorage: () => mocks.flushSessionDraftsStorage(),
+}));
 vi.mock('react-native-unistyles', async () => {
     const { appThemes } = await import('@/themePacks');
     return { useUnistyles: () => ({ theme: appThemes.ginghamDark }) };
@@ -286,14 +294,20 @@ vi.mock('@/components/annotations/annotationDrag', () => ({
     subscribeAnnotationDragActive: () => () => {},
     registerAnnotationDropTarget: () => () => {},
 }));
-vi.mock('./sideChatDraftPersistence', () => ({
-    loadPersistedSideChatDrafts: () => [],
-    savePersistedSideChatDrafts: () => {},
-    flushPersistedSideChatDrafts: (parentRootId?: string) => mocks.flushPersistedSideChatDrafts(parentRootId),
-    getSideChatFirstTurnReceipt: (id: string) => mocks.firstTurnReceipts.get(id) ?? null,
-    hasSideChatFirstTurnReceipt: (id: string) => mocks.firstTurnReceipts.has(id),
-    recordSideChatFirstTurnReceipt: (receipt: unknown) => mocks.recordSideChatFirstTurnReceipt(receipt),
-}));
+vi.mock('./sideChatDraftPersistence', async () => {
+    const shared = await import('./sideChatDraftPersistence.shared');
+    return {
+        hashSideChatSubmittedText: shared.hashSideChatSubmittedText,
+        doesSideChatReceiptMatchText: shared.doesSideChatReceiptMatchText,
+        loadPersistedSideChatDrafts: () => [],
+        savePersistedSideChatDrafts: () => {},
+        flushPersistedSideChatDrafts: (parentRootId?: string) => mocks.flushPersistedSideChatDrafts(parentRootId),
+        getSideChatFirstTurnReceipt: (id: string) => mocks.firstTurnReceipts.get(id) ?? null,
+        hasSideChatFirstTurnReceipt: (id: string) => mocks.firstTurnReceipts.has(id),
+        recordSideChatFirstTurnReceipt: (receipt: unknown) => mocks.recordSideChatFirstTurnReceipt(receipt),
+        retireSideChatFirstTurnReceipt: (id: string) => mocks.retireSideChatFirstTurnReceipt(id),
+    };
+});
 vi.mock('./bringBackRuntime', () => ({
     bringBackDraftStore: { add: (...args: unknown[]) => mocks.bringBackAdd(...args) },
 }));
@@ -347,11 +361,17 @@ beforeEach(() => {
     mocks.bringBackAdd.mockReset();
     mocks.flushPersistedSideChatDrafts.mockReset();
     mocks.flushPersistedSideChatDrafts.mockResolvedValue(undefined);
+    mocks.flushSessionDraftsStorage.mockReset();
+    mocks.flushSessionDraftsStorage.mockResolvedValue(undefined);
     mocks.firstTurnReceipts.clear();
     mocks.recordSideChatFirstTurnReceipt.mockReset();
     mocks.recordSideChatFirstTurnReceipt.mockImplementation(async (receipt: any) => {
         const id = typeof receipt === 'string' ? receipt : receipt.submissionId;
         mocks.firstTurnReceipts.set(id, typeof receipt === 'string' ? null : receipt);
+    });
+    mocks.retireSideChatFirstTurnReceipt.mockReset();
+    mocks.retireSideChatFirstTurnReceipt.mockImplementation(async (id: string) => {
+        mocks.firstTurnReceipts.delete(id);
     });
     mocks.hasPendingOutboxLocalId.mockReset();
     mocks.hasPendingOutboxLocalId.mockReturnValue(false);
@@ -1064,13 +1084,15 @@ describe('SideChatWorkspace.web', () => {
             (document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).click();
         });
         expect(mocks.stageSessionMessage).toHaveBeenCalledTimes(2);
+        const { hashSideChatSubmittedText } = await import('./sideChatDraftPersistence.shared');
         expect(mocks.recordSideChatFirstTurnReceipt).toHaveBeenCalledWith(expect.objectContaining({
             version: 2,
             submissionId: `sidechat-first-turn:${draftTab.launchRequestId}`,
             targetSessionId: 'side-attached-1',
-            submittedText: 'Check durability',
+            submittedTextDigest: hashSideChatSubmittedText('Check durability'),
             submittedAnnotations: [],
         }));
+        expect((mocks.recordSideChatFirstTurnReceipt.mock.calls[0]?.[0] as any)?.submittedText).toBeUndefined();
 
         // 5. Codex account lookup error shows actionable error + Retry control (V2R1-P2-13)
         mocks.codexAccounts.loading = false;
@@ -1153,19 +1175,23 @@ describe('SideChatWorkspace.web', () => {
         // ONLY originally submitted revisions are retired while new annotations transfer & edited text is preserved.
         mocks.updateSessionDraft.mockClear();
         const { annotationDraftStore } = await import('@/components/annotations/annotationRuntime');
-        const draft2 = useSideChatWorkspaceStore.getState().openNewDraft('parent-1', { agent: 'claude', title: 'Recovery Draft' });
-        const origAnn = annotationDraftStore.add(draft2.draftKey, { messageId: 'm1', quote: 'Old quote', anchorText: 'Old quote', start: 0, end: 9 }, 'old');
-        const newAnn = annotationDraftStore.add(draft2.draftKey, { messageId: 'm2', quote: 'New quote', anchorText: 'New quote', start: 0, end: 9 }, 'new');
-        const receipt = {
-            version: 2 as const,
-            submissionId: `sidechat-first-turn:${draft2.launchRequestId}`,
-            targetSessionId: 'side-recovered-1',
-            submittedText: 'Original turn',
-            submittedAnnotations: [{ id: origAnn.id, revision: origAnn.revision }],
-            acceptedAt: 1000,
-        };
-        mocks.firstTurnReceipts.set(receipt.submissionId, receipt);
+        const { hashSideChatSubmittedText } = await import('./sideChatDraftPersistence.shared');
+        let draft2!: ReturnType<ReturnType<typeof useSideChatWorkspaceStore.getState>['openNewDraft']>;
+        let origAnn!: ReturnType<typeof annotationDraftStore.add>;
+        let newAnn!: ReturnType<typeof annotationDraftStore.add>;
         act(() => {
+            draft2 = useSideChatWorkspaceStore.getState().openNewDraft('parent-1', { agent: 'claude', title: 'Recovery Draft' });
+            origAnn = annotationDraftStore.add(draft2.draftKey, { messageId: 'm1', quote: 'Old quote', anchorText: 'Old quote', start: 0, end: 9 }, 'old');
+            newAnn = annotationDraftStore.add(draft2.draftKey, { messageId: 'm2', quote: 'New quote', anchorText: 'New quote', start: 0, end: 9 }, 'new');
+            const receipt = {
+                version: 2 as const,
+                submissionId: `sidechat-first-turn:${draft2.launchRequestId}`,
+                targetSessionId: 'side-recovered-1',
+                submittedTextDigest: hashSideChatSubmittedText('Original turn'),
+                submittedAnnotations: [{ id: origAnn.id, revision: origAnn.revision }],
+                acceptedAt: 1000,
+            };
+            mocks.firstTurnReceipts.set(receipt.submissionId, receipt);
             useSideChatWorkspaceStore.getState().updateDraft('parent-1', draft2.id, {
                 pendingTargetSessionId: 'side-recovered-1',
                 pendingTargetAttached: true,
@@ -1228,5 +1254,141 @@ describe('SideChatWorkspace.web', () => {
         });
         expect(mocks.stageSessionMessage).not.toHaveBeenCalled();
         expect(useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs.some(t => t.id === draft4.id && t.kind === 'sidechat-draft')).toBe(true);
+    });
+
+    it('enforces Round 3 recovery, post-history policy check, durable draft merge, readOnly accepted check, partial-page hold, and receipt retirement (V2R3-P0-3, P1-2, P1-3, P1-4, P1-9, P1-10, P2-7)', async () => {
+        const parent = mocks.sessions['parent-1'];
+        const { annotationDraftStore } = await import('@/components/annotations/annotationRuntime');
+        const renderWs = () => {
+            act(() => root.render(
+                <SideChatWorkspace
+                    parentRootSessionId="parent-1"
+                    parentExecutionSessionId="parent-1"
+                    parentConversationSessionIds={['parent-1']}
+                    parentSession={parent}
+                    active
+                    canShowFilePanel
+                    onOpenFiles={vi.fn()}
+                    onOpenCapabilities={vi.fn()}
+                    renderEmbeddedSession={(id) => <div data-testid={`embedded-${id}`}>embedded:{id}</div>}
+                    onTransferAnnotationsToTarget={vi.fn()}
+                />,
+            ));
+        };
+
+        // 1. V2R3-P0-3: Policy reconciliation runs AFTER ensureMessagesLoaded on attached retries
+        let resolveHistory!: () => void;
+        mocks.ensureMessagesLoaded.mockImplementationOnce(() => new Promise<void>(resolve => { resolveHistory = resolve; }));
+        let draft1!: ReturnType<ReturnType<typeof useSideChatWorkspaceStore.getState>['openNewDraft']>;
+        act(() => {
+            draft1 = useSideChatWorkspaceStore.getState().openNewDraft('parent-1', { agent: 'antigravity', title: 'History Race' });
+            useSideChatWorkspaceStore.getState().updateDraft('parent-1', draft1.id, {
+                pendingTargetSessionId: 'side-race-1',
+                pendingTargetAttached: true,
+                firstTurnProtocolVersion: 2,
+                draftText: 'Retry after history',
+            });
+            useSideChatWorkspaceStore.getState().setActiveTab('parent-1', draft1.id);
+        });
+        mocks.sessionMessages['side-race-1'] = { isLoaded: true, messages: [] };
+        mocks.reconcileSideChatTargetPermissionPolicy.mockClear();
+        mocks.stageSessionMessage.mockClear();
+        renderWs();
+        act(() => { (document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).click(); });
+        await act(async () => { await Promise.resolve(); });
+        // Reconcile MUST NOT have been called before history finishes loading
+        expect(mocks.reconcileSideChatTargetPermissionPolicy).not.toHaveBeenCalled();
+        // Parent flips to discussion mode while history is awaiting -> post-history reconcile rejects
+        mocks.reconcileSideChatTargetPermissionPolicy.mockResolvedValueOnce({ ok: false, errorMessage: 'portable-fork-permission-policy-required' });
+        await act(async () => { resolveHistory(); });
+        expect(mocks.reconcileSideChatTargetPermissionPolicy).toHaveBeenCalledTimes(1);
+        expect(mocks.stageSessionMessage).not.toHaveBeenCalled();
+
+        // 2. V2R3-P1-2 + V2R3-P1-3 + V2R3-P1-9 + V2R3-P2-7: ID-only acceptance (no immutable receipt)
+        // calls reconcile with readOnly=true, preserves unmatched annotations, merges with existing child draft,
+        // awaits flushSessionDraftsStorage BEFORE promotion, and retires the receipt.
+        mocks.sessions['side-idonly-1'] = {
+            ...makeParentSession(),
+            id: 'side-idonly-1',
+            draft: 'Existing child draft',
+        };
+        let draft2!: ReturnType<ReturnType<typeof useSideChatWorkspaceStore.getState>['openNewDraft']>;
+        let keepAnn!: ReturnType<typeof annotationDraftStore.add>;
+        act(() => {
+            draft2 = useSideChatWorkspaceStore.getState().openNewDraft('parent-1', { agent: 'claude', title: 'ID-Only Recovery' });
+            keepAnn = annotationDraftStore.add(draft2.draftKey, { messageId: 'm-keep', quote: 'Keep me', anchorText: 'Keep me', start: 0, end: 7 }, 'do not drop');
+            mocks.firstTurnReceipts.set(`sidechat-first-turn:${draft2.launchRequestId}`, null);
+            useSideChatWorkspaceStore.getState().updateDraft('parent-1', draft2.id, {
+                pendingTargetSessionId: 'side-idonly-1',
+                pendingTargetAttached: true,
+                firstTurnProtocolVersion: 2,
+                draftText: 'Follow-up note',
+            });
+            useSideChatWorkspaceStore.getState().setActiveTab('parent-1', draft2.id);
+        });
+        mocks.updateSessionDraft.mockClear();
+        mocks.flushSessionDraftsStorage.mockClear();
+        mocks.reconcileSideChatTargetPermissionPolicy.mockClear();
+        mocks.reconcileSideChatTargetPermissionPolicy.mockResolvedValueOnce({ ok: true, permissionMode: 'default', targetMetadataVersion: 1 });
+        mocks.retireSideChatFirstTurnReceipt.mockClear();
+        renderWs();
+        await act(async () => {
+            (document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).click();
+        });
+        expect(mocks.reconcileSideChatTargetPermissionPolicy).toHaveBeenCalledWith(expect.objectContaining({
+            targetSessionId: 'side-idonly-1',
+            readOnly: true,
+        }));
+        expect(annotationDraftStore.getSnapshot('side-idonly-1').map(a => a.id)).toEqual([keepAnn.id]);
+        expect(mocks.updateSessionDraft).toHaveBeenCalledWith(
+            'side-idonly-1',
+            expect.stringContaining('Existing child draft\\n\\nFollow-up note'),
+        );
+        expect(mocks.flushSessionDraftsStorage).toHaveBeenCalled();
+        expect(mocks.retireSideChatFirstTurnReceipt).toHaveBeenCalledWith(`sidechat-first-turn:${draft2.launchRequestId}`);
+
+        // 3. V2R3-P1-4: Legacy v1 draft with agent-only output OR partial page (hasMoreOlder=true) holds without replay
+        let draft3!: ReturnType<ReturnType<typeof useSideChatWorkspaceStore.getState>['openNewDraft']>;
+        act(() => {
+            draft3 = useSideChatWorkspaceStore.getState().openNewDraft('parent-1', { agent: 'claude', title: 'Partial Legacy' });
+            useSideChatWorkspaceStore.getState().updateDraft('parent-1', draft3.id, {
+                pendingTargetSessionId: 'side-partial-1',
+                pendingTargetAttached: true,
+                firstTurnProtocolVersion: 1,
+                draftText: 'Legacy turn',
+            });
+            useSideChatWorkspaceStore.getState().setActiveTab('parent-1', draft3.id);
+        });
+        mocks.ensureMessagesLoaded.mockResolvedValueOnce(undefined);
+        mocks.sessionMessages['side-partial-1'] = {
+            isLoaded: true,
+            messages: [{ kind: 'agent-text', id: 'a1', text: 'Agent replied to older user turn', createdAt: 20 }],
+        };
+        mocks.stageSessionMessage.mockClear();
+        renderWs();
+        await act(async () => {
+            (document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).click();
+        });
+        expect(mocks.stageSessionMessage).not.toHaveBeenCalled();
+        expect(useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs.some(t => t.id === draft3.id && t.kind === 'sidechat-draft')).toBe(true);
+
+        // 4. V2R3-P1-10: materializing=true publishes synchronously BEFORE legacy Codex refreshSessions awaits
+        let resolveRefresh!: () => void;
+        mocks.refreshSessions.mockImplementationOnce(() => new Promise<void>(resolve => { resolveRefresh = resolve; }));
+        let draft4!: ReturnType<ReturnType<typeof useSideChatWorkspaceStore.getState>['openNewDraft']>;
+        act(() => {
+            draft4 = useSideChatWorkspaceStore.getState().openNewDraft('parent-1', { agent: 'codex', title: 'Locked Refresh' });
+            useSideChatWorkspaceStore.getState().updateDraft('parent-1', draft4.id, {
+                spawnOutcomeUnknown: true,
+                draftText: 'Initial locked text',
+            });
+            useSideChatWorkspaceStore.getState().setActiveTab('parent-1', draft4.id);
+        });
+        renderWs();
+        act(() => { (document.querySelector('[data-testid=message-composer-send-button]') as HTMLButtonElement).click(); });
+        await act(async () => { await Promise.resolve(); });
+        const midRefreshTab = useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs.find(t => t.id === draft4.id);
+        expect(midRefreshTab?.kind === 'sidechat-draft' && midRefreshTab.materializing).toBe(true);
+        await act(async () => { resolveRefresh(); });
     });
 });

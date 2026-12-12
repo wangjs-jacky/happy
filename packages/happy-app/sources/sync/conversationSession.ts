@@ -73,9 +73,11 @@ function buildConversationIndex(sessions: SessionMap, values = Object.values(ses
 export type ConversationSessionResolver = {
     resolveRoot: (routeId: string) => string | null;
     resolveActive: (routeId: string) => string | null;
+    /** O(1) chain lookup backed by the prebuilt snapshot index (V2R3-P2-6). */
+    getChain: (routeId: string) => string[] | null;
 };
 
-/** Pre-indexes a sessions snapshot once for O(1) root/active lookups across loops. */
+/** Pre-indexes a sessions snapshot once for O(1) root/active/chain lookups across loops. */
 export function createConversationSessionResolver(sessions: SessionMap, values = Object.values(sessions)): ConversationSessionResolver {
     const index = buildConversationIndex(sessions, values);
     return {
@@ -83,6 +85,12 @@ export function createConversationSessionResolver(sessions: SessionMap, values =
         resolveActive: (routeId: string) => {
             const rootId = resolveRootWithIndex(sessions, routeId, index);
             return rootId ? sessions[rootId].metadata?.conversationActiveSessionId ?? rootId : null;
+        },
+        getChain: (routeId: string) => {
+            const rootId = resolveRootWithIndex(sessions, routeId, index);
+            if (!rootId) return null;
+            if ((sessions[rootId].metadata?.conversationActiveSessionId ?? rootId) === rootId) return [rootId];
+            return index.chains.get(rootId)?.slice() ?? null;
         },
     };
 }

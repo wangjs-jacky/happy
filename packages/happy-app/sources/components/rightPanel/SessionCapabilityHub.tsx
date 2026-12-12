@@ -150,7 +150,9 @@ const SessionCapabilityHubLoaded = React.memo(function SessionCapabilityHubLoade
 
     const runQuickPrompt = React.useCallback((item: QuickPromptCapabilityItem) => {
         hapticsLight();
-        void sync.sendMessage(sessionId, item.prompt, { source: 'chat' })
+        // Quick prompts are literal text templates; never implicitly parse `<paws-context>`
+        // inside a saved prompt as private conversation references (V2R3-P0-1).
+        void sync.sendMessage(sessionId, item.prompt, { source: 'chat', skipComposerReferenceResolution: true })
             .then(() => panel?.closePanel())
             .catch(() => Modal.alert(t('common.error'), t('common.retry')));
     }, [panel, sessionId]);

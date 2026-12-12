@@ -119,3 +119,25 @@ it('isolates key-scoped flushes and per-submission writes from unrelated failed 
     expect(store.getString('side-chat-first-turn-receipt-v2:req-a')).toBe('{"version":2}');
     expect(store.getString('side-chat-first-turn-receipt-v2:req-b')).toBe('{"version":2}');
 });
+
+it('revalidates beforeCommit after draining prior writes and aborts writeDeviceStorageBatch without mutating either key (V2R3-P1-8)', async () => {
+    const store = new module.MMKV({ id: 'batch-validate-store' });
+    await module.writeDeviceStorageKey(store, 'src', 'source-v1');
+    // Queue an earlier write on src so writeDeviceStorageBatch must drain priorPromises first
+    store.set('src', 'source-v2');
+    let endpointStillValid = true;
+    const batchPromise = module.writeDeviceStorageBatch(
+        store,
+        [
+            { key: 'src', value: '' },
+            { key: 'dst', value: 'moved-v2' },
+        ],
+        { beforeCommit: () => endpointStillValid },
+    );
+    // Flip validity while earlier write drains before transaction commit
+    endpointStillValid = false;
+    await expect(batchPromise).rejects.toMatchObject({ name: 'BatchValidationAbortedError' });
+    await module.flushDeviceStorageWrites(store);
+    expect(store.getString('src')).toBe('source-v2');
+    expect(store.getString('dst')).toBeUndefined();
+});

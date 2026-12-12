@@ -27,7 +27,7 @@ export function createAnnotationReview(
     return {
         version: 1,
         items: annotations.map(annotation => {
-            const assignedNumber = numberById?.get(annotation.id);
+            const assignedNumber = annotation.file ? undefined : numberById?.get(annotation.id);
             return {
                 id: annotation.id,
                 messageId: annotation.messageId,

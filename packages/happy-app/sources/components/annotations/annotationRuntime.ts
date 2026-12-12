@@ -13,9 +13,10 @@ const storage = storageId ? new MMKV({ id: storageId }) : new MMKV();
 export const annotationDraftStore = createAnnotationDraftStore({
     read: id => storage.getString(`${ANNOTATION_KEY_PREFIX}${id}`),
     write: (id, value) => storage.set(`${ANNOTATION_KEY_PREFIX}${id}`, value),
-    writeBatch: entries => writeDeviceStorageBatch(
+    writeBatch: (entries, options) => writeDeviceStorageBatch(
         storage,
         entries.map(entry => ({ key: `${ANNOTATION_KEY_PREFIX}${entry.sessionId}`, value: entry.value })),
+        options,
     ),
     newId: uuid,
     isCurrent: accountRuntimeCurrent,

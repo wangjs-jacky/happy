@@ -105,6 +105,7 @@ export const messageStagingPersistence = {
                     && (m.annotationReview === undefined || AnnotationReviewSchema.safeParse(m.annotationReview).success)
                     && (m.literalAnnotationPrefix === undefined || typeof m.literalAnnotationPrefix === 'string')
                     && (m.literalDraft === undefined || typeof m.literalDraft === 'boolean')
+                    && (m.referenceResolutionVersion === undefined || m.referenceResolutionVersion === 2)
                     && (m.composerReferences === undefined || (Array.isArray(m.composerReferences) && m.composerReferences.every(validComposerReference)))
                     && (m.bringBackSnippets === undefined || (Array.isArray(m.bringBackSnippets) && m.bringBackSnippets.every(isBringBackSnippet)))
                     && (m.fileReference === undefined || (m.fileReference && typeof m.fileReference.path === 'string' && typeof m.fileReference.hash === 'string' && (m.fileReference.quote === undefined || typeof m.fileReference.quote === 'string')))
@@ -125,13 +126,37 @@ export const messageStagingPersistence = {
                     }
                     return quotes.some(quote => m.text.includes(quote));
                 };
+                // Hold unversioned legacy pending rows containing `<paws-context>` for explicit
+                // user review before preparation or delivery, since pre-v2 rows could mix typed
+                // reference text with an intentional chip (V2R3-P0-2).
+                const isAmbiguousLegacyReferenceRow = (m: any): boolean => (
+                    !m.manualRecovery
+                    && m.referenceResolutionVersion !== 2
+                    && !m.literalDraft
+                    && m.preparedText === undefined
+                    && typeof m.text === 'string'
+                    && m.text.includes('<paws-context')
+                );
                 return {
                     ...value,
-                    messages: value.messages.map((m: any) => (
-                        embedsAnnotationQuote(m)
-                            ? { ...m, text: '', literalAnnotationPrefix: m.text }
-                            : m
-                    )),
+                    messages: value.messages.map((m: any) => {
+                        if (embedsAnnotationQuote(m)) {
+                            return { ...m, text: '', literalAnnotationPrefix: m.text };
+                        }
+                        if (isAmbiguousLegacyReferenceRow(m)) {
+                            return {
+                                ...m,
+                                status: 'failed' as const,
+                                literalDraft: true,
+                                draftText: m.draftText ?? m.text,
+                                manualRecovery: {
+                                    kind: 'conversation-switch' as const,
+                                    rootSessionId: m.sessionId,
+                                },
+                            };
+                        }
+                        return m;
+                    }),
                 };
             }
         } catch { /* Start empty if the local cache is invalid. */ }

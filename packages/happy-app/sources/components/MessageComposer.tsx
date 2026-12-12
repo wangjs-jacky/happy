@@ -69,6 +69,8 @@ interface MessageComposerProps {
     // Fires on every keystroke so the parent can sync derived state (drafts,
     // hasText) — typically wrapped in startTransition / debounce by the caller.
     onChangeText?: (text: string) => void;
+    /** Optional durable persistence callback receiving the encoded draft envelope (separate from semantic onChangeText) (V2R3-P2-1). */
+    onPersistedDraftChange?: (encodedDraft: string) => void;
     /** Unaccepted auxiliary text. Never contributes to hasPayload or the draft. */
     predictionText?: string | null;
     onDismissPrediction?: () => void;
@@ -593,11 +595,13 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
         if (props.disableContextPicker) {
             return { text: props.initialValue, references: [] as ComposerReference[], literalDraft: true };
         }
-        if (props.initialLiteralDraft) {
+        // When the parent already decoded the persisted draft (both ordinary chips and
+        // literal drafts), honor `initialReferences` directly without re-decoding (V2R3-P1-1).
+        if (props.initialReferences !== undefined || props.initialLiteralDraft) {
             return {
                 text: props.initialValue,
                 references: [...(props.initialReferences ?? [])],
-                literalDraft: true,
+                literalDraft: Boolean(props.initialLiteralDraft),
             };
         }
         return decodePersistedComposerDraft(props.initialValue);
@@ -904,6 +908,27 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
     }));
 
     const onChangeTextProp = props.onChangeText;
+    const onPersistedDraftChangeProp = props.onPersistedDraftChange;
+    const emitDraftNotifications = React.useCallback((text: string) => {
+        if (onPersistedDraftChangeProp) {
+            onPersistedDraftChangeProp(
+                disableContextPickerRef.current
+                    ? text
+                    : encodePersistedComposerDraft({
+                        text,
+                        references: referencesRef.current,
+                        literal: literalOnlyRef.current,
+                    }),
+            );
+        }
+        // Semantic `onChangeText` NEVER emits the NUL-prefixed persistence envelope so
+        // callers like ComposeHome and RelationshipAdvisor never send internal wrapper bytes (V2R3-P2-1).
+        const semanticValue = disableContextPickerRef.current || literalOnlyRef.current || text.includes('<paws-context')
+            ? text
+            : serializeComposerDraft(text, referencesRef.current);
+        onChangeTextProp?.(semanticValue);
+    }, [onChangeTextProp, onPersistedDraftChangeProp]);
+
     const handleTextChange = React.useCallback((text: string) => {
         if (!disableContextPickerRef.current && text === '' && referencesRef.current.length === 0) {
             literalOnlyRef.current = false;
@@ -911,16 +936,8 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
         React.startTransition(() => {
             setHasText(text.trim().length > 0 || referencesRef.current.length > 0);
         });
-        onChangeTextProp?.(
-            disableContextPickerRef.current
-                ? text
-                : encodePersistedComposerDraft({
-                    text,
-                    references: referencesRef.current,
-                    literal: literalOnlyRef.current,
-                }),
-        );
-    }, [onChangeTextProp]);
+        emitDraftNotifications(text);
+    }, [emitDraftNotifications]);
 
     const handleInputStateChange = React.useCallback((newState: TextInputState) => {
         React.startTransition(() => {
@@ -988,19 +1005,11 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
         setHasText(result.trim().length > 0 || referencesRef.current.length > 0);
         input.setTextAndSelection(result, { start: cursor, end: cursor });
         if (item.reference && result === liveText) {
-            onChangeTextProp?.(
-                disableContextPickerRef.current
-                    ? result
-                    : encodePersistedComposerDraft({
-                        text: result,
-                        references: referencesRef.current,
-                        literal: literalOnlyRef.current,
-                    }),
-            );
+            emitDraftNotifications(result);
         }
         input.focus();
         hapticsLight();
-    }, [inputState.selection, contextIdentity, onChangeTextProp, props.onManageDelegationRoles, contextFromButton, canAssociateMotionProject, fileWorkspace?.requestMotionAssociation]);
+    }, [inputState.selection, contextIdentity, emitDraftNotifications, props.onManageDelegationRoles, contextFromButton, canAssociateMotionProject, fileWorkspace?.requestMotionAssociation]);
 
     const removeReference = React.useCallback((reference: ComposerReference) => {
         if (!isEditable) return;
@@ -1011,16 +1020,8 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
             literalOnlyRef.current = false;
         }
         setHasText(!!text.trim() || referencesRef.current.length > 0);
-        onChangeTextProp?.(
-            disableContextPickerRef.current
-                ? text
-                : encodePersistedComposerDraft({
-                    text,
-                    references: referencesRef.current,
-                    literal: literalOnlyRef.current,
-                }),
-        );
-    }, [isEditable, onChangeTextProp]);
+        emitDraftNotifications(text);
+    }, [isEditable, emitDraftNotifications]);
 
     // Use the tracked selection from inputState
     const activeWord = useActiveWord(inputState.text, inputState.selection, autocompletePrefixes);

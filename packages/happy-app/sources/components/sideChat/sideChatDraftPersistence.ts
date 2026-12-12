@@ -1,5 +1,7 @@
 import type { PersistedSideChatDraft, SideChatFirstTurnReceipt } from './sideChatDraftPersistence.shared';
 export {
+    doesSideChatReceiptMatchText,
+    hashSideChatSubmittedText,
     isPersistedSideChatDraft,
     isSideChatFirstTurnReceipt,
     type PersistedSideChatDraft,
@@ -24,3 +26,5 @@ export function hasSideChatFirstTurnReceipt(_submissionId: string): boolean {
 }
 
 export async function recordSideChatFirstTurnReceipt(_receiptOrSubmissionId: SideChatFirstTurnReceipt | string): Promise<void> {}
+
+export async function retireSideChatFirstTurnReceipt(_submissionId: string): Promise<void> {}

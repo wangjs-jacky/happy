@@ -6,6 +6,8 @@ import {
 } from '@/persistence/deviceStorage';
 import { accountRuntimeCurrent, accountStorageId } from '@/auth/accountRuntime';
 import {
+    doesSideChatReceiptMatchText,
+    hashSideChatSubmittedText,
     isPersistedSideChatDraft,
     isSideChatFirstTurnReceipt,
     type PersistedSideChatDraft,
@@ -13,7 +15,12 @@ import {
 } from './sideChatDraftPersistence.shared';
 
 export type { PersistedSideChatDraft, SideChatFirstTurnReceipt };
-export { isPersistedSideChatDraft, isSideChatFirstTurnReceipt };
+export {
+    doesSideChatReceiptMatchText,
+    hashSideChatSubmittedText,
+    isPersistedSideChatDraft,
+    isSideChatFirstTurnReceipt,
+};
 
 const KEY_PREFIX = 'side-chat-drafts-v1:';
 const LEGACY_FIRST_TURN_RECEIPTS_KEY = 'side-chat-first-turn-receipts-v1';
@@ -109,8 +116,8 @@ export function hasSideChatFirstTurnReceipt(submissionId: string): boolean {
 }
 
 /**
- * Durably persists an isolated per-submission receipt key so concurrent tabs
- * launching side chats for different parents never conflict on a shared array (V2R2-P1-1, V2R2-P1-2).
+ * Durably persists a minimal, digest-only per-submission receipt key so concurrent tabs
+ * never conflict on a shared array and no raw prompt text is retained long-term (V2R2-P1-1, V2R3-P2-7).
  */
 export async function recordSideChatFirstTurnReceipt(
     receiptOrSubmissionId: SideChatFirstTurnReceipt | string,
@@ -121,13 +128,29 @@ export async function recordSideChatFirstTurnReceipt(
             version: 2,
             submissionId: receiptOrSubmissionId,
             targetSessionId: 'unknown',
-            submittedText: '',
+            submittedTextDigest: hashSideChatSubmittedText(''),
             submittedAnnotations: [],
             acceptedAt: Date.now(),
         }
-        : receiptOrSubmissionId;
+        : {
+            version: 2,
+            submissionId: receiptOrSubmissionId.submissionId,
+            targetSessionId: receiptOrSubmissionId.targetSessionId,
+            submittedTextDigest: receiptOrSubmissionId.submittedTextDigest
+                || hashSideChatSubmittedText(receiptOrSubmissionId.submittedText ?? ''),
+            submittedAnnotations: receiptOrSubmissionId.submittedAnnotations,
+            acceptedAt: receiptOrSubmissionId.acceptedAt,
+        };
     if (!receipt.submissionId) throw new Error('Invalid submission ID');
     const store = getDraftStorage();
     const key = `${FIRST_TURN_RECEIPT_KEY_PREFIX}${receipt.submissionId}`;
     await writeDeviceStorageKey(store, key, JSON.stringify(receipt));
+}
+
+/** Retires the temporary per-submission recovery receipt after durable promotion or reset (V2R3-P2-7). */
+export async function retireSideChatFirstTurnReceipt(submissionId: string): Promise<void> {
+    if (!accountRuntimeCurrent() || !submissionId) return;
+    const store = getDraftStorage();
+    const key = `${FIRST_TURN_RECEIPT_KEY_PREFIX}${submissionId}`;
+    await writeDeviceStorageKey(store, key, null);
 }

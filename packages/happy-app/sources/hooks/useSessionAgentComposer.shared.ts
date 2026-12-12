@@ -24,6 +24,7 @@ import { preserveConversationSwitchDraft } from '@/sync/messageStagingQueueRunti
 import { beginConversationSwitchActivity } from '@/sync/conversationSwitchActivity';
 import { appendPendingConversationSubmission, getConversationSubmissions, subscribeConversationSubmissions,
     submitConversationSubmission, supportsDurableConversationSubmission, updatePendingConversationSubmissionPreferences } from '@/sync/conversationSubmissionRuntime';
+import { runDraftExclusive } from '@/components/sideChat/sideChatDraftLocks';
 
 const agents: { key: NewSessionAgentType; label: string }[] = [
     { key: 'codex', label: 'Codex' }, { key: 'claude', label: 'Claude Code' },
@@ -186,7 +187,7 @@ export function useSessionAgentComposer(args: SessionAgentComposerArgs): Session
             : () => {};
         let recovery: Awaited<ReturnType<typeof preserveConversationSwitchDraft>> | undefined;
         let acknowledged = false;
-        try {
+        const executeSubmission = async (): Promise<boolean> => {
             if (!isTaskPermissionModeSelectable(target, targetSelection.permissionMode)) {
                 Modal.alert(t('common.error'), t('agentInput.taskPermission.chooseSupported')); return false;
             }
@@ -260,6 +261,11 @@ export function useSessionAgentComposer(args: SessionAgentComposerArgs): Session
                 try { currentOwner = await recovery!.accepted(); } catch { /* Leave uncertain storage inert. */ }
                 if (currentOwner) await submission.onQueued?.();
             } : args.flushDraft);
+        };
+        try {
+            // Serialize non-relay agent-switch submissions under the same per-session lock
+            // as annotation Return/Move transfers so a pill cannot be both returned and sent (V2R3-P1-6).
+            return relay ? await executeSubmission() : await runDraftExclusive(session.id, executeSubmission);
         } catch (error) {
             Modal.alert(t('common.error'), error instanceof Error ? error.message : t('common.retry'));
             return false;

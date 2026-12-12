@@ -535,7 +535,7 @@ describe('independent portable session fork', () => {
             targetPermissionMode: 'default',
             launchRequestId: 'req-retry-1',
         });
-        expect(confirmed).toEqual({ ok: true, permissionMode: 'default' });
+        expect(confirmed).toEqual({ ok: true, permissionMode: 'default', targetMetadataVersion: 3 });
         expect(m.setPermissionMode).toHaveBeenCalledWith('target', 'default');
         expect(m.updateSessionPermissionMode).toHaveBeenCalledWith('target', 'default');
         expect(m.sessions.target.metadata.forkPermissionMode).toBe('default');
@@ -595,6 +595,24 @@ describe('independent portable session fork', () => {
             targetPermissionMode: 'default',
             launchRequestId: 'req-retry-1',
         })).toEqual({ ok: false, errorMessage: 'portable-fork-target-not-ready' });
+
+        // V2R3-P1-9: Already-accepted recovery uses readOnly=true and NEVER overwrites an independently tightened child policy
+        m.sessions.target.metadata.continuationOfSessionId = 'source';
+        m.sessions.target.metadata.acpPermissionMode = 'default';
+        m.sessions.source.permissionMode = 'bypassPermissions';
+        m.setPermissionMode.mockClear();
+        m.updateSessionPermissionMode.mockClear();
+        const readOnlyResult = await reconcileSideChatTargetPermissionPolicy({
+            parentRootSessionId: 'source',
+            sourceSessionId: 'source',
+            targetSessionId: 'target',
+            targetAgent: 'antigravity',
+            launchRequestId: 'req-retry-1',
+            readOnly: true,
+        });
+        expect(readOnlyResult).toEqual({ ok: true, permissionMode: 'default', targetMetadataVersion: 3 });
+        expect(m.setPermissionMode).not.toHaveBeenCalled();
+        expect(m.updateSessionPermissionMode).not.toHaveBeenCalled();
     });
 });
 afterEach(() => {

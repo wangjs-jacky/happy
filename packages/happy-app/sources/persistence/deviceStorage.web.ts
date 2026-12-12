@@ -1,4 +1,5 @@
-import { WebStateDatabase, StorageConflictError, isRebuildableWebKey } from './webStateDatabase';
+import { WebStateDatabase, StorageConflictError, BatchValidationAbortedError, isRebuildableWebKey } from './webStateDatabase';
+export { BatchValidationAbortedError };
 import { isPublicStorage, markPublicStorage } from './publicStorageMode';
 let database: WebStateDatabase | undefined;
 let initializing: Promise<void> | undefined;
@@ -137,9 +138,16 @@ export async function writeDeviceStorageKey(store: MMKV, key: string, value: str
     await flushDeviceStorageKey(store, key);
 }
 export async function writeDeviceStorage(store: MMKV, key: string, value: string) { store.set(key, value); await flushDeviceStorageWrites(store); }
-export async function writeDeviceStorageBatch(store: MMKV, entries: ReadonlyArray<{ key: string; value: string }>): Promise<void> {
+export async function writeDeviceStorageBatch(
+    store: MMKV,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+    options?: { beforeCommit?: () => boolean },
+): Promise<void> {
     if (entries.length === 0) return;
     if (isPublicStorage()) {
+        if (options?.beforeCommit && !options.beforeCommit()) {
+            throw new BatchValidationAbortedError();
+        }
         for (const entry of entries) store.set(entry.key, entry.value);
         return;
     }
@@ -156,11 +164,15 @@ export async function writeDeviceStorageBatch(store: MMKV, entries: ReadonlyArra
         if (priorPromises.length > 0) {
             await Promise.all(priorPromises.map(p => p.catch(() => {})));
         }
+        // Re-check caller validation AFTER prior per-key writes drain AND inside the IDB transaction (V2R3-P1-8).
+        if (options?.beforeCommit && !options.beforeCommit()) {
+            throw new BatchValidationAbortedError();
+        }
         for (const key of keys) {
             const priorError = failed.get(key);
             if (priorError) throw priorError.error;
         }
-        await currentDatabase().writeBatch(fullEntries);
+        await currentDatabase().writeBatch(fullEntries, options);
     })();
     for (const key of keys) {
         pending.set(key, operation);

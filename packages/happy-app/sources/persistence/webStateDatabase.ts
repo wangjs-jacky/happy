@@ -2,6 +2,8 @@
 type Row = { key: string; value: string | null; revision: number; bytes: number; touchedAt: number; cache: boolean };
 type Source = Pick<Storage, 'length' | 'key' | 'getItem' | 'removeItem'>;
 export class StorageConflictError extends Error { name = 'StorageConflictError'; }
+/** Thrown when a batch transaction's pre-commit validation rejects before putting any row (V2R3-P1-8). */
+export class BatchValidationAbortedError extends Error { name = 'BatchValidationAbortedError'; }
 export const isRebuildableWebKey = (key: string) => /^(session-warm-cache|session-history-pages-v1)(-account-[^\\]+)?\\/.test(key)
     || /\\project-workspace-cache-v1$/.test(key);
 // Preserve existing physical namespace: importing another account never adopts it.
@@ -180,18 +182,25 @@ export class WebStateDatabase {
         return operation;
     }
     /** Atomically commits multiple non-cache records inside a single revision-checked IndexedDB transaction. */
-    writeBatch(entries: ReadonlyArray<{ key: string; value: string | null }>): Promise<void> {
+    writeBatch(
+        entries: ReadonlyArray<{ key: string; value: string | null }>,
+        options?: { beforeCommit?: () => boolean },
+    ): Promise<void> {
         const deduped = new Map<string, string | null>();
         for (const entry of entries) deduped.set(entry.key, entry.value);
         const items = [...deduped.entries()].map(([key, value]) => ({ key, value }));
         if (items.length === 0) return Promise.resolve();
         const apply = async () => {
+            if (options?.beforeCommit && !options.beforeCommit()) {
+                throw new BatchValidationAbortedError('Batch validation aborted before commit');
+            }
             for (const { key } of items) {
                 if (this.revokedAccounts.has(this.accountEpochKey(key))) {
                     throw new StorageConflictError('Account storage was cleared; reload required');
                 }
             }
             let conflicted = false;
+            let validationAborted = false;
             const changed = new Map<string, Row>();
             const tx = this.connection().transaction(['records', 'conflicts'], 'readwrite');
             const done = complete(tx);
@@ -216,6 +225,12 @@ export class WebStateDatabase {
             let remaining = checks.length;
             const finalize = () => {
                 if (--remaining > 0) return;
+                // Re-run caller validation inside the readwrite transaction strictly before
+                // issuing either `put` so switches during queue drainage never commit stale writes (V2R3-P1-8).
+                if (options?.beforeCommit && !options.beforeCommit()) {
+                    validationAborted = true;
+                    return;
+                }
                 for (const check of checks) {
                     if (
                         (check.epochReq.result?.revision ?? 0) !== check.expectedEpoch
@@ -260,6 +275,9 @@ export class WebStateDatabase {
                 check.rowReq.onsuccess = finalize;
             }
             await done;
+            if (validationAborted) {
+                throw new BatchValidationAbortedError('Batch validation aborted before commit');
+            }
             if (conflicted) {
                 throw new StorageConflictError('Another tab changed one of these records. Local content is retained for recovery.');
             }

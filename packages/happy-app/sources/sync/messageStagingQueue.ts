@@ -28,6 +28,8 @@ export type StagedMessage = {
     literalAnnotationPrefix?: string;
     /** Preserves literal provenance so edited/recovered turns never parse raw `<paws-context>` markup as private references (V2R1-P0-1). */
     literalDraft?: boolean;
+    /** Schema version 2 marks explicit structured reference handling; unversioned legacy rows with `<paws-context>` are held for review (V2R3-P0-2). */
+    referenceResolutionVersion?: 2;
     /** Explicit structured references selected in the composer alongside a literal draft body. */
     composerReferences?: readonly ComposerReference[];
     bringBackSnippets?: readonly BringBackSnippet[];

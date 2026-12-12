@@ -337,5 +337,17 @@ describe('wired selected-reference delivery', () => {
         expect(mocks.send).toHaveBeenLastCalledWith('parent', excerptWithNestedTag, expect.objectContaining({
             skipComposerReferenceResolution: true,
         }));
+
+        // 9. Reject manually archived targets and failing assertTargetCurrent right before enqueue (V2R3-P0-3, V2R3-P1-5)
+        await messageStagingQueue.clear();
+        mocks.state.sessions.parent.metadata.lifecycleState = 'archived';
+        await expect(stageSessionMessage('parent', 'Should fail archived')).rejects.toThrow('Session unavailable');
+        expect(messageStagingQueue.getSnapshot().messages).toHaveLength(0);
+
+        mocks.state.sessions.parent.metadata.lifecycleState = 'running';
+        await expect(stageSessionMessage('parent', 'Should fail policy check', undefined, 'queue', {
+            assertTargetCurrent: () => { throw new Error('portable-fork-permission-policy-required'); },
+        })).rejects.toThrow('portable-fork-permission-policy-required');
+        expect(messageStagingQueue.getSnapshot().messages).toHaveLength(0);
     });
 });

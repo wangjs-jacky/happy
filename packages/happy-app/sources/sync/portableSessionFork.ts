@@ -418,7 +418,9 @@ export async function reconcileSideChatTargetPermissionPolicy(args: {
     expectedCodexAccountProfileId?: string | null;
     magpieModel?: string | null;
     launchRequestId?: string;
-}): Promise<{ ok: true; permissionMode: string | null } | { ok: false; errorMessage: string }> {
+    /** Verify worker identity & lifecycle without mutating permissions (for already-accepted turns) (V2R3-P1-9). */
+    readOnly?: boolean;
+}): Promise<{ ok: true; permissionMode: string | null; targetMetadataVersion: number } | { ok: false; errorMessage: string }> {
     try {
         assertAccountRuntime();
         const state = storage.getState();
@@ -444,6 +446,13 @@ export async function reconcileSideChatTargetPermissionPolicy(args: {
             },
             requireReadySideChat: true,
         });
+        if (args.readOnly) {
+            return {
+                ok: true,
+                permissionMode: targetSession?.metadata?.acpPermissionMode ?? targetSession?.permissionMode ?? null,
+                targetMetadataVersion: targetSession?.metadataVersion ?? 0,
+            };
+        }
         const effectiveSourcePermission = resolveEffectiveSourcePermissionMode(
             sourceSession,
             state.settings,
@@ -496,7 +505,12 @@ export async function reconcileSideChatTargetPermissionPolicy(args: {
             }
         }
         storage.getState().updateSessionPermissionMode(args.targetSessionId, resolvedPermissionMode);
-        return { ok: true, permissionMode: resolvedPermissionMode };
+        const finalTarget = storage.getState().sessions[args.targetSessionId];
+        return {
+            ok: true,
+            permissionMode: resolvedPermissionMode,
+            targetMetadataVersion: finalTarget?.metadataVersion ?? 0,
+        };
     } catch (error) {
         return {
             ok: false,

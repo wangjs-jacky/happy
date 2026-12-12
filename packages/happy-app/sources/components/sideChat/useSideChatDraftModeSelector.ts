@@ -199,18 +199,19 @@ export function useSideChatDraftModeSelector({
         [agent, defaults],
     );
     const activeModelInput = useMagpie ? magpieModel : modelMode;
-    // Pass matching DraftModeSelection metadata so explicit Codex model/effort picks are
-    // respected by resolveNewSessionModeSelection instead of falling back to defaults (V2R1-P2-1).
+    // Pass matching DraftModeSelection metadata for ANY explicit selection (including explicit
+    // `'default'` Automatic) so resolveNewSessionModeSelection preserves explicit Automatic
+    // instead of silently inheriting concrete agentDefaultOverrides (V2R1-P2-1, V2R3-P2-2).
     const selection = React.useMemo(() => resolveNewSessionModeSelection({
         agent,
         permissionMode: undefined,
         modelMode: activeModelInput,
         effortLevel,
         agentDefaultOverrides: defaults,
-        modelSelection: activeModelInput && activeModelInput !== 'default'
+        modelSelection: activeModelInput !== null && activeModelInput !== undefined
             ? { agent, defaultValue: effectiveDefaults.modelMode }
             : undefined,
-        effortSelection: effortLevel && effortLevel !== 'default'
+        effortSelection: effortLevel !== null && effortLevel !== undefined
             ? { agent, defaultValue: effectiveDefaults.effortLevel }
             : undefined,
         modelOptions: activeModels,
@@ -218,10 +219,11 @@ export function useSideChatDraftModeSelector({
     }), [activeModelInput, activeModels, agent, defaults, effectiveDefaults.effortLevel, effectiveDefaults.modelMode, effortLevel, modelMetadata]);
 
     // Single canonical effective model key shared across displayed label, effort options,
-    // fast-mode support, and launch materialization (V2R1-P2-1).
+    // fast-mode support, and launch materialization (V2R1-P2-1, V2R3-P2-2).
     const effectiveModelKey = React.useMemo(() => {
         if (useMagpie && magpieModel) return magpieModel;
-        if (modelMode && modelMode !== 'default') return modelMode;
+        if (modelMode === 'default') return 'default';
+        if (modelMode) return modelMode;
         return selection.modelMode || 'default';
     }, [magpieModel, modelMode, selection.modelMode, useMagpie]);
 
@@ -248,6 +250,10 @@ export function useSideChatDraftModeSelector({
         if (effectiveModelKey && effectiveModelKey !== 'default') {
             return nativeModels.find(model => model.key === effectiveModelKey) ?? { key: effectiveModelKey, name: effectiveModelKey };
         }
+        if (effectiveModelKey === 'default') {
+            return nativeModels.find(model => model.key === 'default')
+                ?? { key: 'default', name: t('agentInput.model.cliAutomatic') };
+        }
         return nativeModels.find(model => model.key === 'default')
             ?? nativeModels[0]
             ?? { key: 'default', name: t('agentInput.model.cliAutomatic') };
@@ -259,14 +265,19 @@ export function useSideChatDraftModeSelector({
         return effortOptions.find(option => option.key === selection.effortLevel) ?? null;
     }, [effortLevel, effortOptions, selection.effortLevel]);
 
+    // Preserve the explicit `'default'` Automatic sentinel through persistence & materialization
+    // distinct from `null` (inherit defaults) so concrete `agentDefaultOverrides` cannot overwrite
+    // an explicit Automatic pick while unconfigured drafts still serialize as `null` (V2R3-P2-2).
     const effectiveModelMode = useMagpie
-        ? (magpieModel && magpieModel !== 'default' ? magpieModel : null)
-        : (effectiveModelKey && effectiveModelKey !== 'default' ? effectiveModelKey : null);
-    // Freeze ONLY validated selector output matching the displayed controls (never a stale
-    // `'default'` or unsupported effort slug, and never `fastMode: true` when shown off) (V2R2-P2-2).
-    const effectiveEffortLevel = displayedEffort && displayedEffort.key !== 'default'
-        ? displayedEffort.key
-        : null;
+        ? (magpieModel ?? null)
+        : modelMode === 'default'
+            ? 'default'
+            : (effectiveModelKey && effectiveModelKey !== 'default' ? effectiveModelKey : null);
+    // Freeze ONLY validated selector output matching the displayed controls (preserving explicit
+    // `'default'` Automatic while rejecting unsupported stale effort slugs) (V2R2-P2-2, V2R3-P2-2).
+    const effectiveEffortLevel = effortLevel === 'default'
+        ? 'default'
+        : (displayedEffort ? displayedEffort.key : null);
 
     const supportsFast = supportsCodexFast(modelMetadata, effectiveModelKey);
     const effectiveFastMode = Boolean(fastMode && supportsFast);
@@ -307,7 +318,8 @@ export function useSideChatDraftModeSelector({
             });
             return;
         }
-        const nextModelMode = key === 'default' ? null : key;
+        // Preserve explicit `'default'` (CLI Automatic) distinct from `null` (inherit defaults) (V2R3-P2-2).
+        const nextModelMode = key;
         onChange({
             agent,
             modelMode: nextModelMode,

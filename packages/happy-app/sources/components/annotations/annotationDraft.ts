@@ -84,7 +84,10 @@ function applyMutation(items: readonly MessageAnnotation[], op: DeferredMutation
 export function createAnnotationDraftStore(deps: {
     read: (sessionId: string) => string | undefined;
     write: (sessionId: string, value: string) => void;
-    writeBatch?: (entries: ReadonlyArray<{ sessionId: string; value: string }>) => Promise<void>;
+    writeBatch?: (
+        entries: ReadonlyArray<{ sessionId: string; value: string }>,
+        options?: { beforeCommit?: () => boolean },
+    ) => Promise<void>;
     newId: () => string;
     isCurrent?: () => boolean;
 }) {
@@ -230,10 +233,12 @@ export function createAnnotationDraftStore(deps: {
                     activeTransferKeys.add(fromSessionId);
                     activeTransferKeys.add(toSessionId);
                     try {
+                        // Carry endpoint validation all the way into the storage queue and IDB
+                        // transaction before either put commits (V2R3-P1-8).
                         await deps.writeBatch([
                             { sessionId: toSessionId, value: toPayload },
                             { sessionId: fromSessionId, value: fromPayload },
-                        ]);
+                        ], options?.beforeWrite ? { beforeCommit: options.beforeWrite } : undefined);
                     } catch (error) {
                         activeTransferKeys.delete(fromSessionId);
                         activeTransferKeys.delete(toSessionId);
@@ -241,6 +246,9 @@ export function createAnnotationDraftStore(deps: {
                         replayDeferredForKey(toSessionId, toItems);
                         replayDeferredForKey(fromSessionId, fromItems);
                         if (hadDeferred) notify();
+                        if (error instanceof Error && error.name === 'BatchValidationAbortedError') {
+                            return EMPTY_ANNOTATIONS;
+                        }
                         throw error;
                     }
                     activeTransferKeys.delete(fromSessionId);
@@ -341,9 +349,15 @@ export function formatAnnotationContextOnly(
     numberById?: ReadonlyMap<string, number>,
 ): string {
     if (!items.length) return '';
-    const sections = items.map((a, index) => {
-        const displayNumber = numberById?.get(a.id) ?? (index + 1);
-        return `${labels.annotation} ${displayNumber}${a.file ? (includeFileContext ? '\n[Workspace file annotation]\n' + JSON.stringify({ ...a.file, renderedStart: a.start, renderedEnd: a.end, ...(a.context ? { context: a.context } : {}) }) : '\n' + fileAnnotationLabel(a.file)) : ''}\n${labels.quote}\n${a.quote.split('\n').map(line => '> ' + line).join('\n')}\n\n${labels.comment}\n${a.comment.trim() || (a.file ? labels.fileReview ?? labels.explain : labels.explain)}`;
+    // Keep file and message annotation headings strictly unambiguous so a mixed
+    // file + message submission never emits two `Annotation 1` headings (V2R3-P2-4).
+    let fileSeq = 0;
+    let messageSeq = 0;
+    const sections = items.map((a) => {
+        const headingLabel = a.file
+            ? `${labels.annotation} F${++fileSeq}`
+            : `${labels.annotation} ${numberById?.get(a.id) ?? (++messageSeq)}`;
+        return `${headingLabel}${a.file ? (includeFileContext ? '\n[Workspace file annotation]\n' + JSON.stringify({ ...a.file, renderedStart: a.start, renderedEnd: a.end, ...(a.context ? { context: a.context } : {}) }) : '\n' + fileAnnotationLabel(a.file)) : ''}\n${labels.quote}\n${a.quote.split('\n').map(line => '> ' + line).join('\n')}\n\n${labels.comment}\n${a.comment.trim() || (a.file ? labels.fileReview ?? labels.explain : labels.explain)}`;
     });
     return [labels.intro, includeFileContext && items.some(a => a.file) ? labels.fileInstructions : '', ...sections].filter(Boolean).join('\n\n');
 }
