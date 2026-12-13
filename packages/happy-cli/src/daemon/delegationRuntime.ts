@@ -13,7 +13,7 @@ import { DelegationMessageBindingSchema, delegationLocalId, waitForDelegationRea
 import { delegationPermissionMode } from './delegationPermissions';
 import { projectDelegationSnapshotV1 } from '@/delegation/compatibility';
 import { cleanupUnusedDelegatedWorktree, provisionDelegatedWorkspace, verifyDelegatedWorkspaceBinding } from './delegation/worktree';
-import { buildFrozenParentArchive, mountFrozenArchiveToChild } from './delegation/portableHistory';
+import { buildFrozenParentArchive, mountFrozenArchiveToChild, readParentLocalPortableState } from './delegation/portableHistory';
 
 const runtimeContextSchema = z.object({ agent: z.enum(['codex', 'antigravity']), permissionMode: z.string(),
     appendSystemPrompt: z.string().optional(), hostPid: z.number().int().positive(), lifecycleState: z.string().optional() });
@@ -134,7 +134,7 @@ export async function createDaemonDelegationRuntime(input: {
             }
         },
         async cleanupWorkspace(workspace) {
-            await cleanupUnusedDelegatedWorktree({ workspace });
+            return cleanupUnusedDelegatedWorktree({ workspace });
         },
         async prepareAttachedHistory(parent, options) {
             try {
@@ -143,6 +143,18 @@ export async function createDaemonDelegationRuntime(input: {
                 const parentMetadata = checkedSnapshot(tracked, snapshot);
                 const initialBoundary = JSON.stringify(parentMetadata.portableContextBoundary ?? null);
                 const initialDescriptor = JSON.stringify(parentMetadata.portableContext ?? null);
+                const initialLocalState = input.happyHomeDir
+                    ? await readParentLocalPortableState({
+                        happyHomeDir: input.happyHomeDir,
+                        parentId: parent.id,
+                        serverUrl: input.serverUrl,
+                        token: input.token,
+                        encryptionKey: tracked.encryption.encryptionKey,
+                        metadata: parentMetadata,
+                    })
+                    : undefined;
+                const initialSavedBoundary = JSON.stringify(initialLocalState?.savedBoundary ?? null);
+                const initialPublishedDescriptor = JSON.stringify(initialLocalState?.publishedDescriptor ?? null);
                 return await buildFrozenParentArchive({
                     happyHomeDir: input.happyHomeDir,
                     serverUrl: input.serverUrl,
@@ -164,6 +176,22 @@ export async function createDaemonDelegationRuntime(input: {
                         ) {
                             throw new Error('Parent portable history or clear boundary changed while freezing');
                         }
+                        if (input.happyHomeDir) {
+                            const freshLocal = await readParentLocalPortableState({
+                                happyHomeDir: input.happyHomeDir,
+                                parentId: parent.id,
+                                serverUrl: input.serverUrl,
+                                token: input.token,
+                                encryptionKey: currentTracked.encryption.encryptionKey,
+                                metadata: freshMeta,
+                            });
+                            if (
+                                JSON.stringify(freshLocal.savedBoundary ?? null) !== initialSavedBoundary
+                                || JSON.stringify(freshLocal.publishedDescriptor ?? null) !== initialPublishedDescriptor
+                            ) {
+                                throw new Error('Parent local portable history tombstone or descriptor changed while freezing');
+                            }
+                        }
                     },
                 });
             } catch (error) {
@@ -180,7 +208,7 @@ export async function createDaemonDelegationRuntime(input: {
                     await (input.verifyWorkspace ?? verifyDelegatedWorkspaceBinding)({
                         workspace: spawnOptions.workspace,
                         actualDirectory: targetDirectory,
-                        expectBranch: spawnOptions.expectInitialBranch,
+                        expectBranch: true,
                     });
                 }
                 delegationPermissionMode(parent, role.agent);
@@ -203,13 +231,15 @@ export async function createDaemonDelegationRuntime(input: {
         },
         async send(childId, prompt, localId, options) {
             let child: ReturnType<typeof ownedSession>;
+            let parent: ReturnType<typeof ownedSession>;
             let mode: string;
             let prepared: z.infer<typeof preparedSchema>;
             let confirmedAttachedHistory: { snapshotId: string; sha256: string; sourceSessionId: string; itemCount: number; attachmentCount: number } | undefined;
+            let assertParentHistoryAuthority: (() => Promise<void>) | undefined;
             try {
                 if (localId !== delegationLocalId(options.delegation)) throw new Error('Delegated input identity changed');
                 child = ownedSession(childId);
-                const parent = ownedSession(options.delegation.parentSessionId);
+                parent = ownedSession(options.delegation.parentSessionId);
                 const snapshot = await input.fetchSnapshot(childId, child);
                 const parentSnapshot = await input.fetchSnapshot(options.delegation.parentSessionId, parent);
                 if (child.recovered) await nativeContext(childId, child, snapshot);
@@ -230,7 +260,7 @@ export async function createDaemonDelegationRuntime(input: {
                     await (input.verifyWorkspace ?? verifyDelegatedWorkspaceBinding)({
                         workspace: options.workspace,
                         actualDirectory: snapshot.metadata.path,
-                        expectBranch: options.delegation.version === 1,
+                        expectBranch: true,
                     });
                 }
                 mode = delegationPermissionMode({ agent: parentSnapshot.metadata.flavor as 'codex' | 'antigravity', permissionMode: options.permissionMode }, options.agent);
@@ -240,6 +270,43 @@ export async function createDaemonDelegationRuntime(input: {
                 prepared = preparedSchema.parse(await input.machineClient.callSessionRpc(childId, child.encryption, 'delegation-prepare',
                     { model: options.model, ...(options.effort ? { effort: options.effort } : {}), permissionMode: mode }, 30_000));
                 if (options.attachedHistory) {
+                    const authority = options.attachedHistory.parentAuthority ?? {
+                        parentId: options.delegation.parentSessionId,
+                        initialBoundaryJson: JSON.stringify(parentSnapshot.metadata.portableContextBoundary ?? null),
+                        initialDescriptorJson: JSON.stringify(parentSnapshot.metadata.portableContext ?? null),
+                        initialSavedBoundaryJson: JSON.stringify(null),
+                        initialPublishedDescriptorJson: JSON.stringify(null),
+                    };
+                    const checkLocalStore = Boolean(input.happyHomeDir && options.attachedHistory.parentAuthority);
+                    assertParentHistoryAuthority = async () => {
+                        const currentParent = ownedSession(options.delegation.parentSessionId);
+                        assertSameWorker(options.delegation.parentSessionId, parent);
+                        const freshParent = await input.fetchSnapshot(options.delegation.parentSessionId, currentParent);
+                        const freshParentMeta = checkedSnapshot(currentParent, freshParent);
+                        if (
+                            JSON.stringify(freshParentMeta.portableContextBoundary ?? null) !== authority.initialBoundaryJson
+                            || JSON.stringify(freshParentMeta.portableContext ?? null) !== authority.initialDescriptorJson
+                        ) {
+                            throw new Error('Parent portable history or clear boundary changed before delegation delivery');
+                        }
+                        if (checkLocalStore && input.happyHomeDir) {
+                            const localState = await readParentLocalPortableState({
+                                happyHomeDir: input.happyHomeDir,
+                                parentId: options.delegation.parentSessionId,
+                                serverUrl: input.serverUrl,
+                                token: input.token,
+                                encryptionKey: currentParent.encryption.encryptionKey,
+                                metadata: freshParentMeta,
+                            });
+                            if (
+                                JSON.stringify(localState.savedBoundary ?? null) !== authority.initialSavedBoundaryJson
+                                || JSON.stringify(localState.publishedDescriptor ?? null) !== authority.initialPublishedDescriptorJson
+                            ) {
+                                throw new Error('Parent local portable history tombstone or descriptor changed before delegation delivery');
+                            }
+                        }
+                    };
+                    await assertParentHistoryAuthority();
                     assertSameWorker(childId, child);
                     let childMetadata = snapshot.metadata;
                     if (childMetadata.portableContextProtocol !== 1) {
@@ -261,9 +328,11 @@ export async function createDaemonDelegationRuntime(input: {
                         assertCurrent: async () => {
                             assertSameWorker(childId, child);
                             await options.assertCurrent();
+                            await assertParentHistoryAuthority?.();
                         },
                     });
                     assertSameWorker(childId, child);
+                    await assertParentHistoryAuthority();
                     confirmedAttachedHistory = {
                         snapshotId: mounted.descriptor.id,
                         sha256: mounted.sha256,
@@ -284,6 +353,7 @@ export async function createDaemonDelegationRuntime(input: {
             let content: string;
             try {
                 assertSameWorker(childId, child);
+                await assertParentHistoryAuthority?.();
                 content = encodeBase64(encrypt(child.encryption.encryptionKey, child.encryption.encryptionVariant, {
                     role: 'user', content: { type: 'text', text: prompt }, meta: {
                         sentFrom: 'paws-delegation', permissionMode: mode, permissionModeExplicit: true,

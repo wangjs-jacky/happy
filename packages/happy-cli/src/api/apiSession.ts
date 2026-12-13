@@ -11,7 +11,7 @@ import { createScheduledRunTracker } from './scheduledRun';
 import { scheduledTaskControlProof } from '@/daemon/scheduledTasks/mcpControlHandler';
 import { createDelegationReporter } from '@/daemon/delegation/journal';
 import { delegationLaunchContext } from '@/daemon/delegationLaunchContext';
-import { DelegationRoleSchema, DelegatedTaskSummarySchema, extractSessionHistoryDependencies } from '@slopus/happy-wire';
+import { DelegationRoleSchema, DelegatedTaskSummarySchema, extractSessionHistoryDependencies, type PortableContextBoundary } from '@slopus/happy-wire';
 import { projectDelegationSnapshotV1 } from '@/delegation/compatibility';
 import { z } from 'zod';
 import { scheduleJournalDirectory } from '@/daemon/scheduledTasks/journal';
@@ -271,7 +271,14 @@ export class ApiSessionClient extends EventEmitter {
             const request = z.object({
                 snapshotId: z.string().uuid(),
                 sha256: z.string().regex(/^[a-f0-9]{64}$/),
+                attachmentsRetained: z.boolean().optional(),
             }).strict().parse(input);
+            const boundaryKey = (boundary: PortableContextBoundary | undefined) => boundary ? `${boundary.id}:${boundary.afterSeq}` : 'none';
+            const expectedBoundaryKey = boundaryKey(this.metadata?.portableContextBoundary ?? this.portableContextBoundary);
+            const expectedSavedBoundaryKey = boundaryKey(this.portableContextStore.getSavedBoundary());
+            if (!this.isPortableContextAllowed()) {
+                throw new Error('Portable history target is archived or being deleted');
+            }
             const descriptor = this.portableContextStore.getPublishedDescriptor();
             if (!descriptor || descriptor.id !== request.snapshotId || descriptor.sha256 !== request.sha256) {
                 throw new Error('Committed portable history descriptor does not match expected snapshot');
@@ -284,8 +291,54 @@ export class ApiSessionClient extends EventEmitter {
             if (parsedProbe.snapshotId !== request.snapshotId || typeof parsedProbe.total !== 'number') {
                 throw new Error('Portable history thread_read verification mismatch');
             }
-            await this.updateMetadataAndAwait(metadata => ({ ...metadata, portableContext: descriptor }));
-            if (this.metadata?.portableContext?.id !== descriptor.id || this.metadata.portableContext.sha256 !== descriptor.sha256) {
+            const retainedMarker = request.attachmentsRetained === true
+                ? { snapshotId: descriptor.id, sha256: descriptor.sha256 }
+                : undefined;
+            let epochMismatch = false;
+            await this.updateMetadataAndAwait(metadata => {
+                const liveDescriptor = this.portableContextStore.getPublishedDescriptor();
+                const liveBoundaryKey = boundaryKey(metadata.portableContextBoundary ?? this.portableContextBoundary);
+                const liveSavedBoundaryKey = boundaryKey(this.portableContextStore.getSavedBoundary());
+                if (
+                    !this.portableContextEnabled
+                    || !this.isPortableContextAllowed()
+                    || liveBoundaryKey !== expectedBoundaryKey
+                    || liveSavedBoundaryKey !== expectedSavedBoundaryKey
+                    || !liveDescriptor
+                    || liveDescriptor.id !== descriptor.id
+                    || liveDescriptor.sha256 !== descriptor.sha256
+                ) {
+                    epochMismatch = true;
+                    return metadata;
+                }
+                const { portableContextAttachmentsRetained: _prevRetained, ...rest } = metadata;
+                return {
+                    ...rest,
+                    portableContext: descriptor,
+                    ...(retainedMarker ? { portableContextAttachmentsRetained: retainedMarker } : {}),
+                };
+            });
+            const finalDescriptor = this.portableContextStore.getPublishedDescriptor();
+            if (
+                epochMismatch
+                || !this.portableContextEnabled
+                || !this.isPortableContextAllowed()
+                || boundaryKey(this.metadata?.portableContextBoundary ?? this.portableContextBoundary) !== expectedBoundaryKey
+                || boundaryKey(this.portableContextStore.getSavedBoundary()) !== expectedSavedBoundaryKey
+                || !finalDescriptor
+                || finalDescriptor.id !== descriptor.id
+                || finalDescriptor.sha256 !== descriptor.sha256
+            ) {
+                throw new Error('Portable history epoch changed during verification');
+            }
+            if (
+                this.metadata?.portableContext?.id !== descriptor.id
+                || this.metadata.portableContext.sha256 !== descriptor.sha256
+                || (retainedMarker && (
+                    this.metadata.portableContextAttachmentsRetained?.snapshotId !== retainedMarker.snapshotId
+                    || this.metadata.portableContextAttachmentsRetained?.sha256 !== retainedMarker.sha256
+                ))
+            ) {
                 throw new Error('Portable history metadata publication was not acknowledged');
             }
             return { verified: true as const, snapshotId: descriptor.id, sha256: descriptor.sha256, total: parsedProbe.total };

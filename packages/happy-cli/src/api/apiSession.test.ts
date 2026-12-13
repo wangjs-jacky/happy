@@ -2378,10 +2378,30 @@ describe('ApiSessionClient v3 messages API migration', () => {
         // Wrong digest must fail.
         await expect(invokeRpc('portable-context-verify', { snapshotId: archive.snapshot.id, sha256: '0'.repeat(64) })).rejects.toThrow(/does not match/);
 
-        // Matching digest runs live thread_read probe and publishes metadata.portableContext.
-        const verified = await invokeRpc('portable-context-verify', { snapshotId: archive.snapshot.id, sha256: sha });
+        // Matching digest runs live thread_read probe and publishes metadata.portableContext + retained marker.
+        const verified = await invokeRpc('portable-context-verify', { snapshotId: archive.snapshot.id, sha256: sha, attachmentsRetained: true });
         expect(verified).toEqual({ verified: true, snapshotId: archive.snapshot.id, sha256: sha, total: 1 });
         expect(client.getMetadata()?.portableContext).toMatchObject({ id: archive.snapshot.id, sha256: sha });
+        expect(client.getMetadata()?.portableContextAttachmentsRetained).toEqual({ snapshotId: archive.snapshot.id, sha256: sha });
+
+        // If resetPortableContextBoundary races mid-verify (between live probe and metadata CAS),
+        // portable-context-verify must NOT write stale portableContext back onto the cleared session.
+        const internals = client as unknown as {
+            portableContextStore: { read: (input: unknown) => Promise<{ content: Array<{ type: string; text: string }> }> };
+        };
+        const originalRead = internals.portableContextStore.read.bind(internals.portableContextStore);
+        let clearedDuringProbe = false;
+        vi.spyOn(internals.portableContextStore, 'read').mockImplementationOnce(async input => {
+            const result = await originalRead(input);
+            await client.resetPortableContextBoundary();
+            clearedDuringProbe = true;
+            return result;
+        });
+        await expect(invokeRpc('portable-context-verify', { snapshotId: archive.snapshot.id, sha256: sha })).rejects.toThrow(/epoch changed/i);
+        expect(clearedDuringProbe).toBe(true);
+        expect(client.getMetadata()?.portableContext).toBeUndefined();
+        expect(client.getMetadata()?.portableContextAttachmentsRetained).toBeUndefined();
+        expect(client.getMetadata()?.portableContextBoundary).toBeDefined();
 
         await client.close();
     });

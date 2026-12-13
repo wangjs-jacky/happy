@@ -11,6 +11,18 @@ export function projectDelegationSnapshotV1(roles: DelegationRole[], tasks: Dele
     };
 }
 
+export function projectDelegationResponseV2(response: DelegationResponse): DelegationResponse {
+    if (!response.task) return response;
+    const { workspace: _workspace, attachedHistory: _attachedHistory, ...task } = response.task;
+    return {
+        ...response,
+        task: {
+            ...task,
+            history: task.history.map(({ attachedHistory: _versionHistory, ...version }) => version),
+        },
+    };
+}
+
 export function projectDelegationResponseV1(response: DelegationResponse): DelegationResponse {
     if (response.task && (!response.task.roleId || !response.task.model)) return {
         success: false, taskId: response.taskId,

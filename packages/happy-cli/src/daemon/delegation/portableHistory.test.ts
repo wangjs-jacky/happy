@@ -322,6 +322,14 @@ describe('delegated frozen parent history & deterministic map mounting', () => {
         });
 
         expect(mounted.descriptor.id).toBe(prepared.summary.snapshotId);
+        // Verify portable-context-verify received attachmentsRetained: true so child persists retained marker.
+        expect(callSessionRpc).toHaveBeenCalledWith(
+            'child-session',
+            expect.anything(),
+            'portable-context-verify',
+            expect.objectContaining({ snapshotId: prepared.summary.snapshotId, attachmentsRetained: true }),
+            30_000,
+        );
         // Verify child archive rewrote storage to child-session ownership while preserving ancestor sourceSessionId & blobKey.
         const exported = await childStore.exportPage({ textOffset: 0 });
         const persistedArchive = JSON.parse(exported.chunk) as typeof prepared.archive;
@@ -453,5 +461,168 @@ describe('delegated frozen parent history & deterministic map mounting', () => {
             sha256: sha,
             callSessionRpc: rpc as unknown as ApiMachineClient['callSessionRpc'],
         })).rejects.toThrow(/failed live thread_read verification/);
+    });
+
+    it('extracts native CLI role=session envelopes (direct content.ev without content.data wrapper) and filters private reasoning', () => {
+        const items = buildPortableItemsFromDecryptedRows('parent-cli', [
+            {
+                seq: 1,
+                content: {
+                    role: 'session',
+                    content: { id: 'e1', time: 1, role: 'agent', ev: { t: 'text', text: 'Native CLI assistant response' } },
+                    meta: { sentFrom: 'cli' },
+                },
+            },
+            {
+                seq: 2,
+                content: {
+                    role: 'session',
+                    content: { id: 'e2', time: 2, role: 'agent', ev: { t: 'tool-call-start', call: 'priv-cli', name: 'CodexReasoning', args: {} } },
+                    meta: { sentFrom: 'cli' },
+                },
+            },
+            {
+                seq: 3,
+                content: {
+                    role: 'session',
+                    content: { id: 'e3', time: 3, role: 'agent', ev: { t: 'tool-call-end', call: 'priv-cli', output: 'secret reasoning' } },
+                    meta: { sentFrom: 'cli' },
+                },
+            },
+            {
+                seq: 4,
+                content: {
+                    role: 'session',
+                    content: { id: 'e4', time: 4, role: 'agent', ev: { t: 'tool-call-start', call: 'c1', name: 'read_file', args: { Path: '.gitignore' } } },
+                    meta: { sentFrom: 'cli' },
+                },
+            },
+            {
+                seq: 5,
+                content: {
+                    role: 'session',
+                    content: { id: 'e5', time: 5, role: 'agent', ev: { t: 'tool-call-end', call: 'c1', status: 'completed', output: 'node_modules/', exitCode: 0 } },
+                    meta: { sentFrom: 'cli' },
+                },
+            },
+        ]);
+        expect(items.map(item => item.id)).toEqual(['parent-cli/1/0', 'parent-cli/4/0', 'parent-cli/5/0']);
+        expect(items[0].text).toBe('Native CLI assistant response');
+        expect(items[2].text).toContain('Exit code: 0');
+        expect(JSON.stringify(items)).not.toContain('secret reasoning');
+    });
+
+    it('rejects non-monotonic or duplicate sequence numbers within a single page and batches legacy ancestor retention', async () => {
+        const key = new Uint8Array(32).fill(5);
+        vi.mocked(axios.get).mockResolvedValueOnce({
+            data: {
+                messages: [
+                    { seq: 5, content: enc(key, { role: 'user', content: { type: 'text', text: 'first' } }) },
+                    { seq: 3, content: enc(key, { role: 'user', content: { type: 'text', text: 'out-of-order' } }) },
+                ],
+                hasMore: false,
+            },
+        });
+        await expect(buildFrozenParentArchive({
+            serverUrl: 'https://relay.test',
+            token: 'token',
+            parentId: 'parent-bad-seq',
+            parentMetadata: { path: '/repo', flavor: 'codex', machineId: 'm' } as Metadata,
+            encryptionKey: key,
+            encryptionVariant: 'legacy',
+        })).rejects.toThrow(/non-monotonic sequence/);
+
+        // Multiple legacy ancestor attachments from one deleted ancestor must be batched (1 primary + 1 fallback POST, not 1 per attachment).
+        const legacyArchive = {
+            snapshot: {
+                version: 1 as const,
+                id: '77777777-7777-4777-8777-777777777777',
+                rootSessionId: 'old-ancestor',
+                sourceSessionId: 'parent-x',
+                heads: [
+                    { sessionId: 'old-ancestor', afterSeq: 0, throughSeq: 3 },
+                    { sessionId: 'parent-x', afterSeq: 0, throughSeq: 1 },
+                ],
+                items: [1, 2, 3].map(seq => ({
+                    id: `old-ancestor/${seq}/0`,
+                    sourceSessionId: 'old-ancestor',
+                    seq,
+                    role: 'tool' as const,
+                    text: `Historical attachment: pic-${seq}.png`,
+                    attachments: [{
+                        id: `old-ancestor/${seq}/0/attachment`,
+                        sourceSessionId: 'old-ancestor',
+                        ref: `sessions/old-ancestor/attachments/pic-${seq}.png`,
+                        name: `pic-${seq}.png`,
+                        size: 128,
+                        kind: 'image' as const,
+                        mimeType: 'image/png',
+                        encrypted: true,
+                    }],
+                })),
+            },
+            blobKeys: { 'old-ancestor': encodeBase64(key) },
+        };
+        const legacySha = sha256(JSON.stringify(legacyArchive));
+        vi.mocked(axios.post).mockReset();
+        vi.mocked(axios.post).mockImplementation(async (_url: string, body: unknown) => {
+            const req = body as { attachments: Array<{ sourceSessionId: string; ref: string }> };
+            if (req.attachments[0]?.sourceSessionId === 'old-ancestor') {
+                return { status: 404, data: { error: 'Deleted ancestor' } };
+            }
+            return {
+                status: 200,
+                data: {
+                    attachments: req.attachments.map(a => ({
+                        sourceSessionId: a.sourceSessionId,
+                        ref: a.ref,
+                        retainedRef: `sessions/child-x/attachments/retained-${sha256(`${a.sourceSessionId}\0${a.ref}`)}`,
+                    })),
+                },
+            };
+        });
+        const rpc = vi.fn(async (_id, _enc, method, body) => {
+            if (method === 'portable-context-upload') {
+                const payload = body as { action: string; sha256?: string };
+                if (payload.action === 'append') return { success: true };
+                return {
+                    success: true,
+                    descriptor: {
+                        version: 1,
+                        id: legacyArchive.snapshot.id,
+                        sha256: payload.sha256!,
+                        rootSessionId: legacyArchive.snapshot.rootSessionId,
+                        sourceSessionId: legacyArchive.snapshot.sourceSessionId,
+                        heads: legacyArchive.snapshot.heads,
+                    },
+                };
+            }
+            const req = body as { snapshotId: string; sha256: string };
+            return { verified: true, snapshotId: req.snapshotId, sha256: req.sha256, total: 3 };
+        }) as unknown as ApiMachineClient['callSessionRpc'];
+
+        await mountFrozenArchiveToChild({
+            serverUrl: 'https://relay.test',
+            token: 'token',
+            parentId: 'parent-x',
+            childId: 'child-x',
+            childPid: 9,
+            childMetadata: {
+                path: '/repo',
+                flavor: 'codex',
+                machineId: 'm',
+                hostPid: 9,
+                portableContextProtocol: 1,
+                portableContextAttachmentStorage: { version: 1, hostPid: 9 },
+            } as Metadata,
+            childEncryption: { encryptionKey: key, encryptionVariant: 'legacy' },
+            archive: legacyArchive,
+            sha256: legacySha,
+            callSessionRpc: rpc,
+        });
+        // Exactly 2 retain HTTP calls for 3 legacy attachments (1 primary batch of 3 -> 404, 1 parent-copy batch of 3 -> 200).
+        expect(vi.mocked(axios.post)).toHaveBeenCalledTimes(2);
+        expect((vi.mocked(axios.post).mock.calls[0][1] as { attachments: unknown[] }).attachments).toHaveLength(3);
+        expect((vi.mocked(axios.post).mock.calls[1][1] as { attachments: unknown[] }).attachments).toHaveLength(3);
     });
 });

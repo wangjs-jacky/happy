@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -46,15 +46,47 @@ describe('delegated workspace isolation (Git worktree + auto detection)', () => 
         expect(provisioned.workspace.baseCommit).toBe(headCommit);
         expect(provisioned.workspace.branch).toBe('paws/task-1234abcd');
         expect(provisioned.workspace.worktreeRoot).toBeTruthy();
+        expect(provisioned.workspace.gitCommonDir).toBeTruthy();
+        expect(realpathSync(provisioned.workspace.gitCommonDir!)).toBe(provisioned.workspace.gitCommonDir);
         expect(provisioned.workspace.directory).toBe(join(provisioned.workspace.worktreeRoot!, 'packages', 'app'));
         expect(existsSync(join(provisioned.workspace.directory, 'index.ts'))).toBe(true);
 
-        // Verify canonical path + Git repository + branch binding.
+        // Verify canonical path + pinned Git repository + branch binding (expectBranch defaults to true).
         await expect(verifyDelegatedWorkspaceBinding({
             workspace: provisioned.workspace,
             actualDirectory: provisioned.workspace.directory,
-            expectBranch: true,
         })).resolves.toBeUndefined();
+
+        // Switching to a different branch inside the worktree must be rejected (covers revisions too).
+        execFileSync('git', ['checkout', '-b', 'sneaky-branch'], { cwd: provisioned.workspace.worktreeRoot! });
+        await expect(verifyDelegatedWorkspaceBinding({
+            workspace: provisioned.workspace,
+            actualDirectory: provisioned.workspace.directory,
+        })).rejects.toThrow(/branch mismatch/);
+        execFileSync('git', ['checkout', provisioned.workspace.branch!], { cwd: provisioned.workspace.worktreeRoot! });
+        execFileSync('git', ['branch', '-D', 'sneaky-branch'], { cwd: provisioned.workspace.worktreeRoot! });
+
+        // Replacing the bound worktree path with a symlink to another repo must be rejected (no dynamic realpath drift).
+        const other = createTempGitRepo('other-repo');
+        const symlinkPath = join(other.baseDir, 'symlink-wt');
+        symlinkSync(other.repoDir, symlinkPath);
+        await expect(verifyDelegatedWorkspaceBinding({
+            workspace: {
+                ...provisioned.workspace,
+                directory: symlinkPath,
+                worktreeRoot: symlinkPath,
+            },
+            actualDirectory: symlinkPath,
+        })).rejects.toThrow(/not canonical or was replaced by a symlink/);
+
+        // Pinning mismatch against another repo's gitCommonDir must be rejected even if sourceDirectory matches.
+        await expect(verifyDelegatedWorkspaceBinding({
+            workspace: {
+                ...provisioned.workspace,
+                gitCommonDir: realpathSync(join(other.repoDir, '.git')),
+            },
+            actualDirectory: provisioned.workspace.directory,
+        })).rejects.toThrow(/does not belong to the pinned Git repository/);
 
         // Spoofed/mismatched directory must be rejected.
         await expect(verifyDelegatedWorkspaceBinding({

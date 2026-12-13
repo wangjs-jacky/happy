@@ -49,7 +49,11 @@ function collapseWhitespace(text: string): string {
     return text.replace(/\s+/g, ' ').trim();
 }
 
-const ROOT_EXTENSIONLESS_FILES = new Set(['Dockerfile', 'Makefile', 'LICENSE', 'Procfile', 'Gemfile', 'Rakefile', 'Brewfile', 'Jenkinsfile']);
+const ROOT_EXTENSIONLESS_FILES = new Set([
+    'CODEOWNERS', 'OWNERS', 'Dockerfile', 'Containerfile', 'Makefile', 'GNUmakefile', 'Justfile', 'Taskfile',
+    'LICENSE', 'COPYING', 'NOTICE', 'README', 'CHANGELOG', 'CONTRIBUTING', 'SECURITY', 'AUTHORS',
+    'Procfile', 'Gemfile', 'Rakefile', 'Brewfile', 'Jenkinsfile', 'Vagrantfile', 'Caddyfile', 'WORKSPACE', 'BUILD',
+]);
 
 function looksLikeWorkspacePath(value: string): boolean {
     const trimmed = value.trim();
@@ -58,8 +62,10 @@ function looksLikeWorkspacePath(value: string): boolean {
     if (trimmed.startsWith('/') || trimmed.startsWith('./') || trimmed.startsWith('../')) return true;
     // Relative repo path containing at least one directory separator.
     if (/^[a-zA-Z0-9._@+-]+(?:\/[a-zA-Z0-9._@+-]+)+$/.test(trimmed)) return true;
-    // Root-level filename with an extension (e.g. README.md, package.json) or well-known build file.
-    if (/^\.?[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)+$/.test(trimmed)) return true;
+    // Root-level dotfile (e.g. .gitignore, .env, .npmrc, .eslintrc.json), excluding "." and "..".
+    if (/^\.[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(trimmed)) return true;
+    // Root-level filename with an extension (e.g. README.md, package.json) or well-known extensionless file.
+    if (/^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)+$/.test(trimmed)) return true;
     return ROOT_EXTENSIONLESS_FILES.has(trimmed);
 }
 
@@ -148,11 +154,14 @@ function summarizeOmittedItemLine(item: PortableContextItem, maxLineBytes: numbe
     if (item.attachments?.length) flags.push(`attachments=${item.attachments.length}`);
     if (item.nativeResultMissing) flags.push('result-body-missing');
     const meta = `[seq=${item.seq}; role=${item.role}; itemId=${item.id}; chars=${item.text.length}${flags.length ? `; ${flags.join('; ')}` : ''}]`;
+    // Never truncate inside locator metadata so itemId always stays directly usable in thread_read.
+    const suffixBudget = maxLineBytes - byteLength(meta) - 1;
+    if (suffixBudget <= 8) return meta;
 
     if (item.role === 'tool') {
         const firstLine = collapseWhitespace(item.text.split(/\r?\n/, 1)[0] ?? '');
-        const line = `${meta} ${firstLine.slice(0, 100)}`;
-        return truncateUtf8(line, maxLineBytes);
+        const suffix = truncateUtf8(firstLine.slice(0, 100), suffixBudget);
+        return suffix ? `${meta} ${suffix}` : meta;
     }
 
     const headings = item.role === 'assistant' ? extractMarkdownHeadings(item.text) : [];
@@ -165,9 +174,10 @@ function summarizeOmittedItemLine(item: PortableContextItem, maxLineBytes: numbe
             tailCue = ` … tail: "${rawTail}"`;
         }
     }
-    const headingPart = headings.length ? ` headings=[${headings.join(' | ')}]` : '';
-    const line = `${meta}${headingPart} ${headPreview}${normalized.length > 160 ? '…' : ''}${tailCue}`;
-    return truncateUtf8(line, maxLineBytes);
+    const headingPart = headings.length ? `headings=[${headings.join(' | ')}] ` : '';
+    const rawSuffix = `${headingPart}${headPreview}${normalized.length > 160 ? '…' : ''}${tailCue}`;
+    const suffix = truncateUtf8(rawSuffix, suffixBudget);
+    return suffix ? `${meta} ${suffix}` : meta;
 }
 
 const MAP_HEADER = '--- Deterministic Context Map ---';

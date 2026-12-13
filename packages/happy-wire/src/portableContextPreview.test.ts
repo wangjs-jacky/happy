@@ -213,4 +213,40 @@ describe('buildPortableContextPreview deterministic map', () => {
             }
         }
     });
+
+    it('recognizes root dotfiles (.gitignore) and CODEOWNERS and never chops long omitted itemIds', () => {
+        const longItemId = `root/3/${'segment-'.repeat(40)}tail`;
+        const items: PortableContextItem[] = [
+            { id: 'root/1/0', sourceSessionId: 'root', seq: 1, role: 'user', text: 'Initial prompt' },
+            {
+                id: 'root/2/0',
+                sourceSessionId: 'root',
+                seq: 2,
+                role: 'tool',
+                text: 'Historical tool call c1: edit_file\n{"Path":".gitignore"}',
+            },
+            {
+                id: 'root/2/1',
+                sourceSessionId: 'root',
+                seq: 2,
+                role: 'tool',
+                text: 'Historical tool call c2: read_file\n{"path":"CODEOWNERS"}',
+            },
+            {
+                id: longItemId,
+                sourceSessionId: 'root',
+                seq: 3,
+                role: 'assistant',
+                text: 'X'.repeat(3000),
+            },
+            { id: 'root/4/0', sourceSessionId: 'root', seq: 4, role: 'user', text: 'Latest turn' },
+        ];
+        expect(extractTouchedWorkspaceFiles(items)).toEqual([
+            { path: '.gitignore', operation: 'write', seq: 2 },
+            { path: 'CODEOWNERS', operation: 'read', seq: 2 },
+        ]);
+        const preview = buildPortableContextPreview(makeSnapshot(items), [], 3600);
+        expect(new TextEncoder().encode(preview).length).toBeLessThanOrEqual(3600);
+        expect(preview).toContain(`itemId=${longItemId};`);
+    });
 });

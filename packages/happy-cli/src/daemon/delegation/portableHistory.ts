@@ -57,16 +57,43 @@ export interface DecryptedSessionRow {
     content: unknown;
 }
 
+export interface FrozenParentAuthority {
+    parentId: string;
+    initialBoundaryJson: string;
+    initialDescriptorJson: string;
+    initialSavedBoundaryJson: string;
+    initialPublishedDescriptorJson: string;
+}
+
 export interface PreparedDelegatedHistory {
     archive: PortableContextArchive;
     sha256: string;
     summary: DelegatedTaskAttachedHistory;
     previewText: string;
     parentId: string;
+    parentAuthority: FrozenParentAuthority;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
     return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function extractSessionProtocolEnvelope(
+    record: Record<string, unknown>,
+    content: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+    if (!content) return null;
+    if (record.role === 'session') {
+        if (content.type === 'session') return asRecord(content.data);
+        // Native CLI wire format from ApiSessionClient.createSessionProtocolContent:
+        // { role: 'session', content: SessionEnvelope, meta: { sentFrom: 'cli' } }
+        if (content.ev !== undefined) return content;
+        return asRecord(content.data);
+    }
+    if (record.role === 'agent' && content.type === 'session') {
+        return asRecord(content.data);
+    }
+    return null;
 }
 
 function sameHistoryHeads(actual: readonly PortableContextHead[], expected: readonly PortableContextHead[]): boolean {
@@ -115,11 +142,7 @@ export function buildPortableItemsFromDecryptedRows(sessionId: string, rows: rea
         const record = asRecord(row.content);
         if (!record) continue;
         const content = asRecord(record.content);
-        const protocol = record.role === 'session'
-            ? asRecord(content?.data)
-            : record.role === 'agent' && content?.type === 'session'
-                ? asRecord(content.data)
-                : null;
+        const protocol = extractSessionProtocolEnvelope(record, content);
         const ev = asRecord(protocol?.ev);
         if (ev?.t === 'tool-call-start' && typeof ev.call === 'string' && typeof ev.name === 'string'
             && ['CodexReasoning', 'GeminiReasoning'].includes(ev.name)) {
@@ -171,12 +194,8 @@ export function buildPortableItemsFromDecryptedRows(sessionId: string, rows: rea
             continue;
         }
 
-        // 2. Unified session protocol envelope (Codex / Antigravity / Claude)
-        const protocol = record.role === 'session'
-            ? asRecord(content?.data)
-            : record.role === 'agent' && content?.type === 'session'
-                ? asRecord(content.data)
-                : null;
+        // 2. Unified session protocol envelope (Codex / Antigravity / Claude, native CLI & wrapped shapes)
+        const protocol = extractSessionProtocolEnvelope(record, content);
         if (protocol) {
             if (protocol.subagent) continue;
             const ev = asRecord(protocol.ev);
@@ -248,10 +267,12 @@ export function buildPortableItemsFromDecryptedRows(sessionId: string, rows: rea
                 const body = missing
                     ? '[The result body is absent from the persisted source record; the cause is unknown.]'
                     : stringify(ev.output);
+                const exitLine = ev.exitCode !== undefined ? `\nExit code: ${String(ev.exitCode)}` : '';
+                const failureLine = ev.failure ? `\nFailure: ${stringify(ev.failure)}` : '';
                 out.push(makeItem(
                     0,
                     'tool',
-                    `Historical tool result for ${callId} (${status}):\n${blob ? '[Inline output preview only; not the complete original.]\n' : ''}${body}${blob?.notice ?? ''}`,
+                    `Historical tool result for ${callId} (${status}):\n${blob ? '[Inline output preview only; not the complete original.]\n' : ''}${body}${exitLine}${failureLine}${blob?.notice ?? ''}`,
                     {
                         ...(blob ? { attachments: [blob.attachment] } : {}),
                         nativeToolCallId: callId,
@@ -374,14 +395,14 @@ export function buildPortableItemsFromDecryptedRows(sessionId: string, rows: rea
         .sort((a, b) => a.seq - b.seq || a.id.localeCompare(b.id, undefined, { numeric: true }));
 }
 
-async function inspectParentPortableStore(options: {
+export async function readParentLocalPortableState(options: {
     happyHomeDir: string;
     parentId: string;
     serverUrl: string;
     token: string;
     encryptionKey: Uint8Array;
     metadata: Metadata;
-}): Promise<{ inherited?: PortableContextArchive; savedBoundary?: PortableContextBoundary }> {
+}): Promise<{ savedBoundary?: PortableContextBoundary; publishedDescriptor?: PortableContextDescriptor }> {
     let savedBoundary: PortableContextBoundary | undefined;
     const store = new PortableContextStore({
         directory: join(options.happyHomeDir, PORTABLE_CONTEXT_DIRECTORY_NAME),
@@ -395,13 +416,47 @@ async function inspectParentPortableStore(options: {
     try {
         await store.initialize();
         savedBoundary = store.getSavedBoundary();
-        const published = store.getPublishedDescriptor();
+        return {
+            savedBoundary,
+            publishedDescriptor: store.getPublishedDescriptor(),
+        };
+    } finally {
+        await store.dispose();
+    }
+}
+
+async function inspectParentPortableStore(options: {
+    happyHomeDir: string;
+    parentId: string;
+    serverUrl: string;
+    token: string;
+    encryptionKey: Uint8Array;
+    metadata: Metadata;
+}): Promise<{
+    inherited?: PortableContextArchive;
+    savedBoundary?: PortableContextBoundary;
+    publishedDescriptor?: PortableContextDescriptor;
+}> {
+    let savedBoundary: PortableContextBoundary | undefined;
+    const store = new PortableContextStore({
+        directory: join(options.happyHomeDir, PORTABLE_CONTEXT_DIRECTORY_NAME),
+        sessionId: options.parentId,
+        serverUrl: options.serverUrl,
+        token: options.token,
+        encryptionKey: options.encryptionKey,
+        descriptor: () => options.metadata.portableContext,
+        boundary: () => options.metadata.portableContextBoundary ?? savedBoundary,
+    });
+    try {
+        await store.initialize();
+        savedBoundary = store.getSavedBoundary();
+        const publishedDescriptor = store.getPublishedDescriptor();
         // Durable local clear tombstone takes precedence even before server metadata reflects it.
-        if (options.metadata.portableContextBoundary || (savedBoundary && !published)) {
-            return { savedBoundary };
+        if (options.metadata.portableContextBoundary || (savedBoundary && !publishedDescriptor)) {
+            return { savedBoundary, publishedDescriptor };
         }
         if (!options.metadata.portableContext) {
-            return { savedBoundary };
+            return { savedBoundary, publishedDescriptor };
         }
         const expected = PortableContextDescriptorSchema.parse(options.metadata.portableContext);
         const chunks: string[] = [];
@@ -428,6 +483,7 @@ async function inspectParentPortableStore(options: {
         return {
             inherited: PortableContextArchiveSchema.parse(JSON.parse(raw)),
             savedBoundary,
+            publishedDescriptor,
         };
     } finally {
         await store.dispose();
@@ -475,10 +531,10 @@ async function fetchDecryptedParentRows(options: {
         }
         let pageMax = cursor;
         for (const message of messages) {
-            if (!Number.isSafeInteger(message.seq) || message.seq <= cursor) {
+            if (!Number.isSafeInteger(message.seq) || message.seq <= pageMax) {
                 throw new Error(`Parent session pagination returned invalid or non-monotonic sequence ${String(message.seq)}`);
             }
-            if (message.seq > pageMax) pageMax = message.seq;
+            pageMax = message.seq;
             if (message.content?.t !== 'encrypted' || typeof message.content.c !== 'string') {
                 throw new Error(`Parent session message seq=${message.seq} is not encrypted`);
             }
@@ -557,9 +613,11 @@ export async function buildFrozenParentArchive(options: {
     const liveItems = buildPortableItemsFromDecryptedRows(options.parentId, rows);
 
     // Re-check local tombstone and parent authority after reading all pages.
+    const initialSavedBoundaryJson = JSON.stringify(storeState.savedBoundary ?? null);
+    const initialPublishedDescriptorJson = JSON.stringify(storeState.publishedDescriptor ?? null);
     await options.assertCurrent?.();
     if (options.happyHomeDir) {
-        const postStoreState = await inspectParentPortableStore({
+        const postLocalState = await readParentLocalPortableState({
             happyHomeDir: options.happyHomeDir,
             parentId: options.parentId,
             serverUrl: options.serverUrl,
@@ -567,7 +625,10 @@ export async function buildFrozenParentArchive(options: {
             encryptionKey: options.encryptionKey,
             metadata: options.parentMetadata,
         });
-        if (JSON.stringify(postStoreState.savedBoundary ?? null) !== JSON.stringify(storeState.savedBoundary ?? null)) {
+        if (
+            JSON.stringify(postLocalState.savedBoundary ?? null) !== initialSavedBoundaryJson
+            || JSON.stringify(postLocalState.publishedDescriptor ?? null) !== initialPublishedDescriptorJson
+        ) {
             throw new Error('Parent portable history boundary changed while freezing');
         }
     }
@@ -622,6 +683,13 @@ export async function buildFrozenParentArchive(options: {
         },
         previewText,
         parentId: options.parentId,
+        parentAuthority: {
+            parentId: options.parentId,
+            initialBoundaryJson: JSON.stringify(options.parentMetadata.portableContextBoundary ?? null),
+            initialDescriptorJson: JSON.stringify(options.parentMetadata.portableContext ?? null),
+            initialSavedBoundaryJson,
+            initialPublishedDescriptorJson,
+        },
     };
 }
 
@@ -631,7 +699,10 @@ async function retainAttachmentBatch(options: {
     targetSessionId: string;
     batch: Array<{ sourceSessionId: string; ref: string }>;
     assertCurrent?: () => Promise<void> | void;
-}): Promise<{ ok: true; retained: Map<string, string> } | { ok: false; status: number }> {
+}): Promise<
+    | { ok: true; retained: Map<string, string> }
+    | { ok: false; status: number; partialRetained?: Map<string, string> }
+> {
     await options.assertCurrent?.();
     const response = await axios.post(
         `${options.serverUrl}/v1/sessions/${encodeURIComponent(options.targetSessionId)}/attachments/retain`,
@@ -648,6 +719,31 @@ async function retainAttachmentBatch(options: {
     );
     await options.assertCurrent?.();
     if (response.status < 200 || response.status >= 300) {
+        if (response.status === 404 && response.data && typeof response.data === 'object' && 'retained' in response.data && (response.data as { retained?: unknown }).retained !== undefined) {
+            const rawPartial = (response.data as { retained?: unknown }).retained;
+            const parsedPartial = z.array(z.object({
+                sourceSessionId: z.string().min(1),
+                ref: z.string().min(1),
+                retainedRef: z.string().min(1),
+            })).safeParse(rawPartial);
+            if (!parsedPartial.success) {
+                throw new Error('Delegated attachment retention partial receipt was malformed');
+            }
+            const batchByKey = new Map(options.batch.map(item => [attachmentLocatorKey(item.sourceSessionId, item.ref), item] as const));
+            const partialRetained = new Map<string, string>();
+            for (const output of parsedPartial.data) {
+                const key = attachmentLocatorKey(output.sourceSessionId, output.ref);
+                if (!batchByKey.has(key)) {
+                    throw new Error('Delegated attachment retention partial receipt mismatch');
+                }
+                const expectedRef = `sessions/${options.targetSessionId}/attachments/retained-${sha256Hex(`${output.sourceSessionId}\0${output.ref}`)}`;
+                if (output.retainedRef !== expectedRef) {
+                    throw new Error('Delegated attachment retention partial receipt mismatch');
+                }
+                partialRetained.set(key, expectedRef);
+            }
+            return { ok: false, status: response.status, partialRetained };
+        }
         return { ok: false, status: response.status };
     }
     const parsed = retainResponseSchema.safeParse(response.data);
@@ -680,7 +776,11 @@ export async function retainArchiveAttachmentsForChild(options: {
     assertCurrent?: () => Promise<void> | void;
 }): Promise<{ archive: PortableContextArchive; sha256: string }> {
     const strictPending = new Map<string, { sourceSessionId: string; ref: string }>();
-    const legacyFallbacks = new Map<string, { primary: { sourceSessionId: string; ref: string }; parentCopy: { sourceSessionId: string; ref: string } }>();
+    const legacyBySource = new Map<string, Map<string, {
+        key: string;
+        primary: { sourceSessionId: string; ref: string };
+        parentCopy: { sourceSessionId: string; ref: string };
+    }>>();
 
     for (const item of options.archive.snapshot.items) {
         for (const attachment of item.attachments ?? []) {
@@ -688,7 +788,13 @@ export async function retainArchiveAttachmentsForChild(options: {
             if (locator.sessionId === options.childId) continue;
             const key = attachmentLocatorKey(locator.sessionId, locator.ref);
             if (!attachment.storage && attachment.sourceSessionId !== options.parentId) {
-                legacyFallbacks.set(key, {
+                let group = legacyBySource.get(attachment.sourceSessionId);
+                if (!group) {
+                    group = new Map();
+                    legacyBySource.set(attachment.sourceSessionId, group);
+                }
+                group.set(key, {
+                    key,
                     primary: { sourceSessionId: attachment.sourceSessionId, ref: attachment.ref },
                     parentCopy: {
                         sourceSessionId: options.parentId,
@@ -701,7 +807,7 @@ export async function retainArchiveAttachmentsForChild(options: {
         }
     }
 
-    if (!strictPending.size && !legacyFallbacks.size) {
+    if (!strictPending.size && !legacyBySource.size) {
         return { archive: options.archive, sha256: sha256Hex(JSON.stringify(options.archive)) };
     }
 
@@ -724,34 +830,53 @@ export async function retainArchiveAttachmentsForChild(options: {
         for (const [k, v] of result.retained) retainedByLocator.set(k, v);
     }
 
-    // Retain legacy manifest-only ancestor attachments, falling back to parent's implicit retained copy on 404.
-    for (const [key, entry] of legacyFallbacks) {
-        const primaryResult = await retainAttachmentBatch({
-            serverUrl: options.serverUrl,
-            token: options.token,
-            targetSessionId: options.childId,
-            batch: [entry.primary],
-            assertCurrent: options.assertCurrent,
-        });
-        if (primaryResult.ok) {
-            retainedByLocator.set(key, primaryResult.retained.get(key)!);
-            continue;
+    // Retain legacy manifest-only ancestor attachments in batches of 100 per sourceSessionId,
+    // falling back per-batch to parent's implicit retained copies on HTTP 404.
+    for (const group of legacyBySource.values()) {
+        const entries = [...group.values()];
+        for (let offset = 0; offset < entries.length; offset += RETAIN_BATCH_SIZE) {
+            const chunk = entries.slice(offset, offset + RETAIN_BATCH_SIZE);
+            const primaryResult = await retainAttachmentBatch({
+                serverUrl: options.serverUrl,
+                token: options.token,
+                targetSessionId: options.childId,
+                batch: chunk.map(entry => entry.primary),
+                assertCurrent: options.assertCurrent,
+            });
+            if (primaryResult.ok) {
+                for (const entry of chunk) {
+                    retainedByLocator.set(entry.key, primaryResult.retained.get(entry.key)!);
+                }
+                continue;
+            }
+            if (primaryResult.status !== 404) {
+                throw new Error(`Failed to retain legacy delegated attachment (HTTP ${primaryResult.status})`);
+            }
+            const remaining = [];
+            for (const entry of chunk) {
+                const alreadyRetained = primaryResult.partialRetained?.get(entry.key);
+                if (alreadyRetained) {
+                    retainedByLocator.set(entry.key, alreadyRetained);
+                } else {
+                    remaining.push(entry);
+                }
+            }
+            if (!remaining.length) continue;
+            const fallbackResult = await retainAttachmentBatch({
+                serverUrl: options.serverUrl,
+                token: options.token,
+                targetSessionId: options.childId,
+                batch: remaining.map(entry => entry.parentCopy),
+                assertCurrent: options.assertCurrent,
+            });
+            if (!fallbackResult.ok) {
+                throw new Error(`Failed to retain legacy delegated attachment from parent retained copy (HTTP ${fallbackResult.status})`);
+            }
+            for (const entry of remaining) {
+                const fallbackKey = attachmentLocatorKey(entry.parentCopy.sourceSessionId, entry.parentCopy.ref);
+                retainedByLocator.set(entry.key, fallbackResult.retained.get(fallbackKey)!);
+            }
         }
-        if (primaryResult.status !== 404) {
-            throw new Error(`Failed to retain legacy delegated attachment (HTTP ${primaryResult.status})`);
-        }
-        const fallbackResult = await retainAttachmentBatch({
-            serverUrl: options.serverUrl,
-            token: options.token,
-            targetSessionId: options.childId,
-            batch: [entry.parentCopy],
-            assertCurrent: options.assertCurrent,
-        });
-        if (!fallbackResult.ok) {
-            throw new Error(`Failed to retain legacy delegated attachment from parent retained copy (HTTP ${fallbackResult.status})`);
-        }
-        const fallbackKey = attachmentLocatorKey(entry.parentCopy.sourceSessionId, entry.parentCopy.ref);
-        retainedByLocator.set(key, fallbackResult.retained.get(fallbackKey)!);
     }
 
     const rewritten = PortableContextArchiveSchema.parse({
@@ -882,7 +1007,7 @@ export async function mountFrozenArchiveToChild(options: {
         options.childId,
         options.childEncryption,
         'portable-context-verify',
-        { snapshotId, sha256: uploadSha256 },
+        { snapshotId, sha256: uploadSha256, ...(hasAttachments ? { attachmentsRetained: true } : {}) },
         30_000,
     );
     const verified = verifyReplySchema.safeParse(verifiedRaw);

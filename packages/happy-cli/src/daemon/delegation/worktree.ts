@@ -116,6 +116,7 @@ export async function provisionDelegatedWorkspace(options: {
 
     const realRepoRoot = realpathSync(repoRoot);
     const realSourceDir = realpathSync(sourceDirectory);
+    const gitCommonDir = await resolveGitCommonDir(realRepoRoot);
     const subdir = relative(realRepoRoot, realSourceDir);
     if (subdir.startsWith('..') || isAbsolute(subdir)) {
         throw new Error('Cannot resolve subdirectory relative to Git repository root');
@@ -155,12 +156,18 @@ export async function provisionDelegatedWorkspace(options: {
         directory: targetDirectory,
         sourceDirectory: realSourceDir,
         worktreeRoot: canonicalWorktreeRoot,
+        gitCommonDir,
         branch,
         baseCommit,
     };
     if (!existsSync(targetDirectory)) {
         await cleanupUnusedDelegatedWorktree({ workspace }).catch(() => {});
         throw new Error(`Isolated Git worktree was created, but subdirectory "${subdir}" does not exist at HEAD ${baseCommit.slice(0, 12)}`);
+    }
+    const canonicalTargetDirectory = realpathSync(targetDirectory);
+    if (canonicalTargetDirectory !== targetDirectory) {
+        await cleanupUnusedDelegatedWorktree({ workspace }).catch(() => {});
+        throw new Error('Isolated Git worktree target directory is not canonical');
     }
 
     return {
@@ -171,38 +178,58 @@ export async function provisionDelegatedWorkspace(options: {
 
 /**
  * Verify that an actual child directory matches the canonical bound workspace
- * and (for worktree mode) belongs to the exact same Git repository and worktree root.
+ * and (for worktree mode) belongs to the exact pinned Git repository, worktree root, and branch.
  */
 export async function verifyDelegatedWorkspaceBinding(options: {
     workspace: DelegatedTaskWorkspace;
     actualDirectory: string;
     expectBranch?: boolean;
 }): Promise<void> {
-    const { workspace, actualDirectory, expectBranch } = options;
+    const { workspace, actualDirectory } = options;
+    const expectBranch = options.expectBranch ?? true;
     if (!isAbsolute(actualDirectory) || !existsSync(actualDirectory) || !existsSync(workspace.directory)) {
         throw new Error('Delegated workspace directory does not exist');
     }
     const canonicalActual = realpathSync(actualDirectory);
-    const canonicalExpected = realpathSync(workspace.directory);
-    if (canonicalActual !== canonicalExpected) {
+    if (workspace.mode !== 'worktree') {
+        const canonicalExpected = realpathSync(workspace.directory);
+        if (canonicalActual !== canonicalExpected) {
+            throw new Error('Delegated worker canonical directory does not match bound workspace');
+        }
+        return;
+    }
+
+    // For worktree mode, workspace.directory and workspace.worktreeRoot were pinned as canonical
+    // realpaths at provisioning time — never dynamically re-follow a symlink replacement.
+    if (realpathSync(workspace.directory) !== workspace.directory) {
+        throw new Error('Delegated worktree directory is not canonical or was replaced by a symlink');
+    }
+    if (canonicalActual !== workspace.directory) {
         throw new Error('Delegated worker canonical directory does not match bound workspace');
     }
-    if (workspace.mode !== 'worktree') return;
-
-    if (!workspace.worktreeRoot || !existsSync(workspace.worktreeRoot) || !existsSync(workspace.sourceDirectory)) {
-        throw new Error('Delegated Git worktree binding metadata is incomplete or missing on disk');
+    if (!workspace.worktreeRoot || !existsSync(workspace.worktreeRoot) || realpathSync(workspace.worktreeRoot) !== workspace.worktreeRoot) {
+        throw new Error('Delegated Git worktree binding metadata is incomplete, non-canonical, or missing on disk');
     }
-    const canonicalExpectedRoot = realpathSync(workspace.worktreeRoot);
     const actualTopLevel = realpathSync(await runGit(canonicalActual, ['rev-parse', '--show-toplevel']));
-    if (actualTopLevel !== canonicalExpectedRoot) {
+    if (actualTopLevel !== workspace.worktreeRoot) {
         throw new Error('Delegated worker is not inside its bound Git worktree root');
     }
-    const [actualCommonDir, sourceCommonDir] = await Promise.all([
-        resolveGitCommonDir(canonicalActual),
-        resolveGitCommonDir(workspace.sourceDirectory),
-    ]);
-    if (actualCommonDir !== sourceCommonDir) {
-        throw new Error('Delegated worktree does not belong to the parent Git repository');
+    const actualCommonDir = await resolveGitCommonDir(canonicalActual);
+    if (workspace.gitCommonDir) {
+        if (!existsSync(workspace.gitCommonDir) || realpathSync(workspace.gitCommonDir) !== workspace.gitCommonDir) {
+            throw new Error('Delegated worktree pinned Git repository metadata is missing or non-canonical');
+        }
+        if (actualCommonDir !== workspace.gitCommonDir) {
+            throw new Error('Delegated worktree does not belong to the pinned Git repository');
+        }
+    } else if (!existsSync(workspace.sourceDirectory)) {
+        throw new Error('Delegated Git worktree binding metadata is incomplete or missing on disk');
+    }
+    if (existsSync(workspace.sourceDirectory)) {
+        const sourceCommonDir = await resolveGitCommonDir(workspace.sourceDirectory);
+        if (actualCommonDir !== sourceCommonDir) {
+            throw new Error('Delegated worktree does not belong to the parent Git repository');
+        }
     }
     if (expectBranch && workspace.branch) {
         const currentBranch = await runGit(canonicalActual, ['rev-parse', '--abbrev-ref', 'HEAD']);

@@ -855,5 +855,60 @@ describe('persisted delegation session recovery', () => {
         await expect(deps.send('child', 'Run in worktree', localId, sendOptions)).rejects.toMatchObject({ notDispatched: true });
         expect(persistAttachedHistory).not.toHaveBeenCalled();
         expect(axios.post).not.toHaveBeenCalled();
+
+        // Revision (version 2) must STILL verify bound branch (expectBranch: true).
+        failVerify = false;
+        verifyWorkspace.mockClear();
+        vi.mocked(axios.post).mockClear();
+        const rev2Binding = { ...binding, version: 2, requestId: 'req-v2' };
+        const { delegationLocalId } = await import('./delegation/journal');
+        await deps.send('child', 'Revision 2 in worktree', delegationLocalId(rev2Binding), {
+            ...sendOptions,
+            attachedHistory: undefined,
+            delegation: rev2Binding,
+        });
+        expect(verifyWorkspace).toHaveBeenCalledWith({ workspace, actualDirectory: workspace.directory, expectBranch: true });
+
+        // If parent's portableContextBoundary changes mid-mount (e.g. /clear after freeze), abort before persistAttachedHistory and HTTP POST.
+        vi.mocked(axios.post).mockClear();
+        persistAttachedHistory.mockClear();
+        const clearParentMeta = {
+            ...parentMetadata,
+            portableContextBoundary: { id: '88888888-8888-4888-8888-888888888888', afterSeq: 5 },
+        } as Metadata;
+        let cleared = false;
+        await createDaemonDelegationRuntime({
+            directory: '/private-test/delegation', machineId: 'machine', serverUrl: 'https://relay.test', token: 'relay-test-token',
+            verifyWorkspace,
+            api: { createCodexSessionGrant: vi.fn(async () => ({ grant: 'g' })) },
+            machineClient: new StatefulMachineClient() as unknown as Pick<ApiMachineClient, 'callSessionRpc' | 'isConnected'>,
+            findSession: id => id === 'parent' ? parentTracked : id === 'child' ? childTracked : undefined,
+            fetchSnapshot: async id => {
+                if (id === 'parent') {
+                    return { metadata: cleared ? clearParentMeta : parentMetadata, agentState: null };
+                }
+                return { metadata: childMetadata, agentState: null };
+            },
+            spawn: vi.fn(async () => ({ type: 'success' as const, sessionId: 'child' })),
+            retainRecoveredSession: vi.fn(),
+        });
+        const clearedDeps = (mocks.createService.mock.calls.at(-1)![0] as Parameters<typeof createDelegationService>[0]).deps;
+        cleared = true;
+        await expect(clearedDeps.send('child', 'Stale history must abort', localId, {
+            ...sendOptions,
+            attachedHistory: {
+                archive,
+                sha256: sha,
+                parentAuthority: {
+                    parentId: 'parent',
+                    initialBoundaryJson: 'null',
+                    initialDescriptorJson: 'null',
+                    initialSavedBoundaryJson: 'null',
+                    initialPublishedDescriptorJson: 'null',
+                },
+            },
+        })).rejects.toMatchObject({ notDispatched: true });
+        expect(persistAttachedHistory).not.toHaveBeenCalled();
+        expect(axios.post).not.toHaveBeenCalled();
     });
 });

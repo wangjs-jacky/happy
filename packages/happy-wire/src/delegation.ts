@@ -26,6 +26,7 @@ export const DelegatedTaskWorkspaceSchema = z.object({
     directory: z.string().trim().min(1).max(4096),
     sourceDirectory: z.string().trim().min(1).max(4096),
     worktreeRoot: z.string().trim().min(1).max(4096).optional(),
+    gitCommonDir: z.string().trim().min(1).max(4096).optional(),
     branch: z.string().trim().min(1).max(256).optional(),
     baseCommit: z.string().regex(/^[a-f0-9]{7,64}$/).optional(),
 }).strict();
