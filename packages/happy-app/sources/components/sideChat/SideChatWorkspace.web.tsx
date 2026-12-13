@@ -36,6 +36,14 @@ import {
 } from './sideChatDraftPersistence';
 import { getSessionName } from '@/utils/sessionUtils';
 import { describeSpawnSessionError } from '@/utils/spawnSessionError';
+import { resolveAgentDefaultConfig } from '@/sync/agentDefaults';
+import {
+    getAgentPermissionModeForTaskLevel,
+    getTaskPermissionLevelForAgentMode,
+    resolveTaskPermissionAgent,
+    supportsTaskPermissionLevel,
+} from '@/utils/taskPermissionModes';
+import type { SessionComposerPermissionSelectorConfig } from '@/components/SessionComposerPermissionSelector';
 import { MessageComposer, type MessageComposerHandle } from '@/components/MessageComposer';
 import { useDictatingSplitTabIds } from '@/voice/dictatingSplitTabRegistry';
 import { DesktopReadingWidthContext } from '@/components/DesktopReadingWidth';
@@ -93,6 +101,9 @@ import {
     type SplitTabDragPayload,
 } from './splitTabDrag';
 import {
+    CollapseSplitIcon,
+    MaximizePaneIcon,
+    RestorePaneIcon,
     SplitHorizontalIcon,
     SplitPaneDropOverlay,
     SplitStageDivider,
@@ -397,9 +408,11 @@ function SideChatDraftView({
         targetPermissionMode?: string | null;
     }) => {
         if (!active || launchLocked) return;
+        const nextSupportsDiscussion = patch.agent === 'codex' || patch.agent === 'claude';
         updateDraft(parentRootSessionId, tab.id, {
             ...patch,
             ...(patch.agent !== tab.agent ? { targetPermissionMode: undefined } : {}),
+            ...(!nextSupportsDiscussion ? { discussionMode: false } : {}),
         });
     }, [active, launchLocked, parentRootSessionId, tab.agent, tab.id, updateDraft]);
 
@@ -413,6 +426,7 @@ function SideChatDraftView({
         effectiveModelMode,
         effectiveEffortLevel,
         effectiveFastMode,
+        machineOnline,
     } = useSideChatDraftModeSelector({
         parentSession,
         draftId: tab.id,
@@ -426,6 +440,72 @@ function SideChatDraftView({
         active,
         onChange: handleSelectionPatch,
     });
+
+    const parentSourceAgent = resolvePortableForkAgent(parentSession.metadata?.flavor) ?? 'claude';
+    const supportsDraftDiscussion = tab.agent === 'codex' || tab.agent === 'claude';
+    const draftDiscussing = supportsDraftDiscussion && tab.discussionMode === true;
+
+    const draftPermissionSelector = React.useMemo<SessionComposerPermissionSelectorConfig | undefined>(() => {
+        const permAgent = resolveTaskPermissionAgent(tab.agent);
+        if (!permAgent) return undefined;
+        let resolvedMode: string | null | undefined = tab.targetPermissionMode;
+        if (!resolvedMode) {
+            try {
+                resolvedMode = resolveForkPermissionMode({
+                    sourceAgent: parentSourceAgent,
+                    targetAgent: tab.agent,
+                    sourcePermissionMode: sourceEffectivePermission,
+                });
+            } catch {
+                // Restrictive parent with non-read-only target (e.g. Antigravity): show read-only
+                // until user explicitly chooses a supported target policy.
+                resolvedMode = sourceEffectivePermission;
+            }
+        }
+        const effectiveMode = resolvedMode ?? resolveAgentDefaultConfig(agentDefaultOverrides, tab.agent).permissionMode;
+        const currentLevel = getTaskPermissionLevelForAgentMode(tab.agent, effectiveMode);
+        const canEditPermission = machineOnline && active && !launchLocked;
+        return {
+            online: canEditPermission,
+            supported: true,
+            supportsAutomatic: supportsTaskPermissionLevel(tab.agent, 'automatic'),
+            currentMode: effectiveMode,
+            level: currentLevel,
+            unavailableReason: machineOnline ? null : t('newSession.machineOffline'),
+            onLevelChange: async (nextLevel) => {
+                if (!canEditPermission) return false;
+                const nextMode = getAgentPermissionModeForTaskLevel(tab.agent, nextLevel);
+                if (!nextMode) return false;
+                if (nextLevel === 'full-access' && currentLevel !== 'full-access') {
+                    const { Modal } = await import('@/modal');
+                    const confirmed = await Modal.confirm(
+                        t('agentInput.taskPermission.riskTitle'),
+                        t('agentInput.taskPermission.riskMessage'),
+                        {
+                            cancelText: t('common.cancel'),
+                            confirmText: t('agentInput.taskPermission.riskConfirm'),
+                            destructive: true,
+                        },
+                    );
+                    if (!confirmed) return false;
+                }
+                updateDraft(parentRootSessionId, tab.id, { targetPermissionMode: nextMode, error: null });
+                return true;
+            },
+        };
+    }, [
+        active,
+        agentDefaultOverrides,
+        launchLocked,
+        machineOnline,
+        parentRootSessionId,
+        parentSourceAgent,
+        sourceEffectivePermission,
+        tab.agent,
+        tab.id,
+        tab.targetPermissionMode,
+        updateDraft,
+    ]);
 
     React.useEffect(() => {
         const el = dropRef.current;
@@ -985,6 +1065,14 @@ function SideChatDraftView({
                             }
                         };
                         try {
+                            // Propagate draft Discussion Mode to the newly spawned child before staging
+                            // so the first turn executes in Discussion Mode identically to Main Chat.
+                            if (liveTab.discussionMode === true && (frozenAgent === 'codex' || frozenAgent === 'claude')) {
+                                const currentDiscussionModes = storage.getState().localSettings.sessionDiscussionModes;
+                                storage.getState().applyLocalSettings({
+                                    sessionDiscussionModes: { ...currentDiscussionModes, [newSessionId]: true },
+                                });
+                            }
                             await stageSessionMessage(
                                 newSessionId,
                                 stageHasLiteralQuotes ? '' : frozenText,
@@ -1221,7 +1309,7 @@ function SideChatDraftView({
                 display: 'flex',
                 flexDirection: 'column',
                 paddingTop: 12,
-                paddingBottom: 6,
+                paddingBottom: 0,
                 gap: 8,
                 background: dragOver ? c.surfaceSelected : 'transparent',
                 outline: dragOver ? `2px dashed ${c.accent}` : isIncomingDrag ? `1px dashed ${c.divider}` : 'none',
@@ -1455,6 +1543,12 @@ function SideChatDraftView({
                             />
                         }
                         modeSelector={modeSelector}
+                        permissionSelector={draftDiscussing ? undefined : draftPermissionSelector}
+                        discussionMode={supportsDraftDiscussion ? {
+                            active: draftDiscussing,
+                            disabled: launchLocked,
+                            onToggle: () => updateDraft(parentRootSessionId, tab.id, { discussionMode: !draftDiscussing, error: null }),
+                        } : undefined}
                         imageAttachmentsOnly
                         disableContextPicker
                         autocompletePrefixes={EMPTY_DRAFT_AUTOCOMPLETE_PREFIXES}
@@ -2504,7 +2598,7 @@ export function SideChatWorkspace({
                             transition: 'background-color 110ms ease',
                         }}
                     >
-                        {maximized ? '⤡' : '⤢'}
+                        {maximized ? <RestorePaneIcon size={15} /> : <MaximizePaneIcon size={15} />}
                     </button>
                 </div>
             </div>
@@ -3379,7 +3473,7 @@ export function SideChatSplitStage({
                                             onMouseLeave={() => setHoveredAction(curr => (curr === `max:${pane.id}` ? null : curr))}
                                             style={headerButtonStyle(`max:${pane.id}`, isPaneMaximized)}
                                         >
-                                            {isPaneMaximized ? '⤡' : '⤢'}
+                                            {isPaneMaximized ? <RestorePaneIcon size={15} /> : <MaximizePaneIcon size={15} />}
                                         </button>
                                         {isCollapseHost && (
                                             <button
@@ -3392,7 +3486,7 @@ export function SideChatSplitStage({
                                                 onMouseLeave={() => setHoveredAction(curr => (curr === `collapse:${pane.id}` ? null : curr))}
                                                 style={headerButtonStyle(`collapse:${pane.id}`)}
                                             >
-                                                ›
+                                                <CollapseSplitIcon size={15} />
                                             </button>
                                         )}
                                     </>
@@ -3682,7 +3776,9 @@ export function SideChatSplitStage({
                             onMouseLeave={() => setHoveredAction(curr => (curr === `m-max:${pane.id}` ? null : curr))}
                             style={overflowMenuItemStyle(`m-max:${pane.id}`, isPaneMaximized)}
                         >
-                            <span style={{ width: 16, textAlign: 'center' }}>{isPaneMaximized ? '⤡' : '⤢'}</span>
+                            <span style={{ width: 16, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+                                {isPaneMaximized ? <RestorePaneIcon size={15} /> : <MaximizePaneIcon size={15} />}
+                            </span>
                             <span>{t(isPaneMaximized ? 'sideChat.restore' : 'sideChat.maximize')}</span>
                         </button>
                         {isCollapseHost && (
@@ -3698,7 +3794,9 @@ export function SideChatSplitStage({
                                 onMouseLeave={() => setHoveredAction(curr => (curr === `m-col:${pane.id}` ? null : curr))}
                                 style={overflowMenuItemStyle(`m-col:${pane.id}`)}
                             >
-                                <span style={{ width: 16, textAlign: 'center' }}>›</span>
+                                <span style={{ width: 16, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+                                    <CollapseSplitIcon size={15} />
+                                </span>
                                 <span>{t('sideChat.collapseSplit')}</span>
                             </button>
                         )}

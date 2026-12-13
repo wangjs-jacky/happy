@@ -244,4 +244,76 @@ describe('useSideChatDraftModeSelector', () => {
         expect(latest.effectiveEffortLevel).toBe('default');
         expect(latest.modeSelector.model?.key).toBe('default');
     });
+
+    it('preserves Codex fast-mode capability (⚡) for Magpie and archived native Codex parents while catalog loads', () => {
+        const magpieParent = makeParentSession();
+        magpieParent.metadata!.codexMagpieConnection = true;
+        magpieParent.metadata!.codexAccountProfileId = undefined;
+        magpieParent.metadata!.models = [
+            {
+                code: 'gpt-6.3-astra',
+                value: 'GPT-6.3 Astra',
+                supportedEffortLevels: ['low', 'medium', 'high', 'ultra'],
+                serviceTiers: [{ id: 'priority', name: 'Fast' }],
+            },
+        ];
+        mocks.sessions = [magpieParent];
+        mocks.magpieCatalog = null;
+        let latest!: ReturnType<typeof useSideChatDraftModeSelector>;
+
+        function MagpieHarness() {
+            latest = useSideChatDraftModeSelector({
+                parentSession: magpieParent,
+                draftId: 'draft-fast-magpie',
+                agent: 'codex',
+                modelMode: 'gpt-6.3-astra',
+                effortLevel: 'ultra',
+                fastMode: true,
+                expectedCodexAccountProfileId: null,
+                magpieModel: 'gpt-6.3-astra',
+                launchLocked: false,
+                active: true,
+                onChange: vi.fn(),
+            });
+            return null;
+        }
+
+        act(() => root.render(<MagpieHarness />));
+        expect(latest.modeSelector.supportsFast).toBe(true);
+        expect(latest.effectiveFastMode).toBe(true);
+
+        // Native Codex archived parent on different profile still resolves fast capability from same-connection parent metadata
+        const nativeParent = makeParentSession();
+        nativeParent.metadata!.codexAccountProfileId = 'old-profile';
+        nativeParent.metadata!.models = [
+            {
+                code: 'gpt-6.3-astra',
+                value: 'GPT-6.3 Astra',
+                supportedEffortLevels: ['high', 'ultra'],
+                serviceTiers: [{ id: 'priority', name: 'Fast' }],
+            },
+        ];
+        mocks.sessions = [nativeParent];
+        mocks.codexProfile = 'new-profile';
+
+        function NativeHarness() {
+            latest = useSideChatDraftModeSelector({
+                parentSession: nativeParent,
+                draftId: 'draft-fast-native',
+                agent: 'codex',
+                modelMode: 'gpt-6.3-astra',
+                effortLevel: 'ultra',
+                fastMode: false,
+                expectedCodexAccountProfileId: 'new-profile',
+                magpieModel: null,
+                launchLocked: false,
+                active: true,
+                onChange: vi.fn(),
+            });
+            return null;
+        }
+
+        act(() => root.render(<NativeHarness />));
+        expect(latest.modeSelector.supportsFast).toBe(true);
+    });
 });

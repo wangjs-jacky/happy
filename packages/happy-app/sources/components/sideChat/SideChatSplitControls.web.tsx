@@ -35,6 +35,39 @@ export function SplitVerticalIcon({ size = 14 }: { size?: number }) {
     );
 }
 
+/** Crisp vector icon for pane maximize action — matches optical weight of split icons. */
+export function MaximizePaneIcon({ size = 15 }: { size?: number }) {
+    return (
+        <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M9.5 2.5H13.5V6.5" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M13.25 2.75L9.25 6.75" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" />
+            <path d="M6.5 13.5H2.5V9.5" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M2.75 13.25L6.75 9.25" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" />
+        </svg>
+    );
+}
+
+/** Crisp vector icon for pane restore (unmaximize) action — matches optical weight of split icons. */
+export function RestorePaneIcon({ size = 15 }: { size?: number }) {
+    return (
+        <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M13.25 2.75L9.25 6.75" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" />
+            <path d="M9.25 3.25V6.75H12.75" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M2.75 13.25L6.75 9.25" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" />
+            <path d="M6.75 12.75V9.25H3.25" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+    );
+}
+
+/** Crisp vector icon for collapsing the split workspace back to single-pane Main Chat. */
+export function CollapseSplitIcon({ size = 15 }: { size?: number }) {
+    return (
+        <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M6.25 3.5L10.75 8L6.25 12.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+    );
+}
+
 export const SplitStageDivider = React.memo(function SplitStageDivider({
     divider,
     onResize,

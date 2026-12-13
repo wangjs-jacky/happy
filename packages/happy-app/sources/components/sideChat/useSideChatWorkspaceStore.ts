@@ -84,6 +84,7 @@ export type SideChatDraftTab = {
     expectedCodexAccountProfileId?: string | null;
     magpieModel?: string | null;
     targetPermissionMode?: string | null;
+    discussionMode?: boolean;
     draftText: string;
     pendingTargetSessionId: string | null;
     pendingTargetAttached: boolean;
@@ -143,6 +144,7 @@ export type SideChatDraftDefaults = {
     expectedCodexAccountProfileId?: string | null;
     magpieModel?: string | null;
     targetPermissionMode?: string | null;
+    discussionMode?: boolean;
     title: string;
 };
 
@@ -209,6 +211,7 @@ type SideChatWorkspaceStoreState = {
             | 'expectedCodexAccountProfileId'
             | 'magpieModel'
             | 'targetPermissionMode'
+            | 'discussionMode'
             | 'draftText'
             | 'pendingTargetSessionId'
             | 'pendingTargetAttached'
@@ -274,6 +277,7 @@ function toPersistedDrafts(parentRootId: string, tabs: readonly SideChatTab[]): 
             ...(tab.expectedCodexAccountProfileId !== undefined ? { expectedCodexAccountProfileId: tab.expectedCodexAccountProfileId } : {}),
             ...(tab.magpieModel !== undefined ? { magpieModel: tab.magpieModel } : {}),
             ...(tab.targetPermissionMode !== undefined ? { targetPermissionMode: tab.targetPermissionMode } : {}),
+            ...(tab.discussionMode ? { discussionMode: true } : {}),
             draftText: tab.draftText,
             pendingTargetSessionId: tab.pendingTargetSessionId,
             ...(tab.pendingTargetAttached ? { pendingTargetAttached: true } : {}),
@@ -341,6 +345,7 @@ function fromPersistedDraft(draft: PersistedSideChatDraft): SideChatDraftTab {
         expectedCodexAccountProfileId: draft.expectedCodexAccountProfileId,
         magpieModel: draft.magpieModel,
         targetPermissionMode: draft.targetPermissionMode,
+        discussionMode: Boolean(draft.discussionMode),
         draftText: draft.draftText,
         pendingTargetSessionId: draft.pendingTargetSessionId,
         pendingTargetAttached: Boolean(draft.pendingTargetAttached),
@@ -970,6 +975,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             expectedCodexAccountProfileId: defaults.expectedCodexAccountProfileId,
             magpieModel: defaults.magpieModel,
             targetPermissionMode: defaults.targetPermissionMode,
+            discussionMode: Boolean(defaults.discussionMode),
             draftText: '',
             pendingTargetSessionId: null,
             pendingTargetAttached: false,
@@ -1439,6 +1445,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 expectedCodexAccountProfileId: defaults.expectedCodexAccountProfileId,
                 magpieModel: defaults.magpieModel,
                 targetPermissionMode: defaults.targetPermissionMode,
+                discussionMode: Boolean(defaults.discussionMode),
                 draftText: '',
                 pendingTargetSessionId: null,
                 pendingTargetAttached: false,
@@ -1784,6 +1791,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 || patch.expectedCodexAccountProfileId !== undefined
                 || patch.magpieModel !== undefined
                 || patch.targetPermissionMode !== undefined
+                || patch.discussionMode !== undefined
                 || patch.pendingTargetSessionId !== undefined
                 || patch.pendingTargetAttached !== undefined
                 || patch.firstTurnAccepted !== undefined

@@ -122,9 +122,16 @@ export function useSideChatDraftModeSelector({
 
     const discoverMagpie = agent === 'codex' && online && Boolean(machine?.metadata?.magpieModelCatalog);
     const magpie = useMagpieModelCatalog(machineId, directory, discoverMagpie);
+    React.useEffect(() => {
+        if (discoverMagpie && active && !magpie.catalog) {
+            void magpie.refresh();
+        }
+    }, [active, discoverMagpie, magpie.catalog, magpie.refresh]);
     const magpieMetadata: Metadata | null = magpie.catalog
         ? { path: directory ?? '', host: '', flavor: 'codex', ...magpie.catalog }
-        : null;
+        : (useMagpie && parentSession.metadata?.codexMagpieConnection && parentSession.metadata?.models?.length
+            ? parentSession.metadata
+            : null);
     const magpieModels = React.useMemo(
         () => (magpieMetadata ? getSuggestedModelModes('codex', magpieMetadata, t) : []),
         [magpieMetadata],
@@ -227,9 +234,30 @@ export function useSideChatDraftModeSelector({
         return selection.modelMode || 'default';
     }, [magpieModel, modelMode, selection.modelMode, useMagpie]);
 
+    // For fast-mode and effort capability metadata, fall back to same-connection parent metadata
+    // when live catalog lookup is still loading, missing the selected model, or parent is archived
+    // so ⚡ fast-mode aligns with Main Chat without leaking Magpie-only models into native Codex lists (V2R1-P2-2).
+    const capabilityMetadata: Metadata | null = React.useMemo(() => {
+        const resolvedCode = effectiveModelKey === 'default' ? modelMetadata?.currentModelCode : effectiveModelKey;
+        const hasMatchInModelMetadata = Boolean(
+            modelMetadata?.models?.length
+            && (!resolvedCode || modelMetadata.models.some(m => m.code === resolvedCode)),
+        );
+        if (hasMatchInModelMetadata) return modelMetadata;
+        if (
+            agent === 'codex'
+            && parentAgent === 'codex'
+            && Boolean(parentSession.metadata?.codexMagpieConnection) === useMagpie
+            && parentSession.metadata?.models?.length
+        ) {
+            return parentSession.metadata;
+        }
+        return modelMetadata;
+    }, [agent, effectiveModelKey, modelMetadata, parentAgent, parentSession.metadata, useMagpie]);
+
     const effortOptions = React.useMemo(
-        () => getEffortLevelsForModel(agent, effectiveModelKey, modelMetadata),
-        [agent, effectiveModelKey, modelMetadata],
+        () => getEffortLevelsForModel(agent, effectiveModelKey, capabilityMetadata),
+        [agent, capabilityMetadata, effectiveModelKey],
     );
 
     const options = React.useMemo<ModeOption[]>(() => {
@@ -279,7 +307,7 @@ export function useSideChatDraftModeSelector({
         ? 'default'
         : (displayedEffort ? displayedEffort.key : null);
 
-    const supportsFast = supportsCodexFast(modelMetadata, effectiveModelKey);
+    const supportsFast = supportsCodexFast(capabilityMetadata, effectiveModelKey);
     const effectiveFastMode = Boolean(fastMode && supportsFast);
     const needsLiveCodexProfile = agent === 'codex'
         && !useMagpie

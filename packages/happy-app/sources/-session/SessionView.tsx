@@ -1848,7 +1848,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     const rightPanelToggleLabel = desktopRightPanelAvailable ? desktopPanelLabel : compactPanelLabel;
     const rightPanelToggleExpanded = desktopRightPanelAvailable ? showDesktopRightPanel : rightDrawerOpen;
     const rightPanelToggleButton = (
-        (desktopRightPanelAvailable && desktopRightPanelPresentation !== 'zen' && (!directMotionProject || !!subagentSelection))
+        (desktopRightPanelAvailable && desktopRightPanelPresentation !== 'zen' && (!directMotionProject || !!subagentSelection) && !orcaSplitStageActive)
         || compactRightDrawerAvailable
     ) ? (
         <DesktopRightPanelToggleButton

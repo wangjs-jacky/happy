@@ -166,6 +166,7 @@ export type PersistedSideChatDraft = {
     expectedCodexAccountProfileId?: string | null;
     magpieModel?: string | null;
     targetPermissionMode?: string | null;
+    discussionMode?: boolean;
     draftText: string;
     pendingTargetSessionId: string | null;
     pendingTargetAttached?: boolean;
@@ -193,6 +194,7 @@ export function isPersistedSideChatDraft(value: unknown): value is PersistedSide
         && (d.modelMode === null || typeof d.modelMode === 'string')
         && (d.effortLevel === null || typeof d.effortLevel === 'string')
         && typeof d.fastMode === 'boolean'
+        && (d.discussionMode === undefined || typeof d.discussionMode === 'boolean')
         && typeof d.draftText === 'string'
         && (d.pendingTargetSessionId === null || typeof d.pendingTargetSessionId === 'string')
         && (d.pendingTargetAttached === undefined || typeof d.pendingTargetAttached === 'boolean')
