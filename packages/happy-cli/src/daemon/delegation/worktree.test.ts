@@ -163,5 +163,16 @@ describe('delegated workspace isolation (Git worktree + auto detection)', () => 
             sourceDirectory: emptyGit,
             isolation: 'worktree',
         })).rejects.toThrow(/no commits on HEAD/i);
+
+        // Uncommitted subdirectory must fail BEFORE running `git worktree add`, leaving zero sibling worktrees or branches.
+        const { baseDir, repoDir } = createTempGitRepo('uncommitted-sub-repo');
+        const untrackedSubdir = join(repoDir, 'uncommitted-subdir');
+        mkdirSync(untrackedSubdir, { recursive: true });
+        await expect(provisionDelegatedWorkspace({
+            taskId: 'ffff6666-0000-4000-8000-000000000007',
+            sourceDirectory: untrackedSubdir,
+            isolation: 'worktree',
+        })).rejects.toThrow(/does not exist at HEAD/);
+        expect(existsSync(join(baseDir, 'uncommitted-sub-repo--paws-ffff6666'))).toBe(false);
     });
 });

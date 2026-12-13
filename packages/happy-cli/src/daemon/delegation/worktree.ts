@@ -121,6 +121,20 @@ export async function provisionDelegatedWorkspace(options: {
     if (subdir.startsWith('..') || isAbsolute(subdir)) {
         throw new Error('Cannot resolve subdirectory relative to Git repository root');
     }
+    // Pre-verify subdirectory exists as a committed tree at HEAD BEFORE running `git worktree add`
+    // so an uncommitted subdir never leaves a half-provisioned worktree on disk.
+    if (subdir) {
+        const gitSubdir = subdir.split('\\').join('/');
+        let objectType = '';
+        try {
+            objectType = await runGit(realRepoRoot, ['cat-file', '-t', `${baseCommit}:${gitSubdir}`]);
+        } catch {
+            objectType = '';
+        }
+        if (objectType !== 'tree') {
+            throw new Error(`Cannot create isolated Git worktree: subdirectory "${subdir}" does not exist at HEAD ${baseCommit.slice(0, 12)}`);
+        }
+    }
 
     const repoName = basename(realRepoRoot).replace(/[^a-zA-Z0-9._-]/g, '-') || 'repo';
     const parentOfRepo = dirname(realRepoRoot);
@@ -160,14 +174,19 @@ export async function provisionDelegatedWorkspace(options: {
         branch,
         baseCommit,
     };
+    const failAndReclaim = async (reason: string): Promise<never> => {
+        const cleanup = await cleanupUnusedDelegatedWorktree({ workspace }).catch(() => ({ removed: false as const, reason: 'error' as const }));
+        const suffix = cleanup.removed || cleanup.reason === 'missing'
+            ? ''
+            : ` (cleanup incomplete: ${cleanup.reason ?? 'unknown'}; worktree remains at ${canonicalWorktreeRoot})`;
+        throw new Error(`${reason}${suffix}`);
+    };
     if (!existsSync(targetDirectory)) {
-        await cleanupUnusedDelegatedWorktree({ workspace }).catch(() => {});
-        throw new Error(`Isolated Git worktree was created, but subdirectory "${subdir}" does not exist at HEAD ${baseCommit.slice(0, 12)}`);
+        await failAndReclaim(`Isolated Git worktree was created, but subdirectory "${subdir}" does not exist at HEAD ${baseCommit.slice(0, 12)}`);
     }
     const canonicalTargetDirectory = realpathSync(targetDirectory);
     if (canonicalTargetDirectory !== targetDirectory) {
-        await cleanupUnusedDelegatedWorktree({ workspace }).catch(() => {});
-        throw new Error('Isolated Git worktree target directory is not canonical');
+        await failAndReclaim('Isolated Git worktree target directory is not canonical');
     }
 
     return {

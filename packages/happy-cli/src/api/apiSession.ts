@@ -11,7 +11,7 @@ import { createScheduledRunTracker } from './scheduledRun';
 import { scheduledTaskControlProof } from '@/daemon/scheduledTasks/mcpControlHandler';
 import { createDelegationReporter } from '@/daemon/delegation/journal';
 import { delegationLaunchContext } from '@/daemon/delegationLaunchContext';
-import { DelegationRoleSchema, DelegatedTaskSummarySchema, extractSessionHistoryDependencies, type PortableContextBoundary } from '@slopus/happy-wire';
+import { DelegationRoleSchema, DelegatedTaskSummarySchema, extractSessionHistoryDependencies, type PortableContextBoundary, type PortableContextDescriptor } from '@slopus/happy-wire';
 import { projectDelegationSnapshotV1 } from '@/delegation/compatibility';
 import { z } from 'zod';
 import { scheduleJournalDirectory } from '@/daemon/scheduledTasks/journal';
@@ -274,8 +274,10 @@ export class ApiSessionClient extends EventEmitter {
                 attachmentsRetained: z.boolean().optional(),
             }).strict().parse(input);
             const boundaryKey = (boundary: PortableContextBoundary | undefined) => boundary ? `${boundary.id}:${boundary.afterSeq}` : 'none';
+            const descriptorKey = (value: PortableContextDescriptor | undefined) => value ? `${value.id}:${value.sha256}` : 'none';
             const expectedBoundaryKey = boundaryKey(this.metadata?.portableContextBoundary ?? this.portableContextBoundary);
             const expectedSavedBoundaryKey = boundaryKey(this.portableContextStore.getSavedBoundary());
+            const expectedMetadataDescriptorKey = descriptorKey(this.metadata?.portableContext);
             if (!this.isPortableContextAllowed()) {
                 throw new Error('Portable history target is archived or being deleted');
             }
@@ -283,6 +285,7 @@ export class ApiSessionClient extends EventEmitter {
             if (!descriptor || descriptor.id !== request.snapshotId || descriptor.sha256 !== request.sha256) {
                 throw new Error('Committed portable history descriptor does not match expected snapshot');
             }
+            const targetDescriptorKey = descriptorKey(descriptor);
             const probe = await this.portableContextStore.read({ limit: 1 });
             const rawText = probe.content[0]?.type === 'text' ? probe.content[0].text : '';
             let parsedProbe: { snapshotId?: unknown; total?: unknown };
@@ -299,11 +302,13 @@ export class ApiSessionClient extends EventEmitter {
                 const liveDescriptor = this.portableContextStore.getPublishedDescriptor();
                 const liveBoundaryKey = boundaryKey(metadata.portableContextBoundary ?? this.portableContextBoundary);
                 const liveSavedBoundaryKey = boundaryKey(this.portableContextStore.getSavedBoundary());
+                const liveMetadataDescriptorKey = descriptorKey(metadata.portableContext);
                 if (
                     !this.portableContextEnabled
                     || !this.isPortableContextAllowed()
                     || liveBoundaryKey !== expectedBoundaryKey
                     || liveSavedBoundaryKey !== expectedSavedBoundaryKey
+                    || (liveMetadataDescriptorKey !== expectedMetadataDescriptorKey && liveMetadataDescriptorKey !== targetDescriptorKey)
                     || !liveDescriptor
                     || liveDescriptor.id !== descriptor.id
                     || liveDescriptor.sha256 !== descriptor.sha256

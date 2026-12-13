@@ -856,7 +856,7 @@ describe('persisted delegation session recovery', () => {
         expect(persistAttachedHistory).not.toHaveBeenCalled();
         expect(axios.post).not.toHaveBeenCalled();
 
-        // Revision (version 2) must STILL verify bound branch (expectBranch: true).
+        // Revision (version 2) must STILL verify bound branch (expectBranch: true) both initially AND right before POST.
         failVerify = false;
         verifyWorkspace.mockClear();
         vi.mocked(axios.post).mockClear();
@@ -867,7 +867,19 @@ describe('persisted delegation session recovery', () => {
             attachedHistory: undefined,
             delegation: rev2Binding,
         });
-        expect(verifyWorkspace).toHaveBeenCalledWith({ workspace, actualDirectory: workspace.directory, expectBranch: true });
+        expect(verifyWorkspace).toHaveBeenCalledTimes(2);
+        expect(verifyWorkspace).toHaveBeenLastCalledWith({ workspace, actualDirectory: workspace.directory, expectBranch: true });
+
+        // Branch drift occurring AFTER delegation-prepare (right before HTTP POST) must abort before axios.post!
+        vi.mocked(axios.post).mockClear();
+        verifyWorkspace.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Delegated worktree branch mismatch'));
+        await expect(deps.send('child', 'Branch drifted mid-prepare', delegationLocalId(rev2Binding), {
+            ...sendOptions,
+            attachedHistory: undefined,
+            delegation: rev2Binding,
+        })).rejects.toMatchObject({ notDispatched: true });
+        expect(axios.post).not.toHaveBeenCalled();
+        verifyWorkspace.mockReset().mockResolvedValue(undefined);
 
         // If parent's portableContextBoundary changes mid-mount (e.g. /clear after freeze), abort before persistAttachedHistory and HTTP POST.
         vi.mocked(axios.post).mockClear();

@@ -134,6 +134,7 @@ export async function createDelegationService(options: {
     const publishes = new Map<string, Promise<void>>();
     const exitedWorkers = new Set<string>();
     const retirementDue = new Set<string>();
+    const reclaimingTasks = new Map<string, Promise<void>>();
     const cancellationAttempts = new Map<string, { promise: Promise<void>; settled: boolean }>();
     const retirementAttempts = new Map<string, { childId: string; promise: Promise<'retired' | 'busy' | 'failed'>; settled: boolean; recheck: boolean }>();
     let cancellationEpoch = 0;
@@ -439,28 +440,79 @@ export async function createDelegationService(options: {
     watcher.on('error', () => { /* Explicit reads still inspect the protected journal; never create a polling fallback. */ });
     // One startup scan recovers completed reports before examining live workers.
     for (const report of readDelegationReports(store.journalDirectory)) await serialize(() => applyReport(report));
-    async function reclaimUnusedWorkspace(task: StoredDelegationTask): Promise<void> {
-        if (!task.workspaceCreatedByTask || task.workspace?.mode !== 'worktree' || !deps.cleanupWorkspace) return;
-        if (task.versions.some(item => item.phase === 'sent' || item.status === 'completed')) return;
-        const workspace = clone(task.workspace);
-        let result: CleanupDelegatedWorktreeResult;
-        try {
-            result = await deps.cleanupWorkspace(workspace);
-        } catch {
-            return;
+    async function areAllTaskChildrenDead(task: StoredDelegationTask): Promise<boolean> {
+        const childIds = new Set<string>();
+        if (task.childSessionId) childIds.add(task.childSessionId);
+        for (const item of task.versions) {
+            if (item.childSessionId) childIds.add(item.childSessionId);
         }
-        // Only clear persisted workspace metadata when the worktree was actually removed (or already gone).
-        // If cleanup refused (dirty, has-commits, error), keep task.workspace so the surviving worktree stays tracked.
-        if (!result?.removed && result?.reason !== 'missing') return;
-        await serialize(() => {
-            if (disposed || task.versions.some(item => item.phase === 'sent' || item.status === 'completed')) return;
-            if (task.workspace?.directory === workspace.directory) {
-                delete task.workspace;
-                delete task.workspaceCreatedByTask;
-                save(task);
-                notify(task, latest(task));
+        for (const childId of childIds) {
+            if (exitedWorkers.has(childId)) continue;
+            let alive: boolean | null = null;
+            try { alive = await deps.isChildAlive(childId); } catch { alive = null; }
+            if (alive === false) {
+                exitedWorkers.add(childId);
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+    function isTaskWorkspaceReclaimableShape(task: StoredDelegationTask): boolean {
+        if (!task.workspaceCreatedByTask || task.workspace?.mode !== 'worktree' || !deps.cleanupWorkspace) return false;
+        if (task.versions.some(item => item.phase === 'sent' || item.status === 'completed')) return false;
+        // Case 1: Crash right after prepareWorkspace before any spawn ever started (zero child processes).
+        const neverSpawned = task.versions.every(item =>
+            item.phase === 'prepared'
+            && !item.childSessionId
+            && (item.status === 'interrupted' || item.status === 'failed' || item.status === 'cancelled'),
+        );
+        // Case 2: Every version durably failed or was cancelled prior to delivery (no active/interrupted/sent version).
+        const durablyUndelivered = task.versions.every(item =>
+            (item.status === 'failed' || item.status === 'cancelled')
+            && item.phase !== 'sent',
+        );
+        return neverSpawned || durablyUndelivered;
+    }
+    function reclaimUnusedWorkspace(task: StoredDelegationTask): Promise<void> {
+        const existing = reclaimingTasks.get(task.id);
+        if (existing) return existing;
+        const promise = (async () => {
+            const snapshot = await serialize(async () => {
+                if (disposed || !isTaskWorkspaceReclaimableShape(task)) return null;
+                if (!(await areAllTaskChildrenDead(task))) return null;
+                if (disposed || !isTaskWorkspaceReclaimableShape(task)) return null;
+                return {
+                    workspace: clone(task.workspace!),
+                    expectedVersionCount: task.versions.length,
+                };
+            });
+            if (!snapshot) return;
+            let result: CleanupDelegatedWorktreeResult;
+            try {
+                result = await deps.cleanupWorkspace!(snapshot.workspace);
+            } catch {
+                return;
+            }
+            // Only clear persisted workspace metadata when the worktree was actually removed (or already gone).
+            // If cleanup refused (dirty, has-commits, error), keep task.workspace so the surviving worktree stays tracked.
+            if (!result?.removed && result?.reason !== 'missing') return;
+            await serialize(() => {
+                if (disposed || task.versions.length !== snapshot.expectedVersionCount) return;
+                if (task.workspace?.directory === snapshot.workspace.directory) {
+                    delete task.workspace;
+                    delete task.workspaceCreatedByTask;
+                    save(task);
+                    notify(task, latest(task));
+                }
+            });
+        })().finally(() => {
+            if (reclaimingTasks.get(task.id) === promise) {
+                reclaimingTasks.delete(task.id);
             }
         });
+        reclaimingTasks.set(task.id, promise);
+        return promise;
     }
     const startupReclaimCandidates: StoredDelegationTask[] = [];
     await serialize(async () => {
@@ -476,31 +528,8 @@ export async function createDelegationService(options: {
                     save(task); notify(task, version); emitSettled(task, version);
                 }
             }
-            // Only reclaim a worktree on startup when it is provably unused and no live/uncertain worker holds it:
-            // - Never reclaim if any version reached sending/sent/spawning with uncertain outcome or completed.
-            // - Safe if every version stopped in 'prepared' with no childSessionId (crash right after prepareWorkspace),
-            //   OR every version was already durably 'failed'/'cancelled' (proven undelivered) and all child workers are confirmed dead.
-            if (!task.workspaceCreatedByTask || task.workspace?.mode !== 'worktree') continue;
-            if (task.versions.some(item => item.phase === 'sent' || item.status === 'completed')) continue;
-            const neverSpawned = task.versions.every(item => item.phase === 'prepared' && !item.childSessionId);
-            const durablyUndelivered = !wasNonFinal && task.versions.every(item => item.status === 'failed' || item.status === 'cancelled');
-            if (neverSpawned) {
+            if (isTaskWorkspaceReclaimableShape(task)) {
                 startupReclaimCandidates.push(task);
-            } else if (durablyUndelivered) {
-                let allChildrenDead = true;
-                for (const item of task.versions) {
-                    if (!item.childSessionId) continue;
-                    if (exitedWorkers.has(item.childSessionId)) continue;
-                    let childAlive: boolean | null = null;
-                    try { childAlive = await deps.isChildAlive(item.childSessionId); } catch { childAlive = null; }
-                    if (childAlive === false) {
-                        exitedWorkers.add(item.childSessionId);
-                    } else {
-                        allChildrenDead = false;
-                        break;
-                    }
-                }
-                if (allChildrenDead) startupReclaimCandidates.push(task);
             }
         }
     });
@@ -712,7 +741,21 @@ export async function createDelegationService(options: {
                     });
                     if (!persistedProvisioned) {
                         if (provisioned.created) {
-                            await deps.cleanupWorkspace?.(provisioned.workspace).catch(() => {});
+                            let removed = false;
+                            try {
+                                const cleaned = await deps.cleanupWorkspace?.(provisioned.workspace);
+                                removed = cleaned?.removed === true || cleaned?.reason === 'missing';
+                            } catch {
+                                removed = false;
+                            }
+                            if (!removed) {
+                                // Persist surviving worktree metadata even during shutdown so restart does not lose track of it.
+                                try {
+                                    task.workspace = provisioned.workspace;
+                                    task.workspaceCreatedByTask = true;
+                                    save(task);
+                                } catch { /* best-effort tracking during shutdown */ }
+                            }
                         }
                         throw new DelegationDeliveryError('Delegation coordinator is stopping', true);
                     }
@@ -755,7 +798,6 @@ export async function createDelegationService(options: {
         } catch (error) {
             let shouldReclaimWorkspace = false;
             let retirementBeforeReclaim: Promise<'retired' | 'busy' | 'failed'> | undefined;
-            let childToConfirmStopped: string | undefined;
             await serialize(() => {
                 if (disposed || final(version.status)) return;
                 version.status = error instanceof DelegationCancelledBeforeDeliveryError ? 'cancelled'
@@ -771,17 +813,13 @@ export async function createDelegationService(options: {
                 emitSettled(task, version);
                 if (final(version.status)) {
                     if (version.phase !== 'sent') {
-                        const canReclaim = (version.status === 'failed' || version.status === 'cancelled')
-                            && task.workspaceCreatedByTask === true
-                            && task.workspace?.mode === 'worktree'
-                            && !task.versions.some(item => item.phase === 'sent' || item.status === 'completed' || item.status === 'interrupted');
+                        const canReclaim = isTaskWorkspaceReclaimableShape(task);
                         if (reusedChild && version.childSessionId && !exitedWorkers.has(version.childSessionId)) {
                             scheduleIdleRetirement(task, version);
                         } else {
                             const retirement = requestRetirement(task, version, true);
                             if (canReclaim && version.childSessionId) {
                                 retirementBeforeReclaim = retirement;
-                                childToConfirmStopped = version.childSessionId;
                             }
                         }
                         if (canReclaim) {
@@ -793,18 +831,12 @@ export async function createDelegationService(options: {
                 }
             });
             if (shouldReclaimWorkspace) {
-                let workerStopped = true;
-                if (childToConfirmStopped && !exitedWorkers.has(childToConfirmStopped)) {
-                    const outcome = retirementBeforeReclaim ? await retirementBeforeReclaim : 'failed';
-                    if (outcome !== 'retired' && !exitedWorkers.has(childToConfirmStopped)) {
-                        let alive: boolean | null = null;
-                        try { alive = await deps.isChildAlive(childToConfirmStopped); } catch { alive = null; }
-                        workerStopped = alive === false;
-                    }
+                // Retirement ACK (retiring: true) only starts async shutdown; reclaimUnusedWorkspace
+                // verifies every referenced child across all versions is actually exited (or defers until workerExited).
+                if (retirementBeforeReclaim) {
+                    await retirementBeforeReclaim.catch(() => {});
                 }
-                if (workerStopped) {
-                    await reclaimUnusedWorkspace(task);
-                }
+                await reclaimUnusedWorkspace(task);
             }
         }
     }
@@ -817,100 +849,123 @@ export async function createDelegationService(options: {
         });
         const protocolVersion = request.protocolVersion ?? 1;
         const usesPhase1Capabilities = request.attachParentHistory === true || (request.workspaceIsolation !== undefined && request.workspaceIsolation !== 'shared');
-        const prepared = await serialize(async () => {
-            const key = JSON.stringify([parent.id, request.requestId]);
-            const existing = requests.get(key);
-            if (existing) {
-                if (existing.inputHash !== inputHash) throw new Error('requestId was already used for a different delegation');
-                const task = getTask(parent.id, existing.taskId);
-                if (protocolVersion < 2 && (task.temporaryRoute || !task.role.model)) throw new Error('This task requires delegation protocolVersion 2');
-                return { task, version: existing.version, dispatch: false, reusedChild: false };
-            }
-            // Intent is the caller/model's explicit classification, not a separately collected human approval.
-            // Omission is retained only for legacy roleId/taskId requests; new MCP callers must provide it.
-            if (request.route && request.intent !== 'explicit') throw new Error('A temporary route requires explicit delegation intent');
-            if (request.intent === 'automatic' && !request.roleId) throw new Error('Automatic delegation requires a saved role');
-            if (request.route && protocolVersion < 2) throw new Error('Temporary routes require delegation protocolVersion 2');
-            if (request.route && !parent.delegationRoutes) throw new Error('Temporary routes require an updated parent worker');
-            if (request.pinnedItemIds?.length && !request.attachParentHistory) throw new Error('pinnedItemIds requires attachParentHistory: true');
-            if (request.taskId && request.workspaceIsolation !== undefined) throw new Error('workspaceIsolation cannot be changed on a task revision');
-            if (usesPhase1Capabilities && request.intent !== 'explicit') throw new Error('Parent history attachment and isolated worktrees require explicit delegation intent');
-            if (usesPhase1Capabilities && protocolVersion < 3) throw new Error('Parent history attachment and isolated worktrees require delegation protocolVersion 3');
-            if (usesPhase1Capabilities && !parent.delegationRoutes) throw new Error('Parent history attachment and isolated worktrees require an updated parent worker');
-            let task: StoredDelegationTask;
-            let reusedChildId: string | undefined;
+        let prepared!: { task: StoredDelegationTask; version: number; dispatch: boolean; reusedChild: boolean };
+        for (;;) {
             if (request.taskId) {
-                task = getTask(parent.id, request.taskId);
-                if (protocolVersion < 2 && (task.temporaryRoute || !task.role.model)) throw new Error('This task requires delegation protocolVersion 2');
-                const previousVersion = latest(task);
-                if (!final(previousVersion.status)) throw new Error('Wait for this task to finish or confirm its cancellation before revising it');
-                if (task.versions.length >= 100) throw new Error('Delegation revision limit reached');
-                const prevChildId = previousVersion.childSessionId;
-                // Cancel idle sleep before awaiting isChildAlive so an idle timeout cannot fire mid-check.
-                if (prevChildId) idleSleep.cancel(prevChildId);
-                // If this revision explicitly requests attaching a newly frozen parent snapshot,
-                // never silently reuse the existing child and ignore attachParentHistory; launch a fresh
-                // worker in the same bound workspace so the new snapshot is mounted and verified cleanly.
-                if (
-                    prevChildId
-                    && request.attachParentHistory !== true
-                    && previousVersion.status === 'completed'
-                    && previousVersion.phase === 'sent'
-                    && !previousVersion.retirementRequested
-                    && !previousVersion.retirementComplete
-                    && !exitedWorkers.has(prevChildId)
-                    && !hasInFlightRetirement(prevChildId)
-                ) {
-                    let alive: boolean | null = null;
-                    try { alive = await deps.isChildAlive(prevChildId); } catch { alive = null; }
+                const pendingReclaim = reclaimingTasks.get(request.taskId);
+                if (pendingReclaim) {
+                    await pendingReclaim;
+                    continue;
+                }
+            }
+            const attempt = await serialize(async (): Promise<
+                | { waitForReclaim: Promise<void> }
+                | { result: { task: StoredDelegationTask; version: number; dispatch: boolean; reusedChild: boolean } }
+            > => {
+                if (request.taskId) {
+                    const pendingReclaim = reclaimingTasks.get(request.taskId);
+                    if (pendingReclaim) return { waitForReclaim: pendingReclaim };
+                }
+                const key = JSON.stringify([parent.id, request.requestId]);
+                const existing = requests.get(key);
+                if (existing) {
+                    if (existing.inputHash !== inputHash) throw new Error('requestId was already used for a different delegation');
+                    const task = getTask(parent.id, existing.taskId);
+                    if (protocolVersion < 2 && (task.temporaryRoute || !task.role.model)) throw new Error('This task requires delegation protocolVersion 2');
+                    return { result: { task, version: existing.version, dispatch: false, reusedChild: false } };
+                }
+                // Intent is the caller/model's explicit classification, not a separately collected human approval.
+                // Omission is retained only for legacy roleId/taskId requests; new MCP callers must provide it.
+                if (request.route && request.intent !== 'explicit') throw new Error('A temporary route requires explicit delegation intent');
+                if (request.intent === 'automatic' && !request.roleId) throw new Error('Automatic delegation requires a saved role');
+                if (request.route && protocolVersion < 2) throw new Error('Temporary routes require delegation protocolVersion 2');
+                if (request.route && !parent.delegationRoutes) throw new Error('Temporary routes require an updated parent worker');
+                if (request.pinnedItemIds?.length && !request.attachParentHistory) throw new Error('pinnedItemIds requires attachParentHistory: true');
+                if (request.taskId && request.workspaceIsolation !== undefined) throw new Error('workspaceIsolation cannot be changed on a task revision');
+                if (usesPhase1Capabilities && request.intent !== 'explicit') throw new Error('Parent history attachment and isolated worktrees require explicit delegation intent');
+                if (usesPhase1Capabilities && protocolVersion < 3) throw new Error('Parent history attachment and isolated worktrees require delegation protocolVersion 3');
+                if (usesPhase1Capabilities && !parent.delegationRoutes) throw new Error('Parent history attachment and isolated worktrees require an updated parent worker');
+                let task: StoredDelegationTask;
+                let reusedChildId: string | undefined;
+                if (request.taskId) {
+                    task = getTask(parent.id, request.taskId);
+                    if (protocolVersion < 2 && (task.temporaryRoute || !task.role.model)) throw new Error('This task requires delegation protocolVersion 2');
+                    const previousVersion = latest(task);
+                    if (!final(previousVersion.status)) throw new Error('Wait for this task to finish or confirm its cancellation before revising it');
+                    if (task.versions.length >= 100) throw new Error('Delegation revision limit reached');
+                    const prevChildId = previousVersion.childSessionId;
+                    // Cancel idle sleep before awaiting isChildAlive so an idle timeout cannot fire mid-check.
+                    if (prevChildId) idleSleep.cancel(prevChildId);
+                    // If this revision explicitly requests attaching a newly frozen parent snapshot,
+                    // never silently reuse the existing child and ignore attachParentHistory; launch a fresh
+                    // worker in the same bound workspace so the new snapshot is mounted and verified cleanly.
                     if (
-                        alive === true
-                        && !exitedWorkers.has(prevChildId)
+                        prevChildId
+                        && request.attachParentHistory !== true
+                        && previousVersion.status === 'completed'
+                        && previousVersion.phase === 'sent'
                         && !previousVersion.retirementRequested
                         && !previousVersion.retirementComplete
+                        && !exitedWorkers.has(prevChildId)
                         && !hasInFlightRetirement(prevChildId)
                     ) {
-                        reusedChildId = prevChildId;
+                        let alive: boolean | null = null;
+                        try { alive = await deps.isChildAlive(prevChildId); } catch { alive = null; }
+                        if (
+                            alive === true
+                            && !exitedWorkers.has(prevChildId)
+                            && !previousVersion.retirementRequested
+                            && !previousVersion.retirementComplete
+                            && !hasInFlightRetirement(prevChildId)
+                        ) {
+                            reusedChildId = prevChildId;
+                        }
                     }
-                }
-                if (reusedChildId) {
-                    hooks?.onChildBusy?.(reusedChildId);
-                    task.childSessionId = reusedChildId;
+                    if (reusedChildId) {
+                        hooks?.onChildBusy?.(reusedChildId);
+                        task.childSessionId = reusedChildId;
+                    } else {
+                        void requestRetirement(task, previousVersion, true);
+                        delete task.childSessionId;
+                    }
                 } else {
-                    void requestRetirement(task, previousVersion, true);
-                    delete task.childSessionId;
+                    const savedRole = request.roleId ? roles.get(request.roleId) : undefined;
+                    if (request.roleId && !savedRole) throw new Error('Delegation role was not found');
+                    if (savedRole && !savedRole.model && protocolVersion < 2) throw new Error('Native-default roles require delegation protocolVersion 2');
+                    if (savedRole && !savedRole.model && !parent.delegationRoutes) throw new Error('Native-default roles require an updated parent worker');
+                    if (request.intent === 'automatic' && !savedRole?.autoDelegate) throw new Error('Automatic delegation is disabled for this role');
+                    if (tasks.size >= 1000) throw new Error('Delegation task limit reached');
+                    const taskId = randomUUID(), now = Date.now();
+                    const role: DelegationRole = savedRole ? clone(savedRole) : {
+                        id: `temporary-${taskId}`, name: request.title?.slice(0, 100) ?? 'Temporary delegation',
+                        description: 'One-off task route. Follow only the supplied task requirements and context.',
+                        ...request.route!, autoDelegate: false, createdAt: now, updatedAt: now,
+                    };
+                    task = { id: taskId, parentSessionId: parent.id, title: request.title ?? role.name,
+                        role, ...(request.route ? { temporaryRoute: true } : {}),
+                        ...(request.workspaceIsolation ? { workspaceIsolation: request.workspaceIsolation } : {}),
+                        nonce: randomBytes(32).toString('hex'), createdAt: now, versions: [] };
+                    tasks.set(task.id, task);
                 }
-            } else {
-                const savedRole = request.roleId ? roles.get(request.roleId) : undefined;
-                if (request.roleId && !savedRole) throw new Error('Delegation role was not found');
-                if (savedRole && !savedRole.model && protocolVersion < 2) throw new Error('Native-default roles require delegation protocolVersion 2');
-                if (savedRole && !savedRole.model && !parent.delegationRoutes) throw new Error('Native-default roles require an updated parent worker');
-                if (request.intent === 'automatic' && !savedRole?.autoDelegate) throw new Error('Automatic delegation is disabled for this role');
-                if (tasks.size >= 1000) throw new Error('Delegation task limit reached');
-                const taskId = randomUUID(), now = Date.now();
-                const role: DelegationRole = savedRole ? clone(savedRole) : {
-                    id: `temporary-${taskId}`, name: request.title?.slice(0, 100) ?? 'Temporary delegation',
-                    description: 'One-off task route. Follow only the supplied task requirements and context.',
-                    ...request.route!, autoDelegate: false, createdAt: now, updatedAt: now,
-                };
-                task = { id: taskId, parentSessionId: parent.id, title: request.title ?? role.name,
-                    role, ...(request.route ? { temporaryRoute: true } : {}),
-                    ...(request.workspaceIsolation ? { workspaceIsolation: request.workspaceIsolation } : {}),
-                    nonce: randomBytes(32).toString('hex'), createdAt: now, versions: [] };
-                tasks.set(task.id, task);
+                const now = Date.now();
+                const version: StoredDelegationVersion = { version: task.versions.length + 1, requestId: request.requestId, inputHash,
+                    intent: request.intent ?? 'legacy-explicit', prompt: request.prompt, context: request.context,
+                    ...(request.attachParentHistory ? { attachParentHistory: true } : {}),
+                    ...(request.pinnedItemIds?.length ? { pinnedItemIds: [...request.pinnedItemIds] } : {}),
+                    ...(reusedChildId ? { childSessionId: reusedChildId } : {}),
+                    status: 'starting', startedAt: now, updatedAt: now, phase: 'prepared', reportSequence: 0 };
+                task.versions.push(version); save(task); saveBinding(task, version);
+                requests.set(key, { taskId: task.id, version: version.version, inputHash });
+                notify(task, version);
+                return { result: { task, version: version.version, dispatch: true, reusedChild: Boolean(reusedChildId) } };
+            });
+            if ('waitForReclaim' in attempt) {
+                await attempt.waitForReclaim;
+                continue;
             }
-            const now = Date.now();
-            const version: StoredDelegationVersion = { version: task.versions.length + 1, requestId: request.requestId, inputHash,
-                intent: request.intent ?? 'legacy-explicit', prompt: request.prompt, context: request.context,
-                ...(request.attachParentHistory ? { attachParentHistory: true } : {}),
-                ...(request.pinnedItemIds?.length ? { pinnedItemIds: [...request.pinnedItemIds] } : {}),
-                ...(reusedChildId ? { childSessionId: reusedChildId } : {}),
-                status: 'starting', startedAt: now, updatedAt: now, phase: 'prepared', reportSequence: 0 };
-            task.versions.push(version); save(task); saveBinding(task, version);
-            requests.set(key, { taskId: task.id, version: version.version, inputHash });
-            notify(task, version);
-            return { task, version: version.version, dispatch: true, reusedChild: Boolean(reusedChildId) };
-        });
+            prepared = attempt.result;
+            break;
+        }
         if (prepared.dispatch) void dispatch(prepared.task, prepared.task.versions[prepared.version - 1], parent, context, { reusedChild: prepared.reusedChild });
         return prepared;
     }
@@ -943,17 +998,25 @@ export async function createDelegationService(options: {
                 if (report.childSessionId === childSessionId) applyReport(report);
             }
             for (const task of tasks.values()) {
+                let referencedThisChild = task.childSessionId === childSessionId;
                 for (const version of task.versions) {
-                    if (version.childSessionId === childSessionId && final(version.status) && isLatestOwnerOfChild(task, version)) {
-                        void requestRetirement(task, version, true, true);
+                    if (version.childSessionId === childSessionId) {
+                        referencedThisChild = true;
+                        if (final(version.status) && isLatestOwnerOfChild(task, version)) {
+                            void requestRetirement(task, version, true, true);
+                        }
                     }
                 }
                 const version = latest(task);
-                if (version.childSessionId !== childSessionId) continue;
-                if (final(version.status)) continue;
-                version.status = 'interrupted'; version.updatedAt = Date.now();
-                version.error = 'Delegated worker exited before completion was confirmed; automatic history restoration is unsupported';
-                save(task); notify(task, version); emitSettled(task, version);
+                if (version.childSessionId === childSessionId && !final(version.status)) {
+                    version.status = 'interrupted'; version.updatedAt = Date.now();
+                    version.error = 'Delegated worker exited before completion was confirmed; automatic history restoration is unsupported';
+                    save(task); notify(task, version); emitSettled(task, version);
+                }
+                if (referencedThisChild && isTaskWorkspaceReclaimableShape(task)) {
+                    // Register reclaimingTasks synchronously inside serialize so a queued revision cannot race cleanup.
+                    void reclaimUnusedWorkspace(task);
+                }
             }
         });
     }

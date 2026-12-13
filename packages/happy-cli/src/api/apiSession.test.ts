@@ -2384,6 +2384,34 @@ describe('ApiSessionClient v3 messages API migration', () => {
         expect(client.getMetadata()?.portableContext).toMatchObject({ id: archive.snapshot.id, sha256: sha });
         expect(client.getMetadata()?.portableContextAttachmentsRetained).toEqual({ snapshotId: archive.snapshot.id, sha256: sha });
 
+        // If a remote metadata CAS conflict reveals that metadata.portableContext was replaced by a different snapshot
+        // on the same boundary, portable-context-verify must NOT overwrite that newer remote descriptor on retry.
+        const remoteDescriptor = {
+            version: 1 as const,
+            id: '77777777-7777-4777-8777-777777777777',
+            sha256: 'e'.repeat(64),
+            rootSessionId: 'parent-x',
+            sourceSessionId: 'parent-x',
+            heads: [{ sessionId: 'parent-x', afterSeq: 0, throughSeq: 2 }],
+        };
+        mockSocket.emitWithAck.mockImplementationOnce(async () => {
+            metaVersion += 1;
+            const remoteMeta = { ...client.getMetadata()!, portableContext: remoteDescriptor };
+            return { result: 'version-mismatch', version: metaVersion, metadata: encryptContent(session, remoteMeta) };
+        });
+        await expect(invokeRpc('portable-context-verify', { snapshotId: archive.snapshot.id, sha256: sha })).rejects.toThrow(/epoch changed/i);
+        expect(client.getMetadata()?.portableContext).toEqual(remoteDescriptor);
+
+        // Restore local descriptor match on metadata before testing mid-probe resetPortableContextBoundary race.
+        mockSocket.emitWithAck.mockImplementation(async (event: string, payload: { metadata?: string; clientRequestId?: string }) => {
+            if (event === 'update-metadata') {
+                metaVersion += 1;
+                return { result: 'success', version: metaVersion, metadata: payload.metadata, clientRequestId: payload.clientRequestId };
+            }
+            return { result: 'success' };
+        });
+        await client.updateMetadataAndAwait(metadata => ({ ...metadata, portableContext: undefined }));
+
         // If resetPortableContextBoundary races mid-verify (between live probe and metadata CAS),
         // portable-context-verify must NOT write stale portableContext back onto the cleared session.
         const internals = client as unknown as {

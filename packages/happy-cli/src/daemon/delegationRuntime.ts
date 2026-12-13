@@ -232,6 +232,7 @@ export async function createDaemonDelegationRuntime(input: {
         async send(childId, prompt, localId, options) {
             let child: ReturnType<typeof ownedSession>;
             let parent: ReturnType<typeof ownedSession>;
+            let childActualDirectory = '';
             let mode: string;
             let prepared: z.infer<typeof preparedSchema>;
             let confirmedAttachedHistory: { snapshotId: string; sha256: string; sourceSessionId: string; itemCount: number; attachmentCount: number } | undefined;
@@ -256,10 +257,11 @@ export async function createDaemonDelegationRuntime(input: {
                         && snapshot.metadata.codexAccountProfileId !== parentSnapshot.metadata.codexAccountProfileId)) {
                     throw new Error('The delegated session identity or ownership changed');
                 }
+                childActualDirectory = snapshot.metadata.path;
                 if (options.workspace) {
                     await (input.verifyWorkspace ?? verifyDelegatedWorkspaceBinding)({
                         workspace: options.workspace,
-                        actualDirectory: snapshot.metadata.path,
+                        actualDirectory: childActualDirectory,
                         expectBranch: true,
                     });
                 }
@@ -348,12 +350,24 @@ export async function createDaemonDelegationRuntime(input: {
             if (confirmedAttachedHistory) {
                 await options.persistAttachedHistory?.(confirmedAttachedHistory);
             }
-            // Preserve the coordinator's cancellation/exit classification.
+            // Re-verify mutable workspace branch/binding and parent history authority BEFORE the final
+            // coordinator assertCurrent() gate so cancellation, worker exit, or branch/parent drift cannot
+            // slip through an async window right before axios.post.
+            try {
+                if (options.workspace) {
+                    await (input.verifyWorkspace ?? verifyDelegatedWorkspaceBinding)({
+                        workspace: options.workspace,
+                        actualDirectory: childActualDirectory,
+                        expectBranch: true,
+                    });
+                }
+                await assertParentHistoryAuthority?.();
+            } catch (error) { throw undelivered(error, 'Delegated pre-delivery verification failed'); }
+            // Preserve the coordinator's cancellation/exit classification immediately before synchronous encrypt + POST.
             await options.assertCurrent();
             let content: string;
             try {
                 assertSameWorker(childId, child);
-                await assertParentHistoryAuthority?.();
                 content = encodeBase64(encrypt(child.encryption.encryptionKey, child.encryption.encryptionVariant, {
                     role: 'user', content: { type: 'text', text: prompt }, meta: {
                         sentFrom: 'paws-delegation', permissionMode: mode, permissionModeExplicit: true,

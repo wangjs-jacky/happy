@@ -501,14 +501,21 @@ describe('delegated frozen parent history & deterministic map mounting', () => {
                 seq: 5,
                 content: {
                     role: 'session',
-                    content: { id: 'e5', time: 5, role: 'agent', ev: { t: 'tool-call-end', call: 'c1', status: 'completed', output: 'node_modules/', exitCode: 0 } },
+                    content: {
+                        id: 'e5',
+                        time: 5,
+                        role: 'agent',
+                        ev: { t: 'tool-call-end', call: 'c1', status: 'failed', output: 'node_modules/', exitCode: 1, error: { code: 'EACCES', summary: 'Permission denied' } },
+                    },
                     meta: { sentFrom: 'cli' },
                 },
             },
         ]);
         expect(items.map(item => item.id)).toEqual(['parent-cli/1/0', 'parent-cli/4/0', 'parent-cli/5/0']);
         expect(items[0].text).toBe('Native CLI assistant response');
-        expect(items[2].text).toContain('Exit code: 0');
+        expect(items[2].text).toContain('Exit code: 1');
+        expect(items[2].text).toContain('Failure:');
+        expect(items[2].text).toContain('Permission denied');
         expect(JSON.stringify(items)).not.toContain('secret reasoning');
     });
 
@@ -624,5 +631,50 @@ describe('delegated frozen parent history & deterministic map mounting', () => {
         expect(vi.mocked(axios.post)).toHaveBeenCalledTimes(2);
         expect((vi.mocked(axios.post).mock.calls[0][1] as { attachments: unknown[] }).attachments).toHaveLength(3);
         expect((vi.mocked(axios.post).mock.calls[1][1] as { attachments: unknown[] }).attachments).toHaveLength(3);
+
+        // Mixed-availability batch: pic-1 & pic-2 exist ONLY on old-ancestor, pic-3 exists ONLY as parent-x's retained copy.
+        // Dual-404 bisection must resolve all 3 without failing!
+        const pic3ParentRef = `sessions/parent-x/attachments/retained-${sha256('old-ancestor\0sessions/old-ancestor/attachments/pic-3.png')}`;
+        const existingObjects = new Set([
+            'old-ancestor\0sessions/old-ancestor/attachments/pic-1.png',
+            'old-ancestor\0sessions/old-ancestor/attachments/pic-2.png',
+            `parent-x\0${pic3ParentRef}`,
+        ]);
+        vi.mocked(axios.post).mockReset();
+        vi.mocked(axios.post).mockImplementation(async (_url: string, body: unknown) => {
+            const req = body as { attachments: Array<{ sourceSessionId: string; ref: string }> };
+            if (req.attachments.some(a => !existingObjects.has(`${a.sourceSessionId}\0${a.ref}`))) {
+                return { status: 404, data: { error: 'Attachment not found' } };
+            }
+            return {
+                status: 200,
+                data: {
+                    attachments: req.attachments.map(a => ({
+                        sourceSessionId: a.sourceSessionId,
+                        ref: a.ref,
+                        retainedRef: `sessions/child-x/attachments/retained-${sha256(`${a.sourceSessionId}\0${a.ref}`)}`,
+                    })),
+                },
+            };
+        });
+        await expect(mountFrozenArchiveToChild({
+            serverUrl: 'https://relay.test',
+            token: 'token',
+            parentId: 'parent-x',
+            childId: 'child-x',
+            childPid: 9,
+            childMetadata: {
+                path: '/repo',
+                flavor: 'codex',
+                machineId: 'm',
+                hostPid: 9,
+                portableContextProtocol: 1,
+                portableContextAttachmentStorage: { version: 1, hostPid: 9 },
+            } as Metadata,
+            childEncryption: { encryptionKey: key, encryptionVariant: 'legacy' },
+            archive: legacyArchive,
+            sha256: legacySha,
+            callSessionRpc: rpc,
+        })).resolves.toMatchObject({ descriptor: { id: legacyArchive.snapshot.id } });
     });
 });

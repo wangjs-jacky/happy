@@ -268,7 +268,8 @@ export function buildPortableItemsFromDecryptedRows(sessionId: string, rows: rea
                     ? '[The result body is absent from the persisted source record; the cause is unknown.]'
                     : stringify(ev.output);
                 const exitLine = ev.exitCode !== undefined ? `\nExit code: ${String(ev.exitCode)}` : '';
-                const failureLine = ev.failure ? `\nFailure: ${stringify(ev.failure)}` : '';
+                const failureValue = ev.error ?? ev.failure;
+                const failureLine = failureValue ? `\nFailure: ${stringify(failureValue)}` : '';
                 out.push(makeItem(
                     0,
                     'tool',
@@ -830,52 +831,84 @@ export async function retainArchiveAttachmentsForChild(options: {
         for (const [k, v] of result.retained) retainedByLocator.set(k, v);
     }
 
-    // Retain legacy manifest-only ancestor attachments in batches of 100 per sourceSessionId,
-    // falling back per-batch to parent's implicit retained copies on HTTP 404.
-    for (const group of legacyBySource.values()) {
-        const entries = [...group.values()];
-        for (let offset = 0; offset < entries.length; offset += RETAIN_BATCH_SIZE) {
-            const chunk = entries.slice(offset, offset + RETAIN_BATCH_SIZE);
-            const primaryResult = await retainAttachmentBatch({
-                serverUrl: options.serverUrl,
-                token: options.token,
-                targetSessionId: options.childId,
-                batch: chunk.map(entry => entry.primary),
-                assertCurrent: options.assertCurrent,
-            });
-            if (primaryResult.ok) {
-                for (const entry of chunk) {
-                    retainedByLocator.set(entry.key, primaryResult.retained.get(entry.key)!);
-                }
-                continue;
-            }
-            if (primaryResult.status !== 404) {
-                throw new Error(`Failed to retain legacy delegated attachment (HTTP ${primaryResult.status})`);
-            }
-            const remaining = [];
+    // Retain legacy manifest-only ancestor attachments in batches of 100 per sourceSessionId.
+    // On HTTP 404, absorb any partial receipts and try a batched fallback to parent's implicit retained copies;
+    // if a mixed-availability batch (some items exist only on ancestor, others only on parent) returns 404 on
+    // both primary and parentCopy batches, bisect recursively in O(log N) requests so no valid attachment is lost.
+    type LegacyEntry = {
+        key: string;
+        primary: { sourceSessionId: string; ref: string };
+        parentCopy: { sourceSessionId: string; ref: string };
+    };
+    const retainLegacyChunk = async (chunk: readonly LegacyEntry[]): Promise<void> => {
+        if (!chunk.length) return;
+        const primaryResult = await retainAttachmentBatch({
+            serverUrl: options.serverUrl,
+            token: options.token,
+            targetSessionId: options.childId,
+            batch: chunk.map(entry => entry.primary),
+            assertCurrent: options.assertCurrent,
+        });
+        if (primaryResult.ok) {
             for (const entry of chunk) {
-                const alreadyRetained = primaryResult.partialRetained?.get(entry.key);
-                if (alreadyRetained) {
-                    retainedByLocator.set(entry.key, alreadyRetained);
-                } else {
-                    remaining.push(entry);
-                }
+                retainedByLocator.set(entry.key, primaryResult.retained.get(entry.key)!);
             }
-            if (!remaining.length) continue;
-            const fallbackResult = await retainAttachmentBatch({
-                serverUrl: options.serverUrl,
-                token: options.token,
-                targetSessionId: options.childId,
-                batch: remaining.map(entry => entry.parentCopy),
-                assertCurrent: options.assertCurrent,
-            });
-            if (!fallbackResult.ok) {
-                throw new Error(`Failed to retain legacy delegated attachment from parent retained copy (HTTP ${fallbackResult.status})`);
+            return;
+        }
+        if (primaryResult.status !== 404) {
+            throw new Error(`Failed to retain legacy delegated attachment (HTTP ${primaryResult.status})`);
+        }
+        const remaining: LegacyEntry[] = [];
+        for (const entry of chunk) {
+            const alreadyRetained = primaryResult.partialRetained?.get(entry.key);
+            if (alreadyRetained) {
+                retainedByLocator.set(entry.key, alreadyRetained);
+            } else {
+                remaining.push(entry);
             }
+        }
+        if (!remaining.length) return;
+        const fallbackResult = await retainAttachmentBatch({
+            serverUrl: options.serverUrl,
+            token: options.token,
+            targetSessionId: options.childId,
+            batch: remaining.map(entry => entry.parentCopy),
+            assertCurrent: options.assertCurrent,
+        });
+        if (fallbackResult.ok) {
             for (const entry of remaining) {
                 const fallbackKey = attachmentLocatorKey(entry.parentCopy.sourceSessionId, entry.parentCopy.ref);
                 retainedByLocator.set(entry.key, fallbackResult.retained.get(fallbackKey)!);
             }
+            return;
+        }
+        if (fallbackResult.status === 404 && remaining.length > 1) {
+            const unresolved: LegacyEntry[] = [];
+            for (const entry of remaining) {
+                const fallbackKey = attachmentLocatorKey(entry.parentCopy.sourceSessionId, entry.parentCopy.ref);
+                const partial = fallbackResult.partialRetained?.get(fallbackKey);
+                if (partial) {
+                    retainedByLocator.set(entry.key, partial);
+                } else {
+                    unresolved.push(entry);
+                }
+            }
+            if (!unresolved.length) return;
+            if (unresolved.length === 1) {
+                await retainLegacyChunk(unresolved);
+                return;
+            }
+            const mid = Math.ceil(unresolved.length / 2);
+            await retainLegacyChunk(unresolved.slice(0, mid));
+            await retainLegacyChunk(unresolved.slice(mid));
+            return;
+        }
+        throw new Error(`Failed to retain legacy delegated attachment from parent retained copy (HTTP ${fallbackResult.status})`);
+    };
+    for (const group of legacyBySource.values()) {
+        const entries = [...group.values()];
+        for (let offset = 0; offset < entries.length; offset += RETAIN_BATCH_SIZE) {
+            await retainLegacyChunk(entries.slice(offset, offset + RETAIN_BATCH_SIZE));
         }
     }
 

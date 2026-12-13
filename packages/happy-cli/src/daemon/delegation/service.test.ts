@@ -841,7 +841,8 @@ describe('persistent delegation coordinator', () => {
         expect(sent3.options.attachedHistory).toEqual({ archive: archive3, sha256: sha3, parentAuthority: makeAuthority() });
         expect(cleanupWorkspace).not.toHaveBeenCalled();
 
-        // Explicit failure when freezing parent history fails: never silently sends turn 1, never persists fake attachedHistory, and reclaims unused worktree.
+        // Explicit failure when freezing parent history fails: never silently sends turn 1, never persists fake attachedHistory,
+        // and MUST NOT delete the worktree until the spawned child actually exits (retirement ACK !== process exit!).
         f.deps.prepareWorkspace = vi.fn(async () => ({ workspace, created: true }));
         f.deps.prepareAttachedHistory = vi.fn(async () => { throw new Error('Parent archive corrupted'); });
         const failed = await f.service.handle({
@@ -860,6 +861,13 @@ describe('persistent delegation coordinator', () => {
         expect(failed.task?.error).toContain('Parent archive corrupted');
         expect(failed.task?.attachedHistory).toBeUndefined();
         await new Promise<void>(resolve => setImmediate(resolve));
+        // Spawned child is still alive after retirement ACK (handleKillSession is async), so cleanup must wait for actual exit!
+        expect(cleanupWorkspace).not.toHaveBeenCalled();
+        const failedChildId = failed.task!.childSessionId!;
+        expect(failedChildId).toBeTruthy();
+        f.alive.delete(failedChildId);
+        await f.service.workerExited(failedChildId);
+        await new Promise<void>(resolve => setTimeout(resolve, 20));
         expect(cleanupWorkspace).toHaveBeenCalledWith(workspace);
         expect(f.sent).toHaveLength(3);
     });
@@ -1047,5 +1055,55 @@ describe('persistent delegation coordinator', () => {
         expect(liveAfterRestart.task?.workspace).toEqual(liveWorkspace);
         const orphanAfterRestart = await restarted.handle({ action: 'read', parentSessionId: f.parent.id, protocolVersion: 3, taskId: orphanTaskId });
         expect(orphanAfterRestart.task?.workspace).toBeUndefined();
+
+        // 5. Mutual exclusion between in-flight workspace reclamation and a concurrent new revision,
+        //    AND checking older versions' child liveness before reclaiming.
+        const mutexFixture = await fixture();
+        const cleanupGate = deferred<{ removed: true }>();
+        const ws1 = { ...workspace, directory: '/project--paws-m1', worktreeRoot: '/project--paws-m1' };
+        const ws2 = { ...workspace, directory: '/project--paws-m2', worktreeRoot: '/project--paws-m2' };
+        let prepareCalls = 0;
+        mutexFixture.deps.prepareWorkspace = vi.fn(async () => ({
+            workspace: ++prepareCalls === 1 ? ws1 : ws2,
+            created: true,
+        }));
+        mutexFixture.deps.cleanupWorkspace = vi.fn(() => cleanupGate.promise);
+        // v1 fails during spawn (no child), starting async cleanupGate on ws1.
+        vi.mocked(mutexFixture.deps.spawn).mockRejectedValueOnce(new DelegationDeliveryError('v1 spawn failed', true));
+        const v1Fail = await mutexFixture.service.handle({
+            action: 'start',
+            parentSessionId: mutexFixture.parent.id,
+            protocolVersion: 3,
+            requestId: 'mutex-v1',
+            intent: 'explicit',
+            route: { agent: 'codex' },
+            prompt: 'v1 fails before spawn',
+            workspaceIsolation: 'worktree',
+            wait: true,
+        });
+        expect(v1Fail.task?.status).toBe('failed');
+        await new Promise<void>(resolve => setTimeout(resolve, 10));
+        expect(mutexFixture.deps.cleanupWorkspace).toHaveBeenCalledTimes(1);
+        // Start revision v2 WHILE ws1 cleanup is still in flight — v2 MUST wait until cleanup finishes!
+        let rev2Resolved = false;
+        const rev2Promise = mutexFixture.service.handle({
+            action: 'start',
+            parentSessionId: mutexFixture.parent.id,
+            protocolVersion: 3,
+            requestId: 'mutex-v2',
+            intent: 'explicit',
+            taskId: v1Fail.taskId!,
+            prompt: 'v2 waits for reclaim then provisions fresh worktree',
+            wait: false,
+        }).then(res => { rev2Resolved = true; return res; });
+        await new Promise<void>(resolve => setTimeout(resolve, 20));
+        expect(rev2Resolved).toBe(false);
+        expect(prepareCalls).toBe(1);
+        cleanupGate.resolve({ removed: true });
+        const rev2Started = await rev2Promise;
+        expect(rev2Started.success).toBe(true);
+        const rev2Sent = await mutexFixture.nextSent(0);
+        expect(prepareCalls).toBe(2);
+        expect(rev2Sent.options.workspace).toEqual(ws2);
     });
 });
