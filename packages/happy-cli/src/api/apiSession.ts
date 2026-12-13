@@ -11,7 +11,7 @@ import { createScheduledRunTracker } from './scheduledRun';
 import { scheduledTaskControlProof } from '@/daemon/scheduledTasks/mcpControlHandler';
 import { createDelegationReporter } from '@/daemon/delegation/journal';
 import { delegationLaunchContext } from '@/daemon/delegationLaunchContext';
-import { DelegationRoleSchema, DelegatedTaskSummarySchema, extractSessionHistoryDependencies } from '@slopus/happy-wire';
+import { DelegationRoleSchema, DelegatedTaskSummarySchema, extractSessionHistoryDependencies, type PortableContextBoundary, type PortableContextDescriptor } from '@slopus/happy-wire';
 import { projectDelegationSnapshotV1 } from '@/delegation/compatibility';
 import { z } from 'zod';
 import { scheduleJournalDirectory } from '@/daemon/scheduledTasks/journal';
@@ -49,7 +49,7 @@ import { readImageSize } from './imageSize';
 import type { PendingAttachment } from '@/utils/MessageQueue2';
 import axios from 'axios';
 import { resolveMediaArtifact } from './mediaArtifact';
-import { applyPersistedTurnStatus, clearStaleRunningTurnStatus } from './sessionTurnStatus';
+import { applyPersistedTurnStatus, clearStaleRunningTurnStatus, recordDelegationHandoffs } from './sessionTurnStatus';
 import { compactAgentState } from './agentStateBudget';
 import type { WorkerSessionStartupLifecycle } from './sessionStartupTrace';
 import { publishPreviewWorkspace } from '@/previews/previewApi';
@@ -266,6 +266,88 @@ export class ApiSessionClient extends EventEmitter {
             if (!this.portableContextEnabled) throw new Error('Portable history tools are not ready');
             return this.portableContextStore.upload(input);
         });
+        this.rpcHandlerManager.registerHandler('portable-context-verify', async (input: unknown) => {
+            if (!this.portableContextEnabled) throw new Error('Portable history tools are not ready');
+            const request = z.object({
+                snapshotId: z.string().uuid(),
+                sha256: z.string().regex(/^[a-f0-9]{64}$/),
+                attachmentsRetained: z.boolean().optional(),
+            }).strict().parse(input);
+            const boundaryKey = (boundary: PortableContextBoundary | undefined) => boundary ? `${boundary.id}:${boundary.afterSeq}` : 'none';
+            const descriptorKey = (value: PortableContextDescriptor | undefined) => value ? `${value.id}:${value.sha256}` : 'none';
+            const expectedBoundaryKey = boundaryKey(this.metadata?.portableContextBoundary ?? this.portableContextBoundary);
+            const expectedSavedBoundaryKey = boundaryKey(this.portableContextStore.getSavedBoundary());
+            const expectedMetadataDescriptorKey = descriptorKey(this.metadata?.portableContext);
+            if (!this.isPortableContextAllowed()) {
+                throw new Error('Portable history target is archived or being deleted');
+            }
+            const descriptor = this.portableContextStore.getPublishedDescriptor();
+            if (!descriptor || descriptor.id !== request.snapshotId || descriptor.sha256 !== request.sha256) {
+                throw new Error('Committed portable history descriptor does not match expected snapshot');
+            }
+            const targetDescriptorKey = descriptorKey(descriptor);
+            const probe = await this.portableContextStore.read({ limit: 1 });
+            const rawText = probe.content[0]?.type === 'text' ? probe.content[0].text : '';
+            let parsedProbe: { snapshotId?: unknown; total?: unknown };
+            try { parsedProbe = JSON.parse(rawText) as { snapshotId?: unknown; total?: unknown }; }
+            catch { throw new Error('Portable history thread_read verification returned invalid JSON'); }
+            if (parsedProbe.snapshotId !== request.snapshotId || typeof parsedProbe.total !== 'number') {
+                throw new Error('Portable history thread_read verification mismatch');
+            }
+            const retainedMarker = request.attachmentsRetained === true
+                ? { snapshotId: descriptor.id, sha256: descriptor.sha256 }
+                : undefined;
+            let epochMismatch = false;
+            await this.updateMetadataAndAwait(metadata => {
+                const liveDescriptor = this.portableContextStore.getPublishedDescriptor();
+                const liveBoundaryKey = boundaryKey(metadata.portableContextBoundary ?? this.portableContextBoundary);
+                const liveSavedBoundaryKey = boundaryKey(this.portableContextStore.getSavedBoundary());
+                const liveMetadataDescriptorKey = descriptorKey(metadata.portableContext);
+                if (
+                    !this.portableContextEnabled
+                    || !this.isPortableContextAllowed()
+                    || liveBoundaryKey !== expectedBoundaryKey
+                    || liveSavedBoundaryKey !== expectedSavedBoundaryKey
+                    || (liveMetadataDescriptorKey !== expectedMetadataDescriptorKey && liveMetadataDescriptorKey !== targetDescriptorKey)
+                    || !liveDescriptor
+                    || liveDescriptor.id !== descriptor.id
+                    || liveDescriptor.sha256 !== descriptor.sha256
+                ) {
+                    epochMismatch = true;
+                    return metadata;
+                }
+                const { portableContextAttachmentsRetained: _prevRetained, ...rest } = metadata;
+                return {
+                    ...rest,
+                    portableContext: descriptor,
+                    ...(retainedMarker ? { portableContextAttachmentsRetained: retainedMarker } : {}),
+                };
+            });
+            const finalDescriptor = this.portableContextStore.getPublishedDescriptor();
+            if (
+                epochMismatch
+                || !this.portableContextEnabled
+                || !this.isPortableContextAllowed()
+                || boundaryKey(this.metadata?.portableContextBoundary ?? this.portableContextBoundary) !== expectedBoundaryKey
+                || boundaryKey(this.portableContextStore.getSavedBoundary()) !== expectedSavedBoundaryKey
+                || !finalDescriptor
+                || finalDescriptor.id !== descriptor.id
+                || finalDescriptor.sha256 !== descriptor.sha256
+            ) {
+                throw new Error('Portable history epoch changed during verification');
+            }
+            if (
+                this.metadata?.portableContext?.id !== descriptor.id
+                || this.metadata.portableContext.sha256 !== descriptor.sha256
+                || (retainedMarker && (
+                    this.metadata.portableContextAttachmentsRetained?.snapshotId !== retainedMarker.snapshotId
+                    || this.metadata.portableContextAttachmentsRetained?.sha256 !== retainedMarker.sha256
+                ))
+            ) {
+                throw new Error('Portable history metadata publication was not acknowledged');
+            }
+            return { verified: true as const, snapshotId: descriptor.id, sha256: descriptor.sha256, total: parsedProbe.total };
+        });
         this.artifactRuntime = createArtifactRuntime(artifactIdentity, this.metadata.machineId);
         this.rpcHandlerManager.registerHandler('delegation-publish', async (input: unknown) => {
             const schema = z.object({ roles: z.array(DelegationRoleSchema).max(100), tasks: z.array(DelegatedTaskSummarySchema).max(100) }).strict();
@@ -361,7 +443,7 @@ export class ApiSessionClient extends EventEmitter {
         })
 
         // Set up global RPC request handler
-        this.socket.on('rpc-request', async (data: { method: string, params: string }, callback: (response: string) => void) => {
+        this.socket.on('rpc-request', async (data: { method: string, params: string }, callback: (response: string | Uint8Array) => void) => {
             callback(await this.rpcHandlerManager.handleRequest(data));
         })
 
@@ -470,6 +552,17 @@ export class ApiSessionClient extends EventEmitter {
         this.pendingMessageCallback = (message, isReplay) => {
             if (this.delegationRetiring) return;
             if (message.meta?.delegation) {
+                if (message.meta.expectedPortableContext) {
+                    const active = this.portableContextStore.getPublishedDescriptor();
+                    if (
+                        !this.portableContextEnabled
+                        || !active
+                        || active.id !== message.meta.expectedPortableContext.snapshotId
+                        || active.sha256 !== message.meta.expectedPortableContext.sha256
+                    ) {
+                        return;
+                    }
+                }
                 if (!message.localId || !this.delegationReporter || this.acceptedDelegationInputs.has(message.localId)
                     || !this.delegationReporter.acceptMessage(message)) return;
                 // Relay sequence deduplication and stable server localIds are
@@ -1022,12 +1115,13 @@ export class ApiSessionClient extends EventEmitter {
                 this.hasObservedRootTurnLifecycle = true;
                 this.persistTurnStatus('running', envelope.time, envelope.turn);
             } else if (envelope.ev.t === 'turn-end') {
+                const inputs = this.activeRootTurnId === envelope.turn ? this.activeRootLocalIds : undefined;
                 if (this.activeRootTurnId === envelope.turn) {
                     this.activeRootTurnId = undefined;
                     this.activeRootLocalIds = [];
                 }
                 this.hasObservedRootTurnLifecycle = true;
-                this.persistTurnStatus(envelope.ev.status, envelope.time, envelope.turn);
+                this.persistTurnStatus(envelope.ev.status, envelope.time, envelope.turn, inputs);
             }
         }
     }
@@ -1190,12 +1284,18 @@ export class ApiSessionClient extends EventEmitter {
         status: 'running' | 'completed' | 'failed' | 'cancelled',
         updatedAt: number,
         turnId?: string,
+        rootInputs?: readonly string[],
     ): Promise<void> {
-        return this.updateAgentState(currentState => applyPersistedTurnStatus(currentState, {
-            status,
-            updatedAt,
-            ...(turnId ? { turnId } : {}),
-        }));
+        const tasks = this.metadata?.delegationV2?.tasks ?? this.metadata?.delegatedTasks;
+        return this.updateAgentState(currentState => {
+            const next = applyPersistedTurnStatus(currentState, {
+                status, updatedAt, ...(turnId ? { turnId } : {}),
+            });
+            if (next === currentState || !rootInputs || !tasks) return next;
+            const start = currentState.turnStatus;
+            return recordDelegationHandoffs(next, this.sessionId, tasks,
+                start?.status === 'running' && start.turnId === turnId ? start.updatedAt : updatedAt, rootInputs);
+        });
     }
 
     /**
