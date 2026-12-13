@@ -587,4 +587,96 @@ describe('MessageComposer web image paste', () => {
         });
         expect(document.querySelectorAll('[data-testid="file-drop-overlay"]')).toHaveLength(1);
     });
+
+    it('ignores file drops when composer is obscured by diff overlay (paneVisible=false) and rejects drops onto inactive sibling tab pills (V3R3-P2-3, V3R3-P2-4)', async () => {
+        const stage = document.createElement('div');
+        stage.setAttribute('data-split-stage', 'root-r3');
+
+        const mainBody = document.createElement('div');
+        mainBody.setAttribute('data-testid', 'desktop-workspace-main');
+        mainBody.setAttribute('data-split-stage', 'root-r3');
+        mainBody.setAttribute('data-split-pane', 'pane-main');
+        const mainComposer = document.createElement('div');
+        mainComposer.getClientRects = () => [new DOMRect(0, 40, 400, 100)] as any;
+        mainBody.append(mainComposer);
+
+        const sideHeader = document.createElement('div');
+        sideHeader.setAttribute('data-split-stage', 'root-r3');
+        sideHeader.setAttribute('data-split-pane', 'pane-side');
+        const activePill = document.createElement('div');
+        activePill.setAttribute('data-split-tab-pill', 'sc-session-active');
+        activePill.setAttribute('data-split-tab-active', 'true');
+        const activeBtn = document.createElement('button');
+        activePill.append(activeBtn);
+        const inactivePill = document.createElement('div');
+        inactivePill.setAttribute('data-split-tab-pill', 'sc-session-inactive');
+        inactivePill.setAttribute('data-split-tab-active', 'false');
+        const inactiveBtn = document.createElement('button');
+        inactivePill.append(inactiveBtn);
+        sideHeader.append(activePill, inactivePill);
+
+        const sideBody = document.createElement('div');
+        sideBody.setAttribute('data-testid', 'sidechat-workspace');
+        sideBody.setAttribute('data-split-stage', 'root-r3');
+        sideBody.setAttribute('data-split-pane', 'pane-side');
+        sideBody.setAttribute('data-split-tab', 'sc-session-active');
+        const sideComposer = document.createElement('div');
+        sideComposer.getClientRects = () => [new DOMRect(420, 40, 400, 100)] as any;
+        sideBody.append(sideComposer);
+
+        stage.append(sideHeader, sideBody);
+        document.body.append(mainBody, stage);
+
+        const mainOnAdd = vi.fn();
+        const sideOnAdd = vi.fn();
+        act(() => {
+            renderers.push(TestRenderer.create(
+                <MessageComposer mode="session" paneVisible={false} initialValue="" placeholder="Main" onSend={vi.fn()} onAddImages={mainOnAdd} />,
+                { createNodeMock: (element: any) => element.props.testID === 'message-composer-content' ? mainComposer : null },
+            ));
+            renderers.push(TestRenderer.create(
+                <MessageComposer mode="session" paneVisible initialValue="" placeholder="Side" onSend={vi.fn()} onAddImages={sideOnAdd} />,
+                { createNodeMock: (element: any) => element.props.testID === 'message-composer-content' ? sideComposer : null },
+            ));
+        });
+
+        const makeFileDrop = () => {
+            const event = new Event('drop', { bubbles: true, cancelable: true });
+            const file = new File(['img'], 'shot.png', { type: 'image/png' });
+            Object.defineProperty(event, 'dataTransfer', {
+                value: { types: ['Files'], files: [file], dropEffect: 'none' },
+            });
+            return event;
+        };
+
+        // 1. V3R3-P2-3: Drop over Main while covered by diff overlay (paneVisible=false) must be ignored
+        let coveredDrop!: Event;
+        await act(async () => {
+            coveredDrop = makeFileDrop();
+            mainComposer.dispatchEvent(coveredDrop);
+            await vi.dynamicImportSettled();
+        });
+        expect(coveredDrop.defaultPrevented).toBe(false);
+        expect(mainOnAdd).not.toHaveBeenCalled();
+
+        // 2. V3R3-P2-4: Drop onto inactive sibling tab pill must NOT attach to the active sibling composer
+        let inactiveTabDrop!: Event;
+        await act(async () => {
+            inactiveTabDrop = makeFileDrop();
+            inactiveBtn.dispatchEvent(inactiveTabDrop);
+            await vi.dynamicImportSettled();
+        });
+        expect(inactiveTabDrop.defaultPrevented).toBe(false);
+        expect(sideOnAdd).not.toHaveBeenCalled();
+
+        // 3. Drop onto the ACTIVE tab pill still attaches cleanly to that active conversation
+        let activeTabDrop!: Event;
+        await act(async () => {
+            activeTabDrop = makeFileDrop();
+            activeBtn.dispatchEvent(activeTabDrop);
+            await vi.dynamicImportSettled();
+        });
+        expect(activeTabDrop.defaultPrevented).toBe(true);
+        expect(sideOnAdd).toHaveBeenCalledTimes(1);
+    });
 });

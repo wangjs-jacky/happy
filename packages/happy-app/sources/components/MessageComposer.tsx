@@ -728,6 +728,11 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
         blur: () => inputRef.current?.blur(),
     }), []);
 
+    // Track logical pane/overlay visibility so document-level drag/drop listeners ignore drops
+    // when this composer is covered by a diff/file overlay or hidden split pane (V3R3-P2-3).
+    const paneVisibleRef = React.useRef<boolean>(props.paneVisible !== false);
+    paneVisibleRef.current = props.paneVisible !== false;
+
     // Web paste/drag — intercept image pastes and file drops for the
     // attachment feature. Both handlers funnel through props.onAddImages.
     React.useEffect(() => {
@@ -757,7 +762,7 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
         // Only a visible composer may own a document-wide drag. A retained
         // home composer otherwise receives the same drop as the session composer.
         const isElementVisible = (el: Element) => el.isConnected && el.getClientRects().length > 0 && !el.closest('[inert], [aria-hidden="true"]');
-        const isVisible = () => isElementVisible(composerElement);
+        const isVisible = () => paneVisibleRef.current && isElementVisible(composerElement);
         // Include the entire right-panel frame/header so drops on right-panel chrome
         // (outside sidechat-workspace) are owned by that frame and never stolen by Main (V2R2-P1-5).
         const PANE_SELECTOR = '[data-split-pane], [data-testid="sidechat-workspace"], [data-testid="desktop-right-panel"], [data-testid="desktop-right-panel-motion"], [data-testid="desktop-workspace-main"]';
@@ -779,6 +784,19 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
                 && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)
                 && (e.clientX > 0 || e.clientY > 0)) {
                 targetElement = document.elementFromPoint(e.clientX, e.clientY);
+            }
+            // Reject drops over an inactive sibling tab pill so files never attach to the wrong
+            // active conversation inside the same pane (V3R3-P2-4).
+            const hoveredTabPill = targetElement?.closest('[data-split-tab-pill]');
+            if (hoveredTabPill) {
+                if (hoveredTabPill.getAttribute('data-split-tab-active') !== 'true') {
+                    return false;
+                }
+                const hoveredTabId = hoveredTabPill.getAttribute('data-split-tab-pill');
+                const composerTabId = composerElement.closest('[data-split-tab]')?.getAttribute('data-split-tab') ?? null;
+                if (hoveredTabId && composerTabId && hoveredTabId !== composerTabId) {
+                    return false;
+                }
             }
             // Compare stage-scoped logical split pane IDs so drops on a pane's sibling
             // tab header route to that pane's composer while gaps, outer chrome, and

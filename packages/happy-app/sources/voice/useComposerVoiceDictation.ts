@@ -216,6 +216,12 @@ function isActiveWebVoiceShortcutOwner(self: WebVoiceShortcutParticipant): boole
         if (paneFocusOwner) {
             return paneFocusOwner === self;
         }
+        // If focus lives inside a split pane that has NO visible eligible composer (e.g. Files
+        // filter input, Capabilities, Launcher), reject the shortcut instead of recording into
+        // a different conversation pane (V3R3-P1-4).
+        if (getLogicalSplitPaneKey(activeEl) !== null) {
+            return false;
+        }
     }
 
     // 3. Otherwise route to the most recently interacted visible composer (tie-break by registration order).
@@ -284,6 +290,9 @@ export function useComposerVoiceDictation({
     const captureRef = React.useRef<PcmAudioCaptureSession | null>(null);
     const socketSessionRef = React.useRef<VolcengineDictationSessionHandle | null>(null);
     const anchorRef = React.useRef<DictationAnchor | null>(null);
+    // Track the exact draft string expected by the active dictation run so late ASR finalization
+    // never overwrites an independent replacement such as Quick Prompt insertion (V3R3-P1-5).
+    const lastExpectedDraftTextRef = React.useRef<string | null>(null);
     const pendingChunksRef = React.useRef<Uint8Array[]>([]);
     const finishRequestedRef = React.useRef(false);
     const captureStopPromiseRef = React.useRef<Promise<void> | null>(null);
@@ -355,6 +364,7 @@ export function useComposerVoiceDictation({
         clearTimers();
         socketSessionRef.current = null;
         anchorRef.current = null;
+        lastExpectedDraftTextRef.current = null;
         pendingChunksRef.current = [];
         finishRequestedRef.current = false;
         captureStopPromiseRef.current = null;
@@ -365,10 +375,17 @@ export function useComposerVoiceDictation({
         emitAudioLevel(0);
         setStartedAtSafe(null);
         setStatusSafe('idle');
-        if (focusInput) {
+        // Never steal focus back into a hidden or overlay-obscured composer when late ASR finishes (V3R3-P1-3).
+        const canFocus = focusInput
+            && paneVisibleRef.current !== false
+            && (Platform.OS !== 'web'
+                || typeof Element === 'undefined'
+                || !(composerContentRef.current instanceof Element)
+                || isComposerElementVisible(composerContentRef.current));
+        if (canFocus) {
             inputRef.current?.focus();
         }
-    }, [clearTimers, emitAudioLevel, inputRef, setStartedAtSafe, setStatusSafe]);
+    }, [clearTimers, composerContentRef, emitAudioLevel, inputRef, setStartedAtSafe, setStatusSafe]);
 
     // Track Web microphone permission state when enabled so repeat dictations
     // can overlap socket/Volcengine handshake with microphone startup.
@@ -402,7 +419,13 @@ export function useComposerVoiceDictation({
         const anchor = anchorRef.current;
         const input = inputRef.current;
         if (!anchor || !input || !transcript) return;
+        const currentLiveText = input.getText();
+        if (lastExpectedDraftTextRef.current !== null && currentLiveText !== lastExpectedDraftTextRef.current) {
+            // Fence against overwriting an independent draft edit/replacement (e.g. Quick Prompt) (V3R3-P1-5).
+            return;
+        }
         const next = applyDictationSpan(anchor, transcript);
+        lastExpectedDraftTextRef.current = next.text;
         input.setTextAndSelection(next.text, { start: next.cursor, end: next.cursor });
     }, [inputRef]);
 
@@ -437,6 +460,7 @@ export function useComposerVoiceDictation({
         const runToken = ++runTokenRef.current;
         const liveText = inputRef.current?.getText() ?? '';
         anchorRef.current = createDictationAnchor(liveText, selectionRef.current);
+        lastExpectedDraftTextRef.current = liveText;
         pendingChunksRef.current = [];
         finishRequestedRef.current = false;
         emitAudioLevel(0);

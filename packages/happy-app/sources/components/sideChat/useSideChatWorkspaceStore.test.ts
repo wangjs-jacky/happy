@@ -443,4 +443,78 @@ describe('useSideChatWorkspaceStore', () => {
             { id: 'capabilities-1', kind: 'capabilities', title: '' },
         ]);
     });
+
+    it('merges edits during partial restore, clears archived tombstones with stable fallback pane IDs, preserves saved Main focus, and blocks splits at SPLIT_MAX_LEAVES (V3R3-P1-1, V3R3-P2-1, V3R3-P2-2, V3R3-P2-8)', () => {
+        const store = useSideChatWorkspaceStore.getState();
+
+        // 1. V3R3-P1-1: Create a draft + switch tabs during partial restore (only promoted A hydrated) ->
+        //    when Batch 2 arrives with promoted B, BOTH the new draft AND promoted B survive!
+        const promA = makeSideSession('prom-a-r3', 'parent-r3', 1000);
+        const promB = makeSideSession('prom-b-r3', 'parent-r3', 2000);
+        store.syncPersistedSideChats('parent-r3', [promA, promB], '打开面板');
+        store.openSessionTab('parent-r3', promA);
+        store.openSessionTab('parent-r3', promB);
+        store.moveTabToPane('parent-r3', 'sc-session-prom-b-r3', MAIN_SESSION_PANE_ID, 'bottom');
+
+        store.resetForTest();
+        // Batch 1 arrives with ONLY promA
+        store.syncPersistedSideChats('parent-r3', [promA], '打开面板');
+        const createdDuringRestore = store.openNewDraft('parent-r3', { agent: 'codex', title: 'Mid-restore draft' });
+        store.setActiveTab('parent-r3', 'sc-session-prom-a-r3');
+        expect(useSideChatWorkspaceStore.getState().workspaces['parent-r3'].pendingPersistedLayout).not.toBeNull();
+        // Batch 2 arrives with promB
+        store.syncPersistedSideChats('parent-r3', [promA, promB], '打开面板');
+        const afterBatch2 = useSideChatWorkspaceStore.getState().workspaces['parent-r3'];
+        expect(afterBatch2.tabs.some(t => t.id === 'sc-session-prom-b-r3')).toBe(true);
+        expect(afterBatch2.tabs.some(t => t.id === createdDuringRestore.id)).toBe(true);
+        expect(afterBatch2.pendingPersistedLayout).toBeNull();
+
+        // 2. V3R3-P2-1: Archived saved session keeps deterministic fallback pane ID across unrelated sync notifications
+        //    and clears cleanly once tombstoned via tombstonedSessionIds
+        store.resetForTest();
+        accountState.persisted.clear();
+        accountState.persistedLayouts.clear();
+        const archivedChild = makeSideSession('archived-child', 'parent-tomb', 1000);
+        store.syncPersistedSideChats('parent-tomb', [archivedChild], '打开面板');
+        store.openSessionTab('parent-tomb', archivedChild);
+        store.resetForTest();
+        store.syncPersistedSideChats('parent-tomb', [], '打开面板');
+        const fallbackPane1 = listLeaves(useSideChatWorkspaceStore.getState().workspaces['parent-tomb'].layout)
+            .find(l => l.id !== MAIN_SESSION_PANE_ID)!.id;
+        // Unrelated sync notification while archivedChild hasn't tombstoned yet: fallback pane ID must remain identical!
+        store.syncPersistedSideChats('parent-tomb', [], '打开面板');
+        const fallbackPane2 = listLeaves(useSideChatWorkspaceStore.getState().workspaces['parent-tomb'].layout)
+            .find(l => l.id !== MAIN_SESSION_PANE_ID)!.id;
+        expect(fallbackPane2).toBe(fallbackPane1);
+        expect(fallbackPane1).toMatch(/^pane-side-default/);
+        // Now tombstone arrives -> pendingPersistedLayout resolves cleanly to null!
+        store.syncPersistedSideChats('parent-tomb', [], '打开面板', { tombstonedSessionIds: new Set(['archived-child']) });
+        expect(useSideChatWorkspaceStore.getState().workspaces['parent-tomb'].pendingPersistedLayout).toBeNull();
+
+        // 3. V3R3-P2-2: Restoring drafts & utilities when Main was saved as focused preserves Main focus!
+        store.resetForTest();
+        accountState.persisted.clear();
+        accountState.persistedLayouts.clear();
+        store.openNewDraft('parent-focus', { agent: 'claude', title: 'Draft 1' });
+        store.openFilesTab('parent-focus', '文件', 'allFiles');
+        store.focusPane('parent-focus', MAIN_SESSION_PANE_ID);
+        expect(useSideChatWorkspaceStore.getState().workspaces['parent-focus'].focusedPaneId).toBe(MAIN_SESSION_PANE_ID);
+        store.resetForTest();
+        store.syncPersistedSideChats('parent-focus', [], '打开面板');
+        expect(useSideChatWorkspaceStore.getState().workspaces['parent-focus'].focusedPaneId).toBe(MAIN_SESSION_PANE_ID);
+
+        // 4. V3R3-P2-8: Explicit splitPaneWithLauncher at SPLIT_MAX_LEAVES (6) is a strict no-op (creates no launcher)
+        store.resetForTest();
+        accountState.persisted.clear();
+        accountState.persistedLayouts.clear();
+        store.syncPersistedSideChats('parent-cap', [], '打开面板');
+        for (let i = 0; i < 4; i += 1) {
+            expect(store.splitPaneWithLauncher('parent-cap', MAIN_SESSION_PANE_ID, 'horizontal', '打开面板')).not.toBeNull();
+        }
+        expect(listLeaves(useSideChatWorkspaceStore.getState().workspaces['parent-cap'].layout)).toHaveLength(6);
+        const tabsBeforeCap = useSideChatWorkspaceStore.getState().workspaces['parent-cap'].tabs.length;
+        const blockedSplit = store.splitPaneWithLauncher('parent-cap', MAIN_SESSION_PANE_ID, 'vertical', '打开面板');
+        expect(blockedSplit).toBeNull();
+        expect(useSideChatWorkspaceStore.getState().workspaces['parent-cap'].tabs.length).toBe(tabsBeforeCap);
+    });
 });

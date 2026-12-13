@@ -490,4 +490,50 @@ describe('SideChatSplitStage (Full-stage Orca horizontal & vertical free split)'
         expect(document.querySelector('[data-testid=sidechat-files-unavailable]')).not.toBeNull();
         expect(document.querySelector('[data-testid=sidechat-files-unavailable-close]')).not.toBeNull();
     });
+
+    it('collapses narrow pane controls into compact overflow menu and disables explicit split buttons at 6 leaves (V3R3-P2-7, V3R3-P2-8)', () => {
+        act(() => root.render(
+            <SideChatSplitStage
+                parentRootSessionId="parent-1"
+                parentExecutionSessionId="parent-1"
+                parentConversationSessionIds={['parent-1']}
+                parentSession={mocks.sessions['parent-1']}
+                visible
+                active
+                canShowFilePanel
+                onOpenFiles={vi.fn()}
+                onOpenCapabilities={vi.fn()}
+                renderEmbeddedSession={(id) => <div data-testid={`live-${id}`}>{id}</div>}
+                onTransferAnnotationsToTarget={vi.fn(async () => true)}
+                stageWidth={1000}
+                stageHeight={700}
+                onMainPaneRectChange={vi.fn()}
+                onCollapseSplit={vi.fn()}
+            />,
+        ));
+
+        const store = useSideChatWorkspaceStore.getState();
+        act(() => {
+            for (let i = 0; i < 4; i += 1) {
+                store.splitPaneWithLauncher('parent-1', MAIN_SESSION_PANE_ID, 'horizontal', '打开面板');
+            }
+        });
+
+        // With 6 horizontal columns in a 1000px stage (~155px each < 260px), headers switch to compact overflow mode (V3R3-P2-7)
+        const mainHeader = document.querySelector(`[data-testid="split-pane-header-${MAIN_SESSION_PANE_ID}"]`) as HTMLDivElement;
+        expect(mainHeader.getAttribute('data-compact-header')).toBe('true');
+        const moreBtn = document.querySelector(`[data-testid="split-pane-more-${MAIN_SESSION_PANE_ID}"]`) as HTMLButtonElement;
+        expect(moreBtn).not.toBeNull();
+        // Inline split buttons are hidden until overflow opens so the tab strip never shrinks to zero
+        expect(document.querySelector(`[data-testid="split-pane-horizontal-${MAIN_SESSION_PANE_ID}"]`)).toBeNull();
+
+        // Opening the compact overflow menu renders stage-level menu with split buttons disabled at 6 leaves (V3R3-P2-7, V3R3-P2-8)
+        act(() => { moreBtn.click(); });
+        const menu = document.querySelector(`[data-testid="split-pane-more-menu-${MAIN_SESSION_PANE_ID}"]`) as HTMLDivElement;
+        expect(menu).not.toBeNull();
+        const splitHBtn = document.querySelector(`[data-testid="split-pane-horizontal-${MAIN_SESSION_PANE_ID}"]`) as HTMLButtonElement;
+        const splitVBtn = document.querySelector(`[data-testid="split-pane-vertical-${MAIN_SESSION_PANE_ID}"]`) as HTMLButtonElement;
+        expect(splitHBtn.disabled).toBe(true);
+        expect(splitVBtn.disabled).toBe(true);
+    });
 });

@@ -29,6 +29,7 @@ import {
     resetSplitBranchRatio,
     resizeSplitBranch,
     setPaneActiveTab as setPaneActiveTabInTree,
+    SPLIT_MAX_LEAVES,
     splitPaneWithNewTab,
     type SplitDirection,
     type SplitDropZone,
@@ -124,6 +125,8 @@ export type SideChatParentWorkspace = {
     pendingPersistedFocusedPaneId: string | null;
     pendingPersistedMaximizedPaneId: string | null;
     focusedPaneId: string;
+    /** True when focus came from a persisted snapshot or an explicit user action; prevents restore from overwriting saved Main focus (V3R3-P2-2). */
+    hasPersistedFocus: boolean;
     maximizedPaneId: string | null;
     /** Persisted explicit dismissals of unpromoted live side chats so reload does not auto-reopen closed tabs (V3R2-P2-3). */
     dismissedSessionIds: string[];
@@ -158,7 +161,7 @@ type SideChatWorkspaceStoreState = {
         parentRootId: string,
         sessions: readonly Session[],
         launcherTitle: string,
-        options?: { authoritative?: boolean },
+        options?: { authoritative?: boolean; tombstonedSessionIds?: ReadonlySet<string> },
     ) => void;
     openLauncher: (parentRootId: string, launcherTitle: string, targetPaneId?: string) => string;
     openNewDraft: (parentRootId: string, defaults: SideChatDraftDefaults, targetPaneId?: string) => SideChatDraftTab;
@@ -172,14 +175,14 @@ type SideChatWorkspaceStoreState = {
         direction: SplitDirection,
         launcherTitle: string,
         placement?: SplitPlacement,
-    ) => string;
+    ) => string | null;
     splitPaneWithNewDraft: (
         parentRootId: string,
         sourcePaneId: string,
         direction: SplitDirection,
         defaults: SideChatDraftDefaults,
         placement?: SplitPlacement,
-    ) => SideChatDraftTab;
+    ) => SideChatDraftTab | null;
     moveTabToPane: (
         parentRootId: string,
         tabId: string,
@@ -245,6 +248,7 @@ function emptyWorkspace(): SideChatParentWorkspace {
         pendingPersistedFocusedPaneId: null,
         pendingPersistedMaximizedPaneId: null,
         focusedPaneId: MAIN_SESSION_PANE_ID,
+        hasPersistedFocus: false,
         maximizedPaneId: null,
         dismissedSessionIds: [],
         hydratedPersistedIds: [],
@@ -350,13 +354,65 @@ function fromPersistedDraft(draft: PersistedSideChatDraft): SideChatDraftTab {
     };
 }
 
+function collectNodeIds(node: SplitPaneNode | null | undefined, into: Set<string>): void {
+    if (!node) return;
+    into.add(node.id);
+    if (node.type === 'split') {
+        collectNodeIds(node.first, into);
+        collectNodeIds(node.second, into);
+    }
+}
+
+/**
+ * Produces deterministic fallback split/pane IDs during normalization so unrelated sync
+ * notifications never churn fallback pane IDs while a saved live tab is missing (V3R3-P2-1).
+ */
+function createStableFallbackNodeId(layout: SplitPaneNode | null | undefined): (prefix: string) => string {
+    const used = new Set<string>();
+    collectNodeIds(layout, used);
+    return (prefix: string) => {
+        let candidate = `${prefix}-side-default`;
+        let counter = 2;
+        while (used.has(candidate)) {
+            candidate = `${prefix}-side-default-${counter}`;
+            counter += 1;
+        }
+        used.add(candidate);
+        return candidate;
+    };
+}
+
+/**
+ * Mirrors newly generated split/pane IDs identically across the live layout and any
+ * deferred `pendingPersistedLayout` so subsequent hydration never remounts user-created panes (V3R3-P1-1).
+ */
+function createPairedNodeIdGenerators(): {
+    forCurrent: (prefix: string) => string;
+    forPending: (prefix: string) => string;
+} {
+    const generated: Record<string, string[]> = {};
+    const pendingCounters: Record<string, number> = {};
+    return {
+        forCurrent: (prefix: string) => {
+            const id = makeNodeId(prefix);
+            (generated[prefix] ??= []).push(id);
+            return id;
+        },
+        forPending: (prefix: string) => {
+            const index = pendingCounters[prefix] ?? 0;
+            pendingCounters[prefix] = index + 1;
+            return generated[prefix]?.[index] ?? makeNodeId(prefix);
+        },
+    };
+}
+
 function normalizeWorkspaceLayout(
     layout: SplitPaneNode | null | undefined,
     tabs: readonly SideChatTab[],
 ): SplitPaneNode {
     return normalizeSplitTree(layout, tabs.map(t => t.id), {
         mainTabId: MAIN_SESSION_TAB_ID,
-        createId: makeNodeId,
+        createId: createStableFallbackNodeId(layout),
         autoSplitOnSideTabs: tabs.length > 0,
     });
 }
@@ -369,6 +425,51 @@ function layoutReferencesUnloadedLiveTabs(layout: SplitPaneNode, tabs: readonly 
         }
     }
     return false;
+}
+
+function resolvePendingTargetPaneId(
+    pending: SplitPaneNode,
+    requestedPaneId?: string,
+    fallbackFocusedPaneId?: string,
+): string | undefined {
+    if (requestedPaneId && findPaneById(pending, requestedPaneId)) return requestedPaneId;
+    if (fallbackFocusedPaneId) {
+        const focused = findPaneById(pending, fallbackFocusedPaneId);
+        if (focused && !focused.tabIds.includes(MAIN_SESSION_TAB_ID)) return focused.id;
+    }
+    const nonMain = listLeaves(pending).find(leaf => !leaf.tabIds.includes(MAIN_SESSION_TAB_ID));
+    return nonMain?.id;
+}
+
+function mergeOpenedTabIntoPending(
+    pending: SplitPaneNode | null,
+    newTabId: string,
+    nextTabs: readonly SideChatTab[],
+    options: {
+        replacedTabId?: string;
+        targetPaneId?: string;
+        fallbackFocusedPaneId?: string;
+        createId: (prefix: string) => string;
+    },
+): { pendingLayout: SplitPaneNode | null; resolvedTree: SplitPaneNode | null } {
+    if (!pending) return { pendingLayout: null, resolvedTree: null };
+    let nextPending: SplitPaneNode;
+    if (options.replacedTabId && findPaneByTabId(pending, options.replacedTabId)) {
+        nextPending = activateTabInTree(
+            replaceTabIdInSplitTree(pending, options.replacedTabId, newTabId),
+            newTabId,
+        );
+    } else {
+        nextPending = openTabInSplitTree(pending, newTabId, {
+            targetPaneId: resolvePendingTargetPaneId(pending, options.targetPaneId, options.fallbackFocusedPaneId),
+            mainTabId: MAIN_SESSION_TAB_ID,
+            createId: options.createId,
+        }).root;
+    }
+    return {
+        pendingLayout: layoutReferencesUnloadedLiveTabs(nextPending, nextTabs) ? nextPending : null,
+        resolvedTree: nextPending,
+    };
 }
 
 function findLauncherToReplace(
@@ -523,6 +624,7 @@ function ensureRestoredWorkspace(
         pendingPersistedFocusedPaneId: pendingPersistedLayout ? savedFocusedPaneId : null,
         pendingPersistedMaximizedPaneId: pendingPersistedLayout ? savedMaximizedPaneId : null,
         focusedPaneId,
+        hasPersistedFocus: Boolean(validatedSavedFocus || (pendingPersistedLayout && savedFocusedPaneId)),
         maximizedPaneId,
         maximized: maximizedPaneId !== null,
         dismissedSessionIds,
@@ -577,8 +679,12 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 if (reqId) liveByLaunchId.set(reqId, session);
             }
 
+            const tombstoned = options?.tombstonedSessionIds;
+
             tabs = tabs
-                .filter(tab => tab.kind !== 'sidechat-session' || liveMap.has(tab.sessionId) || !seenLive.has(tab.sessionId))
+                .filter(tab => tab.kind !== 'sidechat-session'
+                    || liveMap.has(tab.sessionId)
+                    || (!seenLive.has(tab.sessionId) && !tombstoned?.has(tab.sessionId)))
                 .map(tab => {
                     if (tab.kind === 'sidechat-session') {
                         const session = liveMap.get(tab.sessionId);
@@ -612,7 +718,21 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                     .map(tab => tab.launchRequestId),
             );
 
-            const pendingLayout = current.pendingPersistedLayout;
+            // Strip definitively archived/deleted tombstones from pendingPersistedLayout so reload
+            // never holds dead session references indefinitely when archived elsewhere (V3R3-P2-1).
+            let pendingLayout = current.pendingPersistedLayout;
+            let pendingMutatedByTombstone = false;
+            if (pendingLayout && tombstoned && tombstoned.size > 0) {
+                for (const leaf of listLeaves(pendingLayout)) {
+                    for (const tabId of leaf.tabIds) {
+                        if (!tabId.startsWith('sc-session-')) continue;
+                        const sessionId = tabId.slice('sc-session-'.length);
+                        if (!tombstoned.has(sessionId) || liveMap.has(sessionId)) continue;
+                        pendingLayout = removeTabFromSplitTree(pendingLayout, tabId, MAIN_SESSION_TAB_ID);
+                        pendingMutatedByTombstone = true;
+                    }
+                }
+            }
             const pendingLayoutTabIds = pendingLayout
                 ? new Set(listLeaves(pendingLayout).flatMap(leaf => leaf.tabIds))
                 : null;
@@ -681,7 +801,11 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 savedMaxNowValid ?? current.maximizedPaneId,
             );
             const nextMaximized = nextMaxPaneId !== null;
-            const preferSideInit = (!previous || !previous.restoredDrafts) && !savedFocusNowValid && !current.pendingPersistedFocusedPaneId;
+            // Preserve validated stored focus (e.g. saved Main focus with restored drafts/utilities) (V3R3-P2-2).
+            const preferSideInit = (!previous || !previous.restoredDrafts)
+                && !current.hasPersistedFocus
+                && !savedFocusNowValid
+                && !current.pendingPersistedFocusedPaneId;
             const candidateFocusedPaneId = savedFocusNowValid ?? current.focusedPaneId;
             const layoutChanged = nextLayout !== current.layout;
             const activeStillExists = tabs.some(tab => tab.id === current.activeTabId);
@@ -710,25 +834,30 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
 
             if (unchanged) return state;
 
+            const nextWs: SideChatParentWorkspace = {
+                ...current,
+                tabs,
+                activeTabId,
+                layout: nextLayout,
+                pendingPersistedLayout: nextPendingLayout,
+                pendingPersistedFocusedPaneId: nextPendingFocused,
+                pendingPersistedMaximizedPaneId: nextPendingMax,
+                focusedPaneId: nextFocusedPaneId,
+                maximizedPaneId: nextMaxPaneId,
+                maximized: nextMaximized,
+                hydratedPersistedIds: nextHydrated,
+                seenLiveIds: nextSeenLive,
+                restoredDrafts: true,
+            };
+            if (pendingMutatedByTombstone) {
+                persistWorkspaceState(parentRootId, nextWs);
+            }
+
             return {
                 accountKey,
                 workspaces: {
                     ...workspaces,
-                    [parentRootId]: {
-                        ...current,
-                        tabs,
-                        activeTabId,
-                        layout: nextLayout,
-                        pendingPersistedLayout: nextPendingLayout,
-                        pendingPersistedFocusedPaneId: nextPendingFocused,
-                        pendingPersistedMaximizedPaneId: nextPendingMax,
-                        focusedPaneId: nextFocusedPaneId,
-                        maximizedPaneId: nextMaxPaneId,
-                        maximized: nextMaximized,
-                        hydratedPersistedIds: nextHydrated,
-                        seenLiveIds: nextSeenLive,
-                        restoredDrafts: true,
-                    },
+                    [parentRootId]: nextWs,
                 },
             };
         });
@@ -751,11 +880,18 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                     resultId = existingInPane.id;
                     const nextLayout = setPaneActiveTabInTree(current.layout, resolvedPaneId, existingInPane.id);
                     const maxState = resolveMaximizedAfterReveal(nextLayout, current.maximizedPaneId, resolvedPaneId);
+                    const nextPending = current.pendingPersistedLayout
+                        ? activateTabInTree(current.pendingPersistedLayout, existingInPane.id)
+                        : null;
                     const nextWs: SideChatParentWorkspace = {
                         ...current,
                         activeTabId: existingInPane.id,
                         layout: nextLayout,
+                        pendingPersistedLayout: nextPending,
+                        pendingPersistedFocusedPaneId: nextPending ? (findPaneByTabId(nextPending, existingInPane.id)?.id ?? resolvedPaneId) : null,
+                        pendingPersistedMaximizedPaneId: nextPending ? maxState.maximizedPaneId : null,
                         focusedPaneId: resolvedPaneId,
+                        hasPersistedFocus: true,
                         ...maxState,
                     };
                     persistWorkspaceState(parentRootId, nextWs);
@@ -768,11 +904,18 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                     const nextLayout = activateTabInTree(current.layout, existing.id);
                     const owner = findPaneByTabId(nextLayout, existing.id);
                     const maxState = resolveMaximizedAfterReveal(nextLayout, current.maximizedPaneId, owner?.id);
+                    const nextPending = current.pendingPersistedLayout
+                        ? activateTabInTree(current.pendingPersistedLayout, existing.id)
+                        : null;
                     const nextWs: SideChatParentWorkspace = {
                         ...current,
                         activeTabId: existing.id,
                         layout: nextLayout,
+                        pendingPersistedLayout: nextPending,
+                        pendingPersistedFocusedPaneId: nextPending ? (findPaneByTabId(nextPending, existing.id)?.id ?? owner?.id ?? current.focusedPaneId) : null,
+                        pendingPersistedMaximizedPaneId: nextPending ? maxState.maximizedPaneId : null,
                         focusedPaneId: owner?.id ?? current.focusedPaneId,
+                        hasPersistedFocus: true,
                         ...maxState,
                     };
                     persistWorkspaceState(parentRootId, nextWs);
@@ -782,10 +925,16 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             const tab: SideChatLauncherTab = { id: makeTabId('launcher'), kind: 'launcher', title: launcherTitle };
             resultId = tab.id;
             const nextTabs = [...current.tabs, tab];
+            const paired = createPairedNodeIdGenerators();
             const opened = openTabInSplitTree(current.layout, tab.id, {
                 targetPaneId: resolvedPaneId,
                 mainTabId: MAIN_SESSION_TAB_ID,
-                createId: makeNodeId,
+                createId: paired.forCurrent,
+            });
+            const merged = mergeOpenedTabIntoPending(current.pendingPersistedLayout, tab.id, nextTabs, {
+                targetPaneId: resolvedPaneId,
+                fallbackFocusedPaneId: current.focusedPaneId,
+                createId: paired.forPending,
             });
             const maxState = resolveMaximizedAfterReveal(opened.root, current.maximizedPaneId, opened.paneId);
             const nextWs: SideChatParentWorkspace = {
@@ -793,10 +942,11 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 tabs: nextTabs,
                 activeTabId: tab.id,
                 layout: opened.root,
-                pendingPersistedLayout: null,
-                pendingPersistedFocusedPaneId: null,
-                pendingPersistedMaximizedPaneId: null,
+                pendingPersistedLayout: merged.pendingLayout,
+                pendingPersistedFocusedPaneId: merged.pendingLayout ? (findPaneByTabId(merged.pendingLayout, tab.id)?.id ?? opened.paneId) : null,
+                pendingPersistedMaximizedPaneId: merged.pendingLayout ? maxState.maximizedPaneId : null,
                 focusedPaneId: opened.paneId,
+                hasPersistedFocus: true,
                 ...maxState,
             };
             persistWorkspaceState(parentRootId, nextWs);
@@ -837,6 +987,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             const nextTabs = launcherToReplace
                 ? [...current.tabs.filter(tab => tab.id !== launcherToReplace.id), draftTab]
                 : [...current.tabs, draftTab];
+            const paired = createPairedNodeIdGenerators();
             let nextLayout: SplitPaneNode;
             let focusedPaneId: string;
             if (launcherToReplace) {
@@ -847,22 +998,29 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 const opened = openTabInSplitTree(current.layout, draftTab.id, {
                     targetPaneId: targetPaneId ?? resolveTargetSidePaneId(current),
                     mainTabId: MAIN_SESSION_TAB_ID,
-                    createId: makeNodeId,
+                    createId: paired.forCurrent,
                 });
                 nextLayout = opened.root;
                 focusedPaneId = opened.paneId;
             }
             nextLayout = normalizeWorkspaceLayout(nextLayout, nextTabs);
+            const merged = mergeOpenedTabIntoPending(current.pendingPersistedLayout, draftTab.id, nextTabs, {
+                replacedTabId: launcherToReplace?.id,
+                targetPaneId: targetPaneId ?? resolveTargetSidePaneId(current),
+                fallbackFocusedPaneId: focusedPaneId,
+                createId: paired.forPending,
+            });
             const maxState = resolveMaximizedAfterReveal(nextLayout, current.maximizedPaneId, focusedPaneId);
             const nextWs: SideChatParentWorkspace = {
                 ...current,
                 tabs: nextTabs,
                 activeTabId: draftTab.id,
                 layout: nextLayout,
-                pendingPersistedLayout: null,
-                pendingPersistedFocusedPaneId: null,
-                pendingPersistedMaximizedPaneId: null,
+                pendingPersistedLayout: merged.pendingLayout,
+                pendingPersistedFocusedPaneId: merged.pendingLayout ? (findPaneByTabId(merged.pendingLayout, draftTab.id)?.id ?? focusedPaneId) : null,
+                pendingPersistedMaximizedPaneId: merged.pendingLayout ? maxState.maximizedPaneId : null,
                 focusedPaneId,
+                hasPersistedFocus: true,
                 ...maxState,
             };
             savePersistedSideChatDrafts(parentRootId, toPersistedDrafts(parentRootId, nextTabs));
@@ -888,11 +1046,18 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 const nextLayout = activateTabInTree(current.layout, existing.id);
                 const owner = findPaneByTabId(nextLayout, existing.id);
                 const maxState = resolveMaximizedAfterReveal(nextLayout, current.maximizedPaneId, owner?.id);
+                const nextPending = current.pendingPersistedLayout
+                    ? activateTabInTree(current.pendingPersistedLayout, existing.id)
+                    : null;
                 const nextWs: SideChatParentWorkspace = {
                     ...current,
                     activeTabId: existing.id,
                     layout: nextLayout,
+                    pendingPersistedLayout: nextPending,
+                    pendingPersistedFocusedPaneId: nextPending ? (findPaneByTabId(nextPending, existing.id)?.id ?? owner?.id ?? current.focusedPaneId) : null,
+                    pendingPersistedMaximizedPaneId: nextPending ? maxState.maximizedPaneId : null,
                     focusedPaneId: owner?.id ?? current.focusedPaneId,
+                    hasPersistedFocus: true,
                     dismissedSessionIds: nextDismissed,
                     ...maxState,
                 };
@@ -911,22 +1076,32 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             const nextTabs = launcherToReplace
                 ? [...current.tabs.filter(entry => entry.id !== launcherToReplace.id), tab]
                 : [...current.tabs, tab];
+            const paired = createPairedNodeIdGenerators();
+            const merged = mergeOpenedTabIntoPending(current.pendingPersistedLayout, tab.id, nextTabs, {
+                replacedTabId: launcherToReplace?.id,
+                targetPaneId: targetPaneId ?? resolveTargetSidePaneId(current),
+                fallbackFocusedPaneId: current.focusedPaneId,
+                createId: paired.forPending,
+            });
             let nextLayout: SplitPaneNode;
             let focusedPaneId: string;
-            if (launcherToReplace) {
+            if (merged.resolvedTree && current.pendingPersistedLayout && findPaneByTabId(current.pendingPersistedLayout, tab.id)) {
+                nextLayout = normalizeWorkspaceLayout(merged.resolvedTree, nextTabs);
+                focusedPaneId = findPaneByTabId(nextLayout, tab.id)?.id ?? current.focusedPaneId;
+            } else if (launcherToReplace) {
                 nextLayout = replaceTabIdInSplitTree(current.layout, launcherToReplace.id, tab.id);
                 nextLayout = activateTabInTree(nextLayout, tab.id);
                 focusedPaneId = findPaneByTabId(nextLayout, tab.id)?.id ?? current.focusedPaneId;
+                nextLayout = normalizeWorkspaceLayout(nextLayout, nextTabs);
             } else {
                 const opened = openTabInSplitTree(current.layout, tab.id, {
                     targetPaneId: targetPaneId ?? resolveTargetSidePaneId(current),
                     mainTabId: MAIN_SESSION_TAB_ID,
-                    createId: makeNodeId,
+                    createId: paired.forCurrent,
                 });
-                nextLayout = opened.root;
+                nextLayout = normalizeWorkspaceLayout(opened.root, nextTabs);
                 focusedPaneId = opened.paneId;
             }
-            nextLayout = normalizeWorkspaceLayout(nextLayout, nextTabs);
             const maxState = resolveMaximizedAfterReveal(nextLayout, current.maximizedPaneId, focusedPaneId);
             const hydrated = current.hydratedPersistedIds.includes(session.id)
                 ? current.hydratedPersistedIds
@@ -936,10 +1111,11 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 tabs: nextTabs,
                 activeTabId: tab.id,
                 layout: nextLayout,
-                pendingPersistedLayout: null,
-                pendingPersistedFocusedPaneId: null,
-                pendingPersistedMaximizedPaneId: null,
+                pendingPersistedLayout: merged.pendingLayout,
+                pendingPersistedFocusedPaneId: merged.pendingLayout ? (findPaneByTabId(merged.pendingLayout, tab.id)?.id ?? focusedPaneId) : null,
+                pendingPersistedMaximizedPaneId: merged.pendingLayout ? maxState.maximizedPaneId : null,
                 focusedPaneId,
+                hasPersistedFocus: true,
                 dismissedSessionIds: nextDismissed,
                 ...maxState,
                 hydratedPersistedIds: hydrated,
@@ -961,11 +1137,18 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 const nextLayout = activateTabInTree(current.layout, existing.id);
                 const owner = findPaneByTabId(nextLayout, existing.id);
                 const maxState = resolveMaximizedAfterReveal(nextLayout, current.maximizedPaneId, owner?.id);
+                const nextPending = current.pendingPersistedLayout
+                    ? activateTabInTree(current.pendingPersistedLayout, existing.id)
+                    : null;
                 const nextWs: SideChatParentWorkspace = {
                     ...current,
                     activeTabId: existing.id,
                     layout: nextLayout,
+                    pendingPersistedLayout: nextPending,
+                    pendingPersistedFocusedPaneId: nextPending ? (findPaneByTabId(nextPending, existing.id)?.id ?? owner?.id ?? current.focusedPaneId) : null,
+                    pendingPersistedMaximizedPaneId: nextPending ? maxState.maximizedPaneId : null,
                     focusedPaneId: owner?.id ?? current.focusedPaneId,
+                    hasPersistedFocus: true,
                     ...maxState,
                 };
                 persistWorkspaceState(parentRootId, nextWs);
@@ -977,6 +1160,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             const nextTabs = launcherToReplace
                 ? [...current.tabs.filter(entry => entry.id !== launcherToReplace.id), tab]
                 : [...current.tabs, tab];
+            const paired = createPairedNodeIdGenerators();
             let nextLayout: SplitPaneNode;
             let focusedPaneId: string;
             if (launcherToReplace) {
@@ -987,22 +1171,29 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 const opened = openTabInSplitTree(current.layout, tab.id, {
                     targetPaneId: targetPaneId ?? resolveTargetSidePaneId(current),
                     mainTabId: MAIN_SESSION_TAB_ID,
-                    createId: makeNodeId,
+                    createId: paired.forCurrent,
                 });
                 nextLayout = opened.root;
                 focusedPaneId = opened.paneId;
             }
             nextLayout = normalizeWorkspaceLayout(nextLayout, nextTabs);
+            const merged = mergeOpenedTabIntoPending(current.pendingPersistedLayout, tab.id, nextTabs, {
+                replacedTabId: launcherToReplace?.id,
+                targetPaneId: targetPaneId ?? resolveTargetSidePaneId(current),
+                fallbackFocusedPaneId: focusedPaneId,
+                createId: paired.forPending,
+            });
             const maxState = resolveMaximizedAfterReveal(nextLayout, current.maximizedPaneId, focusedPaneId);
             const nextWs: SideChatParentWorkspace = {
                 ...current,
                 tabs: nextTabs,
                 activeTabId: tab.id,
                 layout: nextLayout,
-                pendingPersistedLayout: null,
-                pendingPersistedFocusedPaneId: null,
-                pendingPersistedMaximizedPaneId: null,
+                pendingPersistedLayout: merged.pendingLayout,
+                pendingPersistedFocusedPaneId: merged.pendingLayout ? (findPaneByTabId(merged.pendingLayout, tab.id)?.id ?? focusedPaneId) : null,
+                pendingPersistedMaximizedPaneId: merged.pendingLayout ? maxState.maximizedPaneId : null,
                 focusedPaneId,
+                hasPersistedFocus: true,
                 ...maxState,
             };
             persistWorkspaceState(parentRootId, nextWs);
@@ -1025,12 +1216,19 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 const nextLayout = activateTabInTree(current.layout, existing.id);
                 const owner = findPaneByTabId(nextLayout, existing.id);
                 const maxState = resolveMaximizedAfterReveal(nextLayout, current.maximizedPaneId, owner?.id);
+                const nextPending = current.pendingPersistedLayout
+                    ? activateTabInTree(current.pendingPersistedLayout, existing.id)
+                    : null;
                 const nextWs: SideChatParentWorkspace = {
                     ...current,
                     tabs: nextTabs,
                     activeTabId: existing.id,
                     layout: nextLayout,
+                    pendingPersistedLayout: nextPending,
+                    pendingPersistedFocusedPaneId: nextPending ? (findPaneByTabId(nextPending, existing.id)?.id ?? owner?.id ?? current.focusedPaneId) : null,
+                    pendingPersistedMaximizedPaneId: nextPending ? maxState.maximizedPaneId : null,
                     focusedPaneId: owner?.id ?? current.focusedPaneId,
+                    hasPersistedFocus: true,
                     ...maxState,
                 };
                 persistWorkspaceState(parentRootId, nextWs);
@@ -1042,6 +1240,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             const nextTabs = launcherToReplace
                 ? [...current.tabs.filter(entry => entry.id !== launcherToReplace.id), tab]
                 : [...current.tabs, tab];
+            const paired = createPairedNodeIdGenerators();
             let nextLayout: SplitPaneNode;
             let focusedPaneId: string;
             if (launcherToReplace) {
@@ -1052,22 +1251,29 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 const opened = openTabInSplitTree(current.layout, tab.id, {
                     targetPaneId: targetPaneId ?? resolveTargetSidePaneId(current),
                     mainTabId: MAIN_SESSION_TAB_ID,
-                    createId: makeNodeId,
+                    createId: paired.forCurrent,
                 });
                 nextLayout = opened.root;
                 focusedPaneId = opened.paneId;
             }
             nextLayout = normalizeWorkspaceLayout(nextLayout, nextTabs);
+            const merged = mergeOpenedTabIntoPending(current.pendingPersistedLayout, tab.id, nextTabs, {
+                replacedTabId: launcherToReplace?.id,
+                targetPaneId: targetPaneId ?? resolveTargetSidePaneId(current),
+                fallbackFocusedPaneId: focusedPaneId,
+                createId: paired.forPending,
+            });
             const maxState = resolveMaximizedAfterReveal(nextLayout, current.maximizedPaneId, focusedPaneId);
             const nextWs: SideChatParentWorkspace = {
                 ...current,
                 tabs: nextTabs,
                 activeTabId: tab.id,
                 layout: nextLayout,
-                pendingPersistedLayout: null,
-                pendingPersistedFocusedPaneId: null,
-                pendingPersistedMaximizedPaneId: null,
+                pendingPersistedLayout: merged.pendingLayout,
+                pendingPersistedFocusedPaneId: merged.pendingLayout ? (findPaneByTabId(merged.pendingLayout, tab.id)?.id ?? focusedPaneId) : null,
+                pendingPersistedMaximizedPaneId: merged.pendingLayout ? maxState.maximizedPaneId : null,
                 focusedPaneId,
+                hasPersistedFocus: true,
                 ...maxState,
             };
             persistWorkspaceState(parentRootId, nextWs);
@@ -1087,11 +1293,18 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 const nextLayout = activateTabInTree(current.layout, existing.id);
                 const owner = findPaneByTabId(nextLayout, existing.id);
                 const maxState = resolveMaximizedAfterReveal(nextLayout, current.maximizedPaneId, owner?.id);
+                const nextPending = current.pendingPersistedLayout
+                    ? activateTabInTree(current.pendingPersistedLayout, existing.id)
+                    : null;
                 const nextWs: SideChatParentWorkspace = {
                     ...current,
                     activeTabId: existing.id,
                     layout: nextLayout,
+                    pendingPersistedLayout: nextPending,
+                    pendingPersistedFocusedPaneId: nextPending ? (findPaneByTabId(nextPending, existing.id)?.id ?? owner?.id ?? current.focusedPaneId) : null,
+                    pendingPersistedMaximizedPaneId: nextPending ? maxState.maximizedPaneId : null,
                     focusedPaneId: owner?.id ?? current.focusedPaneId,
+                    hasPersistedFocus: true,
                     ...maxState,
                 };
                 persistWorkspaceState(parentRootId, nextWs);
@@ -1103,6 +1316,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             const nextTabs = launcherToReplace
                 ? [...current.tabs.filter(entry => entry.id !== launcherToReplace.id), tab]
                 : [...current.tabs, tab];
+            const paired = createPairedNodeIdGenerators();
             let nextLayout: SplitPaneNode;
             let focusedPaneId: string;
             if (launcherToReplace) {
@@ -1113,22 +1327,29 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 const opened = openTabInSplitTree(current.layout, tab.id, {
                     targetPaneId: targetPaneId ?? resolveTargetSidePaneId(current),
                     mainTabId: MAIN_SESSION_TAB_ID,
-                    createId: makeNodeId,
+                    createId: paired.forCurrent,
                 });
                 nextLayout = opened.root;
                 focusedPaneId = opened.paneId;
             }
             nextLayout = normalizeWorkspaceLayout(nextLayout, nextTabs);
+            const merged = mergeOpenedTabIntoPending(current.pendingPersistedLayout, tab.id, nextTabs, {
+                replacedTabId: launcherToReplace?.id,
+                targetPaneId: targetPaneId ?? resolveTargetSidePaneId(current),
+                fallbackFocusedPaneId: focusedPaneId,
+                createId: paired.forPending,
+            });
             const maxState = resolveMaximizedAfterReveal(nextLayout, current.maximizedPaneId, focusedPaneId);
             const nextWs: SideChatParentWorkspace = {
                 ...current,
                 tabs: nextTabs,
                 activeTabId: tab.id,
                 layout: nextLayout,
-                pendingPersistedLayout: null,
-                pendingPersistedFocusedPaneId: null,
-                pendingPersistedMaximizedPaneId: null,
+                pendingPersistedLayout: merged.pendingLayout,
+                pendingPersistedFocusedPaneId: merged.pendingLayout ? (findPaneByTabId(merged.pendingLayout, tab.id)?.id ?? focusedPaneId) : null,
+                pendingPersistedMaximizedPaneId: merged.pendingLayout ? maxState.maximizedPaneId : null,
                 focusedPaneId,
+                hasPersistedFocus: true,
                 ...maxState,
             };
             persistWorkspaceState(parentRootId, nextWs);
@@ -1138,79 +1359,129 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
     },
 
     splitPaneWithLauncher: (parentRootId, sourcePaneId, direction, launcherTitle, placement = 'after') => {
-        const tab: SideChatLauncherTab = { id: makeTabId('launcher'), kind: 'launcher', title: launcherTitle };
+        let createdTabId: string | null = null;
         set((state) => {
             const { accountKey, workspaces } = resolveAccountWorkspaces(state);
             const current = ensureRestoredWorkspace(workspaces, parentRootId);
+            // Refuse explicit split commands once at SPLIT_MAX_LEAVES instead of creating/persisting
+            // an extra launcher tab inside an existing pane (V3R3-P2-8).
+            const effectiveLeafCount = Math.max(
+                listLeaves(current.layout).length,
+                current.pendingPersistedLayout ? listLeaves(current.pendingPersistedLayout).length : 0,
+            );
+            if (effectiveLeafCount >= SPLIT_MAX_LEAVES) return state;
+
+            const tab: SideChatLauncherTab = { id: makeTabId('launcher'), kind: 'launcher', title: launcherTitle };
+            createdTabId = tab.id;
             const nextTabs = [...current.tabs, tab];
+            const paired = createPairedNodeIdGenerators();
             const split = splitPaneWithNewTab(current.layout, sourcePaneId, direction, tab.id, {
                 placement,
                 ratio: 0.5,
-                createId: makeNodeId,
+                createId: paired.forCurrent,
             });
             const nextLayout = normalizeWorkspaceLayout(split.root, nextTabs);
+            let nextPending: SplitPaneNode | null = null;
+            if (current.pendingPersistedLayout) {
+                const pendingSource = findPaneById(current.pendingPersistedLayout, sourcePaneId)?.id
+                    ?? resolvePendingTargetPaneId(current.pendingPersistedLayout, undefined, sourcePaneId)
+                    ?? listLeaves(current.pendingPersistedLayout)[0]?.id;
+                const pendingSplit = pendingSource
+                    ? splitPaneWithNewTab(current.pendingPersistedLayout, pendingSource, direction, tab.id, {
+                        placement,
+                        ratio: 0.5,
+                        createId: paired.forPending,
+                    }).root
+                    : current.pendingPersistedLayout;
+                nextPending = layoutReferencesUnloadedLiveTabs(pendingSplit, nextTabs) ? pendingSplit : null;
+            }
             const nextWs: SideChatParentWorkspace = {
                 ...current,
                 tabs: nextTabs,
                 activeTabId: tab.id,
                 layout: nextLayout,
-                pendingPersistedLayout: null,
-                pendingPersistedFocusedPaneId: null,
+                pendingPersistedLayout: nextPending,
+                pendingPersistedFocusedPaneId: nextPending ? (findPaneByTabId(nextPending, tab.id)?.id ?? split.paneId) : null,
                 pendingPersistedMaximizedPaneId: null,
                 focusedPaneId: split.paneId,
+                hasPersistedFocus: true,
                 maximized: false,
                 maximizedPaneId: null,
             };
             persistWorkspaceState(parentRootId, nextWs);
             return { accountKey, workspaces: { ...workspaces, [parentRootId]: nextWs } };
         });
-        return tab.id;
+        return createdTabId;
     },
 
     splitPaneWithNewDraft: (parentRootId, sourcePaneId, direction, defaults, placement = 'after') => {
-        const id = makeTabId('draft');
-        const draftTab: SideChatDraftTab = {
-            id,
-            kind: 'sidechat-draft',
-            draftKey: `sidechat-draft:${parentRootId}:${id}`,
-            launchRequestId: uuid(),
-            title: defaults.title,
-            agent: defaults.agent,
-            modelMode: defaults.modelMode ?? null,
-            effortLevel: defaults.effortLevel ?? null,
-            fastMode: defaults.fastMode ?? false,
-            expectedCodexAccountProfileId: defaults.expectedCodexAccountProfileId,
-            magpieModel: defaults.magpieModel,
-            targetPermissionMode: defaults.targetPermissionMode,
-            draftText: '',
-            pendingTargetSessionId: null,
-            pendingTargetAttached: false,
-            firstTurnAccepted: false,
-            firstTurnProtocolVersion: 2,
-            spawnOutcomeUnknown: false,
-            materializing: false,
-            error: null,
-            createdAt: Date.now(),
-        };
+        let createdDraft: SideChatDraftTab | null = null;
         set((state) => {
             const { accountKey, workspaces } = resolveAccountWorkspaces(state);
             const current = ensureRestoredWorkspace(workspaces, parentRootId);
+            const effectiveLeafCount = Math.max(
+                listLeaves(current.layout).length,
+                current.pendingPersistedLayout ? listLeaves(current.pendingPersistedLayout).length : 0,
+            );
+            if (effectiveLeafCount >= SPLIT_MAX_LEAVES) return state;
+
+            const id = makeTabId('draft');
+            const draftTab: SideChatDraftTab = {
+                id,
+                kind: 'sidechat-draft',
+                draftKey: `sidechat-draft:${parentRootId}:${id}`,
+                launchRequestId: uuid(),
+                title: defaults.title,
+                agent: defaults.agent,
+                modelMode: defaults.modelMode ?? null,
+                effortLevel: defaults.effortLevel ?? null,
+                fastMode: defaults.fastMode ?? false,
+                expectedCodexAccountProfileId: defaults.expectedCodexAccountProfileId,
+                magpieModel: defaults.magpieModel,
+                targetPermissionMode: defaults.targetPermissionMode,
+                draftText: '',
+                pendingTargetSessionId: null,
+                pendingTargetAttached: false,
+                firstTurnAccepted: false,
+                firstTurnProtocolVersion: 2,
+                spawnOutcomeUnknown: false,
+                materializing: false,
+                error: null,
+                createdAt: Date.now(),
+            };
+            createdDraft = draftTab;
             const nextTabs = [...current.tabs, draftTab];
+            const paired = createPairedNodeIdGenerators();
             const split = splitPaneWithNewTab(current.layout, sourcePaneId, direction, draftTab.id, {
                 placement,
                 ratio: 0.5,
-                createId: makeNodeId,
+                createId: paired.forCurrent,
             });
             const nextLayout = normalizeWorkspaceLayout(split.root, nextTabs);
+            let nextPending: SplitPaneNode | null = null;
+            if (current.pendingPersistedLayout) {
+                const pendingSource = findPaneById(current.pendingPersistedLayout, sourcePaneId)?.id
+                    ?? resolvePendingTargetPaneId(current.pendingPersistedLayout, undefined, sourcePaneId)
+                    ?? listLeaves(current.pendingPersistedLayout)[0]?.id;
+                const pendingSplit = pendingSource
+                    ? splitPaneWithNewTab(current.pendingPersistedLayout, pendingSource, direction, draftTab.id, {
+                        placement,
+                        ratio: 0.5,
+                        createId: paired.forPending,
+                    }).root
+                    : current.pendingPersistedLayout;
+                nextPending = layoutReferencesUnloadedLiveTabs(pendingSplit, nextTabs) ? pendingSplit : null;
+            }
             const nextWs: SideChatParentWorkspace = {
                 ...current,
                 tabs: nextTabs,
                 activeTabId: draftTab.id,
                 layout: nextLayout,
-                pendingPersistedLayout: null,
-                pendingPersistedFocusedPaneId: null,
+                pendingPersistedLayout: nextPending,
+                pendingPersistedFocusedPaneId: nextPending ? (findPaneByTabId(nextPending, draftTab.id)?.id ?? split.paneId) : null,
                 pendingPersistedMaximizedPaneId: null,
                 focusedPaneId: split.paneId,
+                hasPersistedFocus: true,
                 maximized: false,
                 maximizedPaneId: null,
             };
@@ -1218,19 +1489,31 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             persistWorkspaceState(parentRootId, nextWs);
             return { accountKey, workspaces: { ...workspaces, [parentRootId]: nextWs } };
         });
-        return draftTab;
+        return createdDraft;
     },
 
     moveTabToPane: (parentRootId, tabId, targetPaneId, zone, insertIndex) => {
         set((state) => {
             const { accountKey, workspaces } = resolveAccountWorkspaces(state);
             const current = ensureRestoredWorkspace(workspaces, parentRootId);
+            const paired = createPairedNodeIdGenerators();
             const moved = moveTabInSplitTree(current.layout, tabId, targetPaneId, zone, {
                 insertIndex,
-                createId: makeNodeId,
+                createId: paired.forCurrent,
             });
             if (!moved.moved && moved.root === current.layout) return state;
             const nextLayout = normalizeWorkspaceLayout(moved.root, current.tabs);
+            let nextPending: SplitPaneNode | null = null;
+            if (current.pendingPersistedLayout) {
+                const pendingTarget = findPaneById(current.pendingPersistedLayout, targetPaneId)?.id;
+                const pendingMoved = pendingTarget && findPaneByTabId(current.pendingPersistedLayout, tabId)
+                    ? moveTabInSplitTree(current.pendingPersistedLayout, tabId, pendingTarget, zone, {
+                        insertIndex,
+                        createId: paired.forPending,
+                    }).root
+                    : current.pendingPersistedLayout;
+                nextPending = layoutReferencesUnloadedLiveTabs(pendingMoved, current.tabs) ? pendingMoved : null;
+            }
             // Reveal destination pane when moving or self edge-splitting out of a maximized pane (V3R2-P2-2).
             const maxState = resolveMaximizedAfterReveal(nextLayout, current.maximizedPaneId, moved.paneId);
             const nextFocused = repairFocusedPaneId(nextLayout, moved.paneId, current.activeTabId);
@@ -1240,10 +1523,11 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             const nextWs: SideChatParentWorkspace = {
                 ...current,
                 layout: nextLayout,
-                pendingPersistedLayout: null,
-                pendingPersistedFocusedPaneId: null,
-                pendingPersistedMaximizedPaneId: null,
+                pendingPersistedLayout: nextPending,
+                pendingPersistedFocusedPaneId: nextPending ? (findPaneByTabId(nextPending, tabId)?.id ?? nextFocused) : null,
+                pendingPersistedMaximizedPaneId: nextPending ? maxState.maximizedPaneId : null,
                 focusedPaneId: nextFocused,
+                hasPersistedFocus: true,
                 activeTabId: nextActive,
                 ...maxState,
             };
@@ -1263,13 +1547,14 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             const { accountKey, workspaces } = resolveAccountWorkspaces(state);
             const current = ensureRestoredWorkspace(workspaces, parentRootId);
             const nextLayout = resizeSplitBranch(current.layout, splitId, ratio);
-            if (nextLayout === current.layout && !persist) return state;
+            const nextPending = current.pendingPersistedLayout
+                ? resizeSplitBranch(current.pendingPersistedLayout, splitId, ratio)
+                : null;
+            if (nextLayout === current.layout && nextPending === current.pendingPersistedLayout && !persist) return state;
             const nextWs: SideChatParentWorkspace = {
                 ...current,
                 layout: nextLayout,
-                pendingPersistedLayout: persist ? null : current.pendingPersistedLayout,
-                pendingPersistedFocusedPaneId: persist ? null : current.pendingPersistedFocusedPaneId,
-                pendingPersistedMaximizedPaneId: persist ? null : current.pendingPersistedMaximizedPaneId,
+                pendingPersistedLayout: nextPending,
             };
             if (persist) {
                 persistWorkspaceState(parentRootId, nextWs);
@@ -1283,15 +1568,16 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             const { accountKey, workspaces } = resolveAccountWorkspaces(state);
             const current = ensureRestoredWorkspace(workspaces, parentRootId);
             const nextLayout = resetSplitBranchRatio(current.layout, splitId);
+            const nextPending = current.pendingPersistedLayout
+                ? resetSplitBranchRatio(current.pendingPersistedLayout, splitId)
+                : null;
             const nextWs: SideChatParentWorkspace = {
                 ...current,
                 layout: nextLayout,
-                pendingPersistedLayout: null,
-                pendingPersistedFocusedPaneId: null,
-                pendingPersistedMaximizedPaneId: null,
+                pendingPersistedLayout: nextPending,
             };
             persistWorkspaceState(parentRootId, nextWs);
-            if (nextLayout === current.layout && current.pendingPersistedLayout === null) return state;
+            if (nextLayout === current.layout && nextPending === current.pendingPersistedLayout) return state;
             return { accountKey, workspaces: { ...workspaces, [parentRootId]: nextWs } };
         });
     },
@@ -1308,6 +1594,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             if (
                 workspaces[parentRootId] === current
                 && current.focusedPaneId === paneId
+                && current.hasPersistedFocus
                 && visibleSideInPane === current.activeTabId
             ) {
                 return state;
@@ -1315,6 +1602,7 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             const nextWs: SideChatParentWorkspace = {
                 ...current,
                 focusedPaneId: paneId,
+                hasPersistedFocus: true,
                 activeTabId: visibleSideInPane,
                 pendingPersistedFocusedPaneId: current.pendingPersistedLayout ? paneId : null,
             };
@@ -1342,18 +1630,23 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 workspaces[parentRootId] === current
                 && nextLayout === current.layout
                 && current.focusedPaneId === paneId
+                && current.hasPersistedFocus
                 && nextActiveTabId === current.activeTabId
             ) {
                 return state;
             }
-            const layoutChanged = nextLayout !== current.layout;
+            const nextPending = current.pendingPersistedLayout
+                ? (findPaneById(current.pendingPersistedLayout, paneId)?.tabIds.includes(tabId)
+                    ? setPaneActiveTabInTree(current.pendingPersistedLayout, paneId, tabId)
+                    : activateTabInTree(current.pendingPersistedLayout, tabId))
+                : null;
             const nextWs: SideChatParentWorkspace = {
                 ...current,
                 layout: nextLayout,
-                pendingPersistedLayout: layoutChanged ? null : current.pendingPersistedLayout,
-                pendingPersistedFocusedPaneId: layoutChanged ? null : (current.pendingPersistedLayout ? paneId : null),
-                pendingPersistedMaximizedPaneId: layoutChanged ? null : current.pendingPersistedMaximizedPaneId,
+                pendingPersistedLayout: nextPending,
+                pendingPersistedFocusedPaneId: nextPending ? (findPaneByTabId(nextPending, tabId)?.id ?? paneId) : null,
                 focusedPaneId: paneId,
+                hasPersistedFocus: true,
                 activeTabId: nextActiveTabId,
             };
             persistWorkspaceState(parentRootId, nextWs);
@@ -1382,18 +1675,22 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 && current.activeTabId === tabId
                 && nextLayout === current.layout
                 && nextFocused === current.focusedPaneId
+                && current.hasPersistedFocus
                 && maxState.maximizedPaneId === current.maximizedPaneId
                 && maxState.maximized === current.maximized
             ) return state;
-            const layoutChanged = nextLayout !== current.layout;
+            const nextPending = current.pendingPersistedLayout
+                ? activateTabInTree(current.pendingPersistedLayout, tabId)
+                : null;
             const nextWs: SideChatParentWorkspace = {
                 ...current,
                 activeTabId: tabId,
                 layout: nextLayout,
-                pendingPersistedLayout: layoutChanged ? null : current.pendingPersistedLayout,
-                pendingPersistedFocusedPaneId: layoutChanged ? null : (current.pendingPersistedLayout ? nextFocused : null),
-                pendingPersistedMaximizedPaneId: layoutChanged ? null : (current.pendingPersistedLayout ? maxState.maximizedPaneId : null),
+                pendingPersistedLayout: nextPending,
+                pendingPersistedFocusedPaneId: nextPending ? (findPaneByTabId(nextPending, tabId)?.id ?? nextFocused) : null,
+                pendingPersistedMaximizedPaneId: nextPending ? maxState.maximizedPaneId : null,
                 focusedPaneId: nextFocused,
+                hasPersistedFocus: true,
                 ...maxState,
             };
             persistWorkspaceState(parentRootId, nextWs);
@@ -1419,19 +1716,23 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 workspaces[parentRootId] === current
                 && nextLayout === current.layout
                 && current.focusedPaneId === mainLeaf.id
+                && current.hasPersistedFocus
                 && maxState.maximizedPaneId === current.maximizedPaneId
                 && maxState.maximized === current.maximized
             ) {
                 return state;
             }
-            const layoutChanged = nextLayout !== current.layout;
+            const nextPending = current.pendingPersistedLayout
+                ? activateTabInTree(current.pendingPersistedLayout, MAIN_SESSION_TAB_ID)
+                : null;
             const nextWs: SideChatParentWorkspace = {
                 ...current,
                 layout: nextLayout,
-                pendingPersistedLayout: layoutChanged ? null : current.pendingPersistedLayout,
-                pendingPersistedFocusedPaneId: layoutChanged ? null : (current.pendingPersistedLayout ? mainLeaf.id : null),
-                pendingPersistedMaximizedPaneId: layoutChanged ? null : (current.pendingPersistedLayout ? maxState.maximizedPaneId : null),
+                pendingPersistedLayout: nextPending,
+                pendingPersistedFocusedPaneId: nextPending ? (findPaneByTabId(nextPending, MAIN_SESSION_TAB_ID)?.id ?? mainLeaf.id) : null,
+                pendingPersistedMaximizedPaneId: nextPending ? maxState.maximizedPaneId : null,
                 focusedPaneId: mainLeaf.id,
+                hasPersistedFocus: true,
                 ...maxState,
             };
             persistWorkspaceState(parentRootId, nextWs);
@@ -1581,6 +1882,23 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
 
             const replacedLayout = replaceTabIdInSplitTree(current.layout, tabId, nextTabId);
             const nextLayout = normalizeWorkspaceLayout(replacedLayout, nextTabs);
+            let nextPending: SplitPaneNode | null = null;
+            if (current.pendingPersistedLayout) {
+                let updatedPending = current.pendingPersistedLayout;
+                if (findPaneByTabId(updatedPending, tabId)) {
+                    if (findPaneByTabId(updatedPending, nextTabId)) {
+                        updatedPending = removeTabFromSplitTree(updatedPending, nextTabId, MAIN_SESSION_TAB_ID);
+                    }
+                    updatedPending = replaceTabIdInSplitTree(updatedPending, tabId, nextTabId);
+                } else if (!findPaneByTabId(updatedPending, nextTabId)) {
+                    updatedPending = openTabInSplitTree(updatedPending, nextTabId, {
+                        targetPaneId: resolvePendingTargetPaneId(updatedPending, undefined, current.focusedPaneId),
+                        mainTabId: MAIN_SESSION_TAB_ID,
+                        createId: makeNodeId,
+                    }).root;
+                }
+                nextPending = layoutReferencesUnloadedLiveTabs(updatedPending, nextTabs) ? updatedPending : null;
+            }
             const nextMaxPaneId = resolveSurvivingMaximizedPane(nextLayout, current.maximizedPaneId);
             const nextFocused = repairFocusedPaneId(nextLayout, current.focusedPaneId, nextActive);
             const nextDismissed = current.dismissedSessionIds.includes(sessionId)
@@ -1591,10 +1909,11 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
                 tabs: nextTabs,
                 activeTabId: nextActive,
                 layout: nextLayout,
-                pendingPersistedLayout: null,
-                pendingPersistedFocusedPaneId: null,
-                pendingPersistedMaximizedPaneId: null,
+                pendingPersistedLayout: nextPending,
+                pendingPersistedFocusedPaneId: nextPending ? (findPaneByTabId(nextPending, nextTabId)?.id ?? nextFocused) : null,
+                pendingPersistedMaximizedPaneId: nextPending ? nextMaxPaneId : null,
                 focusedPaneId: nextFocused,
+                hasPersistedFocus: true,
                 maximizedPaneId: nextMaxPaneId,
                 maximized: nextMaxPaneId !== null,
                 dismissedSessionIds: nextDismissed,
@@ -1666,15 +1985,21 @@ export const useSideChatWorkspaceStore = create<SideChatWorkspaceStoreState>((se
             const nextDismissed = closedSessionId && !current.dismissedSessionIds.includes(closedSessionId)
                 ? [...current.dismissedSessionIds, closedSessionId]
                 : current.dismissedSessionIds;
+            let nextPending: SplitPaneNode | null = null;
+            if (current.pendingPersistedLayout) {
+                const prunedPending = removeTabFromSplitTree(current.pendingPersistedLayout, tabId, MAIN_SESSION_TAB_ID);
+                nextPending = layoutReferencesUnloadedLiveTabs(prunedPending, nextTabs) ? prunedPending : null;
+            }
             const nextWs: SideChatParentWorkspace = {
                 ...current,
                 tabs: nextTabs,
                 activeTabId: nextActive,
                 layout: nextLayout,
-                pendingPersistedLayout: null,
-                pendingPersistedFocusedPaneId: null,
-                pendingPersistedMaximizedPaneId: null,
+                pendingPersistedLayout: nextPending,
+                pendingPersistedFocusedPaneId: nextPending ? (findPaneById(nextPending, nextFocused)?.id ?? current.pendingPersistedFocusedPaneId) : null,
+                pendingPersistedMaximizedPaneId: nextPending ? nextMaxPaneId : null,
                 focusedPaneId: nextFocused,
+                hasPersistedFocus: true,
                 maximizedPaneId: nextMaxPaneId,
                 maximized: nextMaxPaneId !== null,
                 dismissedSessionIds: nextDismissed,

@@ -284,4 +284,89 @@ describe('useComposerVoiceDictation Orca split-pane routing & visibility lifecyc
         });
         expect(observedTabs.has('tab-1')).toBe(false);
     });
+
+    it('suppresses late focus on hidden composer, rejects shortcut in composer-less split panes, and fences late ASR against independent draft replacements (V3R3-P1-3, V3R3-P1-4, V3R3-P1-5)', async () => {
+        let draftText = 'initial';
+        const focusSpy = vi.fn();
+        const setTextSpy = vi.fn((text: string) => { draftText = text; });
+        const controllers: Record<string, ComposerVoiceDictationController> = {};
+
+        function StatefulPaneHarness({ paneId, paneVisible }: { paneId: string; paneVisible: boolean }) {
+            const contentRef = React.useRef<HTMLDivElement | null>(null);
+            const inputRef = React.useRef<any>({
+                getText: () => draftText,
+                setTextAndSelection: setTextSpy,
+                focus: focusSpy,
+                blur: vi.fn(),
+            });
+            const controller = useComposerVoiceDictation({
+                inputRef,
+                composerContentRef: contentRef as any,
+                selection: { start: draftText.length, end: draftText.length },
+                paneVisible,
+            });
+            controllers[paneId] = controller;
+            React.useLayoutEffect(() => {
+                if (contentRef.current) {
+                    contentRef.current.getClientRects = () => (
+                        paneVisible ? [new DOMRect(0, 0, 300, 80)] : []
+                    ) as any;
+                }
+            }, [paneVisible]);
+            return (
+                <div data-split-stage="root-1" data-split-pane={paneId} style={{ display: paneVisible ? 'block' : 'none' }}>
+                    <div ref={contentRef}><textarea data-testid={`ta-${paneId}`} /></div>
+                </div>
+            );
+        }
+
+        const renderTree = (mainVisible: boolean) => (
+            <div>
+                <StatefulPaneHarness paneId="pane-main" paneVisible={mainVisible} />
+                <PaneHarness paneId="pane-side" paneVisible onController={c => { controllers.side = c; }} />
+                <div data-split-stage="root-1" data-split-pane="pane-files">
+                    <input data-testid="files-filter-input" />
+                </div>
+            </div>
+        );
+
+        act(() => root.render(renderTree(true)));
+
+        // 1. V3R3-P1-4: Focus Files filter inside a composer-less split pane -> shortcut MUST NOT start pane-main or pane-side
+        const filesFilter = document.querySelector('[data-testid=files-filter-input]') as HTMLInputElement;
+        act(() => { filesFilter.focus(); });
+        await act(async () => {
+            window.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', ctrlKey: true, bubbles: true, cancelable: true }));
+        });
+        expect(controllers['pane-main'].status).toBe('idle');
+        expect(controllers.side.status).toBe('idle');
+        expect(mocks.startCalls).toBe(0);
+
+        // 2. V3R3-P1-3 + V3R3-P1-5: Start Main dictation, cover Main with a diff (paneVisible=false),
+        //    independently replace draft text (Quick Prompt insert) before ASR finishes, then emit final + done!
+        await act(async () => {
+            await controllers['pane-main'].start();
+        });
+        expect(controllers['pane-main'].status).toBe('listening');
+
+        await act(async () => {
+            root.render(renderTree(false));
+        });
+        expect(controllers['pane-main'].status).toBe('finishing');
+
+        // Independent replacement arrives while ASR is finalizing
+        draftText = 'Quick Prompt Replacement';
+        focusSpy.mockClear();
+        setTextSpy.mockClear();
+
+        await act(async () => {
+            mocks.socketSessions[0].emit({ type: 'final', text: 'stale voice text' });
+            mocks.socketSessions[0].emit({ type: 'done' });
+        });
+        // Late transcript MUST NOT overwrite the Quick Prompt replacement (V3R3-P1-5)
+        expect(draftText).toBe('Quick Prompt Replacement');
+        expect(setTextSpy).not.toHaveBeenCalled();
+        // Late completion while obscured MUST NOT steal focus back into hidden Main input (V3R3-P1-3)
+        expect(focusSpy).not.toHaveBeenCalled();
+    });
 });

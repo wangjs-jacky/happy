@@ -40,6 +40,8 @@ export type SideChatWorkspaceProps = {
         sourceSessionId: string,
         annotationIds: readonly string[],
     ) => Promise<boolean>;
+    /** Tab IDs currently retained hidden in SideChatSplitStage while finalizing voice dictation (V3R3-P1-2). */
+    excludedTabIds?: ReadonlySet<string>;
 };
 
 export type SideChatSplitStageProps = SideChatWorkspaceProps & {

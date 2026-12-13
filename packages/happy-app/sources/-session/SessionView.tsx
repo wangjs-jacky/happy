@@ -27,6 +27,7 @@ import { decodePersistedComposerDraft, encodePersistedComposerDraft, type Compos
 import { BringBackComposer, guardDirtyBringBackEditor, useBringBackSnippets, prepareBringBackMessage, restoreBringBackSnippets } from '@/components/sideChat/BringBackComposer';
 import { SideChatSplitStage, SideChatWorkspace, type MainPaneBodyRect } from '@/components/sideChat/SideChatWorkspace';
 import { findPaneByTabId, MAIN_SESSION_TAB_ID } from '@/components/sideChat/splitPaneTree';
+import { useDictatingSplitTabIds } from '@/voice/dictatingSplitTabRegistry';
 import { MainChatAnnotationDropZone } from '@/components/sideChat/MainChatAnnotationDropZone';
 import { SideChatHostContext } from '@/components/sideChat/SideChatHostContext';
 import { useSideChatWorkspaceStore } from '@/components/sideChat/useSideChatWorkspaceStore';
@@ -1070,14 +1071,23 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     const canShowSideChatPanel = Platform.OS === 'web' && desktopRightPanelAvailable && !props.embedded && isSideChatSourceSupported;
     const sideChatMaximized = useSideChatWorkspaceStore(state => Boolean(state.workspaces[sideChatRootId]?.maximized));
     const sideChatMaximizedActive = showDesktopRightPanel && desktopPanelMode === 'sideChat' && canShowSideChatPanel && sideChatMaximized;
-    const orcaSplitStageMounted = Platform.OS === 'web'
+    const dictatingSideTabIds = useDictatingSplitTabIds(sideChatRootId);
+    const hasDictatingSideTab = dictatingSideTabIds.size > 0;
+    const orcaSplitStageCanOwnStage = Platform.OS === 'web'
         && desktopPanelMode === 'sideChat'
         && canShowSideChatPanel
         && Boolean(session)
         && !subagentSelection
         && !fileWorkspaceOpen
         && !desktopMotionWorkspace;
-    const orcaSplitStageActive = orcaSplitStageMounted && showDesktopRightPanel;
+    const orcaSplitStageActive = orcaSplitStageCanOwnStage && showDesktopRightPanel;
+    // Retain SideChatSplitStage mounted hidden ONLY if it was already mounted while a side tab is
+    // finalizing voice dictation across FileWorkspace / Motion / panel switches so ASR final text is never cancelled (V3R3-P1-2).
+    const orcaStageWasMountedRef = React.useRef(false);
+    const orcaSplitStageMounted = orcaSplitStageCanOwnStage || (
+        orcaStageWasMountedRef.current && Platform.OS === 'web' && canShowSideChatPanel && Boolean(session) && hasDictatingSideTab
+    );
+    orcaStageWasMountedRef.current = orcaSplitStageMounted;
     React.useEffect(() => {
         if (!orcaSplitStageActive) {
             setOrcaMainPaneRect(null);
@@ -1117,12 +1127,12 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     }, [orcaSplitStageActive, sideChatRootId]);
     React.useEffect(() => {
         if (props.embedded) return;
-        const active = showDesktopRightPanel && desktopPanelMode === 'sideChat' && canShowSideChatPanel && !orcaSplitStageMounted;
+        const active = showDesktopRightPanel && desktopPanelMode === 'sideChat' && canShowSideChatPanel && !orcaSplitStageCanOwnStage;
         setLayoutWideRightPanel?.(active);
         return () => {
             setLayoutWideRightPanel?.(false);
         };
-    }, [canShowSideChatPanel, desktopPanelMode, orcaSplitStageMounted, props.embedded, setLayoutWideRightPanel, showDesktopRightPanel]);
+    }, [canShowSideChatPanel, desktopPanelMode, orcaSplitStageCanOwnStage, props.embedded, setLayoutWideRightPanel, showDesktopRightPanel]);
     const handledFileRequest = React.useRef<string | null>(null);
     React.useEffect(() => {
         const request = props.fileOpenRequest;
@@ -1161,15 +1171,21 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         else setDesktopRightPanelCollapsed(false);
     }, [canShowSideChatPanel, setDesktopRightPanelCollapsed, subagentInspector, toggleLayoutRightSidebar, zenMode]);
 
-    // Reveal Main Chat in BOTH Orca split mode AND legacy maximized Side Chat mode whenever an
-    // action hosted in Files or Capabilities targets Main. Composer actions additionally dismiss
-    // any covering file/diff overlay so inserted/run prompts are immediately visible (V3R1-P2-1, V3R2-P2-5).
+    // Reveal Main Chat across Orca split, legacy maximized Side Chat, maximized FileWorkspace,
+    // and collapsed Motion chat whenever an action hosted in Files or Capabilities targets Main.
+    // Composer actions also dismiss any covering file/diff overlay and focus after commit (V3R1-P2-1, V3R2-P2-5, V3R3-P2-5).
     const revealMainPane = React.useCallback((options?: { dismissOverlay?: boolean }) => {
         const store = useSideChatWorkspaceStore.getState();
-        if (orcaSplitStageMounted) {
+        if (orcaSplitStageCanOwnStage) {
             store.revealMainPane(sideChatRootId);
         } else if (sideChatMaximizedActive) {
             store.setMaximized(sideChatRootId, false);
+        }
+        if (fileWorkspaceOpen && fileWorkspace?.maximized) {
+            fileWorkspace.setMaximized(false);
+        }
+        if (desktopMotionWorkspace && motionLayout.chatCollapsed) {
+            setMotionChatCollapsed(false);
         }
         if (options?.dismissOverlay) {
             setOverlayHistory((prev) => {
@@ -1184,8 +1200,21 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                     immediate: false,
                 };
             });
+            if (Platform.OS === 'web' && typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(() => {
+                    sessionComposerHandleRef.current?.focus?.();
+                });
+            }
         }
-    }, [orcaSplitStageMounted, sideChatMaximizedActive, sideChatRootId]);
+    }, [
+        desktopMotionWorkspace,
+        fileWorkspace,
+        fileWorkspaceOpen,
+        motionLayout.chatCollapsed,
+        orcaSplitStageCanOwnStage,
+        sideChatMaximizedActive,
+        sideChatRootId,
+    ]);
     const revealMainForComposer = React.useCallback(() => {
         revealMainPane({ dismissOverlay: true });
     }, [revealMainPane]);
@@ -2227,26 +2256,31 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         mode: 'changes' | 'allFiles',
         onModeChange: (nextMode: 'changes' | 'allFiles') => void,
         options?: { active?: boolean },
-    ) => (
-        <FilesSidebar
-            active={options?.active ?? true}
-            transparentBackground={dreamskin}
-            allFilesContent={fileWorkspace?.enabled ? <WorkspaceDirectoryTree sessionId={sessionId} /> : undefined}
-            mode={mode}
-            onAllFilesFilePress={handleAllFilesFilePress}
-            onFilePress={handleSidebarFilePress}
-            onModeChange={onModeChange}
-            selectedPath={mode === 'changes' ? scrollToFile : fileWorkspace?.snapshot.active ?? fileViewPath}
-            sessionId={sessionId}
-        />
-    ) : undefined;
-    const renderSplitCapabilitiesPane = () => (
-        <SessionRightPanelContent
-            composerHandleRef={sessionComposerHandleRef}
-            onRevealMain={revealMainForComposer}
-            sessionId={sessionId}
-            spaceAgent={null}
-        />
+    ) => {
+        const paneVisible = options?.active ?? true;
+        return (
+            <FilesSidebar
+                active={paneVisible}
+                transparentBackground={dreamskin}
+                allFilesContent={fileWorkspace?.enabled && paneVisible ? <WorkspaceDirectoryTree sessionId={sessionId} /> : undefined}
+                mode={mode}
+                onAllFilesFilePress={handleAllFilesFilePress}
+                onFilePress={handleSidebarFilePress}
+                onModeChange={onModeChange}
+                selectedPath={mode === 'changes' ? scrollToFile : fileWorkspace?.snapshot.active ?? fileViewPath}
+                sessionId={sessionId}
+            />
+        );
+    } : undefined;
+    const renderSplitCapabilitiesPane = (options?: { active?: boolean }) => (
+        (options?.active ?? true) ? (
+            <SessionRightPanelContent
+                composerHandleRef={sessionComposerHandleRef}
+                onRevealMain={revealMainForComposer}
+                sessionId={sessionId}
+                spaceAgent={null}
+            />
+        ) : null
     );
 
     // Desktop layout: chat + one independently collapsible capability panel, or full-stage
@@ -2304,16 +2338,22 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                 testID="desktop-workspace-main"
             >
                 {dreamskin && !orcaSplitStageActive && <DesktopSkinCanvas reading photo={false} readingWidth={desktopReadingWidth} skin={desktopSkinId} />}
-                <SideChatHostContext.Provider value={sideChatHostValue}>
-                    <MainChatAnnotationDropZone
-                        enabled={canShowSideChatPanel && showDesktopRightPanel && desktopPanelMode === 'sideChat'}
-                        targetSessionId={sessionId}
-                        canAcceptSource={isOwnedSideChatAnnotationSource}
-                        onDropAnnotations={(payload) => { void returnAnnotationsToParent(payload.sourceSessionId, payload.annotationIds); }}
-                    >
-                        {mainContent}
-                    </MainChatAnnotationDropZone>
-                </SideChatHostContext.Provider>
+                <View
+                    aria-hidden={mainComposerObscuredByOverlay || undefined}
+                    {...(Platform.OS === 'web' && mainComposerObscuredByOverlay ? { inert: true } as any : {})}
+                    style={{ flex: 1, minHeight: 0 }}
+                >
+                    <SideChatHostContext.Provider value={sideChatHostValue}>
+                        <MainChatAnnotationDropZone
+                            enabled={canShowSideChatPanel && showDesktopRightPanel && desktopPanelMode === 'sideChat' && !mainComposerObscuredByOverlay}
+                            targetSessionId={sessionId}
+                            canAcceptSource={isOwnedSideChatAnnotationSource}
+                            onDropAnnotations={(payload) => { void returnAnnotationsToParent(payload.sourceSessionId, payload.annotationIds); }}
+                        >
+                            {mainContent}
+                        </MainChatAnnotationDropZone>
+                    </SideChatHostContext.Provider>
+                </View>
                 <View
                     pointerEvents="box-none"
                     style={{
@@ -2423,7 +2463,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                             testID="desktop-right-panel-gap-resize-handle"
                         />
                     )}
-                    {orcaSplitStageMounted ? null : subagentSelection ? <DesktopRightPanelFrame disableResize={sideChatMaximizedActive} surfaceColor={desktopPaneSurface} panelLabel={compactPanelLabel}>{inspectorPanel}</DesktopRightPanelFrame> : <DesktopRightPanel
+                    {orcaSplitStageCanOwnStage ? null : subagentSelection ? <DesktopRightPanelFrame disableResize={sideChatMaximizedActive} surfaceColor={desktopPaneSurface} panelLabel={compactPanelLabel}>{inspectorPanel}</DesktopRightPanelFrame> : <DesktopRightPanel
                         activeTab={desktopPanelMode}
                         collapseAccessibilityLabel={t('desktopWorkspace.hidePanel', {
                             panel: desktopPanelLabel,
@@ -2446,7 +2486,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                                 <FilesSidebar
                                     active={showDesktopRightPanel}
                                     transparentBackground={dreamskin}
-                                    allFilesContent={fileWorkspace?.enabled ? <WorkspaceDirectoryTree sessionId={sessionId} /> : undefined}
+                                    allFilesContent={fileWorkspace?.enabled && showDesktopRightPanel ? <WorkspaceDirectoryTree sessionId={sessionId} /> : undefined}
                                     mode={sidebarMode}
                                     onAllFilesFilePress={handleAllFilesFilePress}
                                     onFilePress={handleSidebarFilePress}
@@ -2462,6 +2502,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                                     parentSession={session}
                                     active={showDesktopRightPanel && desktopPanelMode === 'sideChat' && isFocused && !subagentSelection}
                                     canShowFilePanel={canShowFilePanel}
+                                    excludedTabIds={orcaSplitStageMounted && !orcaSplitStageCanOwnStage ? dictatingSideTabIds : undefined}
                                     onOpenFiles={(mode) => {
                                         setSidebarMode(mode);
                                         setDesktopPanelMode('files');
@@ -2537,6 +2578,7 @@ type ChatComposerHandle = {
     };
     flushDraft: () => void;
     clearMessage: () => void;
+    focus?: () => void;
     setMessage: (text: string, options?: {
         literal?: boolean;
         references?: readonly ComposerReference[];
@@ -2652,6 +2694,7 @@ const ChatComposer = React.memo(function ChatComposer(props: ChatComposerProps) 
             setMessage('');
             handleCallbacksRef.current.clearDraft();
         },
+        focus: () => inputHandleRef.current?.focus(),
         setMessage: (text: string, options?: { literal?: boolean; references?: readonly ComposerReference[]; trustedPersistedDraft?: boolean }) => {
             if (options?.trustedPersistedDraft) {
                 const decoded = decodePersistedComposerDraft(text);

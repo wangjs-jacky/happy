@@ -1079,6 +1079,7 @@ export const zhHans: TranslationStructure = {
         resizeVerticalHint: '上下拖动自由调节高度（双击恢复 50/50）',
         collapseSplit: '收起分屏',
         filesUnavailable: '当前会话未开启文件面板。',
+        moreActions: '更多窗格操作',
     },
 
     directoryPicker: {

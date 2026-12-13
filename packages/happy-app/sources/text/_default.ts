@@ -1075,6 +1075,7 @@ export const en = {
         resizeVerticalHint: 'Drag vertically to resize (double-click to reset 50/50)',
         collapseSplit: 'Close split view',
         filesUnavailable: 'File browsing is unavailable for this session.',
+        moreActions: 'More pane actions',
     },
 
     directoryPicker: {
