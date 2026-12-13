@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Pressable, Text, TextInput, View } from 'react-native';
-import { StyleSheet } from 'react-native-unistyles';
+import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import {
     DELEGATION_ABSOLUTE_MAX_VERSIONS,
     type DecisionGateAction,
@@ -114,6 +114,7 @@ export function DelegationDecisionGateCard({
     busy: boolean;
     onResolve: (decision: DecisionGateAction, note?: string) => void;
 }) {
+    const { theme } = useUnistyles();
     const [note, setNote] = React.useState('');
     const activeGate = gate && !gate.resolvedAt ? gate : undefined;
     const resolvedGate = gate && gate.resolvedAt ? gate : undefined;
@@ -156,6 +157,7 @@ export function DelegationDecisionGateCard({
                                     onChangeText={setNote}
                                     editable={!busy}
                                     placeholder={t('delegation.decisionNotePlaceholder')}
+                                    placeholderTextColor={theme.colors.textSecondary}
                                     style={styles.input}
                                     maxLength={2000}
                                     accessibilityLabel={t('delegation.decisionNoteLabel')}
