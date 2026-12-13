@@ -4,9 +4,11 @@ import { t } from '@/text';
 import {
     SPLIT_DEFAULT_GAP,
     clampSplitRatio,
+    resolveEffectiveDropZone,
     type SplitDividerRect,
     type SplitDropZone,
     type SplitLeafRect,
+    type SplitPaneNode,
 } from './splitPaneTree';
 import {
     registerSplitPaneDropZone,
@@ -275,11 +277,13 @@ function dropZonePreviewStyle(zone: SplitDropZone): React.CSSProperties {
 
 export const SplitPaneDropOverlay = React.memo(function SplitPaneDropOverlay({
     parentRootId,
+    layoutRoot,
     leaf,
     activeDrag,
     onDropTab,
 }: {
     parentRootId: string;
+    layoutRoot: SplitPaneNode;
     leaf: SplitLeafRect;
     activeDrag: SplitTabDragPayload | null;
     onDropTab: (payload: SplitTabDragPayload, targetPaneId: string, zone: SplitDropZone) => void;
@@ -311,17 +315,19 @@ export const SplitPaneDropOverlay = React.memo(function SplitPaneDropOverlay({
         });
     }, [canSplitSelf, isRelevantDrag, leaf.pane.id, parentRootId]);
 
-    const isSelfSoleTab = Boolean(
-        activeDrag
-        && activeDrag.sourcePaneId === leaf.pane.id
-        && leaf.pane.tabIds.length <= 1,
-    );
+    // Share the exact effective-operation rule with `moveTabInSplitTree` so preview and
+    // commit always match (e.g. degrading multi-tab splits to merge at SPLIT_MAX_LEAVES
+    // while retaining valid sole-tab edge relocations) (V3R1-P2-11).
+    const effectiveZone: SplitDropZone | null = React.useMemo(() => {
+        if (!isRelevantDrag || !activeDrag || !hoveredZone) return null;
+        return resolveEffectiveDropZone(layoutRoot, activeDrag.tabId, leaf.pane.id, hoveredZone);
+    }, [activeDrag, hoveredZone, isRelevantDrag, layoutRoot, leaf.pane.id]);
 
     return (
         <div
             ref={ref}
             data-testid={`split-pane-drop-overlay-${leaf.pane.id}`}
-            data-hovered-zone={hoveredZone ?? undefined}
+            data-hovered-zone={effectiveZone ?? undefined}
             style={{
                 position: 'absolute',
                 left: leaf.x,
@@ -335,12 +341,12 @@ export const SplitPaneDropOverlay = React.memo(function SplitPaneDropOverlay({
                 overflow: 'hidden',
             }}
         >
-            {isRelevantDrag && hoveredZone && !isSelfSoleTab && (
+            {isRelevantDrag && effectiveZone && (
                 <div
-                    data-testid={`split-pane-drop-preview-${leaf.pane.id}-${hoveredZone}`}
+                    data-testid={`split-pane-drop-preview-${leaf.pane.id}-${effectiveZone}`}
                     style={{
                         position: 'absolute',
-                        ...dropZonePreviewStyle(hoveredZone),
+                        ...dropZonePreviewStyle(effectiveZone),
                         borderRadius: 14,
                         border: `2px dashed ${c.accent}`,
                         background: c.surfaceSelected,
@@ -365,7 +371,7 @@ export const SplitPaneDropOverlay = React.memo(function SplitPaneDropOverlay({
                             whiteSpace: 'nowrap',
                         }}
                     >
-                        {dropZoneLabel(hoveredZone)}
+                        {dropZoneLabel(effectiveZone)}
                     </span>
                 </div>
             )}

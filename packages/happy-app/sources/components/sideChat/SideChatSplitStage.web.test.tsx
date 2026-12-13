@@ -335,4 +335,108 @@ describe('SideChatSplitStage (Full-stage Orca horizontal & vertical free split)'
         act(() => { (document.querySelector('[data-testid=sidechat-collapse-split]') as HTMLButtonElement).click(); });
         expect(onCollapse).toHaveBeenCalledTimes(1);
     });
+
+    it('keeps open side sessions mounted across maximize and collapse, stamps logical pane IDs, restores keyboard focus on close, and keeps drop preview aligned at max leaves (V3R1-P1-4, V3R1-P2-4/7/11/12)', async () => {
+        let mountCount = 0;
+        let unmountCount = 0;
+        const activeHistory: boolean[] = [];
+        function ProbeSession({ id, active }: { id: string; active: boolean }) {
+            activeHistory.push(active);
+            React.useEffect(() => {
+                mountCount += 1;
+                return () => { unmountCount += 1; };
+            }, []);
+            return <div data-testid={`live-probe-${id}`} data-active={String(active)}>live:{id}</div>;
+        }
+
+        const reportedMainRects: MainPaneBodyRect[] = [];
+        const renderStage = (visible = true) => (
+            <SideChatSplitStage
+                parentRootSessionId="parent-1"
+                parentExecutionSessionId="parent-1"
+                parentConversationSessionIds={['parent-1']}
+                parentSession={mocks.sessions['parent-1']}
+                visible={visible}
+                active={visible}
+                canShowFilePanel
+                onOpenFiles={vi.fn()}
+                onOpenCapabilities={vi.fn()}
+                renderEmbeddedSession={(id, opts) => <ProbeSession id={id} active={opts?.active ?? true} />}
+                onTransferAnnotationsToTarget={vi.fn(async () => true)}
+                stageWidth={1200}
+                stageHeight={800}
+                onMainPaneRectChange={rect => reportedMainRects.push(rect)}
+                onCollapseSplit={vi.fn()}
+            />
+        );
+
+        act(() => root.render(renderStage(true)));
+        expect(mountCount).toBe(1);
+        expect(unmountCount).toBe(0);
+        expect(reportedMainRects.at(-1)?.paneId).toBe(MAIN_SESSION_PANE_ID);
+
+        // Logical stage + pane IDs match between pane chrome header and sibling body (V3R1-P1-4, V3R1-P2-8)
+        const sideBody = document.querySelector('[data-testid=sidechat-workspace]') as HTMLDivElement;
+        const sidePaneId = sideBody.getAttribute('data-split-pane')!;
+        const sideChrome = document.querySelector(`[data-testid=split-pane-chrome-${sidePaneId}]`) as HTMLDivElement;
+        expect(sideBody.getAttribute('data-split-stage')).toBe('parent-1');
+        expect(sideChrome.getAttribute('data-split-stage')).toBe('parent-1');
+        expect(sideChrome.getAttribute('data-split-pane')).toBe(sidePaneId);
+
+        // Maximizing Main hides side session via display:none + active=false WITHOUT unmounting it (V3R1-P2-4)
+        act(() => { (document.querySelector(`[data-testid=split-pane-maximize-${MAIN_SESSION_PANE_ID}]`) as HTMLButtonElement).click(); });
+        expect(mountCount).toBe(1);
+        expect(unmountCount).toBe(0);
+        expect(sideBody.style.display).toBe('none');
+        expect(activeHistory.at(-1)).toBe(false);
+
+        // Restoring Main makes side session visible and active again without remount
+        act(() => { (document.querySelector(`[data-testid=split-pane-maximize-${MAIN_SESSION_PANE_ID}]`) as HTMLButtonElement).click(); });
+        expect(sideBody.style.display).toBe('flex');
+        expect(activeHistory.at(-1)).toBe(true);
+
+        // Collapsing the split stage (`visible={false}`) keeps live session mounted hidden without unmounting (V3R1-P2-4)
+        act(() => root.render(renderStage(false)));
+        expect(mountCount).toBe(1);
+        expect(unmountCount).toBe(0);
+        expect(activeHistory.at(-1)).toBe(false);
+        act(() => root.render(renderStage(true)));
+        expect(mountCount).toBe(1);
+        expect(unmountCount).toBe(0);
+        expect(activeHistory.at(-1)).toBe(true);
+
+        // Keyboard-closing an active tab restores DOM focus to the surviving tab instead of document.body (V3R1-P2-12)
+        const store = useSideChatWorkspaceStore.getState();
+        let extraDraft!: ReturnType<typeof store.openNewDraft>;
+        act(() => {
+            extraDraft = store.openNewDraft('parent-1', { agent: 'claude', title: 'Draft Focus' }, sidePaneId);
+        });
+        const closeBtn = document.querySelector(`[data-testid="sidechat-tab-close-${extraDraft.id}"]`) as HTMLButtonElement;
+        expect(closeBtn).not.toBeNull();
+        await act(async () => {
+            closeBtn.focus();
+            closeBtn.click();
+        });
+        const survivingTabBtn = document.querySelector('[data-testid="sidechat-tab-sc-session-side-live-1"]') as HTMLButtonElement;
+        expect(document.activeElement).toBe(survivingTabBtn);
+
+        // At SPLIT_MAX_LEAVES (6), hovering a multi-tab leaf's tab onto another pane's edge shows 'center' merge preview (V3R1-P2-11)
+        act(() => {
+            for (let i = 0; i < 4; i += 1) {
+                store.splitPaneWithLauncher('parent-1', MAIN_SESSION_PANE_ID, 'horizontal', '打开面板');
+            }
+            store.openNewDraft('parent-1', { agent: 'claude', title: 'Multi 2' }, sidePaneId);
+        });
+        const multiDraftId = useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs.at(-1)!.id;
+        const multiDragMeta = mocks.draggableTabs.get(multiDraftId)!;
+        act(() => {
+            mocks.activeDrag = { type: 'paws-split-tab-drag', ...multiDragMeta };
+            for (const l of mocks.dragListeners) l(mocks.activeDrag);
+        });
+        act(() => {
+            mocks.dropZones.get(MAIN_SESSION_PANE_ID)?.onZoneChange?.('bottom');
+        });
+        expect(document.querySelector(`[data-testid=split-pane-drop-preview-${MAIN_SESSION_PANE_ID}-center]`)).not.toBeNull();
+        expect(document.querySelector(`[data-testid=split-pane-drop-preview-${MAIN_SESSION_PANE_ID}-bottom]`)).toBeNull();
+    });
 });

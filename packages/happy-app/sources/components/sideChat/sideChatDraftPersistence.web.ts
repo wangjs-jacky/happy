@@ -5,22 +5,32 @@ import {
     writeDeviceStorageKey,
 } from '@/persistence/deviceStorage';
 import { accountRuntimeCurrent, accountStorageId } from '@/auth/accountRuntime';
-import { isSplitPaneNode, type SplitPaneNode } from './splitPaneTree';
 import {
     doesSideChatReceiptMatchText,
     hashSideChatSubmittedText,
     isPersistedSideChatDraft,
+    isPersistedUtilityTab,
     isSideChatFirstTurnReceipt,
+    parsePersistedSideChatLayoutSnapshot,
     type PersistedSideChatDraft,
+    type PersistedSideChatLayoutSnapshot,
+    type PersistedUtilityTab,
     type SideChatFirstTurnReceipt,
 } from './sideChatDraftPersistence.shared';
 
-export type { PersistedSideChatDraft, SideChatFirstTurnReceipt };
+export type {
+    PersistedSideChatDraft,
+    PersistedSideChatLayoutSnapshot,
+    PersistedUtilityTab,
+    SideChatFirstTurnReceipt,
+};
 export {
     doesSideChatReceiptMatchText,
     hashSideChatSubmittedText,
     isPersistedSideChatDraft,
+    isPersistedUtilityTab,
     isSideChatFirstTurnReceipt,
+    parsePersistedSideChatLayoutSnapshot,
 };
 
 const KEY_PREFIX = 'side-chat-drafts-v1:';
@@ -157,29 +167,31 @@ export async function retireSideChatFirstTurnReceipt(submissionId: string): Prom
     await writeDeviceStorageKey(store, key, null);
 }
 
-/** Loads the persisted recursive split layout tree for `parentRootId` in the current account namespace. */
-export function loadPersistedSideChatLayout(parentRootId: string): SplitPaneNode | null {
+/** Loads the persisted split layout + utility tab descriptors for `parentRootId` (V3R1-P1-1). */
+export function loadPersistedSideChatLayout(parentRootId: string): PersistedSideChatLayoutSnapshot | null {
     if (!accountRuntimeCurrent() || !parentRootId) return null;
     try {
         const raw = getDraftStorage().getString(`${LAYOUT_KEY_PREFIX}${parentRootId}`);
         if (!raw) return null;
-        const parsed = JSON.parse(raw);
-        return isSplitPaneNode(parsed) ? parsed : null;
+        return parsePersistedSideChatLayoutSnapshot(JSON.parse(raw));
     } catch {
         return null;
     }
 }
 
-/** Saves or clears the recursive split layout tree for `parentRootId` in the current account namespace. */
-export function savePersistedSideChatLayout(parentRootId: string, layout: SplitPaneNode | null): void {
+/** Saves or clears the persisted split layout + utility tab descriptors for `parentRootId` (V3R1-P1-1). */
+export function savePersistedSideChatLayout(
+    parentRootId: string,
+    snapshot: PersistedSideChatLayoutSnapshot | null,
+): void {
     if (!accountRuntimeCurrent() || !parentRootId) return;
     try {
         const store = getDraftStorage();
         const key = `${LAYOUT_KEY_PREFIX}${parentRootId}`;
-        if (!layout) {
+        if (!snapshot) {
             store.delete(key);
         } else {
-            store.set(key, JSON.stringify(layout));
+            store.set(key, JSON.stringify(snapshot));
         }
     } catch {
         // Best-effort layout persistence.

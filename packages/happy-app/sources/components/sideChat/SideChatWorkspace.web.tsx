@@ -75,10 +75,13 @@ import {
 import {
     computeSplitLayout,
     createInitialSplitTree,
+    findPaneById,
+    listLeaves,
     MAIN_SESSION_PANE_ID,
     MAIN_SESSION_TAB_ID,
     SPLIT_DEFAULT_GAP,
     type SplitDropZone,
+    type SplitLeafNode,
     type SplitLeafRect,
 } from './splitPaneTree';
 import {
@@ -144,7 +147,7 @@ function SideChatLauncherView({
     active: boolean;
     canShowFilePanel: boolean;
     linkedCount: number;
-    primaryButtonRef?: React.RefObject<HTMLButtonElement | null>;
+    primaryButtonRef?: React.Ref<HTMLButtonElement>;
     onCreateSideChat: () => void;
     onOpenFiles: (mode: 'allFiles' | 'changes') => void;
     onOpenCapabilities: () => void;
@@ -1423,6 +1426,7 @@ function SideChatDraftView({
                         isSending={tab.materializing}
                         isSendDisabled={sendDisabled}
                         editable={!tab.materializing}
+                        paneVisible={active}
                         compact={compactDraftComposer}
                         maxInputHeight={maxInputHeight}
                         maxContextHeight={maxContextHeight}
@@ -2086,6 +2090,8 @@ export function SideChatWorkspace({
     canShowFilePanel,
     onOpenFiles,
     onOpenCapabilities,
+    renderFilesPane,
+    renderCapabilitiesPane,
     renderEmbeddedSession,
     onTransferAnnotationsToTarget,
     onReturnAnnotationsToParent,
@@ -2122,6 +2128,7 @@ export function SideChatWorkspace({
     const openNewDraft = useSideChatWorkspaceStore(state => state.openNewDraft);
     const openSessionTab = useSideChatWorkspaceStore(state => state.openSessionTab);
     const openLinkedTab = useSideChatWorkspaceStore(state => state.openLinkedTab);
+    const openFilesTab = useSideChatWorkspaceStore(state => state.openFilesTab);
     const setActiveTab = useSideChatWorkspaceStore(state => state.setActiveTab);
     const updateDraft = useSideChatWorkspaceStore(state => state.updateDraft);
     const closeTab = useSideChatWorkspaceStore(state => state.closeTab);
@@ -2529,6 +2536,66 @@ export function SideChatWorkspace({
                     onCreateNew={handleCreateSideChat}
                 />
             )}
+
+            {activeTab?.kind === 'files' && (
+                renderFilesPane ? (
+                    <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                        {renderFilesPane(activeTab.mode, nextMode => {
+                            openFilesTab(
+                                parentRootSessionId,
+                                t(nextMode === 'changes' ? 'sideChat.diffItem' : 'sideChat.filesItem'),
+                                nextMode,
+                            );
+                        })}
+                    </div>
+                ) : (
+                    <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+                        <button
+                            type="button"
+                            onClick={() => onOpenFiles(activeTab.mode)}
+                            style={{
+                                border: `1px solid ${c.divider}`,
+                                borderRadius: 10,
+                                padding: '8px 14px',
+                                background: c.surfaceHigh,
+                                color: c.text,
+                                font: 'inherit',
+                                fontSize: 13,
+                                cursor: 'pointer',
+                            }}
+                        >
+                            {t(activeTab.mode === 'changes' ? 'sideChat.diffItem' : 'sideChat.filesItem')}
+                        </button>
+                    </div>
+                )
+            )}
+
+            {activeTab?.kind === 'capabilities' && (
+                renderCapabilitiesPane ? (
+                    <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                        {renderCapabilitiesPane()}
+                    </div>
+                ) : (
+                    <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+                        <button
+                            type="button"
+                            onClick={onOpenCapabilities}
+                            style={{
+                                border: `1px solid ${c.divider}`,
+                                borderRadius: 10,
+                                padding: '8px 14px',
+                                background: c.surfaceHigh,
+                                color: c.text,
+                                font: 'inherit',
+                                fontSize: 13,
+                                cursor: 'pointer',
+                            }}
+                        >
+                            {t('sideChat.capabilitiesItem')}
+                        </button>
+                    </div>
+                )
+            )}
         </div>
     );
 }
@@ -2548,6 +2615,7 @@ export function SideChatSplitStage({
     parentConversationSessionIds,
     parentSession,
     active,
+    visible = true,
     canShowFilePanel,
     onOpenFiles,
     onOpenCapabilities,
@@ -2562,6 +2630,8 @@ export function SideChatSplitStage({
     renderCapabilitiesPane,
     onCollapseSplit,
 }: SideChatSplitStageProps) {
+    const stageVisible = visible !== false;
+    const effectiveActive = active && stageVisible;
     const { theme } = useUnistyles();
     const c = theme.colors;
     const allSessions = useAllSessions();
@@ -2605,7 +2675,10 @@ export function SideChatSplitStage({
     const setMaximizedPane = useSideChatWorkspaceStore(state => state.setMaximizedPane);
 
     const reconciledOrphansRef = React.useRef<string | null>(null);
+    const tabStripRefs = React.useRef(new Map<string, HTMLDivElement | null>());
     const tabRefs = React.useRef(new Map<string, HTMLButtonElement | null>());
+    const launcherPrimaryRefs = React.useRef(new Map<string, HTMLButtonElement | null>());
+    const pendingFocusRestoreRef = React.useRef(false);
     const [hoveredTabId, setHoveredTabId] = React.useState<string | null>(null);
     const [hoveredAction, setHoveredAction] = React.useState<string | null>(null);
 
@@ -2699,7 +2772,7 @@ export function SideChatSplitStage({
         };
     }, [parentSession]);
 
-    const handleCloseTab = React.useCallback(async (tabId: string) => {
+    const handleCloseTab = React.useCallback(async (tabId: string, restoreFocus = false) => {
         if (tabId === MAIN_SESSION_TAB_ID) return;
         const currentWs = useSideChatWorkspaceStore.getState().workspaces[parentRootSessionId];
         const target = currentWs?.tabs.find(tab => tab.id === tabId);
@@ -2738,11 +2811,13 @@ export function SideChatSplitStage({
                 if (!latestTarget || latestTarget.materializing) return;
                 if (annotationDraftStore.getSnapshot(latestTarget.draftKey).length > 0) return;
                 clearTransferredForTarget(parentRootSessionId, latestTarget.draftKey);
+                pendingFocusRestoreRef.current = restoreFocus;
                 closeTab(parentRootSessionId, tabId, t('sideChat.openPanel'));
             });
             return;
         }
 
+        pendingFocusRestoreRef.current = restoreFocus;
         closeTab(parentRootSessionId, tabId, t('sideChat.openPanel'));
     }, [closeTab, parentRootSessionId, returnDraftAnnotationsToCurrentParent, updateDraft]);
 
@@ -2753,6 +2828,38 @@ export function SideChatSplitStage({
     const focusedPaneId = workspace?.focusedPaneId ?? MAIN_SESSION_PANE_ID;
     const maximizedPaneId = workspace?.maximizedPaneId ?? null;
 
+    const revealPaneTab = React.useCallback((paneId: string, tabId: string) => {
+        const el = tabRefs.current.get(tabId);
+        if (!el) return;
+        const strip = tabStripRefs.current.get(paneId);
+        if (strip && strip.clientWidth > 0 && el.offsetWidth > 0) {
+            const left = el.offsetLeft;
+            const right = left + el.offsetWidth;
+            if (left < strip.scrollLeft) {
+                strip.scrollLeft = left;
+            } else if (right > strip.scrollLeft + strip.clientWidth) {
+                strip.scrollLeft = right - strip.clientWidth;
+            }
+            return;
+        }
+        el.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }, []);
+
+    // Restore keyboard focus cleanly to the surviving tab (or fallback launcher) after keyboard close (V3R1-P2-12).
+    React.useEffect(() => {
+        if (!pendingFocusRestoreRef.current || !stageVisible) return;
+        pendingFocusRestoreRef.current = false;
+        const survivingPane = findPaneById(layoutRoot, focusedPaneId) ?? listLeaves(layoutRoot)[0];
+        const targetTabId = survivingPane?.activeTabId;
+        if (!survivingPane || !targetTabId) return;
+        const targetTab = tabById.get(targetTabId);
+        const focusTarget = survivingPane.tabIds.length === 1 && targetTab?.kind === 'launcher'
+            ? (launcherPrimaryRefs.current.get(survivingPane.id) ?? tabRefs.current.get(targetTabId))
+            : tabRefs.current.get(targetTabId);
+        focusTarget?.focus({ preventScroll: true });
+        revealPaneTab(survivingPane.id, targetTabId);
+    }, [focusedPaneId, layoutRoot, revealPaneTab, stageVisible, tabById, workspace?.activeTabId]);
+
     const computed = React.useMemo(
         () => computeSplitLayout(layoutRoot, stageWidth, stageHeight, {
             gap: SPLIT_DEFAULT_GAP,
@@ -2762,26 +2869,32 @@ export function SideChatSplitStage({
     );
 
     // Sync Main Chat's exact body rectangle so SessionView positions `desktop-workspace-main`
-    // cleanly without ever unmounting or losing state.
+    // cleanly without ever unmounting or losing state. Suppress reporting while stage is collapsed (V3R1-P2-4).
     const mainLeafRect = React.useMemo(
         () => computed.leaves.find(leaf => leaf.pane.tabIds.includes(MAIN_SESSION_TAB_ID)) ?? null,
         [computed.leaves],
     );
     const lastReportedMainRectRef = React.useRef<MainPaneBodyRect | null>(null);
     React.useLayoutEffect(() => {
+        if (!stageVisible) {
+            lastReportedMainRectRef.current = null;
+            return;
+        }
         const next: MainPaneBodyRect = mainLeafRect && mainLeafRect.pane.activeTabId === MAIN_SESSION_TAB_ID
             ? {
                 visible: true,
+                paneId: mainLeafRect.pane.id,
                 x: mainLeafRect.x,
                 y: mainLeafRect.y + PANE_HEADER_HEIGHT,
                 width: mainLeafRect.width,
                 height: Math.max(0, mainLeafRect.height - PANE_HEADER_HEIGHT),
             }
-            : { visible: false, x: 0, y: 0, width: 0, height: 0 };
+            : { visible: false, paneId: mainLeafRect?.pane.id, x: 0, y: 0, width: 0, height: 0 };
         const prev = lastReportedMainRectRef.current;
         if (
             prev
             && prev.visible === next.visible
+            && prev.paneId === next.paneId
             && prev.x === next.x
             && prev.y === next.y
             && prev.width === next.width
@@ -2791,7 +2904,7 @@ export function SideChatSplitStage({
         }
         lastReportedMainRectRef.current = next;
         onMainPaneRectChange(next);
-    }, [mainLeafRect, onMainPaneRectChange]);
+    }, [mainLeafRect, onMainPaneRectChange, stageVisible]);
 
     // Identify the top-rightmost visible pane for hosting the global "Collapse split" action.
     const topRightPaneId = React.useMemo(() => {
@@ -2804,19 +2917,26 @@ export function SideChatSplitStage({
         }).pane.id;
     }, [computed.leaves]);
 
-    // Build flat active non-main tab entries sorted by tab.id so dragging an active live
-    // side chat or draft into a newly split pane NEVER unmounts its React subtree!
+    // Build flat active non-main tab entries across ALL open leaves (not just visible leaves),
+    // sorted by tab.id so dragging across panes, maximizing another pane, or collapsing the
+    // split panel NEVER unmounts open side sessions or cancels in-flight dictation (V3R1-P2-4).
     const activeNonMainEntries = React.useMemo(() => {
-        const entries: Array<{ tab: SideChatTab; leaf: SplitLeafRect }> = [];
+        const visibleById = new Map<string, SplitLeafRect>();
         for (const leaf of computed.leaves) {
-            const activeId = leaf.pane.activeTabId;
+            visibleById.set(leaf.pane.id, leaf);
+        }
+        const entries: Array<{ tab: SideChatTab; pane: SplitLeafNode; visibleLeaf: SplitLeafRect | null }> = [];
+        for (const pane of listLeaves(layoutRoot)) {
+            const activeId = pane.activeTabId;
             if (!activeId || activeId === MAIN_SESSION_TAB_ID) continue;
             const tab = tabById.get(activeId);
-            if (tab) entries.push({ tab, leaf });
+            if (tab) {
+                entries.push({ tab, pane, visibleLeaf: visibleById.get(pane.id) ?? null });
+            }
         }
         entries.sort((a, b) => a.tab.id.localeCompare(b.tab.id));
         return entries;
-    }, [computed.leaves, tabById]);
+    }, [computed.leaves, layoutRoot, tabById]);
 
     const handleDropTab = React.useCallback(
         (payload: SplitTabDragPayload, targetPaneId: string, zone: SplitDropZone) => {
@@ -2868,16 +2988,20 @@ export function SideChatSplitStage({
     return (
         <div
             data-testid="sidechat-split-stage"
+            data-split-stage={parentRootSessionId}
+            aria-hidden={!stageVisible || undefined}
+            {...(!stageVisible ? { inert: true } as any : {})}
             style={{
                 position: 'absolute',
                 inset: 0,
                 overflow: 'hidden',
                 pointerEvents: 'none',
                 color: c.text,
+                ...(stageVisible ? {} : { display: 'none' }),
             }}
         >
             {/* Layer 1: Leaf glass cards + draggable Orca pane headers (zIndex 1; Main body sits at zIndex 2) */}
-            {computed.leaves.map(leaf => {
+            {stageVisible && computed.leaves.map(leaf => {
                 const pane = leaf.pane;
                 const isPaneFocused = pane.id === focusedPaneId;
                 const isPaneMaximized = maximizedPaneId === pane.id;
@@ -2906,18 +3030,23 @@ export function SideChatSplitStage({
                     const nextId = pane.tabIds[nextIndex];
                     setPaneActiveTab(parentRootSessionId, pane.id, nextId);
                     tabRefs.current.get(nextId)?.focus({ preventScroll: true });
+                    revealPaneTab(pane.id, nextId);
+                };
+
+                const activatePaneFocus = () => {
+                    if (pane.activeTabId) {
+                        setPaneActiveTab(parentRootSessionId, pane.id, pane.activeTabId);
+                    }
                 };
 
                 return (
                     <div
                         key={pane.id}
                         data-testid={`split-pane-chrome-${pane.id}`}
+                        data-split-stage={parentRootSessionId}
                         data-split-pane={pane.id}
-                        onMouseDown={() => {
-                            if (pane.activeTabId) {
-                                setPaneActiveTab(parentRootSessionId, pane.id, pane.activeTabId);
-                            }
-                        }}
+                        onMouseDownCapture={activatePaneFocus}
+                        onFocusCapture={activatePaneFocus}
                         style={{
                             position: 'absolute',
                             left: leaf.x,
@@ -2953,6 +3082,7 @@ export function SideChatSplitStage({
                             }}
                         >
                             <div
+                                ref={el => { tabStripRefs.current.set(pane.id, el); }}
                                 style={{
                                     flex: 1,
                                     minWidth: 0,
@@ -2986,9 +3116,12 @@ export function SideChatSplitStage({
                                             tabRef={el => { tabRefs.current.set(tabId, el); }}
                                             onHoverEnter={() => setHoveredTabId(tabId)}
                                             onHoverLeave={() => setHoveredTabId(curr => (curr === tabId ? null : curr))}
-                                            onSelect={() => setPaneActiveTab(parentRootSessionId, pane.id, tabId)}
+                                            onSelect={() => {
+                                                setPaneActiveTab(parentRootSessionId, pane.id, tabId);
+                                                revealPaneTab(pane.id, tabId);
+                                            }}
                                             onKeyDown={handlePaneTabKeyDown}
-                                            onClose={() => { void handleCloseTab(tabId); }}
+                                            onClose={wasFocused => { void handleCloseTab(tabId, wasFocused); }}
                                             onDropAnnotations={(sourceSessionId, annotationIds, target) => {
                                                 void onTransferAnnotationsToTarget(sourceSessionId, annotationIds, target);
                                             }}
@@ -3070,42 +3203,52 @@ export function SideChatSplitStage({
                 );
             })}
 
-            {/* Layer 2: Flat non-remounting active non-main tab bodies keyed by tab.id (zIndex 3) */}
-            {activeNonMainEntries.map(({ tab, leaf }) => {
-                const pane = leaf.pane;
-                const isPaneActive = active && pane.id === focusedPaneId;
-                const bodyTop = leaf.y + PANE_HEADER_HEIGHT;
-                const bodyHeight = Math.max(0, leaf.height - PANE_HEADER_HEIGHT);
+            {/* Layer 2: Flat non-remounting active non-main tab bodies keyed by tab.id (zIndex 3).
+                Hidden panes stay mounted with display:none + inert + active=false across maximize and collapse (V3R1-P2-4). */}
+            {activeNonMainEntries.map(({ tab, pane, visibleLeaf }) => {
+                const isBodyVisible = stageVisible && visibleLeaf !== null;
+                const isBodyActive = effectiveActive && isBodyVisible;
+                const isLauncherActive = isBodyActive && pane.id === focusedPaneId;
+                const bodyLeft = visibleLeaf ? visibleLeaf.x : 0;
+                const bodyTop = visibleLeaf ? visibleLeaf.y + PANE_HEADER_HEIGHT : 0;
+                const bodyWidth = visibleLeaf ? visibleLeaf.width : 0;
+                const bodyHeight = visibleLeaf ? Math.max(0, visibleLeaf.height - PANE_HEADER_HEIGHT) : 0;
+                const activateBodyFocus = () => setPaneActiveTab(parentRootSessionId, pane.id, tab.id);
                 return (
                     <div
                         key={tab.id}
                         data-testid="sidechat-workspace"
+                        data-split-stage={parentRootSessionId}
                         data-split-pane={pane.id}
                         data-split-tab={tab.id}
-                        onMouseDown={() => setPaneActiveTab(parentRootSessionId, pane.id, tab.id)}
+                        aria-hidden={!isBodyVisible || undefined}
+                        {...(!isBodyVisible ? { inert: true } as any : {})}
+                        onMouseDownCapture={activateBodyFocus}
+                        onFocusCapture={activateBodyFocus}
                         style={{
                             position: 'absolute',
-                            left: leaf.x,
+                            left: bodyLeft,
                             top: bodyTop,
-                            width: leaf.width,
+                            width: bodyWidth,
                             height: bodyHeight,
                             zIndex: 3,
                             borderBottomLeftRadius: 20,
                             borderBottomRightRadius: 20,
                             overflow: 'hidden',
-                            display: 'flex',
+                            display: isBodyVisible ? 'flex' : 'none',
                             flexDirection: 'column',
                             background: 'transparent',
-                            pointerEvents: 'auto',
+                            pointerEvents: isBodyVisible ? 'auto' : 'none',
                             boxSizing: 'border-box',
                         }}
                     >
                         {tab.kind === 'launcher' && (
                             <SideChatLauncherView
                                 parentRootSessionId={parentRootSessionId}
-                                active={isPaneActive}
+                                active={isLauncherActive}
                                 canShowFilePanel={canShowFilePanel}
                                 linkedCount={linkedSessions.length}
+                                primaryButtonRef={el => { launcherPrimaryRefs.current.set(pane.id, el); }}
                                 onCreateSideChat={() => openNewDraft(parentRootSessionId, draftDefaults(), pane.id)}
                                 onOpenFiles={mode => {
                                     if (renderFilesPane) {
@@ -3144,7 +3287,7 @@ export function SideChatSplitStage({
                                 parentConversationSessionIds={parentConversationSessionIds}
                                 parentSession={parentSession}
                                 tab={tab}
-                                active={active}
+                                active={isBodyActive}
                                 onTransferAnnotationsToTarget={onTransferAnnotationsToTarget}
                                 onReturnAnnotationsToParent={onReturnAnnotationsToParent}
                             />
@@ -3154,11 +3297,11 @@ export function SideChatSplitStage({
                                 parentRootSessionId={parentRootSessionId}
                                 tab={tab}
                                 liveSession={linkedById.get(tab.sessionId)}
-                                active={active}
+                                active={isBodyActive}
                                 renderEmbeddedSession={renderEmbeddedSession}
                                 onTransferAnnotationsToTarget={onTransferAnnotationsToTarget}
                                 onReturnAnnotationsToParent={onReturnAnnotationsToParent}
-                                onCloseTab={() => { void handleCloseTab(tab.id); }}
+                                onCloseTab={() => { void handleCloseTab(tab.id, true); }}
                             />
                         )}
                         {tab.kind === 'linked' && (
@@ -3190,7 +3333,7 @@ export function SideChatSplitStage({
             })}
 
             {/* Layer 3: Draggable Horizontal (左右) & Vertical (上下) Split Dividers (zIndex 12) */}
-            {computed.dividers.map(divider => (
+            {stageVisible && computed.dividers.map(divider => (
                 <SplitStageDivider
                     key={divider.splitId}
                     divider={divider}
@@ -3200,10 +3343,11 @@ export function SideChatSplitStage({
             ))}
 
             {/* Layer 4: 5-Zone Orca Tab Drop Overlay (active ONLY during tab drags; zIndex 25) */}
-            {computed.leaves.map(leaf => (
+            {stageVisible && computed.leaves.map(leaf => (
                 <SplitPaneDropOverlay
                     key={leaf.pane.id}
                     parentRootId={parentRootSessionId}
+                    layoutRoot={layoutRoot}
                     leaf={leaf}
                     activeDrag={activeTabDrag}
                     onDropTab={handleDropTab}

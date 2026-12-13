@@ -4,6 +4,7 @@ import type { Session } from '@/sync/storageTypes';
 
 export type MainPaneBodyRect = {
     visible: boolean;
+    paneId?: string;
     x: number;
     y: number;
     width: number;
@@ -23,6 +24,8 @@ export type SideChatWorkspaceProps = {
     canShowFilePanel: boolean;
     onOpenFiles: (mode: 'allFiles' | 'changes') => void;
     onOpenCapabilities: () => void;
+    renderFilesPane?: (mode: 'changes' | 'allFiles', onModeChange: (mode: 'changes' | 'allFiles') => void) => React.ReactNode;
+    renderCapabilitiesPane?: () => React.ReactNode;
     renderEmbeddedSession: (sessionId: string, options?: { active?: boolean }) => React.ReactNode;
     onTransferAnnotationsToTarget: (
         sourceSessionId: string,
@@ -36,12 +39,12 @@ export type SideChatWorkspaceProps = {
 };
 
 export type SideChatSplitStageProps = SideChatWorkspaceProps & {
+    /** False when split panel is collapsed; keeps side sessions mounted hidden without losing scroll or dictation (V3R1-P2-4). */
+    visible?: boolean;
     stageWidth: number;
     stageHeight: number;
     paneSurfaceColor?: string;
     onMainPaneRectChange: (rect: MainPaneBodyRect) => void;
-    renderFilesPane?: (mode: 'changes' | 'allFiles', onModeChange: (mode: 'changes' | 'allFiles') => void) => React.ReactNode;
-    renderCapabilitiesPane?: () => React.ReactNode;
     onCollapseSplit: () => void;
 };
 

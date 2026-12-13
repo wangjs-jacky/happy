@@ -26,6 +26,7 @@ vi.mock('./sideChatDraftPersistence', () => ({
 }));
 
 import { useSideChatWorkspaceStore } from './useSideChatWorkspaceStore';
+import { findPaneByTabId, listLeaves, MAIN_SESSION_PANE_ID, MAIN_SESSION_TAB_ID } from './splitPaneTree';
 
 function makeSideSession(id: string, parentSessionId: string, promotedAt?: number): Session {
     return {
@@ -250,5 +251,111 @@ describe('useSideChatWorkspaceStore', () => {
         store.updateDraft('parent-1', restored.id, { agent: 'claude' });
         const unlocked = useSideChatWorkspaceStore.getState().workspaces['parent-1'].tabs[0];
         expect(unlocked.kind === 'sidechat-draft' && unlocked.agent === 'claude' && unlocked.launchRequestId !== originalLaunchId).toBe(true);
+    });
+
+    it('restores vertical split ratio, live side chats, promoted tabs, and utility tabs after reload (V3R1-P1-1)', () => {
+        const store = useSideChatWorkspaceStore.getState();
+        const live = makeSideSession('side-live-1', 'parent-1');
+        const promoted = makeSideSession('side-promoted-2', 'parent-1', 5000);
+        store.syncPersistedSideChats('parent-1', [live, promoted], '打开面板');
+        store.openSessionTab('parent-1', promoted);
+        store.openFilesTab('parent-1', '文件', 'changes');
+
+        // Move live side chat below Main (vertical split) and resize to 0.70
+        store.moveTabToPane('parent-1', 'sc-session-side-live-1', MAIN_SESSION_PANE_ID, 'bottom');
+        const layoutBefore = useSideChatWorkspaceStore.getState().workspaces['parent-1'].layout;
+        expect(layoutBefore.type).toBe('split');
+        if (layoutBefore.type !== 'split') throw new Error('expected split');
+        const verticalSplit = layoutBefore.direction === 'vertical'
+            ? layoutBefore
+            : layoutBefore.first.type === 'split' && layoutBefore.first.direction === 'vertical'
+                ? layoutBefore.first
+                : layoutBefore.second.type === 'split' && layoutBefore.second.direction === 'vertical'
+                    ? layoutBefore.second
+                    : null;
+        expect(verticalSplit).not.toBeNull();
+        store.resizeSplit('parent-1', verticalSplit!.id, 0.70, true);
+
+        // Simulate reload: reset in-memory store, receive an early empty sync before live sessions arrive, then hydrate live sessions
+        store.resetForTest();
+        store.syncPersistedSideChats('parent-1', [], '打开面板');
+        store.syncPersistedSideChats('parent-1', [live, promoted], '打开面板');
+
+        const restoredWs = useSideChatWorkspaceStore.getState().workspaces['parent-1'];
+        expect(restoredWs.tabs.some(t => t.kind === 'files' && t.mode === 'changes')).toBe(true);
+        expect(restoredWs.tabs.some(t => t.id === 'sc-session-side-live-1')).toBe(true);
+        expect(restoredWs.tabs.some(t => t.id === 'sc-session-side-promoted-2')).toBe(true);
+        expect(restoredWs.pendingPersistedLayout).toBeNull();
+
+        // Find the restored vertical branch and verify its exact 0.70 ratio survived reload!
+        const findVertical = (node: any): any => {
+            if (node.type === 'leaf') return null;
+            if (node.direction === 'vertical') return node;
+            return findVertical(node.first) ?? findVertical(node.second);
+        };
+        const restoredVertical = findVertical(restoredWs.layout);
+        expect(restoredVertical).not.toBeNull();
+        expect(restoredVertical.ratio).toBeCloseTo(0.70, 2);
+    });
+
+    it('routes implicit annotation transfer to surviving leaf successor after closing middle tab B from A/B/C (V3R1-P1-2)', () => {
+        const store = useSideChatWorkspaceStore.getState();
+        const a = store.openNewDraft('parent-1', { agent: 'claude', title: 'Draft A' });
+        const b = store.openNewDraft('parent-1', { agent: 'codex', title: 'Draft B' });
+        const c = store.openNewDraft('parent-1', { agent: 'claude', title: 'Draft C' });
+        store.setActiveTab('parent-1', b.id);
+        store.closeTab('parent-1', b.id, '打开面板');
+
+        const ws = useSideChatWorkspaceStore.getState().workspaces['parent-1'];
+        const leaf = findPaneByTabId(ws.layout, c.id)!;
+        expect(leaf.activeTabId).toBe(c.id);
+        expect(ws.activeTabId).toBe(c.id);
+        expect(ws.activeTabId).not.toBe(a.id);
+
+        const target = store.getOrCreateAnnotationTarget('parent-1', { agent: 'claude', title: 'New' });
+        expect(target.tabId).toBe(c.id);
+        expect(target.targetKey).toBe(c.draftKey);
+    });
+
+    it('reveals hidden panes on explicit nav, clears stale maximize on sole-tab close, persists tab selection, and focuses side pane initially (V3R1-P2-1/2/3/6/7)', () => {
+        const store = useSideChatWorkspaceStore.getState();
+        store.syncPersistedSideChats('parent-1', [], '打开面板');
+        // V3R1-P2-7: initial launch focuses the side launcher pane, not Main
+        const initWs = useSideChatWorkspaceStore.getState().workspaces['parent-1'];
+        expect(initWs.focusedPaneId).not.toBe(MAIN_SESSION_PANE_ID);
+
+        const d1 = store.openNewDraft('parent-1', { agent: 'claude', title: 'Draft 1' });
+        const d2 = store.openNewDraft('parent-1', { agent: 'codex', title: 'Draft 2' });
+        // Select older tab d1 and verify reload preserves d1 as active (V3R1-P2-6)
+        store.setActiveTab('parent-1', d1.id);
+        store.resetForTest();
+        store.syncPersistedSideChats('parent-1', [], '打开面板');
+        const afterReload = useSideChatWorkspaceStore.getState().workspaces['parent-1'];
+        const reloadedLeaf = findPaneByTabId(afterReload.layout, d1.id)!;
+        expect(reloadedLeaf.activeTabId).toBe(d1.id);
+
+        // Maximize Main, then explicitly navigate to d2 -> must unmaximize to reveal d2 (V3R1-P2-2)
+        store.setMaximizedPane('parent-1', MAIN_SESSION_PANE_ID);
+        expect(useSideChatWorkspaceStore.getState().workspaces['parent-1'].maximizedPaneId).toBe(MAIN_SESSION_PANE_ID);
+        store.setActiveTab('parent-1', d2.id);
+        expect(useSideChatWorkspaceStore.getState().workspaces['parent-1'].maximizedPaneId).toBeNull();
+        expect(useSideChatWorkspaceStore.getState().workspaces['parent-1'].maximized).toBe(false);
+
+        // Split d2 into its own leaf, maximize that leaf, then call revealMainPane -> unmaximizes and reveals Main (V3R1-P2-1)
+        store.moveTabToPane('parent-1', d2.id, MAIN_SESSION_PANE_ID, 'bottom');
+        const d2Pane = findPaneByTabId(useSideChatWorkspaceStore.getState().workspaces['parent-1'].layout, d2.id)!;
+        store.setMaximizedPane('parent-1', d2Pane.id);
+        store.revealMainPane('parent-1');
+        expect(useSideChatWorkspaceStore.getState().workspaces['parent-1'].maximizedPaneId).toBeNull();
+        expect(useSideChatWorkspaceStore.getState().workspaces['parent-1'].focusedPaneId).toBe(MAIN_SESSION_PANE_ID);
+
+        // Maximize d2's sole-tab leaf, then close d2 -> must clear maximized & repair focusedPaneId (V3R1-P2-3)
+        store.setMaximizedPane('parent-1', d2Pane.id);
+        store.closeTab('parent-1', d2.id, '打开面板');
+        const afterClose = useSideChatWorkspaceStore.getState().workspaces['parent-1'];
+        expect(afterClose.maximized).toBe(false);
+        expect(afterClose.maximizedPaneId).toBeNull();
+        expect(listLeaves(afterClose.layout).some(leaf => leaf.id === afterClose.focusedPaneId)).toBe(true);
+        expect(findPaneByTabId(afterClose.layout, MAIN_SESSION_TAB_ID)).not.toBeNull();
     });
 });

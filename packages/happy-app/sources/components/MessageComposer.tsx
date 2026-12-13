@@ -163,6 +163,8 @@ interface MessageComposerProps {
     maxInputHeight?: number;
     /** Cap context-chip strip height with internal vertical scroll in short panes (V2R1-P2-8). */
     maxContextHeight?: number;
+    /** False when the hosting split pane / tab is hidden so voice dictation stops & finalizes cleanly (V3R1-P1-3). */
+    paneVisible?: boolean;
 }
 
 export interface MessageComposerHandle extends MultiTextInputHandle {
@@ -757,6 +759,15 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
         // (outside sidechat-workspace) are owned by that frame and never stolen by Main (V2R2-P1-5).
         const PANE_SELECTOR = '[data-split-pane], [data-testid="sidechat-workspace"], [data-testid="desktop-right-panel"], [data-testid="desktop-right-panel-motion"], [data-testid="desktop-workspace-main"]';
         const RIGHT_FRAME_SELECTOR = '[data-testid="sidechat-split-stage"], [data-testid="desktop-right-panel"], [data-testid="desktop-right-panel-motion"]';
+        const getLogicalSplitPaneId = (el: Element | null): string | null => {
+            const paneEl = el?.closest('[data-split-pane]');
+            const paneId = paneEl?.getAttribute('data-split-pane');
+            if (!paneEl || !paneId) return null;
+            const stageId = paneEl.getAttribute('data-split-stage')
+                ?? paneEl.closest('[data-split-stage]')?.getAttribute('data-split-stage')
+                ?? '';
+            return `${stageId}::${paneId}`;
+        };
         const ownsFileDropTarget = (e: DragEvent): boolean => {
             const composerPane = composerElement.closest(PANE_SELECTOR);
             let targetElement = e.target instanceof Element ? e.target : null;
@@ -765,6 +776,17 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
                 && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)
                 && (e.clientX > 0 || e.clientY > 0)) {
                 targetElement = document.elementFromPoint(e.clientX, e.clientY);
+            }
+            // Compare stage-scoped logical split pane IDs so drops on a pane's sibling
+            // tab header route to that pane's composer while gaps, outer chrome, and
+            // panes without composers stay unowned (V3R1-P2-8).
+            const targetLogicalPane = getLogicalSplitPaneId(targetElement);
+            const composerLogicalPane = getLogicalSplitPaneId(composerElement);
+            if (targetLogicalPane !== null) {
+                return composerLogicalPane !== null && composerLogicalPane === targetLogicalPane;
+            }
+            if (composerLogicalPane !== null) {
+                return false;
             }
             const targetPane = targetElement?.closest(PANE_SELECTOR) ?? null;
             if (targetPane) {
@@ -950,6 +972,7 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
         composerContentRef,
         selection: inputState.selection,
         disabled: Boolean(props.isSending) || !isEditable,
+        paneVisible: props.paneVisible,
         onBeforeStart: props.onDismissPrediction,
     });
 

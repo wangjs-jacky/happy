@@ -1,11 +1,19 @@
-import type { SplitPaneNode } from './splitPaneTree';
-import type { PersistedSideChatDraft, SideChatFirstTurnReceipt } from './sideChatDraftPersistence.shared';
+import type {
+    PersistedSideChatDraft,
+    PersistedSideChatLayoutSnapshot,
+    PersistedUtilityTab,
+    SideChatFirstTurnReceipt,
+} from './sideChatDraftPersistence.shared';
 export {
     doesSideChatReceiptMatchText,
     hashSideChatSubmittedText,
     isPersistedSideChatDraft,
+    isPersistedUtilityTab,
     isSideChatFirstTurnReceipt,
+    parsePersistedSideChatLayoutSnapshot,
     type PersistedSideChatDraft,
+    type PersistedSideChatLayoutSnapshot,
+    type PersistedUtilityTab,
     type SideChatFirstTurnReceipt,
 } from './sideChatDraftPersistence.shared';
 
@@ -30,8 +38,8 @@ export async function recordSideChatFirstTurnReceipt(_receiptOrSubmissionId: Sid
 
 export async function retireSideChatFirstTurnReceipt(_submissionId: string): Promise<void> {}
 
-export function loadPersistedSideChatLayout(_parentRootId: string): SplitPaneNode | null {
+export function loadPersistedSideChatLayout(_parentRootId: string): PersistedSideChatLayoutSnapshot | null {
     return null;
 }
 
-export function savePersistedSideChatLayout(_parentRootId: string, _layout: SplitPaneNode | null): void {}
+export function savePersistedSideChatLayout(_parentRootId: string, _snapshot: PersistedSideChatLayoutSnapshot | null): void {}

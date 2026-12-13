@@ -400,9 +400,42 @@ export function splitPaneWithNewTab(
 }
 
 /**
+ * Computes the effective drop operation shared identically between drag preview overlays
+ * and commit-time `moveTabInSplitTree` so preview and result never disagree (V3R1-P2-11):
+ * - Returns `null` for no-op drops (same-pane center without reorder, sole-tab self-edge split,
+ *   or edge split onto own pane when already at SPLIT_MAX_LEAVES).
+ * - Preserves sole-tab relocations even at SPLIT_MAX_LEAVES (net leaf delta is 0).
+ * - Falls back to `'center'` when splitting from a multi-tab pane would exceed SPLIT_MAX_LEAVES.
+ */
+export function resolveEffectiveDropZone(
+    root: SplitPaneNode,
+    tabId: string,
+    targetPaneId: string,
+    requestedZone: SplitDropZone,
+): SplitDropZone | null {
+    const sourcePane = findPaneByTabId(root, tabId);
+    const targetPane = findPaneById(root, targetPaneId);
+    if (!sourcePane || !targetPane) return null;
+
+    if (requestedZone === 'center') {
+        return sourcePane.id === targetPane.id ? null : 'center';
+    }
+
+    if (sourcePane.id === targetPane.id && sourcePane.tabIds.length <= 1) {
+        return null;
+    }
+
+    const willCreateNetNewLeaf = sourcePane.tabIds.length > 1;
+    if (willCreateNetNewLeaf && listLeaves(root).length >= SPLIT_MAX_LEAVES) {
+        return sourcePane.id === targetPane.id ? null : 'center';
+    }
+
+    return requestedZone;
+}
+
+/**
  * Moves an existing tab across panes or splits `targetPaneId` on one of its 4 edges.
- * Enforces self-split prevention (dragging the sole tab of pane A onto pane A's edge is a no-op)
- * and automatically collapses any source pane left empty after moving.
+ * Enforces self-split prevention and shares effective drop semantics with previews (V3R1-P2-11).
  */
 export function moveTabInSplitTree(
     root: SplitPaneNode,
@@ -421,22 +454,29 @@ export function moveTabInSplitTree(
         return { root, paneId: sourcePane?.id ?? targetPaneId, moved: false };
     }
 
-    if (zone === 'center') {
-        if (sourcePane.id === targetPane.id) {
-            const currentIdx = sourcePane.tabIds.indexOf(tabId);
-            if (options?.insertIndex === undefined || options.insertIndex === currentIdx) {
-                return { root: setPaneActiveTab(root, sourcePane.id, tabId), paneId: sourcePane.id, moved: false };
-            }
-            const nextIds = sourcePane.tabIds.filter(id => id !== tabId);
-            const bounded = Math.max(0, Math.min(nextIds.length, options.insertIndex));
-            nextIds.splice(bounded, 0, tabId);
-            const next = updateLeaf(root, sourcePane.id, leaf => ({
-                ...leaf,
-                tabIds: nextIds,
-                activeTabId: tabId,
-            }));
-            return { root: next, paneId: sourcePane.id, moved: true };
+    // Same-pane tab reorder uses explicit insertIndex with zone === 'center'.
+    if (zone === 'center' && sourcePane.id === targetPane.id) {
+        const currentIdx = sourcePane.tabIds.indexOf(tabId);
+        if (options?.insertIndex === undefined || options.insertIndex === currentIdx) {
+            return { root: setPaneActiveTab(root, sourcePane.id, tabId), paneId: sourcePane.id, moved: false };
         }
+        const nextIds = sourcePane.tabIds.filter(id => id !== tabId);
+        const bounded = Math.max(0, Math.min(nextIds.length, options.insertIndex));
+        nextIds.splice(bounded, 0, tabId);
+        const next = updateLeaf(root, sourcePane.id, leaf => ({
+            ...leaf,
+            tabIds: nextIds,
+            activeTabId: tabId,
+        }));
+        return { root: next, paneId: sourcePane.id, moved: true };
+    }
+
+    const effectiveZone = resolveEffectiveDropZone(root, tabId, targetPaneId, zone);
+    if (!effectiveZone) {
+        return { root, paneId: sourcePane.id, moved: false };
+    }
+
+    if (effectiveZone === 'center') {
         // Move from sourcePane to targetPane's tab list.
         let next = updateLeaf(root, sourcePane.id, leaf => {
             const idx = leaf.tabIds.indexOf(tabId);
@@ -458,20 +498,8 @@ export function moveTabInSplitTree(
         return { root: collapsed, paneId: targetPane.id, moved: true };
     }
 
-    // Directional edge split ('left' | 'right' | 'top' | 'bottom').
-    if (sourcePane.id === targetPane.id && sourcePane.tabIds.length <= 1) {
-        // Dragging the sole tab of a pane onto its own edge is a clean no-op.
-        return { root, paneId: sourcePane.id, moved: false };
-    }
-
-    const willCreateNetNewLeaf = sourcePane.tabIds.length > 1;
-    if (willCreateNetNewLeaf && listLeaves(root).length >= SPLIT_MAX_LEAVES) {
-        // Fall back to center merge when already at max leaves.
-        return moveTabInSplitTree(root, tabId, targetPaneId, 'center', { createId });
-    }
-
-    const direction: SplitDirection = zone === 'left' || zone === 'right' ? 'horizontal' : 'vertical';
-    const placement: SplitPlacement = zone === 'left' || zone === 'top' ? 'before' : 'after';
+    const direction: SplitDirection = effectiveZone === 'left' || effectiveZone === 'right' ? 'horizontal' : 'vertical';
+    const placement: SplitPlacement = effectiveZone === 'left' || effectiveZone === 'top' ? 'before' : 'after';
 
     // 1. Remove tab from sourcePane first (keeping targetPane alive if it still has other tabs).
     const withoutSourceTab = updateLeaf(root, sourcePane.id, leaf => {
@@ -600,17 +628,55 @@ export function computeSplitLayout(
     const leaves: SplitLeafRect[] = [];
     const dividers: SplitDividerRect[] = [];
 
+    // Precompute recursive subtree minimum width & height (including internal gaps) so nested
+    // splits never crush inner leaves below SPLIT_MIN_PANE_WIDTH / SPLIT_MIN_PANE_HEIGHT (V3R1-P2-5).
+    const minCache = new WeakMap<SplitPaneNode, { minWidth: number; minHeight: number }>();
+    const getSubtreeMin = (node: SplitPaneNode): { minWidth: number; minHeight: number } => {
+        const cached = minCache.get(node);
+        if (cached) return cached;
+        let result: { minWidth: number; minHeight: number };
+        if (node.type === 'leaf') {
+            result = { minWidth: minW, minHeight: minH };
+        } else {
+            const firstMin = getSubtreeMin(node.first);
+            const secondMin = getSubtreeMin(node.second);
+            result = node.direction === 'horizontal'
+                ? {
+                    minWidth: firstMin.minWidth + secondMin.minWidth + gap,
+                    minHeight: Math.max(firstMin.minHeight, secondMin.minHeight),
+                }
+                : {
+                    minWidth: Math.max(firstMin.minWidth, secondMin.minWidth),
+                    minHeight: firstMin.minHeight + secondMin.minHeight + gap,
+                };
+        }
+        minCache.set(node, result);
+        return result;
+    };
+
+    const allocateAxis = (usable: number, ratio: number, firstMinReq: number, secondMinReq: number): number => {
+        if (usable <= 0) return 0;
+        const requiredTotal = firstMinReq + secondMinReq;
+        if (usable >= requiredTotal) {
+            const desired = Math.round(usable * clampSplitRatio(ratio));
+            return Math.max(firstMinReq, Math.min(usable - secondMinReq, desired));
+        }
+        // Impossible fit (container smaller than combined subtree minima): allocate proportionally
+        // by minimum requirement so no nested leaf is starved to 0px.
+        if (requiredTotal <= 0) return Math.round(usable * 0.5);
+        return Math.max(0, Math.min(usable, Math.round(usable * (firstMinReq / requiredTotal))));
+    };
+
     const walk = (node: SplitPaneNode, x: number, y: number, w: number, h: number) => {
         if (node.type === 'leaf') {
             leaves.push({ pane: node, x, y, width: Math.max(0, w), height: Math.max(0, h) });
             return;
         }
+        const firstMin = getSubtreeMin(node.first);
+        const secondMin = getSubtreeMin(node.second);
         if (node.direction === 'horizontal') {
             const usable = Math.max(0, w - gap);
-            let firstW = Math.round(usable * clampSplitRatio(node.ratio));
-            if (usable >= minW * 2) {
-                firstW = Math.max(minW, Math.min(usable - minW, firstW));
-            }
+            const firstW = allocateAxis(usable, node.ratio, firstMin.minWidth, secondMin.minWidth);
             const secondW = Math.max(0, usable - firstW);
             dividers.push({
                 splitId: node.id,
@@ -629,10 +695,7 @@ export function computeSplitLayout(
             walk(node.second, x + firstW + gap, y, secondW, h);
         } else {
             const usable = Math.max(0, h - gap);
-            let firstH = Math.round(usable * clampSplitRatio(node.ratio));
-            if (usable >= minH * 2) {
-                firstH = Math.max(minH, Math.min(usable - minH, firstH));
-            }
+            const firstH = allocateAxis(usable, node.ratio, firstMin.minHeight, secondMin.minHeight);
             const secondH = Math.max(0, usable - firstH);
             dividers.push({
                 splitId: node.id,

@@ -26,6 +26,7 @@ import { getTransferredAnnotations, pinAnnotationDisplayNumbers, recordTransferr
 import { decodePersistedComposerDraft, encodePersistedComposerDraft, type ComposerReference } from '@/sync/composerReferences';
 import { BringBackComposer, guardDirtyBringBackEditor, useBringBackSnippets, prepareBringBackMessage, restoreBringBackSnippets } from '@/components/sideChat/BringBackComposer';
 import { SideChatSplitStage, SideChatWorkspace, type MainPaneBodyRect } from '@/components/sideChat/SideChatWorkspace';
+import { findPaneByTabId, MAIN_SESSION_TAB_ID } from '@/components/sideChat/splitPaneTree';
 import { MainChatAnnotationDropZone } from '@/components/sideChat/MainChatAnnotationDropZone';
 import { SideChatHostContext } from '@/components/sideChat/SideChatHostContext';
 import { useSideChatWorkspaceStore } from '@/components/sideChat/useSideChatWorkspaceStore';
@@ -790,9 +791,13 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     const pinScope = React.useMemo(() => [sessionId], [sessionId]);
     const { isPinned, togglePinned } = useSessionManagementPreferences(pinScope, { prune: false });
     const [desktopMainWidth, setDesktopMainWidth] = React.useState(0);
+    const [desktopMainHeight, setDesktopMainHeight] = React.useState(0);
     const [workspaceRowWidth, setWorkspaceRowWidth] = React.useState(0);
     const [workspaceRowHeight, setWorkspaceRowHeight] = React.useState(0);
     const [orcaMainPaneRect, setOrcaMainPaneRect] = React.useState<MainPaneBodyRect | null>(null);
+    const orcaMainPaneRectRef = React.useRef<MainPaneBodyRect | null>(null);
+    orcaMainPaneRectRef.current = orcaMainPaneRect;
+    const desktopMainRef = React.useRef<View>(null);
     const [rightDrawerOpen, setRightDrawerOpen] = React.useState(false);
     const [organizerOpen, setOrganizerOpen] = React.useState(false);
     const {
@@ -1065,14 +1070,14 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     const canShowSideChatPanel = Platform.OS === 'web' && desktopRightPanelAvailable && !props.embedded && isSideChatSourceSupported;
     const sideChatMaximized = useSideChatWorkspaceStore(state => Boolean(state.workspaces[sideChatRootId]?.maximized));
     const sideChatMaximizedActive = showDesktopRightPanel && desktopPanelMode === 'sideChat' && canShowSideChatPanel && sideChatMaximized;
-    const orcaSplitStageActive = Platform.OS === 'web'
-        && showDesktopRightPanel
+    const orcaSplitStageMounted = Platform.OS === 'web'
         && desktopPanelMode === 'sideChat'
         && canShowSideChatPanel
         && Boolean(session)
         && !subagentSelection
         && !fileWorkspaceOpen
         && !desktopMotionWorkspace;
+    const orcaSplitStageActive = orcaSplitStageMounted && showDesktopRightPanel;
     React.useEffect(() => {
         if (!orcaSplitStageActive) {
             setOrcaMainPaneRect(null);
@@ -1083,15 +1088,40 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         if (rect.visible && rect.width > 0) {
             setDesktopMainWidth(current => (current === rect.width ? current : rect.width));
         }
+        if (rect.visible && rect.height > 0) {
+            setDesktopMainHeight(current => (current === rect.height ? current : rect.height));
+        }
     }, []);
+    // Track pointer & keyboard focus inside externally rendered Main Chat so clicking the
+    // Main transcript or tabbing into Main updates `focusedPaneId` and disarms Launcher shortcuts (V3R1-P2-7).
+    React.useEffect(() => {
+        if (Platform.OS !== 'web' || !orcaSplitStageActive) return;
+        const el = desktopMainRef.current as unknown as HTMLElement | null;
+        if (!el || typeof el.addEventListener !== 'function') return;
+        const focusMainPane = () => {
+            const store = useSideChatWorkspaceStore.getState();
+            const ws = store.workspaces[sideChatRootId];
+            const paneId = orcaMainPaneRectRef.current?.paneId
+                ?? (ws ? findPaneByTabId(ws.layout, MAIN_SESSION_TAB_ID)?.id : undefined);
+            if (paneId) {
+                store.setPaneActiveTab(sideChatRootId, paneId, MAIN_SESSION_TAB_ID);
+            }
+        };
+        el.addEventListener('pointerdown', focusMainPane, true);
+        el.addEventListener('focusin', focusMainPane, true);
+        return () => {
+            el.removeEventListener('pointerdown', focusMainPane, true);
+            el.removeEventListener('focusin', focusMainPane, true);
+        };
+    }, [orcaSplitStageActive, sideChatRootId]);
     React.useEffect(() => {
         if (props.embedded) return;
-        const active = showDesktopRightPanel && desktopPanelMode === 'sideChat' && canShowSideChatPanel && !orcaSplitStageActive;
+        const active = showDesktopRightPanel && desktopPanelMode === 'sideChat' && canShowSideChatPanel && !orcaSplitStageMounted;
         setLayoutWideRightPanel?.(active);
         return () => {
             setLayoutWideRightPanel?.(false);
         };
-    }, [canShowSideChatPanel, desktopPanelMode, orcaSplitStageActive, props.embedded, setLayoutWideRightPanel, showDesktopRightPanel]);
+    }, [canShowSideChatPanel, desktopPanelMode, orcaSplitStageMounted, props.embedded, setLayoutWideRightPanel, showDesktopRightPanel]);
     const handledFileRequest = React.useRef<string | null>(null);
     React.useEffect(() => {
         const request = props.fileOpenRequest;
@@ -1129,6 +1159,13 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         if (zenMode) toggleLayoutRightSidebar();
         else setDesktopRightPanelCollapsed(false);
     }, [canShowSideChatPanel, setDesktopRightPanelCollapsed, subagentInspector, toggleLayoutRightSidebar, zenMode]);
+
+    // Reveal Main Chat in Orca split mode whenever an action hosted in Files or Capabilities
+    // targets Main's overlay or composer (e.g. file diff view, Quick Prompt insert/run) (V3R1-P2-1).
+    const revealMainPane = React.useCallback(() => {
+        if (!orcaSplitStageMounted) return;
+        useSideChatWorkspaceStore.getState().revealMainPane(sideChatRootId);
+    }, [orcaSplitStageMounted, sideChatRootId]);
 
     const focusSideChatTab = React.useCallback((tabId: string, targetSessionId?: string) => {
         if (!canShowSideChatPanel) return;
@@ -1491,6 +1528,9 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
             : 'chat';
 
     const pushOverlay = React.useCallback((entry: OverlayEntry) => {
+        if (entry.kind !== 'none') {
+            revealMainPane();
+        }
         setOverlayHistory((prev) => {
             const truncated = prev.stack.slice(0, prev.cursor + 1);
             truncated.push(entry);
@@ -1501,7 +1541,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                 immediate: false,
             };
         });
-    }, []);
+    }, [revealMainPane]);
 
     const handleSidebarFilePress = React.useCallback((file: GitFileStatus) => {
         if (file.status === 'deleted') return;
@@ -1879,6 +1919,16 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         })
         : 0;
 
+    const mainPaneHiddenBySplit = Boolean(
+        (orcaSplitStageActive && orcaMainPaneRect !== null && !orcaMainPaneRect.visible)
+        || (fileWorkspaceOpen && fileWorkspace?.maximized)
+        || (desktopMotionWorkspace && motionLayout.chatCollapsed)
+        || (!orcaSplitStageActive && sideChatMaximizedActive),
+    );
+    const effectivePaneActive = props.secondaryPane
+        ? Boolean(props.paneActive ?? true) && isFocused
+        : isFocused && !mainPaneHiddenBySplit;
+
     const mainContent = (
         <>
             {Platform.OS === 'web' && <MotionArtifactPanel sessionId={sessionId} mode="request" />}
@@ -1981,11 +2031,12 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                             conversationRootId={sideChatRootId}
                             conversationSessionIds={props.conversationSessionIds}
                             secondaryPane={props.secondaryPane}
-                            paneActive={props.paneActive ?? true}
+                            paneActive={effectivePaneActive}
                             routeOwner={routeOwner}
                             verifiedRouteOwnerEpoch={verifiedRouteOwnerEpoch}
                             session={session}
                             desktopMainWidth={desktopMainWidth}
+                            desktopMainHeight={desktopMainHeight}
                             tags={sessionTags}
                         />
                     </DesktopReadingWidthContext.Provider>
@@ -2057,7 +2108,12 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
             }} panelContent={panel}
             openAccessibilityLabel={directMotionProject ? t('motionWorkbench.title') : t('delegation.assistants')}
             closeAccessibilityLabel={t('common.back')} panelAccessibilityLabel={directMotionProject ? t('motionWorkbench.title') : compactPanelLabel}>
-            <View style={{ flex: 1, minWidth: 0, minHeight: 0 }} onLayout={event => setDesktopMainWidth(Math.round(event.nativeEvent.layout.width))}>{mainContent}</View>
+            <View style={{ flex: 1, minWidth: 0, minHeight: 0 }} onLayout={event => {
+                const width = Math.round(event.nativeEvent.layout.width);
+                const height = Math.round(event.nativeEvent.layout.height);
+                setDesktopMainWidth(current => (current === width ? current : width));
+                setDesktopMainHeight(current => (current === height ? current : height));
+            }}>{mainContent}</View>
         </RightSwipePanelHost>;
     }
 
@@ -2141,6 +2197,27 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     const orcaStageWidth = workspaceRowWidth || Math.max(0, windowWidth - (desktopLeftSidebarVisible ? desktopLeftSidebarWidth : 0));
     const orcaStageHeight = workspaceRowHeight || windowHeight;
 
+    const renderSplitFilesPane = canShowFilePanel ? (mode: 'changes' | 'allFiles', onModeChange: (nextMode: 'changes' | 'allFiles') => void) => (
+        <FilesSidebar
+            transparentBackground={dreamskin}
+            allFilesContent={fileWorkspace?.enabled ? <WorkspaceDirectoryTree sessionId={sessionId} /> : undefined}
+            mode={mode}
+            onAllFilesFilePress={handleAllFilesFilePress}
+            onFilePress={handleSidebarFilePress}
+            onModeChange={onModeChange}
+            selectedPath={mode === 'changes' ? scrollToFile : fileWorkspace?.snapshot.active ?? fileViewPath}
+            sessionId={sessionId}
+        />
+    ) : undefined;
+    const renderSplitCapabilitiesPane = () => (
+        <SessionRightPanelContent
+            composerHandleRef={sessionComposerHandleRef}
+            onRevealMain={revealMainPane}
+            sessionId={sessionId}
+            spaceAgent={null}
+        />
+    );
+
     // Desktop layout: chat + one independently collapsible capability panel, or full-stage
     // Orca recursive free-split workspace (horizontal + vertical splits + 4-edge tab drag)
     // when Side Chat is active. `desktop-workspace-main` stays mounted as Child #1 so
@@ -2153,9 +2230,20 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
             setWorkspaceRowHeight(current => current === height ? current : height);
         }} style={{ flex: 1, flexDirection: 'row', position: 'relative', backgroundColor: dreamskin ? 'transparent' : theme.colors.groupped.background }}>
             <View
+                ref={desktopMainRef}
+                {...(Platform.OS === 'web' && orcaSplitStageActive && orcaMainPaneRect?.paneId ? {
+                    dataSet: {
+                        splitStage: sideChatRootId,
+                        splitPane: orcaMainPaneRect.paneId,
+                    },
+                } as any : {})}
+                aria-hidden={mainPaneHiddenBySplit || undefined}
+                {...(Platform.OS === 'web' && mainPaneHiddenBySplit ? { inert: true } as any : {})}
                 onLayout={(event) => {
                     const width = Math.round(event.nativeEvent.layout.width);
+                    const height = Math.round(event.nativeEvent.layout.height);
                     setDesktopMainWidth((current) => current === width ? current : width);
+                    setDesktopMainHeight((current) => current === height ? current : height);
                 }}
                 style={[
                     workspaceStyles.desktopMain,
@@ -2304,7 +2392,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                             testID="desktop-right-panel-gap-resize-handle"
                         />
                     )}
-                    {subagentSelection ? <DesktopRightPanelFrame disableResize={sideChatMaximizedActive} surfaceColor={desktopPaneSurface} panelLabel={compactPanelLabel}>{inspectorPanel}</DesktopRightPanelFrame> : <DesktopRightPanel
+                    {orcaSplitStageMounted ? null : subagentSelection ? <DesktopRightPanelFrame disableResize={sideChatMaximizedActive} surfaceColor={desktopPaneSurface} panelLabel={compactPanelLabel}>{inspectorPanel}</DesktopRightPanelFrame> : <DesktopRightPanel
                         activeTab={desktopPanelMode}
                         collapseAccessibilityLabel={t('desktopWorkspace.hidePanel', {
                             panel: desktopPanelLabel,
@@ -2334,19 +2422,21 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                                     selectedPath={sidebarMode === 'changes' ? scrollToFile : fileWorkspace?.snapshot.active ?? fileViewPath}
                                     sessionId={sessionId}
                                 />
-                            ) : desktopPanelMode === 'sideChat' && !orcaSplitStageActive && canShowSideChatPanel && session ? (
+                            ) : desktopPanelMode === 'sideChat' && canShowSideChatPanel && session ? (
                                 <SideChatWorkspace
                                     parentRootSessionId={sideChatRootId}
                                     parentExecutionSessionId={sessionId}
                                     parentConversationSessionIds={props.conversationSessionIds}
                                     parentSession={session}
-                                    active={showDesktopRightPanel && !orcaSplitStageActive && desktopPanelMode === 'sideChat' && isFocused && !subagentSelection}
+                                    active={showDesktopRightPanel && desktopPanelMode === 'sideChat' && isFocused && !subagentSelection}
                                     canShowFilePanel={canShowFilePanel}
                                     onOpenFiles={(mode) => {
                                         setSidebarMode(mode);
                                         setDesktopPanelMode('files');
                                     }}
                                     onOpenCapabilities={() => setDesktopPanelMode('capabilities')}
+                                    renderFilesPane={renderSplitFilesPane}
+                                    renderCapabilitiesPane={renderSplitCapabilitiesPane}
                                     renderEmbeddedSession={renderEmbeddedSideChat}
                                     onTransferAnnotationsToTarget={transferAnnotationsToSideChat}
                                     onReturnAnnotationsToParent={returnAnnotationsToParent}
@@ -2354,6 +2444,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                             ) : (
                                 <SessionRightPanelContent
                                     composerHandleRef={sessionComposerHandleRef}
+                                    onRevealMain={revealMainPane}
                                     sessionId={sessionId}
                                     spaceAgent={null}
                                 />
@@ -2362,12 +2453,13 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                     </DesktopRightPanel>}
                 </View>
             </Animated.View>
-            {orcaSplitStageActive && session && (
+            {orcaSplitStageMounted && session && (
                 <SideChatSplitStage
                     parentRootSessionId={sideChatRootId}
                     parentExecutionSessionId={sessionId}
                     parentConversationSessionIds={props.conversationSessionIds}
                     parentSession={session}
+                    visible={orcaSplitStageActive}
                     active={orcaSplitStageActive && isFocused}
                     canShowFilePanel={canShowFilePanel}
                     onOpenFiles={(mode) => {
@@ -2382,25 +2474,8 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                     stageHeight={orcaStageHeight}
                     paneSurfaceColor={desktopPaneSurface}
                     onMainPaneRectChange={handleOrcaMainPaneRectChange}
-                    renderFilesPane={canShowFilePanel ? (mode, onModeChange) => (
-                        <FilesSidebar
-                            transparentBackground={dreamskin}
-                            allFilesContent={fileWorkspace?.enabled ? <WorkspaceDirectoryTree sessionId={sessionId} /> : undefined}
-                            mode={mode}
-                            onAllFilesFilePress={handleAllFilesFilePress}
-                            onFilePress={handleSidebarFilePress}
-                            onModeChange={onModeChange}
-                            selectedPath={mode === 'changes' ? scrollToFile : fileWorkspace?.snapshot.active ?? fileViewPath}
-                            sessionId={sessionId}
-                        />
-                    ) : undefined}
-                    renderCapabilitiesPane={() => (
-                        <SessionRightPanelContent
-                            composerHandleRef={sessionComposerHandleRef}
-                            sessionId={sessionId}
-                            spaceAgent={null}
-                        />
-                    )}
+                    renderFilesPane={renderSplitFilesPane}
+                    renderCapabilitiesPane={renderSplitCapabilitiesPane}
                     onCollapseSplit={() => setDesktopRightPanelCollapsed(true)}
                 />
             )}
@@ -2638,6 +2713,7 @@ function SessionViewLoaded({
     verifiedRouteOwnerEpoch,
     session,
     desktopMainWidth,
+    desktopMainHeight,
     composerHandleRef,
     onManageTags,
     onRemoveTag,
@@ -2654,6 +2730,7 @@ function SessionViewLoaded({
     verifiedRouteOwnerEpoch: number | null;
     session: Session;
     desktopMainWidth: number;
+    desktopMainHeight: number;
     composerHandleRef: React.RefObject<ChatComposerHandle | null>;
     onManageTags: () => void;
     onRemoveTag: (tagId: string) => void;
@@ -3274,6 +3351,17 @@ function SessionViewLoaded({
             usageData={usageData}
             alwaysShowContextSize={alwaysShowContextSize}
             zenMode={zenMode}
+            paneVisible={paneActive && isFocused}
+            maxInputHeight={
+                Platform.OS === 'web' && desktopMainHeight > 0 && desktopMainHeight < 760
+                    ? Math.max(48, Math.min(260, Math.floor(desktopMainHeight * 0.28)))
+                    : undefined
+            }
+            maxContextHeight={
+                Platform.OS === 'web' && desktopMainHeight > 0 && desktopMainHeight < 760
+                    ? Math.max(44, Math.min(140, Math.floor(desktopMainHeight * 0.18)))
+                    : undefined
+            }
             compact={
                 secondaryPane
                     ? (desktopMainWidth > 0 ? desktopMainWidth < 420 : true)

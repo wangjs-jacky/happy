@@ -14,7 +14,10 @@ import {
     replaceTabIdInSplitTree,
     resetSplitBranchRatio,
     resizeSplitBranch,
+    resolveEffectiveDropZone,
     SPLIT_MAX_LEAVES,
+    SPLIT_MIN_PANE_HEIGHT,
+    SPLIT_MIN_PANE_WIDTH,
     splitPaneWithNewTab,
     type SplitPaneNode,
 } from './splitPaneTree';
@@ -143,5 +146,97 @@ describe('splitPaneTree (Orca full-stage recursive horizontal + vertical splits)
         expect(detectSplitDropZone(480, 400, rect)).toBe('right');
         expect(detectSplitDropZone(300, 400, rect)).toBe('center');
         expect(detectSplitDropZone(120, 400, rect, false)).toBe('center');
+    });
+
+    it('clamps nested horizontal/vertical subtrees against recursive subtree minima and falls back proportionally when impossible (V3R1-P2-5)', () => {
+        // 3 horizontal leaves with a nested pair on the narrow (ratio=0.18) side at 1000px:
+        // subtree min for the pair is 220 + 10 + 220 = 450px, so ALL three leaves stay >= 220px!
+        const threeHoriz: SplitPaneNode = {
+            type: 'split',
+            id: 's-outer',
+            direction: 'horizontal',
+            ratio: 0.18,
+            first: {
+                type: 'split',
+                id: 's-inner',
+                direction: 'horizontal',
+                ratio: 0.5,
+                first: { type: 'leaf', id: 'p-1', tabIds: [MAIN_SESSION_TAB_ID], activeTabId: MAIN_SESSION_TAB_ID },
+                second: { type: 'leaf', id: 'p-2', tabIds: ['sc-1'], activeTabId: 'sc-1' },
+            },
+            second: { type: 'leaf', id: 'p-3', tabIds: ['sc-2'], activeTabId: 'sc-2' },
+        };
+        const layout = computeSplitLayout(threeHoriz, 1000, 700, { gap: 10 });
+        expect(layout.leaves).toHaveLength(3);
+        for (const leaf of layout.leaves) {
+            expect(leaf.width).toBeGreaterThanOrEqual(SPLIT_MIN_PANE_WIDTH);
+        }
+        const totalAllocated = layout.leaves.reduce((sum, l) => sum + l.width, 0) + layout.dividers.length * 10;
+        expect(totalAllocated).toBe(1000);
+
+        // Impossible fit (stage narrower than sum of minima) falls back proportionally without negative widths or overflow
+        const tight = computeSplitLayout(threeHoriz, 480, 300, { gap: 10 });
+        for (const leaf of tight.leaves) {
+            expect(leaf.width).toBeGreaterThan(0);
+            expect(leaf.x + leaf.width).toBeLessThanOrEqual(480);
+        }
+        const tightSum = tight.leaves.reduce((sum, l) => sum + l.width, 0) + tight.dividers.length * 10;
+        expect(tightSum).toBe(480);
+
+        // Same recursive subtree minima check on vertical axis
+        const threeVert: SplitPaneNode = {
+            type: 'split',
+            id: 'sv-outer',
+            direction: 'vertical',
+            ratio: 0.18,
+            first: {
+                type: 'split',
+                id: 'sv-inner',
+                direction: 'vertical',
+                ratio: 0.5,
+                first: { type: 'leaf', id: 'pv-1', tabIds: [MAIN_SESSION_TAB_ID], activeTabId: MAIN_SESSION_TAB_ID },
+                second: { type: 'leaf', id: 'pv-2', tabIds: ['sc-1'], activeTabId: 'sc-1' },
+            },
+            second: { type: 'leaf', id: 'pv-3', tabIds: ['sc-2'], activeTabId: 'sc-2' },
+        };
+        const vLayout = computeSplitLayout(threeVert, 900, 800, { gap: 10 });
+        for (const leaf of vLayout.leaves) {
+            expect(leaf.height).toBeGreaterThanOrEqual(SPLIT_MIN_PANE_HEIGHT);
+        }
+    });
+
+    it('shares resolveEffectiveDropZone between preview and commit at SPLIT_MAX_LEAVES (V3R1-P2-11)', () => {
+        const createId = makeIdGen();
+        let root: SplitPaneNode = createInitialSplitTree();
+        for (let i = 1; i < SPLIT_MAX_LEAVES; i += 1) {
+            const firstLeafId: string = listLeaves(root)[0].id;
+            root = splitPaneWithNewTab(root, firstLeafId, 'horizontal', `sc-${i}`, { createId }).root;
+        }
+        expect(listLeaves(root)).toHaveLength(SPLIT_MAX_LEAVES);
+
+        // Add a second tab to the first leaf so it becomes a multi-tab leaf
+        const leavesBefore = listLeaves(root);
+        const multiPane = leavesBefore[0];
+        const targetPane = leavesBefore[1];
+        const solePane = leavesBefore[2];
+        root = openTabInSplitTree(root, 'sc-extra', { targetPaneId: multiPane.id, createId }).root;
+
+        // Multi-tab leaf -> edge of another pane at SPLIT_MAX_LEAVES degrades to 'center' merge
+        expect(resolveEffectiveDropZone(root, 'sc-extra', targetPane.id, 'bottom')).toBe('center');
+        const multiMove = moveTabInSplitTree(root, 'sc-extra', targetPane.id, 'bottom', { createId });
+        expect(multiMove.moved).toBe(true);
+        expect(listLeaves(multiMove.root)).toHaveLength(SPLIT_MAX_LEAVES);
+        expect(findPaneByTabId(multiMove.root, 'sc-extra')?.id).toBe(targetPane.id);
+
+        // Multi-tab leaf -> own edge at SPLIT_MAX_LEAVES is blocked (returns null, no-op)
+        expect(resolveEffectiveDropZone(root, 'sc-extra', multiPane.id, 'right')).toBeNull();
+        expect(moveTabInSplitTree(root, 'sc-extra', multiPane.id, 'right', { createId }).moved).toBe(false);
+
+        // Sole-tab leaf -> edge of another pane at SPLIT_MAX_LEAVES is a net-0 relocation and keeps its edge split!
+        const soleTabId = solePane.tabIds[0];
+        expect(resolveEffectiveDropZone(root, soleTabId, targetPane.id, 'bottom')).toBe('bottom');
+        const soleMove = moveTabInSplitTree(root, soleTabId, targetPane.id, 'bottom', { createId });
+        expect(soleMove.moved).toBe(true);
+        expect(listLeaves(soleMove.root)).toHaveLength(SPLIT_MAX_LEAVES);
     });
 });

@@ -1,4 +1,41 @@
 import type { PortableForkAgent } from '@/sync/portableForkRuntime';
+import { isSplitPaneNode, type SplitPaneNode } from './splitPaneTree';
+
+export type PersistedUtilityTab =
+    | { id: string; kind: 'launcher'; title: string }
+    | { id: string; kind: 'linked'; title: string }
+    | { id: string; kind: 'files'; title: string; mode: 'changes' | 'allFiles' }
+    | { id: string; kind: 'capabilities'; title: string };
+
+export type PersistedSideChatLayoutSnapshot = {
+    version: 2;
+    layout: SplitPaneNode;
+    utilityTabs: PersistedUtilityTab[];
+};
+
+export function isPersistedUtilityTab(value: unknown): value is PersistedUtilityTab {
+    if (!value || typeof value !== 'object') return false;
+    const t = value as Record<string, unknown>;
+    if (typeof t.id !== 'string' || !t.id || typeof t.title !== 'string') return false;
+    if (t.kind === 'launcher' || t.kind === 'linked' || t.kind === 'capabilities') return true;
+    if (t.kind === 'files') return t.mode === 'changes' || t.mode === 'allFiles';
+    return false;
+}
+
+export function parsePersistedSideChatLayoutSnapshot(value: unknown): PersistedSideChatLayoutSnapshot | null {
+    if (!value || typeof value !== 'object') return null;
+    if (isSplitPaneNode(value)) {
+        return { version: 2, layout: value, utilityTabs: [] };
+    }
+    const candidate = value as Record<string, unknown>;
+    if (candidate.version === 2 && isSplitPaneNode(candidate.layout)) {
+        const utilityTabs = Array.isArray(candidate.utilityTabs)
+            ? candidate.utilityTabs.filter(isPersistedUtilityTab)
+            : [];
+        return { version: 2, layout: candidate.layout, utilityTabs };
+    }
+    return null;
+}
 
 export type SideChatSubmittedAnnotationRef = {
     id: string;
