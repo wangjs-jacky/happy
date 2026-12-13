@@ -552,6 +552,17 @@ export class ApiSessionClient extends EventEmitter {
         this.pendingMessageCallback = (message, isReplay) => {
             if (this.delegationRetiring) return;
             if (message.meta?.delegation) {
+                if (message.meta.expectedPortableContext) {
+                    const active = this.portableContextStore.getPublishedDescriptor();
+                    if (
+                        !this.portableContextEnabled
+                        || !active
+                        || active.id !== message.meta.expectedPortableContext.snapshotId
+                        || active.sha256 !== message.meta.expectedPortableContext.sha256
+                    ) {
+                        return;
+                    }
+                }
                 if (!message.localId || !this.delegationReporter || this.acceptedDelegationInputs.has(message.localId)
                     || !this.delegationReporter.acceptMessage(message)) return;
                 // Relay sequence deduplication and stable server localIds are

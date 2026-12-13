@@ -350,9 +350,11 @@ export async function createDaemonDelegationRuntime(input: {
             if (confirmedAttachedHistory) {
                 await options.persistAttachedHistory?.(confirmedAttachedHistory);
             }
-            // Re-verify mutable workspace branch/binding and parent history authority BEFORE the final
-            // coordinator assertCurrent() gate so cancellation, worker exit, or branch/parent drift cannot
-            // slip through an async window right before axios.post.
+            // 1. Run coordinator's async parent ownership/permission RPC FIRST so no async parent query
+            //    occurs AFTER final workspace branch and frozen history authority verification.
+            await options.assertCurrent();
+            // 2. Immediately re-verify mutable worktree branch/binding and parent history authority
+            //    (server snapshot + local store) after the async parent query completes.
             try {
                 if (options.workspace) {
                     await (input.verifyWorkspace ?? verifyDelegatedWorkspaceBinding)({
@@ -363,8 +365,9 @@ export async function createDaemonDelegationRuntime(input: {
                 }
                 await assertParentHistoryAuthority?.();
             } catch (error) { throw undelivered(error, 'Delegated pre-delivery verification failed'); }
-            // Preserve the coordinator's cancellation/exit classification immediately before synchronous encrypt + POST.
-            await options.assertCurrent();
+            // 3. Final SYNCHRONOUS cancellation/exit/worker check immediately before synchronous encrypt + POST.
+            //    Preserves DelegationCancelledBeforeDeliveryError with zero async gap before axios.post.
+            options.assertActive?.();
             let content: string;
             try {
                 assertSameWorker(childId, child);
@@ -372,7 +375,9 @@ export async function createDaemonDelegationRuntime(input: {
                     role: 'user', content: { type: 'text', text: prompt }, meta: {
                         sentFrom: 'paws-delegation', permissionMode: mode, permissionModeExplicit: true,
                         model: prepared.model, ...(prepared.effort ? { effort: prepared.effort } : {}),
-                        ...(options.appendSystemPrompt ? { appendSystemPrompt: options.appendSystemPrompt } : {}), delegation: options.delegation,
+                        ...(options.appendSystemPrompt ? { appendSystemPrompt: options.appendSystemPrompt } : {}),
+                        ...(confirmedAttachedHistory ? { expectedPortableContext: { snapshotId: confirmedAttachedHistory.snapshotId, sha256: confirmedAttachedHistory.sha256 } } : {}),
+                        delegation: options.delegation,
                     },
                 }));
             } catch (error) { throw undelivered(error, 'Delegated input could not be encrypted'); }

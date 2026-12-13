@@ -676,5 +676,105 @@ describe('delegated frozen parent history & deterministic map mounting', () => {
             sha256: legacySha,
             callSessionRpc: rpc,
         })).resolves.toMatchObject({ descriptor: { id: legacyArchive.snapshot.id } });
+
+        // 32 alternating mixed-availability attachments with server per-item 404 `retained` receipts
+        // must finish in EXACTLY 2 HTTP requests (never approaching the 60/min upload rate limit).
+        const mixed32Archive = {
+            snapshot: {
+                version: 1 as const,
+                id: '88888888-8888-4888-8888-888888888888',
+                rootSessionId: 'old-ancestor',
+                sourceSessionId: 'parent-x',
+                heads: [
+                    { sessionId: 'old-ancestor', afterSeq: 0, throughSeq: 32 },
+                    { sessionId: 'parent-x', afterSeq: 0, throughSeq: 1 },
+                ],
+                items: Array.from({ length: 32 }, (_, idx) => {
+                    const seq = idx + 1;
+                    return {
+                        id: `old-ancestor/${seq}/0`,
+                        sourceSessionId: 'old-ancestor',
+                        seq,
+                        role: 'tool' as const,
+                        text: `Historical attachment: mix-${seq}.png`,
+                        attachments: [{
+                            id: `old-ancestor/${seq}/0/attachment`,
+                            sourceSessionId: 'old-ancestor',
+                            ref: `sessions/old-ancestor/attachments/mix-${seq}.png`,
+                            name: `mix-${seq}.png`,
+                            size: 128,
+                            kind: 'image' as const,
+                            mimeType: 'image/png',
+                            encrypted: true,
+                        }],
+                    };
+                }),
+            },
+            blobKeys: { 'old-ancestor': encodeBase64(key) },
+        };
+        const mixed32Sha = sha256(JSON.stringify(mixed32Archive));
+        const existing32 = new Set<string>();
+        for (let seq = 1; seq <= 32; seq += 1) {
+            const ref = `sessions/old-ancestor/attachments/mix-${seq}.png`;
+            if (seq % 2 === 1) {
+                existing32.add(`old-ancestor\0${ref}`);
+            } else {
+                existing32.add(`parent-x\0sessions/parent-x/attachments/retained-${sha256(`old-ancestor\0${ref}`)}`);
+            }
+        }
+        vi.mocked(axios.post).mockReset();
+        vi.mocked(axios.post).mockImplementation(async (_url: string, body: unknown) => {
+            const req = body as { attachments: Array<{ sourceSessionId: string; ref: string }> };
+            const okItems = req.attachments
+                .filter(a => existing32.has(`${a.sourceSessionId}\0${a.ref}`))
+                .map(a => ({
+                    sourceSessionId: a.sourceSessionId,
+                    ref: a.ref,
+                    retainedRef: `sessions/child-x/attachments/retained-${sha256(`${a.sourceSessionId}\0${a.ref}`)}`,
+                }));
+            if (okItems.length !== req.attachments.length) {
+                return { status: 404, data: { error: 'Attachment not found', retained: okItems } };
+            }
+            return { status: 200, data: { attachments: okItems } };
+        });
+        const rpc32 = vi.fn(async (_id, _enc, method, body) => {
+            if (method === 'portable-context-upload') {
+                const payload = body as { action: string; sha256?: string };
+                if (payload.action === 'append') return { success: true };
+                return {
+                    success: true,
+                    descriptor: {
+                        version: 1,
+                        id: mixed32Archive.snapshot.id,
+                        sha256: payload.sha256!,
+                        rootSessionId: mixed32Archive.snapshot.rootSessionId,
+                        sourceSessionId: mixed32Archive.snapshot.sourceSessionId,
+                        heads: mixed32Archive.snapshot.heads,
+                    },
+                };
+            }
+            const req = body as { snapshotId: string; sha256: string };
+            return { verified: true, snapshotId: req.snapshotId, sha256: req.sha256, total: 32 };
+        }) as unknown as ApiMachineClient['callSessionRpc'];
+        await mountFrozenArchiveToChild({
+            serverUrl: 'https://relay.test',
+            token: 'token',
+            parentId: 'parent-x',
+            childId: 'child-x',
+            childPid: 9,
+            childMetadata: {
+                path: '/repo',
+                flavor: 'codex',
+                machineId: 'm',
+                hostPid: 9,
+                portableContextProtocol: 1,
+                portableContextAttachmentStorage: { version: 1, hostPid: 9 },
+            } as Metadata,
+            childEncryption: { encryptionKey: key, encryptionVariant: 'legacy' },
+            archive: mixed32Archive,
+            sha256: mixed32Sha,
+            callSessionRpc: rpc32,
+        });
+        expect(vi.mocked(axios.post)).toHaveBeenCalledTimes(2);
     });
 });

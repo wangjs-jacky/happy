@@ -832,16 +832,24 @@ export async function retainArchiveAttachmentsForChild(options: {
     }
 
     // Retain legacy manifest-only ancestor attachments in batches of 100 per sourceSessionId.
-    // On HTTP 404, absorb any partial receipts and try a batched fallback to parent's implicit retained copies;
-    // if a mixed-availability batch (some items exist only on ancestor, others only on parent) returns 404 on
-    // both primary and parentCopy batches, bisect recursively in O(log N) requests so no valid attachment is lost.
+    // On HTTP 404, absorb per-item partial receipts returned by the server (completing mixed-availability
+    // batches in 2 requests total). Only if an older server omits `retained` on mixed-availability 404s,
+    // fall back to bounded bisection so a pathological batch cannot exhaust the 60/min upload rate limit.
     type LegacyEntry = {
         key: string;
         primary: { sourceSessionId: string; ref: string };
         parentCopy: { sourceSessionId: string; ref: string };
     };
-    const retainLegacyChunk = async (chunk: readonly LegacyEntry[]): Promise<void> => {
+    const MAX_LEGACY_BISECT_REQUESTS = 40;
+    let legacyBisectRequests = 0;
+    const retainLegacyChunk = async (chunk: readonly LegacyEntry[], isBisect = false): Promise<void> => {
         if (!chunk.length) return;
+        if (isBisect) {
+            legacyBisectRequests += 1;
+            if (legacyBisectRequests > MAX_LEGACY_BISECT_REQUESTS) {
+                throw new Error('Legacy delegated attachment fallback exceeded request budget; server must return partial retained receipts on HTTP 404');
+            }
+        }
         const primaryResult = await retainAttachmentBatch({
             serverUrl: options.serverUrl,
             token: options.token,
@@ -868,6 +876,12 @@ export async function retainArchiveAttachmentsForChild(options: {
             }
         }
         if (!remaining.length) return;
+        if (isBisect) {
+            legacyBisectRequests += 1;
+            if (legacyBisectRequests > MAX_LEGACY_BISECT_REQUESTS) {
+                throw new Error('Legacy delegated attachment fallback exceeded request budget; server must return partial retained receipts on HTTP 404');
+            }
+        }
         const fallbackResult = await retainAttachmentBatch({
             serverUrl: options.serverUrl,
             token: options.token,
@@ -895,12 +909,12 @@ export async function retainArchiveAttachmentsForChild(options: {
             }
             if (!unresolved.length) return;
             if (unresolved.length === 1) {
-                await retainLegacyChunk(unresolved);
+                await retainLegacyChunk(unresolved, true);
                 return;
             }
             const mid = Math.ceil(unresolved.length / 2);
-            await retainLegacyChunk(unresolved.slice(0, mid));
-            await retainLegacyChunk(unresolved.slice(mid));
+            await retainLegacyChunk(unresolved.slice(0, mid), true);
+            await retainLegacyChunk(unresolved.slice(mid), true);
             return;
         }
         throw new Error(`Failed to retain legacy delegated attachment from parent retained copy (HTTP ${fallbackResult.status})`);

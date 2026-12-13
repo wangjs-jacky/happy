@@ -51,6 +51,8 @@ export interface DelegationSendOptions {
     persistAttachedHistory?(summary: DelegatedTaskAttachedHistory): Promise<void>;
     /** Call after backend/model preparation, immediately before enqueuing input. */
     assertCurrent(): Promise<void>;
+    /** Synchronous cancellation/exit/active check right before final encryption and HTTP POST. */
+    assertActive?(): void;
 }
 export interface DelegationDependencies {
     resolveParent(id: string, options?: { inspection: true }): Promise<DelegationParent>;
@@ -664,7 +666,7 @@ export async function createDelegationService(options: {
                     },
                     persistAttachedHistory,
                 } : {}),
-                delegation: requestBinding, persistPrepared, assertCurrent,
+                delegation: requestBinding, persistPrepared, assertCurrent, assertActive,
             });
             if (preparedHistory && !attachedHistoryPersisted) {
                 throw new DelegationDeliveryError('Attached history mount was not acknowledged before delivery', false);

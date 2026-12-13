@@ -1495,7 +1495,7 @@ describe('ApiSessionClient v3 messages API migration', () => {
 
     it('enqueues a verified delegated input at most once across input handler rebinding', () => {
         const client = new ApiSessionClient('fake-token', session);
-        const reporter = { acceptMessage: vi.fn(() => true) };
+        const reporter = { acceptMessage: vi.fn(() => true), processorStartupFailed: vi.fn() };
         (client as any).delegationReporter = reporter;
         const first = vi.fn(); client.onUserMessage(first);
         const message = { role: 'user', content: { type: 'text', text: 'scoped task' }, localId: 'delegated-input', meta: { delegation: {} } };
@@ -2430,6 +2430,24 @@ describe('ApiSessionClient v3 messages API migration', () => {
         expect(client.getMetadata()?.portableContext).toBeUndefined();
         expect(client.getMetadata()?.portableContextAttachmentsRetained).toBeUndefined();
         expect(client.getMetadata()?.portableContextBoundary).toBeDefined();
+
+        // Delegated message carrying expectedPortableContext must be rejected on delivery after clear!
+        const received: unknown[] = [];
+        const reporter = { acceptMessage: vi.fn(() => true), processorStartupFailed: vi.fn() };
+        (client as unknown as { delegationReporter: typeof reporter }).delegationReporter = reporter;
+        client.onUserMessage(msg => received.push(msg));
+        const deliver = (client as unknown as { pendingMessageCallback?: (msg: unknown, isReplay: boolean) => void }).pendingMessageCallback!;
+        deliver({
+            role: 'user',
+            content: { type: 'text', text: 'stale delegated turn' },
+            localId: 'delegation:1',
+            meta: {
+                delegation: { taskId: 't1', parentSessionId: 'p1', requestId: 'r1', version: 1, nonce: 'n1' },
+                expectedPortableContext: { snapshotId: archive.snapshot.id, sha256: sha },
+            },
+        }, false);
+        expect(reporter.acceptMessage).not.toHaveBeenCalled();
+        expect(received).toHaveLength(0);
 
         await client.close();
     });

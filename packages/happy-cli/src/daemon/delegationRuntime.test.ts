@@ -832,6 +832,11 @@ describe('persisted delegation session recovery', () => {
         const deps = (mocks.createService.mock.calls.at(-1)![0] as Parameters<typeof createDelegationService>[0]).deps;
         const persistAttachedHistory = vi.fn(async () => {});
         const workspace = { mode: 'worktree' as const, directory: '/project--paws-task1', sourceDirectory: '/project', worktreeRoot: '/project--paws-task1', branch: 'paws/task-1', baseCommit: 'abcdef1' };
+        const events: string[] = [];
+        const assertCurrent = vi.fn(async () => { events.push('assertCurrent'); });
+        const assertActive = vi.fn(() => { events.push('assertActive'); });
+        verifyWorkspace.mockImplementation(async () => { events.push('verifyWorkspace'); });
+        vi.mocked(axios.post).mockImplementation(async () => { events.push('axios.post'); return { status: 200, data: {} }; });
         const sendOptions: DelegationSendOptions = {
             agent: 'antigravity', permissionMode: 'yolo', model: 'Neon', effort: 'high',
             expectedDirectory: workspace.directory, workspace,
@@ -839,7 +844,8 @@ describe('persisted delegation session recovery', () => {
             delegation: binding,
             persistPrepared: vi.fn(async () => {}),
             persistAttachedHistory,
-            assertCurrent: vi.fn(async () => {}),
+            assertCurrent,
+            assertActive,
         };
 
         await deps.send('child', 'Run in worktree', localId, sendOptions);
@@ -847,6 +853,19 @@ describe('persisted delegation session recovery', () => {
         expect(rpcCalls).toEqual(['delegation-prepare', 'portable-context-upload', 'portable-context-upload', 'portable-context-verify']);
         expect(persistAttachedHistory).toHaveBeenCalledWith(expect.objectContaining({ snapshotId: archive.snapshot.id, sha256: sha, itemCount: 1 }));
         expect(axios.post).toHaveBeenCalledTimes(1);
+        // Final pre-delivery order must have async assertCurrent BEFORE final verifyWorkspace, followed synchronously by assertActive -> axios.post!
+        expect(events.slice(-4)).toEqual(['assertCurrent', 'verifyWorkspace', 'assertActive', 'axios.post']);
+        // Encrypted delegated payload includes expectedPortableContext so the child enforces the mounted epoch on delivery.
+        const { decodeBase64, decrypt } = await import('@/api/encryption');
+        const postedBody = vi.mocked(axios.post).mock.calls[0][1] as { messages: Array<{ content: string }> };
+        const decryptedPayload = decrypt(childTracked.encryption!.encryptionKey, childTracked.encryption!.encryptionVariant, decodeBase64(postedBody.messages[0].content)) as { meta?: { expectedPortableContext?: unknown } };
+        expect(decryptedPayload.meta?.expectedPortableContext).toEqual({ snapshotId: archive.snapshot.id, sha256: sha });
+
+        // Synchronous assertActive rejection right before POST aborts without posting.
+        vi.mocked(axios.post).mockClear();
+        assertActive.mockImplementationOnce(() => { throw new Error('Cancelled right before POST'); });
+        await expect(deps.send('child', 'Run in worktree', localId, sendOptions)).rejects.toThrow('Cancelled right before POST');
+        expect(axios.post).not.toHaveBeenCalled();
 
         // If verification fails, never persist attachedHistory and never post turn 1.
         vi.mocked(axios.post).mockClear();
