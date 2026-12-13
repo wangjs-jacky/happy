@@ -24,8 +24,12 @@ export type SideChatWorkspaceProps = {
     canShowFilePanel: boolean;
     onOpenFiles: (mode: 'allFiles' | 'changes') => void;
     onOpenCapabilities: () => void;
-    renderFilesPane?: (mode: 'changes' | 'allFiles', onModeChange: (mode: 'changes' | 'allFiles') => void) => React.ReactNode;
-    renderCapabilitiesPane?: () => React.ReactNode;
+    renderFilesPane?: (
+        mode: 'changes' | 'allFiles',
+        onModeChange: (mode: 'changes' | 'allFiles') => void,
+        options?: { active?: boolean },
+    ) => React.ReactNode;
+    renderCapabilitiesPane?: (options?: { active?: boolean }) => React.ReactNode;
     renderEmbeddedSession: (sessionId: string, options?: { active?: boolean }) => React.ReactNode;
     onTransferAnnotationsToTarget: (
         sourceSessionId: string,

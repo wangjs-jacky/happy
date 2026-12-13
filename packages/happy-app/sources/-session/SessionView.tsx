@@ -1104,7 +1104,8 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
             const paneId = orcaMainPaneRectRef.current?.paneId
                 ?? (ws ? findPaneByTabId(ws.layout, MAIN_SESSION_TAB_ID)?.id : undefined);
             if (paneId) {
-                store.setPaneActiveTab(sideChatRootId, paneId, MAIN_SESSION_TAB_ID);
+                // Focus-only action so clicking/focusing Main never rewrites any pane's activeTabId (V3R2-P2-1).
+                store.focusPane(sideChatRootId, paneId);
             }
         };
         el.addEventListener('pointerdown', focusMainPane, true);
@@ -1160,12 +1161,34 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         else setDesktopRightPanelCollapsed(false);
     }, [canShowSideChatPanel, setDesktopRightPanelCollapsed, subagentInspector, toggleLayoutRightSidebar, zenMode]);
 
-    // Reveal Main Chat in Orca split mode whenever an action hosted in Files or Capabilities
-    // targets Main's overlay or composer (e.g. file diff view, Quick Prompt insert/run) (V3R1-P2-1).
-    const revealMainPane = React.useCallback(() => {
-        if (!orcaSplitStageMounted) return;
-        useSideChatWorkspaceStore.getState().revealMainPane(sideChatRootId);
-    }, [orcaSplitStageMounted, sideChatRootId]);
+    // Reveal Main Chat in BOTH Orca split mode AND legacy maximized Side Chat mode whenever an
+    // action hosted in Files or Capabilities targets Main. Composer actions additionally dismiss
+    // any covering file/diff overlay so inserted/run prompts are immediately visible (V3R1-P2-1, V3R2-P2-5).
+    const revealMainPane = React.useCallback((options?: { dismissOverlay?: boolean }) => {
+        const store = useSideChatWorkspaceStore.getState();
+        if (orcaSplitStageMounted) {
+            store.revealMainPane(sideChatRootId);
+        } else if (sideChatMaximizedActive) {
+            store.setMaximized(sideChatRootId, false);
+        }
+        if (options?.dismissOverlay) {
+            setOverlayHistory((prev) => {
+                const current = prev.stack[prev.cursor];
+                if (!current || current.kind === 'none') return prev;
+                const truncated = prev.stack.slice(0, prev.cursor + 1);
+                truncated.push({ kind: 'none' });
+                return {
+                    stack: truncated,
+                    cursor: truncated.length - 1,
+                    direction: 'back',
+                    immediate: false,
+                };
+            });
+        }
+    }, [orcaSplitStageMounted, sideChatMaximizedActive, sideChatRootId]);
+    const revealMainForComposer = React.useCallback(() => {
+        revealMainPane({ dismissOverlay: true });
+    }, [revealMainPane]);
 
     const focusSideChatTab = React.useCallback((tabId: string, targetSessionId?: string) => {
         if (!canShowSideChatPanel) return;
@@ -1925,9 +1948,11 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         || (desktopMotionWorkspace && motionLayout.chatCollapsed)
         || (!orcaSplitStageActive && sideChatMaximizedActive),
     );
+    const mainComposerObscuredByOverlay = !props.secondaryPane && Boolean((diffViewOpen || fileViewPath) && canShowFilePanel);
     const effectivePaneActive = props.secondaryPane
         ? Boolean(props.paneActive ?? true) && isFocused
         : isFocused && !mainPaneHiddenBySplit;
+    const effectiveComposerVisible = effectivePaneActive && !mainComposerObscuredByOverlay;
 
     const mainContent = (
         <>
@@ -2032,6 +2057,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                             conversationSessionIds={props.conversationSessionIds}
                             secondaryPane={props.secondaryPane}
                             paneActive={effectivePaneActive}
+                            composerVisible={effectiveComposerVisible}
                             routeOwner={routeOwner}
                             verifiedRouteOwnerEpoch={verifiedRouteOwnerEpoch}
                             session={session}
@@ -2197,8 +2223,13 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     const orcaStageWidth = workspaceRowWidth || Math.max(0, windowWidth - (desktopLeftSidebarVisible ? desktopLeftSidebarWidth : 0));
     const orcaStageHeight = workspaceRowHeight || windowHeight;
 
-    const renderSplitFilesPane = canShowFilePanel ? (mode: 'changes' | 'allFiles', onModeChange: (nextMode: 'changes' | 'allFiles') => void) => (
+    const renderSplitFilesPane = canShowFilePanel ? (
+        mode: 'changes' | 'allFiles',
+        onModeChange: (nextMode: 'changes' | 'allFiles') => void,
+        options?: { active?: boolean },
+    ) => (
         <FilesSidebar
+            active={options?.active ?? true}
             transparentBackground={dreamskin}
             allFilesContent={fileWorkspace?.enabled ? <WorkspaceDirectoryTree sessionId={sessionId} /> : undefined}
             mode={mode}
@@ -2212,7 +2243,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     const renderSplitCapabilitiesPane = () => (
         <SessionRightPanelContent
             composerHandleRef={sessionComposerHandleRef}
-            onRevealMain={revealMainPane}
+            onRevealMain={revealMainForComposer}
             sessionId={sessionId}
             spaceAgent={null}
         />
@@ -2413,6 +2444,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                         >
                             {desktopPanelMode === 'files' && canShowFilePanel ? (
                                 <FilesSidebar
+                                    active={showDesktopRightPanel}
                                     transparentBackground={dreamskin}
                                     allFilesContent={fileWorkspace?.enabled ? <WorkspaceDirectoryTree sessionId={sessionId} /> : undefined}
                                     mode={sidebarMode}
@@ -2444,7 +2476,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                             ) : (
                                 <SessionRightPanelContent
                                     composerHandleRef={sessionComposerHandleRef}
-                                    onRevealMain={revealMainPane}
+                                    onRevealMain={revealMainForComposer}
                                     sessionId={sessionId}
                                     spaceAgent={null}
                                 />
@@ -2709,6 +2741,7 @@ function SessionViewLoaded({
     conversationSessionIds,
     secondaryPane = false,
     paneActive = true,
+    composerVisible = true,
     routeOwner,
     verifiedRouteOwnerEpoch,
     session,
@@ -2726,6 +2759,7 @@ function SessionViewLoaded({
     conversationSessionIds: readonly string[];
     secondaryPane?: boolean;
     paneActive?: boolean;
+    composerVisible?: boolean;
     routeOwner: SessionRouteOwner | null;
     verifiedRouteOwnerEpoch: number | null;
     session: Session;
@@ -3235,6 +3269,19 @@ function SessionViewLoaded({
         };
     }, [sessionId, routeOwner, isFocused, secondaryPane]);
 
+    // Track visual visibility of the primary Main pane separately from route ownership so
+    // maximizing another split pane lets Main completions mark unread while preserving primary
+    // route ownership, and restoring Main marks it read again (V3R2-P2-7).
+    React.useEffect(() => {
+        if (!isFocused || secondaryPane || !routeOwner) return;
+        storage.getState().setViewingSessionVisible?.(sessionId, Boolean(paneActive));
+        return () => {
+            if (storage.getState().hiddenViewingSessionId === sessionId) {
+                storage.getState().setViewingSessionVisible?.(sessionId, true);
+            }
+        };
+    }, [isFocused, paneActive, routeOwner, secondaryPane, sessionId]);
+
     const pendingPortableFork = React.useSyncExternalStore(
         subscribePendingPortableForks,
         () => getPendingPortableFork(sessionId),
@@ -3307,7 +3354,7 @@ function SessionViewLoaded({
                     nextTurnModes.modelMode, nextTurnModes.effortLevel, session.permissionMode, session.fastMode,
                     session.metadata?.path, workingDirectory.currentPath]),
                 readyToDisplay: !isSyncingResults,
-                enabled: !agentComposer?.pendingAgent && isFocused && !isDisconnected && isLoaded && isAtLatest
+                enabled: !agentComposer?.pendingAgent && isFocused && composerVisible && !isDisconnected && isLoaded && isAtLatest
                     && isCodexSessionFlavor(session.metadata?.flavor)
                     && !hasMoreNewer && session.metadata?.capabilities?.composerPrediction === true
                     && session.agentState?.turnStatus?.status === 'completed'
@@ -3351,7 +3398,7 @@ function SessionViewLoaded({
             usageData={usageData}
             alwaysShowContextSize={alwaysShowContextSize}
             zenMode={zenMode}
-            paneVisible={paneActive && isFocused}
+            paneVisible={composerVisible && isFocused}
             maxInputHeight={
                 Platform.OS === 'web' && desktopMainHeight > 0 && desktopMainHeight < 760
                     ? Math.max(48, Math.min(260, Math.floor(desktopMainHeight * 0.28)))

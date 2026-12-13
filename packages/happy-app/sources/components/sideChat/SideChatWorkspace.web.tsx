@@ -37,6 +37,7 @@ import {
 import { getSessionName } from '@/utils/sessionUtils';
 import { describeSpawnSessionError } from '@/utils/spawnSessionError';
 import { MessageComposer, type MessageComposerHandle } from '@/components/MessageComposer';
+import { useDictatingSplitTabIds } from '@/voice/dictatingSplitTabRegistry';
 import { DesktopReadingWidthContext } from '@/components/DesktopReadingWidth';
 import {
     annotationDraftStore,
@@ -105,6 +106,17 @@ function useActiveSplitTabDrag(): SplitTabDragPayload | null {
         getActiveSplitTabDrag,
         () => null,
     );
+}
+
+function resolveSideChatTabTitle(tab: SideChatTab | { kind: 'main-session'; title: string }): string {
+    if (tab.title && tab.title.trim().length > 0) return tab.title;
+    switch (tab.kind) {
+        case 'launcher': return t('sideChat.openPanel');
+        case 'linked': return t('sideChat.linkedItems');
+        case 'files': return t(tab.mode === 'changes' ? 'sideChat.diffItem' : 'sideChat.filesItem');
+        case 'capabilities': return t('sideChat.capabilitiesItem');
+        default: return t('sideChat.tabTitle');
+    }
 }
 
 const EMPTY_DRAFT_AUTOCOMPLETE_PREFIXES: string[] = [];
@@ -2052,7 +2064,7 @@ function SideChatTabPill({
                     maxWidth: canClose ? 136 : 164,
                 }}
             >
-                {tab.title}
+                {resolveSideChatTabTitle(tab)}
             </button>
             {canClose && (
                 <button
@@ -2133,6 +2145,7 @@ export function SideChatWorkspace({
     const updateDraft = useSideChatWorkspaceStore(state => state.updateDraft);
     const closeTab = useSideChatWorkspaceStore(state => state.closeTab);
     const toggleMaximized = useSideChatWorkspaceStore(state => state.toggleMaximized);
+    const dictatingTabIds = useDictatingSplitTabIds(parentRootSessionId);
 
     const tabStripRef = React.useRef<HTMLDivElement | null>(null);
     const tabRefs = React.useRef(new Map<string, HTMLButtonElement | null>());
@@ -2501,33 +2514,58 @@ export function SideChatWorkspace({
                 />
             )}
 
-            {activeTab?.kind === 'sidechat-draft' && (
-                <SideChatDraftView
-                    key={activeTab.id}
-                    parentRootSessionId={parentRootSessionId}
-                    parentExecutionSessionId={parentExecutionSessionId}
-                    parentConversationSessionIds={parentConversationSessionIds}
-                    parentSession={parentSession}
-                    tab={activeTab}
-                    active={active}
-                    onTransferAnnotationsToTarget={onTransferAnnotationsToTarget}
-                    onReturnAnnotationsToParent={onReturnAnnotationsToParent}
-                />
-            )}
-
-            {activeTab?.kind === 'sidechat-session' && (
-                <SideChatLiveSessionView
-                    key={activeTab.sessionId}
-                    parentRootSessionId={parentRootSessionId}
-                    tab={activeTab}
-                    liveSession={linkedById.get(activeTab.sessionId)}
-                    active={active}
-                    renderEmbeddedSession={renderEmbeddedSession}
-                    onTransferAnnotationsToTarget={onTransferAnnotationsToTarget}
-                    onReturnAnnotationsToParent={onReturnAnnotationsToParent}
-                    onCloseTab={() => { void handleCloseTab(activeTab.id, true); }}
-                />
-            )}
+            {/* Render active draft/live tab PLUS any inactive sibling currently finalizing voice dictation
+                in ONE flat keyed list so switching sibling tabs NEVER unmounts & cancels ASR (V3R2-P1-3). */}
+            {tabs
+                .filter(tab => (tab.kind === 'sidechat-draft' || tab.kind === 'sidechat-session')
+                    && (tab.id === activeTab?.id || dictatingTabIds.has(tab.id)))
+                .sort((a, b) => a.id.localeCompare(b.id))
+                .map(tab => {
+                    const isCurrent = tab.id === activeTab?.id;
+                    return (
+                        <div
+                            key={tab.id}
+                            data-split-stage={parentRootSessionId}
+                            data-split-tab={tab.id}
+                            aria-hidden={!isCurrent || undefined}
+                            {...(!isCurrent ? { inert: true } as any : {})}
+                            style={{
+                                flex: isCurrent ? 1 : undefined,
+                                minWidth: 0,
+                                minHeight: 0,
+                                display: isCurrent ? 'flex' : 'none',
+                                flexDirection: 'column',
+                                overflow: 'hidden',
+                                pointerEvents: isCurrent ? 'auto' : 'none',
+                            }}
+                        >
+                            {tab.kind === 'sidechat-draft' && (
+                                <SideChatDraftView
+                                    parentRootSessionId={parentRootSessionId}
+                                    parentExecutionSessionId={parentExecutionSessionId}
+                                    parentConversationSessionIds={parentConversationSessionIds}
+                                    parentSession={parentSession}
+                                    tab={tab}
+                                    active={active && isCurrent}
+                                    onTransferAnnotationsToTarget={onTransferAnnotationsToTarget}
+                                    onReturnAnnotationsToParent={onReturnAnnotationsToParent}
+                                />
+                            )}
+                            {tab.kind === 'sidechat-session' && (
+                                <SideChatLiveSessionView
+                                    parentRootSessionId={parentRootSessionId}
+                                    tab={tab}
+                                    liveSession={linkedById.get(tab.sessionId)}
+                                    active={active && isCurrent}
+                                    renderEmbeddedSession={renderEmbeddedSession}
+                                    onTransferAnnotationsToTarget={onTransferAnnotationsToTarget}
+                                    onReturnAnnotationsToParent={onReturnAnnotationsToParent}
+                                    onCloseTab={() => { void handleCloseTab(tab.id, true); }}
+                                />
+                            )}
+                        </div>
+                    );
+                })}
 
             {activeTab?.kind === 'linked' && (
                 <SideChatLinkedView
@@ -2546,26 +2584,50 @@ export function SideChatWorkspace({
                                 t(nextMode === 'changes' ? 'sideChat.diffItem' : 'sideChat.filesItem'),
                                 nextMode,
                             );
-                        })}
+                        }, { active })}
                     </div>
                 ) : (
-                    <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
-                        <button
-                            type="button"
-                            onClick={() => onOpenFiles(activeTab.mode)}
-                            style={{
-                                border: `1px solid ${c.divider}`,
-                                borderRadius: 10,
-                                padding: '8px 14px',
-                                background: c.surfaceHigh,
-                                color: c.text,
-                                font: 'inherit',
-                                fontSize: 13,
-                                cursor: 'pointer',
-                            }}
-                        >
-                            {t(activeTab.mode === 'changes' ? 'sideChat.diffItem' : 'sideChat.filesItem')}
-                        </button>
+                    <div
+                        data-testid="sidechat-files-unavailable"
+                        style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 10, padding: 16, textAlign: 'center', color: c.textSecondary, fontSize: 13 }}
+                    >
+                        <span>{t('sideChat.filesUnavailable')}</span>
+                        {canShowFilePanel ? (
+                            <button
+                                type="button"
+                                onClick={() => onOpenFiles(activeTab.mode)}
+                                style={{
+                                    border: `1px solid ${c.divider}`,
+                                    borderRadius: 10,
+                                    padding: '8px 14px',
+                                    background: c.surfaceHigh,
+                                    color: c.text,
+                                    font: 'inherit',
+                                    fontSize: 13,
+                                    cursor: 'pointer',
+                                }}
+                            >
+                                {t(activeTab.mode === 'changes' ? 'sideChat.diffItem' : 'sideChat.filesItem')}
+                            </button>
+                        ) : (
+                            <button
+                                type="button"
+                                data-testid="sidechat-files-unavailable-close"
+                                onClick={() => { void handleCloseTab(activeTab.id, true); }}
+                                style={{
+                                    border: `1px solid ${c.divider}`,
+                                    borderRadius: 10,
+                                    padding: '8px 14px',
+                                    background: c.surfaceHigh,
+                                    color: c.text,
+                                    font: 'inherit',
+                                    fontSize: 13,
+                                    cursor: 'pointer',
+                                }}
+                            >
+                                {t('sideChat.close')}
+                            </button>
+                        )}
                     </div>
                 )
             )}
@@ -2573,7 +2635,7 @@ export function SideChatWorkspace({
             {activeTab?.kind === 'capabilities' && (
                 renderCapabilitiesPane ? (
                     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-                        {renderCapabilitiesPane()}
+                        {renderCapabilitiesPane({ active })}
                     </div>
                 ) : (
                     <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
@@ -2669,10 +2731,12 @@ export function SideChatSplitStage({
     const moveTabToPane = useSideChatWorkspaceStore(state => state.moveTabToPane);
     const resizeSplit = useSideChatWorkspaceStore(state => state.resizeSplit);
     const resetSplitRatio = useSideChatWorkspaceStore(state => state.resetSplitRatio);
+    const focusPane = useSideChatWorkspaceStore(state => state.focusPane);
     const setPaneActiveTab = useSideChatWorkspaceStore(state => state.setPaneActiveTab);
     const updateDraft = useSideChatWorkspaceStore(state => state.updateDraft);
     const closeTab = useSideChatWorkspaceStore(state => state.closeTab);
     const setMaximizedPane = useSideChatWorkspaceStore(state => state.setMaximizedPane);
+    const dictatingTabIds = useDictatingSplitTabIds(parentRootSessionId);
 
     const reconciledOrphansRef = React.useRef<string | null>(null);
     const tabStripRefs = React.useRef(new Map<string, HTMLDivElement | null>());
@@ -2918,25 +2982,38 @@ export function SideChatSplitStage({
     }, [computed.leaves]);
 
     // Build flat active non-main tab entries across ALL open leaves (not just visible leaves),
-    // sorted by tab.id so dragging across panes, maximizing another pane, or collapsing the
-    // split panel NEVER unmounts open side sessions or cancels in-flight dictation (V3R1-P2-4).
+    // PLUS any inactive sibling tab currently owning an in-flight voice dictation (`dictatingTabIds`)
+    // so dragging across panes, maximizing, collapsing, or switching away mid-dictation NEVER
+    // unmounts open side sessions or cancels unfinished ASR (V3R1-P2-4, V3R2-P1-3).
     const activeNonMainEntries = React.useMemo(() => {
         const visibleById = new Map<string, SplitLeafRect>();
         for (const leaf of computed.leaves) {
             visibleById.set(leaf.pane.id, leaf);
         }
+        const seenTabIds = new Set<string>();
         const entries: Array<{ tab: SideChatTab; pane: SplitLeafNode; visibleLeaf: SplitLeafRect | null }> = [];
         for (const pane of listLeaves(layoutRoot)) {
             const activeId = pane.activeTabId;
-            if (!activeId || activeId === MAIN_SESSION_TAB_ID) continue;
-            const tab = tabById.get(activeId);
-            if (tab) {
-                entries.push({ tab, pane, visibleLeaf: visibleById.get(pane.id) ?? null });
+            if (activeId && activeId !== MAIN_SESSION_TAB_ID && !seenTabIds.has(activeId)) {
+                const tab = tabById.get(activeId);
+                if (tab) {
+                    seenTabIds.add(activeId);
+                    entries.push({ tab, pane, visibleLeaf: visibleById.get(pane.id) ?? null });
+                }
+            }
+            for (const siblingId of pane.tabIds) {
+                if (siblingId === activeId || siblingId === MAIN_SESSION_TAB_ID || seenTabIds.has(siblingId)) continue;
+                if (!dictatingTabIds.has(siblingId)) continue;
+                const siblingTab = tabById.get(siblingId);
+                if (siblingTab) {
+                    seenTabIds.add(siblingId);
+                    entries.push({ tab: siblingTab, pane, visibleLeaf: null });
+                }
             }
         }
         entries.sort((a, b) => a.tab.id.localeCompare(b.tab.id));
         return entries;
-    }, [computed.leaves, layoutRoot, tabById]);
+    }, [computed.leaves, dictatingTabIds, layoutRoot, tabById]);
 
     const handleDropTab = React.useCallback(
         (payload: SplitTabDragPayload, targetPaneId: string, zone: SplitDropZone) => {
@@ -3033,10 +3110,10 @@ export function SideChatSplitStage({
                     revealPaneTab(pane.id, nextId);
                 };
 
+                // Focus-only action so synchronous focus moves (e.g. ArrowLeft tab navigation)
+                // never overwrite the newly selected tab via a stale render closure (V3R2-P2-1).
                 const activatePaneFocus = () => {
-                    if (pane.activeTabId) {
-                        setPaneActiveTab(parentRootSessionId, pane.id, pane.activeTabId);
-                    }
+                    focusPane(parentRootSessionId, pane.id);
                 };
 
                 return (
@@ -3213,7 +3290,7 @@ export function SideChatSplitStage({
                 const bodyTop = visibleLeaf ? visibleLeaf.y + PANE_HEADER_HEIGHT : 0;
                 const bodyWidth = visibleLeaf ? visibleLeaf.width : 0;
                 const bodyHeight = visibleLeaf ? Math.max(0, visibleLeaf.height - PANE_HEADER_HEIGHT) : 0;
-                const activateBodyFocus = () => setPaneActiveTab(parentRootSessionId, pane.id, tab.id);
+                const activateBodyFocus = () => focusPane(parentRootSessionId, pane.id);
                 return (
                     <div
                         key={tab.id}
@@ -3311,21 +3388,47 @@ export function SideChatSplitStage({
                                 onCreateNew={() => openNewDraft(parentRootSessionId, draftDefaults(), pane.id)}
                             />
                         )}
-                        {tab.kind === 'files' && renderFilesPane && (
-                            <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-                                {renderFilesPane(tab.mode, nextMode => {
-                                    openFilesTab(
-                                        parentRootSessionId,
-                                        t(nextMode === 'changes' ? 'sideChat.diffItem' : 'sideChat.filesItem'),
-                                        nextMode,
-                                        pane.id,
-                                    );
-                                })}
-                            </div>
+                        {tab.kind === 'files' && (
+                            renderFilesPane ? (
+                                <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                                    {renderFilesPane(tab.mode, nextMode => {
+                                        openFilesTab(
+                                            parentRootSessionId,
+                                            t(nextMode === 'changes' ? 'sideChat.diffItem' : 'sideChat.filesItem'),
+                                            nextMode,
+                                            pane.id,
+                                        );
+                                    }, { active: isBodyActive })}
+                                </div>
+                            ) : (
+                                <div
+                                    data-testid="sidechat-files-unavailable"
+                                    style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 10, padding: 16, textAlign: 'center', color: c.textSecondary, fontSize: 13 }}
+                                >
+                                    <span>{t('sideChat.filesUnavailable')}</span>
+                                    <button
+                                        type="button"
+                                        data-testid="sidechat-files-unavailable-close"
+                                        onClick={() => { void handleCloseTab(tab.id, true); }}
+                                        style={{
+                                            border: `1px solid ${c.divider}`,
+                                            borderRadius: 10,
+                                            padding: '7px 14px',
+                                            background: c.surfaceHigh,
+                                            color: c.text,
+                                            font: 'inherit',
+                                            fontSize: 12,
+                                            cursor: 'pointer',
+                                        }}
+                                    >
+                                        {t('sideChat.close')}
+                                    </button>
+                                </div>
+                            )
                         )}
                         {tab.kind === 'capabilities' && renderCapabilitiesPane && (
                             <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-                                {renderCapabilitiesPane()}
+                                {renderCapabilitiesPane({ active: isBodyActive })}
                             </div>
                         )}
                     </div>

@@ -70,14 +70,20 @@ vi.mock('./volcengineDictationClient', () => ({
     },
 }));
 
-import { useComposerVoiceDictation, type ComposerVoiceDictationController } from './useComposerVoiceDictation';
+import {
+    useComposerVoiceDictation,
+    useDictatingSplitTabIds,
+    type ComposerVoiceDictationController,
+} from './useComposerVoiceDictation';
 
 function PaneHarness({
     paneId,
+    tabId,
     paneVisible = true,
     onController,
 }: {
     paneId: string;
+    tabId?: string;
     paneVisible?: boolean;
     onController: (ctrl: ComposerVoiceDictationController) => void;
 }) {
@@ -107,6 +113,7 @@ function PaneHarness({
             data-testid={`body-${paneId}`}
             data-split-stage="root-1"
             data-split-pane={paneId}
+            data-split-tab={tabId}
             style={{ display: paneVisible ? 'block' : 'none' }}
         >
             <div ref={contentRef} data-testid={`composer-${paneId}`}>
@@ -227,5 +234,54 @@ describe('useComposerVoiceDictation Orca split-pane routing & visibility lifecyc
         });
         expect(controllers.main.status).toBe('listening');
         expect(controllers.side.status).toBe('idle');
+    });
+
+    it('tracks dictating split tab IDs through finishing so sibling tab switches keep ASR owner mounted until finalization completes (V3R2-P1-3)', async () => {
+        const controllers: Record<string, ComposerVoiceDictationController> = {};
+        let observedTabs: ReadonlySet<string> = new Set();
+        function Observer({ activeTab }: { activeTab: 'tab-1' | 'tab-2' }) {
+            observedTabs = useDictatingSplitTabIds('root-1');
+            const keepTab1 = activeTab === 'tab-1' || observedTabs.has('tab-1');
+            return (
+                <div>
+                    {keepTab1 && (
+                        <PaneHarness
+                            paneId="pane-side"
+                            tabId="tab-1"
+                            paneVisible={activeTab === 'tab-1'}
+                            onController={c => { controllers.tab1 = c; }}
+                        />
+                    )}
+                    {activeTab === 'tab-2' && (
+                        <PaneHarness
+                            paneId="pane-side"
+                            tabId="tab-2"
+                            paneVisible
+                            onController={c => { controllers.tab2 = c; }}
+                        />
+                    )}
+                </div>
+            );
+        }
+
+        act(() => root.render(<Observer activeTab="tab-1" />));
+        await act(async () => {
+            await controllers.tab1.start();
+        });
+        expect(observedTabs.has('tab-1')).toBe(true);
+
+        // Switch to sibling tab-2: tab-1 stays mounted hidden, calls finish() (NOT cancel()), and releases only after 'done'!
+        await act(async () => {
+            root.render(<Observer activeTab="tab-2" />);
+        });
+        expect(observedTabs.has('tab-1')).toBe(true);
+        expect(controllers.tab1.status).toBe('finishing');
+        expect(mocks.socketSessions[0].finish).toHaveBeenCalledTimes(1);
+        expect(mocks.socketSessions[0].cancel).not.toHaveBeenCalled();
+
+        await act(async () => {
+            mocks.socketSessions[0].emit({ type: 'done' });
+        });
+        expect(observedTabs.has('tab-1')).toBe(false);
     });
 });

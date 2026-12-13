@@ -1,5 +1,5 @@
 import type { PortableForkAgent } from '@/sync/portableForkRuntime';
-import { isSplitPaneNode, type SplitPaneNode } from './splitPaneTree';
+import { isSplitPaneNode, listLeaves, type SplitPaneNode } from './splitPaneTree';
 
 export type PersistedUtilityTab =
     | { id: string; kind: 'launcher'; title: string }
@@ -11,6 +11,12 @@ export type PersistedSideChatLayoutSnapshot = {
     version: 2;
     layout: SplitPaneNode;
     utilityTabs: PersistedUtilityTab[];
+    /** Persisted focused leaf pane ID validated against restored layout (V3R2-P2-4). */
+    focusedPaneId?: string | null;
+    /** Persisted maximized leaf pane ID validated against restored layout (V3R2-P2-4). */
+    maximizedPaneId?: string | null;
+    /** Explicitly closed unpromoted live side-chat session IDs that must not auto-reopen on reload (V3R2-P2-3). */
+    dismissedSessionIds?: string[];
 };
 
 export function isPersistedUtilityTab(value: unknown): value is PersistedUtilityTab {
@@ -22,17 +28,61 @@ export function isPersistedUtilityTab(value: unknown): value is PersistedUtility
     return false;
 }
 
+/**
+ * Migrate legacy v1 raw `SplitPaneNode` payloads by synthesizing descriptors for any
+ * recognized utility tab prefixes so utility-only leaves survive upgrade without collapsing (V3R2-P2-11).
+ */
+function inferUtilityTabsFromRawLayout(layout: SplitPaneNode): PersistedUtilityTab[] {
+    const inferred: PersistedUtilityTab[] = [];
+    const seen = new Set<string>();
+    for (const leaf of listLeaves(layout)) {
+        for (const tabId of leaf.tabIds) {
+            if (seen.has(tabId)) continue;
+            if (tabId.startsWith('launcher-')) {
+                seen.add(tabId);
+                inferred.push({ id: tabId, kind: 'launcher', title: '' });
+            } else if (tabId.startsWith('linked-')) {
+                seen.add(tabId);
+                inferred.push({ id: tabId, kind: 'linked', title: '' });
+            } else if (tabId.startsWith('files-')) {
+                seen.add(tabId);
+                inferred.push({ id: tabId, kind: 'files', title: '', mode: 'allFiles' });
+            } else if (tabId.startsWith('capabilities-')) {
+                seen.add(tabId);
+                inferred.push({ id: tabId, kind: 'capabilities', title: '' });
+            }
+        }
+    }
+    return inferred;
+}
+
 export function parsePersistedSideChatLayoutSnapshot(value: unknown): PersistedSideChatLayoutSnapshot | null {
     if (!value || typeof value !== 'object') return null;
     if (isSplitPaneNode(value)) {
-        return { version: 2, layout: value, utilityTabs: [] };
+        return { version: 2, layout: value, utilityTabs: inferUtilityTabsFromRawLayout(value) };
     }
     const candidate = value as Record<string, unknown>;
     if (candidate.version === 2 && isSplitPaneNode(candidate.layout)) {
         const utilityTabs = Array.isArray(candidate.utilityTabs)
             ? candidate.utilityTabs.filter(isPersistedUtilityTab)
             : [];
-        return { version: 2, layout: candidate.layout, utilityTabs };
+        const focusedPaneId = typeof candidate.focusedPaneId === 'string' && candidate.focusedPaneId.length > 0
+            ? candidate.focusedPaneId
+            : null;
+        const maximizedPaneId = typeof candidate.maximizedPaneId === 'string' && candidate.maximizedPaneId.length > 0
+            ? candidate.maximizedPaneId
+            : null;
+        const dismissedSessionIds = Array.isArray(candidate.dismissedSessionIds)
+            ? Array.from(new Set(candidate.dismissedSessionIds.filter((id): id is string => typeof id === 'string' && id.length > 0)))
+            : [];
+        return {
+            version: 2,
+            layout: candidate.layout,
+            utilityTabs,
+            ...(focusedPaneId ? { focusedPaneId } : {}),
+            ...(maximizedPaneId ? { maximizedPaneId } : {}),
+            ...(dismissedSessionIds.length > 0 ? { dismissedSessionIds } : {}),
+        };
     }
     return null;
 }

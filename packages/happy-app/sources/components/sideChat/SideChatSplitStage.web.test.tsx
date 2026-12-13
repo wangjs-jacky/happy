@@ -439,4 +439,55 @@ describe('SideChatSplitStage (Full-stage Orca horizontal & vertical free split)'
         expect(document.querySelector(`[data-testid=split-pane-drop-preview-${MAIN_SESSION_PANE_ID}-center]`)).not.toBeNull();
         expect(document.querySelector(`[data-testid=split-pane-drop-preview-${MAIN_SESSION_PANE_ID}-bottom]`)).toBeNull();
     });
+
+    it('keeps ArrowLeft tab switch without stale focus capture revert and shows unavailable state when Files feature is disabled (V3R2-P2-1, V3R2-P2-8)', () => {
+        const renderStage = (withFilesRenderer: boolean) => (
+            <SideChatSplitStage
+                parentRootSessionId="parent-1"
+                parentExecutionSessionId="parent-1"
+                parentConversationSessionIds={['parent-1']}
+                parentSession={mocks.sessions['parent-1']}
+                visible
+                active
+                canShowFilePanel={withFilesRenderer}
+                onOpenFiles={vi.fn()}
+                onOpenCapabilities={vi.fn()}
+                renderEmbeddedSession={(id) => <div data-testid={`live-${id}`}>{id}</div>}
+                onTransferAnnotationsToTarget={vi.fn(async () => true)}
+                stageWidth={1200}
+                stageHeight={800}
+                onMainPaneRectChange={vi.fn()}
+                renderFilesPane={withFilesRenderer ? (mode) => <div data-testid={`files-pane-${mode}`}>files:{mode}</div> : undefined}
+                renderCapabilitiesPane={() => <div data-testid="capabilities-pane">caps</div>}
+                onCollapseSplit={vi.fn()}
+            />
+        );
+
+        act(() => root.render(renderStage(true)));
+        const store = useSideChatWorkspaceStore.getState();
+        const sidePaneId = (document.querySelector('[data-testid=sidechat-workspace]') as HTMLDivElement).getAttribute('data-split-pane')!;
+        let filesTabId = '';
+        let capsTabId = '';
+        act(() => {
+            filesTabId = store.openFilesTab('parent-1', '文件', 'allFiles', sidePaneId);
+            capsTabId = store.openCapabilitiesTab('parent-1', '能力中心', sidePaneId);
+        });
+        expect(document.querySelector('[data-testid=capabilities-pane]')).not.toBeNull();
+
+        // Press ArrowLeft on Capabilities tab -> focuses Files tab AND keeps Files selected (no stale onFocusCapture snap-back!) (V3R2-P2-1)
+        const capsBtn = document.querySelector(`[data-testid="sidechat-tab-${capsTabId}"]`) as HTMLButtonElement;
+        const filesBtn = document.querySelector(`[data-testid="sidechat-tab-${filesTabId}"]`) as HTMLButtonElement;
+        act(() => {
+            capsBtn.focus();
+            capsBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+        });
+        expect(document.activeElement).toBe(filesBtn);
+        expect(document.querySelector('[data-testid=files-pane-allFiles]')).not.toBeNull();
+        expect(document.querySelector('[data-testid=capabilities-pane]')).toBeNull();
+
+        // Disabling file features while Files tab is selected shows explicit unavailable state + close action (V3R2-P2-8)
+        act(() => root.render(renderStage(false)));
+        expect(document.querySelector('[data-testid=sidechat-files-unavailable]')).not.toBeNull();
+        expect(document.querySelector('[data-testid=sidechat-files-unavailable-close]')).not.toBeNull();
+    });
 });

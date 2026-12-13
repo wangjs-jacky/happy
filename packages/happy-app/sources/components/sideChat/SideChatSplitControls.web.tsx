@@ -74,15 +74,17 @@ export const SplitStageDivider = React.memo(function SplitStageDivider({
     }, [releaseFallback]);
 
     const applyClientPosition = React.useCallback((clientPos: number) => {
+        if (!divider.resizable) return;
         const session = startOriginRef.current;
         if (!session || session.usableSpan <= 0) return;
         const delta = clientPos - session.pointerPos;
         if (delta === 0 && !session.moved) return;
         session.moved = true;
-        const nextRatio = clampSplitRatio(session.startRatio + delta / session.usableSpan);
-        session.latestRatio = nextRatio;
-        onResize(divider.splitId, nextRatio, false);
-    }, [divider.splitId, onResize]);
+        const rawNext = clampSplitRatio(session.startRatio + delta / session.usableSpan);
+        const boundedNext = Math.max(divider.minRatio, Math.min(divider.maxRatio, rawNext));
+        session.latestRatio = boundedNext;
+        onResize(divider.splitId, boundedNext, false);
+    }, [divider.maxRatio, divider.minRatio, divider.resizable, divider.splitId, onResize]);
 
     const finishDrag = React.useCallback((target?: HTMLDivElement | null, pointerId?: number) => {
         if (activePointerIdRef.current === null) return;
@@ -100,12 +102,13 @@ export const SplitStageDivider = React.memo(function SplitStageDivider({
         } catch {
             // Ignore detach release errors.
         }
-        if (session?.moved) {
+        if (session?.moved && divider.resizable) {
             onResize(divider.splitId, session.latestRatio, true);
         }
-    }, [divider.splitId, onResize, releaseFallback]);
+    }, [divider.resizable, divider.splitId, onResize, releaseFallback]);
 
     const handlePointerDown = React.useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+        if (!divider.resizable) return;
         if (event.isPrimary === false) return;
         if (activePointerIdRef.current !== null) return;
         if (event.button !== 0 && event.pointerType === 'mouse') return;
@@ -158,7 +161,7 @@ export const SplitStageDivider = React.memo(function SplitStageDivider({
                 window.removeEventListener('blur', onWinEnd);
             };
         }
-    }, [applyClientPosition, divider.branchHeight, divider.branchWidth, divider.ratio, finishDrag, isHorizontalSplit]);
+    }, [applyClientPosition, divider.branchHeight, divider.branchWidth, divider.ratio, divider.resizable, finishDrag, isHorizontalSplit]);
 
     const handlePointerMove = React.useCallback((event: React.PointerEvent<HTMLDivElement>) => {
         if (activePointerIdRef.current !== event.pointerId) return;
@@ -166,6 +169,7 @@ export const SplitStageDivider = React.memo(function SplitStageDivider({
     }, [applyClientPosition, isHorizontalSplit]);
 
     const handleKeyDown = React.useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+        if (!divider.resizable) return;
         const step = 0.04;
         let next: number | null = null;
         if (isHorizontalSplit) {
@@ -175,8 +179,8 @@ export const SplitStageDivider = React.memo(function SplitStageDivider({
             if (event.key === 'ArrowUp') next = divider.ratio - step;
             else if (event.key === 'ArrowDown') next = divider.ratio + step;
         }
-        if (event.key === 'Home') next = 0.25;
-        if (event.key === 'End') next = 0.75;
+        if (event.key === 'Home') next = divider.minRatio;
+        if (event.key === 'End') next = divider.maxRatio;
         if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
             onReset(divider.splitId);
@@ -185,10 +189,11 @@ export const SplitStageDivider = React.memo(function SplitStageDivider({
         if (next === null) return;
         event.preventDefault();
         event.stopPropagation();
-        onResize(divider.splitId, clampSplitRatio(next), true);
-    }, [divider.ratio, divider.splitId, isHorizontalSplit, onReset, onResize]);
+        const bounded = Math.max(divider.minRatio, Math.min(divider.maxRatio, clampSplitRatio(next)));
+        onResize(divider.splitId, bounded, true);
+    }, [divider.maxRatio, divider.minRatio, divider.ratio, divider.resizable, divider.splitId, isHorizontalSplit, onReset, onResize]);
 
-    const isActive = dragging || hovered || focused;
+    const isActive = divider.resizable && (dragging || hovered || focused);
     const gripColor = dragging || focused
         ? c.accent
         : hovered
@@ -198,15 +203,17 @@ export const SplitStageDivider = React.memo(function SplitStageDivider({
     return (
         <div
             role="separator"
-            tabIndex={0}
+            tabIndex={divider.resizable ? 0 : -1}
+            aria-disabled={!divider.resizable || undefined}
             aria-orientation={isHorizontalSplit ? 'vertical' : 'horizontal'}
-            aria-valuemin={18}
-            aria-valuemax={82}
+            aria-valuemin={Math.round(divider.minRatio * 100)}
+            aria-valuemax={Math.round(divider.maxRatio * 100)}
             aria-valuenow={Math.round(divider.ratio * 100)}
             aria-label={t(isHorizontalSplit ? 'sideChat.resizeSplitHint' : 'sideChat.resizeVerticalHint')}
             title={t(isHorizontalSplit ? 'sideChat.resizeSplitHint' : 'sideChat.resizeVerticalHint')}
             data-testid={`split-divider-${divider.splitId}`}
             data-direction={divider.direction}
+            data-resizable={String(divider.resizable)}
             onPointerEnter={() => setHovered(true)}
             onPointerLeave={() => setHovered(false)}
             onPointerDown={handlePointerDown}
@@ -215,6 +222,7 @@ export const SplitStageDivider = React.memo(function SplitStageDivider({
             onPointerCancel={event => finishDrag(event.currentTarget, event.pointerId)}
             onLostPointerCapture={event => finishDrag(event.currentTarget, event.pointerId)}
             onDoubleClick={event => {
+                if (!divider.resizable) return;
                 event.preventDefault();
                 event.stopPropagation();
                 onReset(divider.splitId);
@@ -232,7 +240,7 @@ export const SplitStageDivider = React.memo(function SplitStageDivider({
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                cursor: isHorizontalSplit ? 'col-resize' : 'row-resize',
+                cursor: !divider.resizable ? 'default' : isHorizontalSplit ? 'col-resize' : 'row-resize',
                 touchAction: 'none',
                 userSelect: 'none',
                 outline: 'none',

@@ -167,6 +167,9 @@ interface MessageComposerProps {
     paneVisible?: boolean;
 }
 
+// Single active Web OS file-drop overlay owner so dragging across split composers never leaves two overlays mounted (V3R2-P2-10).
+let activeFileDropOverlayOwner: (() => void) | null = null;
+
 export interface MessageComposerHandle extends MultiTextInputHandle {
     setLiteralTextAndSelection?: (
         text: string,
@@ -810,9 +813,21 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
         let disposed = false;
         const isFileDrag = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes('Files');
         let overlay: HTMLDivElement | null = null;
-        const hideOverlay = () => { overlay?.remove(); overlay = null; };
+        const hideOverlay = () => {
+            overlay?.remove();
+            overlay = null;
+            if (activeFileDropOverlayOwner === hideOverlay) {
+                activeFileDropOverlayOwner = null;
+            }
+        };
         const showOverlay = () => {
-            if (overlay) return;
+            if (activeFileDropOverlayOwner && activeFileDropOverlayOwner !== hideOverlay) {
+                activeFileDropOverlayOwner();
+            }
+            if (overlay) {
+                activeFileDropOverlayOwner = hideOverlay;
+                return;
+            }
             overlay = document.createElement('div');
             overlay.setAttribute('role', 'status');
             overlay.setAttribute('data-testid', 'file-drop-overlay');
@@ -846,13 +861,17 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
             Object.assign(hint.style, { fontSize: '18px', color: theme.colors.textSecondary });
             overlay.append(icon, title, hint);
             document.body.appendChild(overlay);
+            activeFileDropOverlayOwner = hideOverlay;
         };
         const handleDragOver = (e: DragEvent) => {
-            if (e.defaultPrevented || !isVisible() || !isFileDrag(e)) return;
-            if (!ownsFileDropTarget(e)) {
+            if (!isFileDrag(e)) return;
+            // Clear stale overlay BEFORE honoring defaultPrevented so dragging from a later-registered
+            // side composer back onto an earlier Main composer never leaves two overlays stuck (V3R2-P2-10).
+            if (!isVisible() || !ownsFileDropTarget(e)) {
                 hideOverlay();
                 return;
             }
+            if (e.defaultPrevented) return;
             e.preventDefault();
             if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
             showOverlay();

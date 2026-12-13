@@ -7,6 +7,9 @@ export const SPLIT_MAX_LEAVES = 6;
 export const SPLIT_DEFAULT_GAP = 10;
 export const SPLIT_MIN_PANE_WIDTH = 220;
 export const SPLIT_MIN_PANE_HEIGHT = 160;
+/** Relaxed hard floor used only when container space cannot satisfy standard minima (V3R2-P2-9). */
+export const SPLIT_HARD_MIN_PANE_WIDTH = 120;
+export const SPLIT_HARD_MIN_PANE_HEIGHT = 88;
 
 export type SplitDirection = 'horizontal' | 'vertical';
 export type SplitDropZone = 'left' | 'right' | 'top' | 'bottom' | 'center';
@@ -51,7 +54,29 @@ export type SplitDividerRect = {
     branchWidth: number;
     branchHeight: number;
     ratio: number;
+    /** Effective lower/upper ratio bounds for this divider at current viewport dimensions (V3R2-P2-9). */
+    minRatio: number;
+    maxRatio: number;
+    /** False when zero resize slack remains even after relaxing floors, preventing dead ratio writes (V3R2-P2-9). */
+    resizable: boolean;
 };
+
+export function areSplitTreesEqual(a: SplitPaneNode, b: SplitPaneNode): boolean {
+    if (a === b) return true;
+    if (a.type !== b.type || a.id !== b.id) return false;
+    if (a.type === 'leaf' && b.type === 'leaf') {
+        return a.activeTabId === b.activeTabId
+            && a.tabIds.length === b.tabIds.length
+            && a.tabIds.every((id, idx) => id === b.tabIds[idx]);
+    }
+    if (a.type === 'split' && b.type === 'split') {
+        return a.direction === b.direction
+            && a.ratio === b.ratio
+            && areSplitTreesEqual(a.first, b.first)
+            && areSplitTreesEqual(a.second, b.second);
+    }
+    return false;
+}
 
 export type SplitLayoutResult = {
     leaves: SplitLeafRect[];
@@ -628,15 +653,18 @@ export function computeSplitLayout(
     const leaves: SplitLeafRect[] = [];
     const dividers: SplitDividerRect[] = [];
 
-    // Precompute recursive subtree minimum width & height (including internal gaps) so nested
-    // splits never crush inner leaves below SPLIT_MIN_PANE_WIDTH / SPLIT_MIN_PANE_HEIGHT (V3R1-P2-5).
-    const minCache = new WeakMap<SplitPaneNode, { minWidth: number; minHeight: number }>();
-    const getSubtreeMin = (node: SplitPaneNode): { minWidth: number; minHeight: number } => {
+    // Precompute recursive subtree minimum width & height (including internal gaps) at both
+    // standard and relaxed hard floors so nested splits honor minima when space allows, stay
+    // visibly resizable in tight viewports, and mark genuinely zero-slack dividers non-resizable (V3R1-P2-5, V3R2-P2-9).
+    const hardMinW = Math.min(minW, SPLIT_HARD_MIN_PANE_WIDTH);
+    const hardMinH = Math.min(minH, SPLIT_HARD_MIN_PANE_HEIGHT);
+    const minCache = new WeakMap<SplitPaneNode, { minWidth: number; minHeight: number; hardMinWidth: number; hardMinHeight: number }>();
+    const getSubtreeMin = (node: SplitPaneNode): { minWidth: number; minHeight: number; hardMinWidth: number; hardMinHeight: number } => {
         const cached = minCache.get(node);
         if (cached) return cached;
-        let result: { minWidth: number; minHeight: number };
+        let result: { minWidth: number; minHeight: number; hardMinWidth: number; hardMinHeight: number };
         if (node.type === 'leaf') {
-            result = { minWidth: minW, minHeight: minH };
+            result = { minWidth: minW, minHeight: minH, hardMinWidth: hardMinW, hardMinHeight: hardMinH };
         } else {
             const firstMin = getSubtreeMin(node.first);
             const secondMin = getSubtreeMin(node.second);
@@ -644,27 +672,59 @@ export function computeSplitLayout(
                 ? {
                     minWidth: firstMin.minWidth + secondMin.minWidth + gap,
                     minHeight: Math.max(firstMin.minHeight, secondMin.minHeight),
+                    hardMinWidth: firstMin.hardMinWidth + secondMin.hardMinWidth + gap,
+                    hardMinHeight: Math.max(firstMin.hardMinHeight, secondMin.hardMinHeight),
                 }
                 : {
                     minWidth: Math.max(firstMin.minWidth, secondMin.minWidth),
                     minHeight: firstMin.minHeight + secondMin.minHeight + gap,
+                    hardMinWidth: Math.max(firstMin.hardMinWidth, secondMin.hardMinWidth),
+                    hardMinHeight: firstMin.hardMinHeight + secondMin.hardMinHeight + gap,
                 };
         }
         minCache.set(node, result);
         return result;
     };
 
-    const allocateAxis = (usable: number, ratio: number, firstMinReq: number, secondMinReq: number): number => {
-        if (usable <= 0) return 0;
-        const requiredTotal = firstMinReq + secondMinReq;
-        if (usable >= requiredTotal) {
-            const desired = Math.round(usable * clampSplitRatio(ratio));
-            return Math.max(firstMinReq, Math.min(usable - secondMinReq, desired));
+    const allocateAxis = (
+        usable: number,
+        ratio: number,
+        firstMinReq: number,
+        secondMinReq: number,
+        firstHardMin: number,
+        secondHardMin: number,
+    ): { firstSpan: number; minRatio: number; maxRatio: number; resizable: boolean } => {
+        if (usable <= 0) return { firstSpan: 0, minRatio: 0.5, maxRatio: 0.5, resizable: false };
+        const clampedRatio = clampSplitRatio(ratio);
+        const standardTotal = firstMinReq + secondMinReq;
+        if (usable >= standardTotal) {
+            const minSpan = firstMinReq;
+            const maxSpan = usable - secondMinReq;
+            const desired = Math.round(usable * clampedRatio);
+            const firstSpan = Math.max(minSpan, Math.min(maxSpan, desired));
+            const minRatio = Math.max(SPLIT_RATIO_MIN, Math.min(SPLIT_RATIO_MAX, minSpan / usable));
+            const maxRatio = Math.max(minRatio, Math.min(SPLIT_RATIO_MAX, maxSpan / usable));
+            return { firstSpan, minRatio, maxRatio, resizable: maxSpan - minSpan >= 2 && maxRatio - minRatio >= 0.005 };
         }
-        // Impossible fit (container smaller than combined subtree minima): allocate proportionally
-        // by minimum requirement so no nested leaf is starved to 0px.
-        if (requiredTotal <= 0) return Math.round(usable * 0.5);
-        return Math.max(0, Math.min(usable, Math.round(usable * (firstMinReq / requiredTotal))));
+        // Standard floors exceed available space: relax to hard usable floors so dragging still
+        // produces immediate visual changes when usable slack exists (V3R2-P2-9).
+        const hardTotal = firstHardMin + secondHardMin;
+        if (usable >= hardTotal) {
+            const minSpan = firstHardMin;
+            const maxSpan = usable - secondHardMin;
+            const desired = Math.round(usable * clampedRatio);
+            const firstSpan = Math.max(minSpan, Math.min(maxSpan, desired));
+            const minRatio = Math.max(SPLIT_RATIO_MIN, Math.min(SPLIT_RATIO_MAX, minSpan / usable));
+            const maxRatio = Math.max(minRatio, Math.min(SPLIT_RATIO_MAX, maxSpan / usable));
+            return { firstSpan, minRatio, maxRatio, resizable: maxSpan - minSpan >= 2 && maxRatio - minRatio >= 0.005 };
+        }
+        // Even relaxed hard floors exceed container: allocate proportionally and disable resizing
+        // so the divider never persists dead ratio mutations with no visual effect (V3R2-P2-9).
+        const proportionalSpan = hardTotal > 0
+            ? Math.max(0, Math.min(usable, Math.round(usable * (firstHardMin / hardTotal))))
+            : Math.round(usable * 0.5);
+        const fixedRatio = Math.max(SPLIT_RATIO_MIN, Math.min(SPLIT_RATIO_MAX, proportionalSpan / usable));
+        return { firstSpan: proportionalSpan, minRatio: fixedRatio, maxRatio: fixedRatio, resizable: false };
     };
 
     const walk = (node: SplitPaneNode, x: number, y: number, w: number, h: number) => {
@@ -676,7 +736,15 @@ export function computeSplitLayout(
         const secondMin = getSubtreeMin(node.second);
         if (node.direction === 'horizontal') {
             const usable = Math.max(0, w - gap);
-            const firstW = allocateAxis(usable, node.ratio, firstMin.minWidth, secondMin.minWidth);
+            const alloc = allocateAxis(
+                usable,
+                node.ratio,
+                firstMin.minWidth,
+                secondMin.minWidth,
+                firstMin.hardMinWidth,
+                secondMin.hardMinWidth,
+            );
+            const firstW = alloc.firstSpan;
             const secondW = Math.max(0, usable - firstW);
             dividers.push({
                 splitId: node.id,
@@ -690,12 +758,23 @@ export function computeSplitLayout(
                 branchWidth: w,
                 branchHeight: h,
                 ratio: usable > 0 ? firstW / usable : node.ratio,
+                minRatio: alloc.minRatio,
+                maxRatio: alloc.maxRatio,
+                resizable: alloc.resizable,
             });
             walk(node.first, x, y, firstW, h);
             walk(node.second, x + firstW + gap, y, secondW, h);
         } else {
             const usable = Math.max(0, h - gap);
-            const firstH = allocateAxis(usable, node.ratio, firstMin.minHeight, secondMin.minHeight);
+            const alloc = allocateAxis(
+                usable,
+                node.ratio,
+                firstMin.minHeight,
+                secondMin.minHeight,
+                firstMin.hardMinHeight,
+                secondMin.hardMinHeight,
+            );
+            const firstH = alloc.firstSpan;
             const secondH = Math.max(0, usable - firstH);
             dividers.push({
                 splitId: node.id,
@@ -709,6 +788,9 @@ export function computeSplitLayout(
                 branchWidth: w,
                 branchHeight: h,
                 ratio: usable > 0 ? firstH / usable : node.ratio,
+                minRatio: alloc.minRatio,
+                maxRatio: alloc.maxRatio,
+                resizable: alloc.resizable,
             });
             walk(node.first, x, y, w, firstH);
             walk(node.second, x, y + firstH + gap, w, secondH);

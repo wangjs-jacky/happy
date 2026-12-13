@@ -239,4 +239,37 @@ describe('splitPaneTree (Orca full-stage recursive horizontal + vertical splits)
         expect(soleMove.moved).toBe(true);
         expect(listLeaves(soleMove.root)).toHaveLength(SPLIT_MAX_LEAVES);
     });
+
+    it('relaxes vertical minima to hard usable floors at 440px so 3 stacked panes remain visibly resizable, and disables resizing when genuinely zero-slack (V3R2-P2-9)', () => {
+        const makeThreeVert = (ratio: number): SplitPaneNode => ({
+            type: 'split',
+            id: 'sv-outer',
+            direction: 'vertical',
+            ratio,
+            first: { type: 'leaf', id: 'pv-1', tabIds: [MAIN_SESSION_TAB_ID], activeTabId: MAIN_SESSION_TAB_ID },
+            second: {
+                type: 'split',
+                id: 'sv-inner',
+                direction: 'vertical',
+                ratio: 0.5,
+                first: { type: 'leaf', id: 'pv-2', tabIds: ['sc-1'], activeTabId: 'sc-1' },
+                second: { type: 'leaf', id: 'pv-3', tabIds: ['sc-2'], activeTabId: 'sc-2' },
+            },
+        });
+
+        const low = computeSplitLayout(makeThreeVert(0.18), 800, 440, { gap: 10 });
+        const high = computeSplitLayout(makeThreeVert(0.82), 800, 440, { gap: 10 });
+        const lowFirst = low.leaves.find(l => l.pane.id === 'pv-1')!;
+        const highFirst = high.leaves.find(l => l.pane.id === 'pv-1')!;
+        expect(highFirst.height).toBeGreaterThan(lowFirst.height);
+        expect(lowFirst.height).toBeGreaterThanOrEqual(88);
+        expect(low.dividers.find(d => d.splitId === 'sv-outer')!.resizable).toBe(true);
+
+        // Extreme tiny 200px height with 3 vertical panes cannot satisfy even hard floors -> proportional & non-resizable
+        const extreme = computeSplitLayout(makeThreeVert(0.5), 800, 200, { gap: 10 });
+        expect(extreme.dividers.find(d => d.splitId === 'sv-outer')!.resizable).toBe(false);
+        for (const leaf of extreme.leaves) {
+            expect(leaf.height).toBeGreaterThan(0);
+        }
+    });
 });

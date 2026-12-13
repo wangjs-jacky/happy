@@ -6388,9 +6388,13 @@ class Sync {
             notifyUnreadMessage();
             playWebSessionEventSound(updateData);
             const currentState = storage.getState();
+            const visibleViewingSessionId = currentState.currentViewingSessionId
+                && currentState.hiddenViewingSessionId === currentState.currentViewingSessionId
+                ? null
+                : currentState.currentViewingSessionId;
             if (shouldMarkSessionEventUnread(
                 this.appState,
-                currentState.currentViewingSessionId,
+                visibleViewingSessionId,
                 updateData.sessionId,
             )) {
                 currentState.markSessionUnread(updateData.sessionId);

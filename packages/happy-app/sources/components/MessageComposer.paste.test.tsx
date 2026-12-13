@@ -569,5 +569,22 @@ describe('MessageComposer web image paste', () => {
         expect(gapDrop.defaultPrevented).toBe(false);
         expect(sideOnAdd).toHaveBeenCalledTimes(1);
         expect(mainOnAdd).not.toHaveBeenCalled();
+
+        // 4. Dragover on later-registered side composer then dragover onto earlier-registered Main leaves strictly ONE overlay (V3R2-P2-10)
+        const makeDragOver = () => {
+            const event = new Event('dragover', { bubbles: true, cancelable: true });
+            Object.defineProperty(event, 'dataTransfer', {
+                value: { types: ['Files'], files: [], dropEffect: 'none' },
+            });
+            return event;
+        };
+        act(() => {
+            sideComposer.dispatchEvent(makeDragOver());
+        });
+        expect(document.querySelectorAll('[data-testid="file-drop-overlay"]')).toHaveLength(1);
+        act(() => {
+            mainComposer.dispatchEvent(makeDragOver());
+        });
+        expect(document.querySelectorAll('[data-testid="file-drop-overlay"]')).toHaveLength(1);
     });
 });

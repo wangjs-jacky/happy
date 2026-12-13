@@ -7,6 +7,8 @@ import { Modal } from '@/modal';
 import { useSetting } from '@/sync/storage';
 import * as textModule from '@/text';
 import { startPcmAudioCapture, type PcmAudioCaptureSession } from './pcmAudioCapture';
+import { updateDictatingSplitTab, useDictatingSplitTabIds } from './dictatingSplitTabRegistry';
+export { useDictatingSplitTabIds };
 import {
     volcengineDictationClient,
     type VolcengineAsrSocketEvent,
@@ -859,6 +861,25 @@ export function useComposerVoiceDictation({
             window.removeEventListener('blur', handleWindowBlur);
         };
     }, [enabled, disabled, composerContentRef, shortcut, isMac, mode, start, stop]);
+
+    // Register this composer's split tab while connecting, listening, or finishing so switching
+    // to a sibling tab inside the same leaf retains this tab mounted hidden through ASR finish (V3R2-P1-3).
+    React.useEffect(() => {
+        if (Platform.OS !== 'web' || typeof Element === 'undefined' || status === 'idle') return;
+        const element = composerContentRef.current as unknown as HTMLElement | null;
+        if (!(element instanceof Element) || typeof element.closest !== 'function') return;
+        const tabHost = element.closest('[data-split-tab]');
+        const tabId = tabHost?.getAttribute('data-split-tab');
+        if (!tabHost || !tabId) return;
+        const stageId = tabHost.getAttribute('data-split-stage')
+            ?? tabHost.closest('[data-split-stage]')?.getAttribute('data-split-stage')
+            ?? '';
+        if (!stageId) return;
+        updateDictatingSplitTab(stageId, tabId, 1);
+        return () => {
+            updateDictatingSplitTab(stageId, tabId, -1);
+        };
+    }, [composerContentRef, status]);
 
     // Stop & finalize dictation whenever the hosting pane becomes hidden (e.g. tab switch,
     // maximize another pane, or split collapse) instead of leaving mic/socket active (V3R1-P1-3).

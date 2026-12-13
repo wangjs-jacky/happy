@@ -27,6 +27,7 @@ vi.mock('./sideChatDraftPersistence', () => ({
 
 import { useSideChatWorkspaceStore } from './useSideChatWorkspaceStore';
 import { findPaneByTabId, listLeaves, MAIN_SESSION_PANE_ID, MAIN_SESSION_TAB_ID } from './splitPaneTree';
+import { parsePersistedSideChatLayoutSnapshot } from './sideChatDraftPersistence.shared';
 
 function makeSideSession(id: string, parentSessionId: string, promotedAt?: number): Session {
     return {
@@ -357,5 +358,89 @@ describe('useSideChatWorkspaceStore', () => {
         expect(afterClose.maximizedPaneId).toBeNull();
         expect(listLeaves(afterClose.layout).some(leaf => leaf.id === afterClose.focusedPaneId)).toBe(true);
         expect(findPaneByTabId(afterClose.layout, MAIN_SESSION_TAB_ID)).not.toBeNull();
+    });
+
+    it('preserves unresolved saved promoted tabs across successive hydration batches, restores focus+maximize, persists closed dismissals, clears maximize on self edge-split, prefers visible leaf over hidden tab, and migrates v1 raw utility trees (V3R2-P1-1/2, V3R2-P2-2/3/4/11)', () => {
+        const store = useSideChatWorkspaceStore.getState();
+
+        // 1. V3R2-P1-1 + V3R2-P2-4: Saved promoted A + B hydrated in TWO successive batches + persisted focus & maximize on B!
+        const promotedA = makeSideSession('prom-a', 'parent-1', 1000);
+        const promotedB = makeSideSession('prom-b', 'parent-1', 2000);
+        store.syncPersistedSideChats('parent-1', [promotedA, promotedB], '打开面板');
+        store.openSessionTab('parent-1', promotedA);
+        store.openSessionTab('parent-1', promotedB);
+        store.moveTabToPane('parent-1', 'sc-session-prom-b', MAIN_SESSION_PANE_ID, 'bottom');
+        const paneBId = findPaneByTabId(useSideChatWorkspaceStore.getState().workspaces['parent-1'].layout, 'sc-session-prom-b')!.id;
+        store.focusPane('parent-1', paneBId);
+        store.setMaximizedPane('parent-1', paneBId);
+
+        store.resetForTest();
+        // Batch 1 arrives with ONLY promotedA (promotedB not hydrated yet)
+        store.syncPersistedSideChats('parent-1', [promotedA], '打开面板');
+        expect(useSideChatWorkspaceStore.getState().workspaces['parent-1'].pendingPersistedLayout).not.toBeNull();
+        // Batch 2 arrives with BOTH promotedA + promotedB -> B must NOT vanish, and focus + maximize on B must restore!
+        store.syncPersistedSideChats('parent-1', [promotedA, promotedB], '打开面板');
+        const restored = useSideChatWorkspaceStore.getState().workspaces['parent-1'];
+        expect(restored.tabs.some(t => t.id === 'sc-session-prom-a')).toBe(true);
+        expect(restored.tabs.some(t => t.id === 'sc-session-prom-b')).toBe(true);
+        expect(restored.focusedPaneId).toBe(paneBId);
+        expect(restored.maximizedPaneId).toBe(paneBId);
+        expect(restored.maximized).toBe(true);
+        expect(restored.pendingPersistedLayout).toBeNull();
+
+        // 2. V3R2-P2-2: Self edge-split of a maximized multi-tab pane clears maximize to reveal destination
+        const extraDraft = store.openNewDraft('parent-1', { agent: 'claude', title: 'Multi' }, paneBId);
+        store.setMaximizedPane('parent-1', paneBId);
+        store.moveTabToPane('parent-1', extraDraft.id, paneBId, 'right');
+        const afterSelfSplit = useSideChatWorkspaceStore.getState().workspaces['parent-1'];
+        expect(afterSelfSplit.maximized).toBe(false);
+        expect(afterSelfSplit.maximizedPaneId).toBeNull();
+
+        // 3. V3R2-P1-2: Leaf [A, C, Main] + leaf 2 with visible B -> close C so Main becomes active in leaf 1 ->
+        //    getOrCreateAnnotationTarget MUST prefer visible B instead of hidden A!
+        store.resetForTest();
+        accountState.persisted.clear();
+        accountState.persistedLayouts.clear();
+        const a = store.openNewDraft('parent-2', { agent: 'claude', title: 'Draft A' });
+        const b = store.openNewDraft('parent-2', { agent: 'codex', title: 'Draft B' });
+        const c = store.openNewDraft('parent-2', { agent: 'claude', title: 'Draft C' });
+        store.moveTabToPane('parent-2', a.id, MAIN_SESSION_PANE_ID, 'center');
+        store.moveTabToPane('parent-2', c.id, MAIN_SESSION_PANE_ID, 'center');
+        // Leaf 1 now has [Main, A, C] with C active; Leaf 2 has [B] visible!
+        // Reorder so Main is directly before C or simply put [A, C, Main]:
+        store.moveTabToPane('parent-2', MAIN_SESSION_TAB_ID, MAIN_SESSION_PANE_ID, 'center', 2);
+        store.setPaneActiveTab('parent-2', MAIN_SESSION_PANE_ID, c.id);
+        store.closeTab('parent-2', c.id, '打开面板');
+        const leaf1AfterClose = findPaneByTabId(useSideChatWorkspaceStore.getState().workspaces['parent-2'].layout, MAIN_SESSION_TAB_ID)!;
+        expect(leaf1AfterClose.activeTabId).toBe(MAIN_SESSION_TAB_ID);
+        const routedTarget = store.getOrCreateAnnotationTarget('parent-2', { agent: 'claude', title: 'Fallback' });
+        expect(routedTarget.tabId).toBe(b.id);
+
+        // 4. V3R2-P2-3: Closing an unpromoted live side chat persists dismissal across reload, while brand-new sessions still auto-open
+        const unpromOld = makeSideSession('unprom-old', 'parent-3');
+        const unpromNew = makeSideSession('unprom-new', 'parent-3');
+        store.syncPersistedSideChats('parent-3', [unpromOld], '打开面板');
+        store.closeTab('parent-3', 'sc-session-unprom-old', '打开面板');
+        store.resetForTest();
+        store.syncPersistedSideChats('parent-3', [unpromOld, unpromNew], '打开面板');
+        const reloadedTabs = useSideChatWorkspaceStore.getState().workspaces['parent-3'].tabs;
+        expect(reloadedTabs.some(t => t.id === 'sc-session-unprom-old')).toBe(false);
+        expect(reloadedTabs.some(t => t.id === 'sc-session-unprom-new')).toBe(true);
+
+        // 5. V3R2-P2-11: Legacy v1 raw SplitPaneNode with utility tab prefixes synthesizes utility descriptors on parse
+        const legacyV1RawTree = {
+            type: 'split',
+            id: 'split-legacy',
+            direction: 'horizontal',
+            ratio: 0.5,
+            first: { type: 'leaf', id: MAIN_SESSION_PANE_ID, tabIds: [MAIN_SESSION_TAB_ID], activeTabId: MAIN_SESSION_TAB_ID },
+            second: { type: 'leaf', id: 'pane-util', tabIds: ['files-1', 'capabilities-1'], activeTabId: 'files-1' },
+        };
+        const migrated = parsePersistedSideChatLayoutSnapshot(legacyV1RawTree);
+        expect(migrated).not.toBeNull();
+        expect(migrated!.utilityTabs).toEqual([
+            { id: 'files-1', kind: 'files', title: '', mode: 'allFiles' },
+            { id: 'capabilities-1', kind: 'capabilities', title: '' },
+        ]);
     });
 });
