@@ -2,6 +2,14 @@
 import type * as React from 'react';
 import type { Session } from '@/sync/storageTypes';
 
+export type MainPaneBodyRect = {
+    visible: boolean;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+};
+
 export type SideChatWorkspaceProps = {
     /** Logical conversation root ID owning this side-chat workspace and parent links. */
     parentRootSessionId: string;
@@ -27,6 +35,20 @@ export type SideChatWorkspaceProps = {
     ) => Promise<boolean>;
 };
 
+export type SideChatSplitStageProps = SideChatWorkspaceProps & {
+    stageWidth: number;
+    stageHeight: number;
+    paneSurfaceColor?: string;
+    onMainPaneRectChange: (rect: MainPaneBodyRect) => void;
+    renderFilesPane?: (mode: 'changes' | 'allFiles', onModeChange: (mode: 'changes' | 'allFiles') => void) => React.ReactNode;
+    renderCapabilitiesPane?: () => React.ReactNode;
+    onCollapseSplit: () => void;
+};
+
 export function SideChatWorkspace(_props: SideChatWorkspaceProps) {
+    return null;
+}
+
+export function SideChatSplitStage(_props: SideChatSplitStageProps) {
     return null;
 }

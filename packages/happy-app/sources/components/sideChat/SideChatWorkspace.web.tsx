@@ -67,11 +67,42 @@ import {
 import { SideChatMessageContext } from './SideChatMessageContext';
 import { buildSideChatSummaryVariants, buildSingleReplyVariants } from './summarizeSideChat';
 import { bringBackDraftStore } from './bringBackRuntime';
-import type { SideChatWorkspaceProps } from './SideChatWorkspace';
+import type { MainPaneBodyRect, SideChatSplitStageProps, SideChatWorkspaceProps } from './SideChatWorkspace';
 import {
     SIDE_CHAT_AGENT_DISPLAY_LABELS,
     useSideChatDraftModeSelector,
 } from './useSideChatDraftModeSelector';
+import {
+    computeSplitLayout,
+    createInitialSplitTree,
+    MAIN_SESSION_PANE_ID,
+    MAIN_SESSION_TAB_ID,
+    SPLIT_DEFAULT_GAP,
+    type SplitDropZone,
+    type SplitLeafRect,
+} from './splitPaneTree';
+import {
+    getActiveSplitTabDrag,
+    registerDraggableSplitTab,
+    subscribeSplitTabDragActive,
+    type SplitTabDragPayload,
+} from './splitTabDrag';
+import {
+    SplitHorizontalIcon,
+    SplitPaneDropOverlay,
+    SplitStageDivider,
+    SplitVerticalIcon,
+} from './SideChatSplitControls.web';
+
+const PANE_HEADER_HEIGHT = 38;
+
+function useActiveSplitTabDrag(): SplitTabDragPayload | null {
+    return React.useSyncExternalStore(
+        subscribeSplitTabDragActive,
+        getActiveSplitTabDrag,
+        () => null,
+    );
+}
 
 const EMPTY_DRAFT_AUTOCOMPLETE_PREFIXES: string[] = [];
 
@@ -1854,8 +1885,9 @@ function SideChatTabPill({
     onKeyDown,
     onClose,
     onDropAnnotations,
+    dragConfig,
 }: {
-    tab: SideChatTab;
+    tab: SideChatTab | { id: typeof MAIN_SESSION_TAB_ID; kind: 'main-session'; title: string };
     index: number;
     isActive: boolean;
     isHovered: boolean;
@@ -1873,6 +1905,11 @@ function SideChatTabPill({
         annotationIds: readonly string[],
         target: { tabId: string; targetKey: string; targetTitle: string; targetSessionId?: string },
     ) => void;
+    dragConfig?: {
+        parentRootId: string;
+        paneId: string;
+        disabled?: boolean;
+    };
 }) {
     const { theme } = useUnistyles();
     const c = theme.colors;
@@ -1889,8 +1926,25 @@ function SideChatTabPill({
 
     React.useEffect(() => {
         const el = pillRef.current;
+        if (!el || !dragConfig || dragConfig.disabled) return;
+        const isMaterializingDraft = tab.kind === 'sidechat-draft' && tab.materializing;
+        if (isMaterializingDraft) return;
+        return registerDraggableSplitTab(el, {
+            parentRootId: dragConfig.parentRootId,
+            tabId: tab.id,
+            sourcePaneId: dragConfig.paneId,
+            title: tab.title,
+            previewSurface: c.surface,
+            previewTextColor: c.text,
+            previewBorderColor: c.divider,
+        });
+    }, [c.divider, c.surface, c.text, dragConfig?.disabled, dragConfig?.paneId, dragConfig?.parentRootId, tab]);
+
+    React.useEffect(() => {
+        const el = pillRef.current;
         if (!el || !isEligibleDropTab) return;
-        const targetKey = tab.kind === 'sidechat-draft' ? tab.draftKey : tab.sessionId;
+        const targetKey = tab.kind === 'sidechat-draft' ? tab.draftKey : tab.kind === 'sidechat-session' ? tab.sessionId : '';
+        if (!targetKey) return;
         return registerAnnotationDropTarget({
             element: el,
             targetKey: `tab:${tab.id}:${targetKey}`,
@@ -2475,6 +2529,686 @@ export function SideChatWorkspace({
                     onCreateNew={handleCreateSideChat}
                 />
             )}
+        </div>
+    );
+}
+
+/**
+ * Full-stage Orca recursive split workspace:
+ * - Main Chat (`main-session`) and every Side Chat / Launcher / Linked / Files / Capabilities
+ *   tab live inside one unified recursive horizontal (左右) + vertical (上下) split tree.
+ * - Main Chat's React subtree stays owned by SessionView and positioned via `onMainPaneRectChange`
+ *   so splitting, moving, or collapsing NEVER unmounts Main Chat.
+ * - Active non-main tab bodies render in a flat map keyed by `tab.id`, so dragging a live Side Chat
+ *   across panes (e.g. right -> bottom) NEVER unmounts `<SessionView embedded />`.
+ */
+export function SideChatSplitStage({
+    parentRootSessionId,
+    parentExecutionSessionId,
+    parentConversationSessionIds,
+    parentSession,
+    active,
+    canShowFilePanel,
+    onOpenFiles,
+    onOpenCapabilities,
+    renderEmbeddedSession,
+    onTransferAnnotationsToTarget,
+    onReturnAnnotationsToParent,
+    stageWidth,
+    stageHeight,
+    paneSurfaceColor,
+    onMainPaneRectChange,
+    renderFilesPane,
+    renderCapabilitiesPane,
+    onCollapseSplit,
+}: SideChatSplitStageProps) {
+    const { theme } = useUnistyles();
+    const c = theme.colors;
+    const allSessions = useAllSessions();
+    const activeTabDrag = useActiveSplitTabDrag();
+
+    const { linkedSessions, liveTabTargetsBySessionId } = React.useMemo(() => {
+        const record: Record<string, Session> = {};
+        for (const entry of allSessions) {
+            if (typeof entry !== 'string') record[entry.id] = entry;
+        }
+        const resolver = createConversationSessionResolver(record);
+        const linked = listSessionSideChats(record, parentRootSessionId, parentConversationSessionIds, { resolver });
+        const targets = new Map<string, LiveTabDropTargetInfo>();
+        for (const child of linked) {
+            const activeExecId = resolver.resolveActive(child.id) ?? child.id;
+            const chainIds = new Set<string>([child.id, activeExecId]);
+            const chain = resolver.getChain(child.id);
+            if (chain) {
+                for (const memberId of chain) chainIds.add(memberId);
+            }
+            targets.set(child.id, { activeExecId, chainIds });
+        }
+        return { linkedSessions: linked, liveTabTargetsBySessionId: targets };
+    }, [allSessions, parentConversationSessionIds, parentRootSessionId]);
+
+    const workspace = useSideChatWorkspaceStore(state => state.workspaces[parentRootSessionId]);
+    const syncPersistedSideChats = useSideChatWorkspaceStore(state => state.syncPersistedSideChats);
+    const openLauncher = useSideChatWorkspaceStore(state => state.openLauncher);
+    const openNewDraft = useSideChatWorkspaceStore(state => state.openNewDraft);
+    const openSessionTab = useSideChatWorkspaceStore(state => state.openSessionTab);
+    const openLinkedTab = useSideChatWorkspaceStore(state => state.openLinkedTab);
+    const openFilesTab = useSideChatWorkspaceStore(state => state.openFilesTab);
+    const openCapabilitiesTab = useSideChatWorkspaceStore(state => state.openCapabilitiesTab);
+    const splitPaneWithLauncher = useSideChatWorkspaceStore(state => state.splitPaneWithLauncher);
+    const moveTabToPane = useSideChatWorkspaceStore(state => state.moveTabToPane);
+    const resizeSplit = useSideChatWorkspaceStore(state => state.resizeSplit);
+    const resetSplitRatio = useSideChatWorkspaceStore(state => state.resetSplitRatio);
+    const setPaneActiveTab = useSideChatWorkspaceStore(state => state.setPaneActiveTab);
+    const updateDraft = useSideChatWorkspaceStore(state => state.updateDraft);
+    const closeTab = useSideChatWorkspaceStore(state => state.closeTab);
+    const setMaximizedPane = useSideChatWorkspaceStore(state => state.setMaximizedPane);
+
+    const reconciledOrphansRef = React.useRef<string | null>(null);
+    const tabRefs = React.useRef(new Map<string, HTMLButtonElement | null>());
+    const [hoveredTabId, setHoveredTabId] = React.useState<string | null>(null);
+    const [hoveredAction, setHoveredAction] = React.useState<string | null>(null);
+
+    React.useEffect(() => {
+        syncPersistedSideChats(parentRootSessionId, linkedSessions, t('sideChat.openPanel'));
+    }, [linkedSessions, parentRootSessionId, syncPersistedSideChats]);
+
+    const returnDraftAnnotationsToCurrentParent = React.useCallback(async (
+        draftKey: string,
+        annotationIds: readonly string[],
+        options?: { tabIdForMaterializingGuard?: string },
+    ): Promise<boolean> => {
+        if (annotationIds.length === 0) return true;
+        const resolveCurrentParentExec = (): string | null => {
+            const sessions = storage.getState().sessions;
+            if (!sessions[parentRootSessionId]) return null;
+            return resolveConversationSessionId(sessions, parentRootSessionId);
+        };
+        const isDraftAllowed = (): boolean => {
+            if (!options?.tabIdForMaterializingGuard) return true;
+            const latestWs = useSideChatWorkspaceStore.getState().workspaces[parentRootSessionId];
+            const latestTab = latestWs?.tabs.find(
+                (tab): tab is SideChatDraftTab => tab.id === options.tabIdForMaterializingGuard && tab.kind === 'sidechat-draft',
+            );
+            return Boolean(latestTab && !latestTab.materializing);
+        };
+
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+            if (!isDraftAllowed()) return false;
+            const targetParentExec = resolveCurrentParentExec();
+            if (!targetParentExec || targetParentExec === draftKey) return false;
+            const outcome = await runDraftsExclusive([draftKey, targetParentExec], async (): Promise<'retry' | boolean> => {
+                if (!isDraftAllowed()) return false;
+                if (resolveCurrentParentExec() !== targetParentExec) return 'retry';
+                const currentUnsent = annotationDraftStore.getSnapshot(draftKey);
+                const idsToMove = annotationIds.filter(id => currentUnsent.some(item => item.id === id));
+                if (idsToMove.length === 0) return true;
+                let staleAtWrite = false;
+                const returned = await annotationDraftStore.transferAtomic(draftKey, targetParentExec, idsToMove, {
+                    beforeWrite: () => {
+                        const valid = isDraftAllowed() && resolveCurrentParentExec() === targetParentExec;
+                        if (!valid) staleAtWrite = true;
+                        return valid;
+                    },
+                });
+                if (staleAtWrite) return 'retry';
+                for (const item of returned) {
+                    removeTransferredAnnotation(parentRootSessionId, item.id);
+                }
+                return true;
+            });
+            if (outcome !== 'retry') return outcome;
+        }
+        return false;
+    }, [parentRootSessionId]);
+
+    React.useEffect(() => {
+        if (!workspace?.restoredDrafts || reconciledOrphansRef.current === parentRootSessionId) return;
+        reconciledOrphansRef.current = parentRootSessionId;
+        const ownedDraftKeys = new Set(
+            workspace.tabs
+                .filter((tab): tab is SideChatDraftTab => tab.kind === 'sidechat-draft')
+                .map(tab => tab.draftKey),
+        );
+        const orphanKeys = listAnnotationStorageSessionIds(`sidechat-draft:${parentRootSessionId}:`)
+            .filter(key => !ownedDraftKeys.has(key));
+        for (const key of orphanKeys) {
+            const items = annotationDraftStore.getSnapshot(key);
+            if (items.length > 0) {
+                void returnDraftAnnotationsToCurrentParent(key, items.map(item => item.id)).catch(() => {});
+            }
+        }
+    }, [parentRootSessionId, returnDraftAnnotationsToCurrentParent, workspace?.restoredDrafts, workspace?.tabs]);
+
+    const draftDefaults = React.useCallback((): SideChatDraftDefaults => {
+        const flavor = resolvePortableForkAgent(parentSession.metadata?.flavor) ?? 'claude';
+        const parentMagpie = flavor === 'codex' && parentSession.metadata?.codexMagpieConnection === true
+            ? (parentSession.modelMode ?? parentSession.metadata?.currentModelCode ?? null)
+            : null;
+        return {
+            agent: flavor,
+            modelMode: parentSession.modelMode ?? parentSession.metadata?.currentModelCode ?? null,
+            effortLevel: parentSession.effortLevel ?? parentSession.metadata?.currentThoughtLevelCode ?? null,
+            fastMode: parentSession.fastMode ?? false,
+            ...(flavor === 'codex'
+                ? (parentMagpie
+                    ? { magpieModel: parentMagpie, expectedCodexAccountProfileId: null }
+                    : { expectedCodexAccountProfileId: parentSession.metadata?.codexAccountProfileId ?? null })
+                : {}),
+            title: t('sideChat.tabTitle'),
+        };
+    }, [parentSession]);
+
+    const handleCloseTab = React.useCallback(async (tabId: string) => {
+        if (tabId === MAIN_SESSION_TAB_ID) return;
+        const currentWs = useSideChatWorkspaceStore.getState().workspaces[parentRootSessionId];
+        const target = currentWs?.tabs.find(tab => tab.id === tabId);
+        if (!target) return;
+
+        if (target.kind === 'sidechat-draft') {
+            if (target.materializing) return;
+            const unsentSnapshot = annotationDraftStore.getSnapshot(target.draftKey);
+            if (unsentSnapshot.length > 0) {
+                try {
+                    const returned = await returnDraftAnnotationsToCurrentParent(
+                        target.draftKey,
+                        unsentSnapshot.map(item => item.id),
+                        { tabIdForMaterializingGuard: tabId },
+                    );
+                    if (!returned) {
+                        const latestWs = useSideChatWorkspaceStore.getState().workspaces[parentRootSessionId];
+                        const latestTarget = latestWs?.tabs.find(
+                            (tab): tab is SideChatDraftTab => tab.id === tabId && tab.kind === 'sidechat-draft',
+                        );
+                        if (latestTarget && !latestTarget.materializing) {
+                            updateDraft(parentRootSessionId, latestTarget.id, { error: t('sideChat.transferFailed') });
+                        }
+                        return;
+                    }
+                } catch {
+                    updateDraft(parentRootSessionId, target.id, { error: t('sideChat.transferFailed') });
+                    return;
+                }
+            }
+            await runDraftExclusive(target.draftKey, async () => {
+                const latestWs = useSideChatWorkspaceStore.getState().workspaces[parentRootSessionId];
+                const latestTarget = latestWs?.tabs.find(
+                    (tab): tab is SideChatDraftTab => tab.id === tabId && tab.kind === 'sidechat-draft',
+                );
+                if (!latestTarget || latestTarget.materializing) return;
+                if (annotationDraftStore.getSnapshot(latestTarget.draftKey).length > 0) return;
+                clearTransferredForTarget(parentRootSessionId, latestTarget.draftKey);
+                closeTab(parentRootSessionId, tabId, t('sideChat.openPanel'));
+            });
+            return;
+        }
+
+        closeTab(parentRootSessionId, tabId, t('sideChat.openPanel'));
+    }, [closeTab, parentRootSessionId, returnDraftAnnotationsToCurrentParent, updateDraft]);
+
+    const tabs: SideChatTab[] = workspace?.tabs ?? [];
+    const tabById = React.useMemo(() => new Map(tabs.map(tab => [tab.id, tab])), [tabs]);
+    const linkedById = React.useMemo(() => new Map(linkedSessions.map(item => [item.id, item])), [linkedSessions]);
+    const layoutRoot = workspace?.layout ?? createInitialSplitTree(MAIN_SESSION_TAB_ID);
+    const focusedPaneId = workspace?.focusedPaneId ?? MAIN_SESSION_PANE_ID;
+    const maximizedPaneId = workspace?.maximizedPaneId ?? null;
+
+    const computed = React.useMemo(
+        () => computeSplitLayout(layoutRoot, stageWidth, stageHeight, {
+            gap: SPLIT_DEFAULT_GAP,
+            maximizedPaneId,
+        }),
+        [layoutRoot, maximizedPaneId, stageHeight, stageWidth],
+    );
+
+    // Sync Main Chat's exact body rectangle so SessionView positions `desktop-workspace-main`
+    // cleanly without ever unmounting or losing state.
+    const mainLeafRect = React.useMemo(
+        () => computed.leaves.find(leaf => leaf.pane.tabIds.includes(MAIN_SESSION_TAB_ID)) ?? null,
+        [computed.leaves],
+    );
+    const lastReportedMainRectRef = React.useRef<MainPaneBodyRect | null>(null);
+    React.useLayoutEffect(() => {
+        const next: MainPaneBodyRect = mainLeafRect && mainLeafRect.pane.activeTabId === MAIN_SESSION_TAB_ID
+            ? {
+                visible: true,
+                x: mainLeafRect.x,
+                y: mainLeafRect.y + PANE_HEADER_HEIGHT,
+                width: mainLeafRect.width,
+                height: Math.max(0, mainLeafRect.height - PANE_HEADER_HEIGHT),
+            }
+            : { visible: false, x: 0, y: 0, width: 0, height: 0 };
+        const prev = lastReportedMainRectRef.current;
+        if (
+            prev
+            && prev.visible === next.visible
+            && prev.x === next.x
+            && prev.y === next.y
+            && prev.width === next.width
+            && prev.height === next.height
+        ) {
+            return;
+        }
+        lastReportedMainRectRef.current = next;
+        onMainPaneRectChange(next);
+    }, [mainLeafRect, onMainPaneRectChange]);
+
+    // Identify the top-rightmost visible pane for hosting the global "Collapse split" action.
+    const topRightPaneId = React.useMemo(() => {
+        if (computed.leaves.length === 0) return null;
+        return computed.leaves.reduce((best, leaf) => {
+            const bestRight = best.x + best.width;
+            const leafRight = leaf.x + leaf.width;
+            if (leaf.y < best.y || (leaf.y === best.y && leafRight > bestRight)) return leaf;
+            return best;
+        }).pane.id;
+    }, [computed.leaves]);
+
+    // Build flat active non-main tab entries sorted by tab.id so dragging an active live
+    // side chat or draft into a newly split pane NEVER unmounts its React subtree!
+    const activeNonMainEntries = React.useMemo(() => {
+        const entries: Array<{ tab: SideChatTab; leaf: SplitLeafRect }> = [];
+        for (const leaf of computed.leaves) {
+            const activeId = leaf.pane.activeTabId;
+            if (!activeId || activeId === MAIN_SESSION_TAB_ID) continue;
+            const tab = tabById.get(activeId);
+            if (tab) entries.push({ tab, leaf });
+        }
+        entries.sort((a, b) => a.tab.id.localeCompare(b.tab.id));
+        return entries;
+    }, [computed.leaves, tabById]);
+
+    const handleDropTab = React.useCallback(
+        (payload: SplitTabDragPayload, targetPaneId: string, zone: SplitDropZone) => {
+            moveTabToPane(parentRootSessionId, payload.tabId, targetPaneId, zone);
+        },
+        [moveTabToPane, parentRootSessionId],
+    );
+
+    const handleResizeSplit = React.useCallback(
+        (splitId: string, ratio: number, persist: boolean) => {
+            resizeSplit(parentRootSessionId, splitId, ratio, persist);
+        },
+        [parentRootSessionId, resizeSplit],
+    );
+
+    const handleResetSplit = React.useCallback(
+        (splitId: string) => {
+            resetSplitRatio(parentRootSessionId, splitId);
+        },
+        [parentRootSessionId, resetSplitRatio],
+    );
+
+    const cardSurface = paneSurfaceColor ?? c.surface;
+    const headerButtonStyle = (key: string, highlighted = false): React.CSSProperties => ({
+        border: 0,
+        background: highlighted
+            ? c.surfaceSelected
+            : hoveredAction === key
+                ? c.surfacePressed
+                : 'transparent',
+        color: highlighted
+            ? c.accent
+            : hoveredAction === key
+                ? c.text
+                : c.textSecondary,
+        borderRadius: 7,
+        width: 26,
+        height: 26,
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        cursor: 'pointer',
+        font: 'inherit',
+        fontSize: 13,
+        flexShrink: 0,
+        transition: 'background-color 110ms ease, color 110ms ease',
+    });
+
+    return (
+        <div
+            data-testid="sidechat-split-stage"
+            style={{
+                position: 'absolute',
+                inset: 0,
+                overflow: 'hidden',
+                pointerEvents: 'none',
+                color: c.text,
+            }}
+        >
+            {/* Layer 1: Leaf glass cards + draggable Orca pane headers (zIndex 1; Main body sits at zIndex 2) */}
+            {computed.leaves.map(leaf => {
+                const pane = leaf.pane;
+                const isPaneFocused = pane.id === focusedPaneId;
+                const isPaneMaximized = maximizedPaneId === pane.id;
+                const isMainOwner = pane.tabIds.includes(MAIN_SESSION_TAB_ID);
+                const paneActiveTab = pane.activeTabId && pane.activeTabId !== MAIN_SESSION_TAB_ID
+                    ? tabById.get(pane.activeTabId)
+                    : undefined;
+
+                const handlePaneAdd = () => {
+                    if (paneActiveTab?.kind === 'launcher') {
+                        openNewDraft(parentRootSessionId, draftDefaults(), pane.id);
+                        return;
+                    }
+                    openLauncher(parentRootSessionId, t('sideChat.openPanel'), pane.id);
+                };
+
+                const handlePaneTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+                    if (pane.tabIds.length <= 1) return;
+                    let nextIndex: number | null = null;
+                    if (event.key === 'ArrowRight') nextIndex = (index + 1) % pane.tabIds.length;
+                    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + pane.tabIds.length) % pane.tabIds.length;
+                    else if (event.key === 'Home') nextIndex = 0;
+                    else if (event.key === 'End') nextIndex = pane.tabIds.length - 1;
+                    if (nextIndex === null) return;
+                    event.preventDefault();
+                    const nextId = pane.tabIds[nextIndex];
+                    setPaneActiveTab(parentRootSessionId, pane.id, nextId);
+                    tabRefs.current.get(nextId)?.focus({ preventScroll: true });
+                };
+
+                return (
+                    <div
+                        key={pane.id}
+                        data-testid={`split-pane-chrome-${pane.id}`}
+                        data-split-pane={pane.id}
+                        onMouseDown={() => {
+                            if (pane.activeTabId) {
+                                setPaneActiveTab(parentRootSessionId, pane.id, pane.activeTabId);
+                            }
+                        }}
+                        style={{
+                            position: 'absolute',
+                            left: leaf.x,
+                            top: leaf.y,
+                            width: leaf.width,
+                            height: leaf.height,
+                            zIndex: 1,
+                            borderRadius: 20,
+                            background: cardSurface,
+                            border: `1px solid ${isPaneFocused ? c.divider : c.divider}`,
+                            boxSizing: 'border-box',
+                            overflow: 'hidden',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            pointerEvents: 'auto',
+                        }}
+                    >
+                        <div
+                            data-testid={`split-pane-header-${pane.id}`}
+                            role="tablist"
+                            style={{
+                                height: PANE_HEADER_HEIGHT,
+                                minHeight: PANE_HEADER_HEIGHT,
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                padding: '0 8px',
+                                borderBottom: `1px solid ${c.divider}`,
+                                background: 'transparent',
+                                flexShrink: 0,
+                                minWidth: 0,
+                                boxSizing: 'border-box',
+                            }}
+                        >
+                            <div
+                                style={{
+                                    flex: 1,
+                                    minWidth: 0,
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: 4,
+                                    overflowX: 'auto',
+                                }}
+                            >
+                                {pane.tabIds.map((tabId, index) => {
+                                    const isMainTab = tabId === MAIN_SESSION_TAB_ID;
+                                    const resolvedTab = isMainTab
+                                        ? { id: MAIN_SESSION_TAB_ID as typeof MAIN_SESSION_TAB_ID, kind: 'main-session' as const, title: t('sideChat.mainSessionTab') }
+                                        : tabById.get(tabId);
+                                    if (!resolvedTab) return null;
+                                    const isTabActive = pane.activeTabId === tabId;
+                                    const canClose = !isMainTab
+                                        && (tabs.length > 1 || resolvedTab.kind !== 'launcher')
+                                        && !(resolvedTab.kind === 'sidechat-draft' && resolvedTab.materializing);
+                                    return (
+                                        <SideChatTabPill
+                                            key={tabId}
+                                            tab={resolvedTab}
+                                            index={index}
+                                            isActive={isTabActive}
+                                            isHovered={hoveredTabId === tabId}
+                                            canClose={canClose}
+                                            liveTargetInfo={resolvedTab.kind === 'sidechat-session'
+                                                ? liveTabTargetsBySessionId.get(resolvedTab.sessionId)
+                                                : undefined}
+                                            tabRef={el => { tabRefs.current.set(tabId, el); }}
+                                            onHoverEnter={() => setHoveredTabId(tabId)}
+                                            onHoverLeave={() => setHoveredTabId(curr => (curr === tabId ? null : curr))}
+                                            onSelect={() => setPaneActiveTab(parentRootSessionId, pane.id, tabId)}
+                                            onKeyDown={handlePaneTabKeyDown}
+                                            onClose={() => { void handleCloseTab(tabId); }}
+                                            onDropAnnotations={(sourceSessionId, annotationIds, target) => {
+                                                void onTransferAnnotationsToTarget(sourceSessionId, annotationIds, target);
+                                            }}
+                                            dragConfig={{
+                                                parentRootId: parentRootSessionId,
+                                                paneId: pane.id,
+                                            }}
+                                        />
+                                    );
+                                })}
+                            </div>
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+                                <button
+                                    type="button"
+                                    data-testid={`split-pane-add-${pane.id}`}
+                                    aria-label={t('sideChat.openPanel')}
+                                    title={t('sideChat.openPanel')}
+                                    onClick={handlePaneAdd}
+                                    onMouseEnter={() => setHoveredAction(`add:${pane.id}`)}
+                                    onMouseLeave={() => setHoveredAction(curr => (curr === `add:${pane.id}` ? null : curr))}
+                                    style={{ ...headerButtonStyle(`add:${pane.id}`), fontSize: 16 }}
+                                >
+                                    +
+                                </button>
+                                <button
+                                    type="button"
+                                    data-testid={`split-pane-horizontal-${pane.id}`}
+                                    aria-label={t('sideChat.splitHorizontal')}
+                                    title={t('sideChat.splitHorizontal')}
+                                    onClick={() => splitPaneWithLauncher(parentRootSessionId, pane.id, 'horizontal', t('sideChat.openPanel'))}
+                                    onMouseEnter={() => setHoveredAction(`sh:${pane.id}`)}
+                                    onMouseLeave={() => setHoveredAction(curr => (curr === `sh:${pane.id}` ? null : curr))}
+                                    style={headerButtonStyle(`sh:${pane.id}`)}
+                                >
+                                    <SplitHorizontalIcon size={14} />
+                                </button>
+                                <button
+                                    type="button"
+                                    data-testid={`split-pane-vertical-${pane.id}`}
+                                    aria-label={t('sideChat.splitVertical')}
+                                    title={t('sideChat.splitVertical')}
+                                    onClick={() => splitPaneWithLauncher(parentRootSessionId, pane.id, 'vertical', t('sideChat.openPanel'))}
+                                    onMouseEnter={() => setHoveredAction(`sv:${pane.id}`)}
+                                    onMouseLeave={() => setHoveredAction(curr => (curr === `sv:${pane.id}` ? null : curr))}
+                                    style={headerButtonStyle(`sv:${pane.id}`)}
+                                >
+                                    <SplitVerticalIcon size={14} />
+                                </button>
+                                <button
+                                    type="button"
+                                    data-testid={`split-pane-maximize-${pane.id}`}
+                                    aria-pressed={isPaneMaximized}
+                                    aria-label={t(isPaneMaximized ? 'sideChat.restore' : 'sideChat.maximize')}
+                                    title={t(isPaneMaximized ? 'sideChat.restore' : 'sideChat.maximize')}
+                                    onClick={() => setMaximizedPane(parentRootSessionId, isPaneMaximized ? null : pane.id)}
+                                    onMouseEnter={() => setHoveredAction(`max:${pane.id}`)}
+                                    onMouseLeave={() => setHoveredAction(curr => (curr === `max:${pane.id}` ? null : curr))}
+                                    style={headerButtonStyle(`max:${pane.id}`, isPaneMaximized)}
+                                >
+                                    {isPaneMaximized ? '⤡' : '⤢'}
+                                </button>
+                                {(pane.id === topRightPaneId || (!isMainOwner && computed.leaves.length === 1)) && (
+                                    <button
+                                        type="button"
+                                        data-testid="sidechat-collapse-split"
+                                        aria-label={t('sideChat.collapseSplit')}
+                                        title={t('sideChat.collapseSplit')}
+                                        onClick={onCollapseSplit}
+                                        onMouseEnter={() => setHoveredAction(`collapse:${pane.id}`)}
+                                        onMouseLeave={() => setHoveredAction(curr => (curr === `collapse:${pane.id}` ? null : curr))}
+                                        style={headerButtonStyle(`collapse:${pane.id}`)}
+                                    >
+                                        ›
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                );
+            })}
+
+            {/* Layer 2: Flat non-remounting active non-main tab bodies keyed by tab.id (zIndex 3) */}
+            {activeNonMainEntries.map(({ tab, leaf }) => {
+                const pane = leaf.pane;
+                const isPaneActive = active && pane.id === focusedPaneId;
+                const bodyTop = leaf.y + PANE_HEADER_HEIGHT;
+                const bodyHeight = Math.max(0, leaf.height - PANE_HEADER_HEIGHT);
+                return (
+                    <div
+                        key={tab.id}
+                        data-testid="sidechat-workspace"
+                        data-split-pane={pane.id}
+                        data-split-tab={tab.id}
+                        onMouseDown={() => setPaneActiveTab(parentRootSessionId, pane.id, tab.id)}
+                        style={{
+                            position: 'absolute',
+                            left: leaf.x,
+                            top: bodyTop,
+                            width: leaf.width,
+                            height: bodyHeight,
+                            zIndex: 3,
+                            borderBottomLeftRadius: 20,
+                            borderBottomRightRadius: 20,
+                            overflow: 'hidden',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            background: 'transparent',
+                            pointerEvents: 'auto',
+                            boxSizing: 'border-box',
+                        }}
+                    >
+                        {tab.kind === 'launcher' && (
+                            <SideChatLauncherView
+                                parentRootSessionId={parentRootSessionId}
+                                active={isPaneActive}
+                                canShowFilePanel={canShowFilePanel}
+                                linkedCount={linkedSessions.length}
+                                onCreateSideChat={() => openNewDraft(parentRootSessionId, draftDefaults(), pane.id)}
+                                onOpenFiles={mode => {
+                                    if (renderFilesPane) {
+                                        openFilesTab(
+                                            parentRootSessionId,
+                                            t(mode === 'changes' ? 'sideChat.diffItem' : 'sideChat.filesItem'),
+                                            mode,
+                                            pane.id,
+                                        );
+                                    } else {
+                                        onOpenFiles(mode);
+                                    }
+                                }}
+                                onOpenCapabilities={() => {
+                                    if (renderCapabilitiesPane) {
+                                        openCapabilitiesTab(parentRootSessionId, t('sideChat.capabilitiesItem'), pane.id);
+                                    } else {
+                                        onOpenCapabilities();
+                                    }
+                                }}
+                                onOpenLinked={() => openLinkedTab(parentRootSessionId, t('sideChat.linkedItems'), pane.id)}
+                                onDropCreateSideChat={(sourceSessionId, annotationIds) => {
+                                    const created = openNewDraft(parentRootSessionId, draftDefaults(), pane.id);
+                                    void onTransferAnnotationsToTarget(sourceSessionId, annotationIds, {
+                                        tabId: created.id,
+                                        targetKey: created.draftKey,
+                                        targetTitle: created.title,
+                                    });
+                                }}
+                            />
+                        )}
+                        {tab.kind === 'sidechat-draft' && (
+                            <SideChatDraftView
+                                parentRootSessionId={parentRootSessionId}
+                                parentExecutionSessionId={parentExecutionSessionId}
+                                parentConversationSessionIds={parentConversationSessionIds}
+                                parentSession={parentSession}
+                                tab={tab}
+                                active={active}
+                                onTransferAnnotationsToTarget={onTransferAnnotationsToTarget}
+                                onReturnAnnotationsToParent={onReturnAnnotationsToParent}
+                            />
+                        )}
+                        {tab.kind === 'sidechat-session' && (
+                            <SideChatLiveSessionView
+                                parentRootSessionId={parentRootSessionId}
+                                tab={tab}
+                                liveSession={linkedById.get(tab.sessionId)}
+                                active={active}
+                                renderEmbeddedSession={renderEmbeddedSession}
+                                onTransferAnnotationsToTarget={onTransferAnnotationsToTarget}
+                                onReturnAnnotationsToParent={onReturnAnnotationsToParent}
+                                onCloseTab={() => { void handleCloseTab(tab.id); }}
+                            />
+                        )}
+                        {tab.kind === 'linked' && (
+                            <SideChatLinkedView
+                                linkedSessions={linkedSessions}
+                                onSelectSession={session => openSessionTab(parentRootSessionId, session, pane.id)}
+                                onCreateNew={() => openNewDraft(parentRootSessionId, draftDefaults(), pane.id)}
+                            />
+                        )}
+                        {tab.kind === 'files' && renderFilesPane && (
+                            <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                                {renderFilesPane(tab.mode, nextMode => {
+                                    openFilesTab(
+                                        parentRootSessionId,
+                                        t(nextMode === 'changes' ? 'sideChat.diffItem' : 'sideChat.filesItem'),
+                                        nextMode,
+                                        pane.id,
+                                    );
+                                })}
+                            </div>
+                        )}
+                        {tab.kind === 'capabilities' && renderCapabilitiesPane && (
+                            <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                                {renderCapabilitiesPane()}
+                            </div>
+                        )}
+                    </div>
+                );
+            })}
+
+            {/* Layer 3: Draggable Horizontal (左右) & Vertical (上下) Split Dividers (zIndex 12) */}
+            {computed.dividers.map(divider => (
+                <SplitStageDivider
+                    key={divider.splitId}
+                    divider={divider}
+                    onResize={handleResizeSplit}
+                    onReset={handleResetSplit}
+                />
+            ))}
+
+            {/* Layer 4: 5-Zone Orca Tab Drop Overlay (active ONLY during tab drags; zIndex 25) */}
+            {computed.leaves.map(leaf => (
+                <SplitPaneDropOverlay
+                    key={leaf.pane.id}
+                    parentRootId={parentRootSessionId}
+                    leaf={leaf}
+                    activeDrag={activeTabDrag}
+                    onDropTab={handleDropTab}
+                />
+            ))}
         </div>
     );
 }

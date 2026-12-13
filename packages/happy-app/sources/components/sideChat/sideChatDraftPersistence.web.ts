@@ -5,6 +5,7 @@ import {
     writeDeviceStorageKey,
 } from '@/persistence/deviceStorage';
 import { accountRuntimeCurrent, accountStorageId } from '@/auth/accountRuntime';
+import { isSplitPaneNode, type SplitPaneNode } from './splitPaneTree';
 import {
     doesSideChatReceiptMatchText,
     hashSideChatSubmittedText,
@@ -23,6 +24,7 @@ export {
 };
 
 const KEY_PREFIX = 'side-chat-drafts-v1:';
+const LAYOUT_KEY_PREFIX = 'side-chat-layout-v1:';
 const LEGACY_FIRST_TURN_RECEIPTS_KEY = 'side-chat-first-turn-receipts-v1';
 const FIRST_TURN_RECEIPT_KEY_PREFIX = 'side-chat-first-turn-receipt-v2:';
 const storageById = new Map<string, MMKV>();
@@ -153,4 +155,33 @@ export async function retireSideChatFirstTurnReceipt(submissionId: string): Prom
     const store = getDraftStorage();
     const key = `${FIRST_TURN_RECEIPT_KEY_PREFIX}${submissionId}`;
     await writeDeviceStorageKey(store, key, null);
+}
+
+/** Loads the persisted recursive split layout tree for `parentRootId` in the current account namespace. */
+export function loadPersistedSideChatLayout(parentRootId: string): SplitPaneNode | null {
+    if (!accountRuntimeCurrent() || !parentRootId) return null;
+    try {
+        const raw = getDraftStorage().getString(`${LAYOUT_KEY_PREFIX}${parentRootId}`);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        return isSplitPaneNode(parsed) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+/** Saves or clears the recursive split layout tree for `parentRootId` in the current account namespace. */
+export function savePersistedSideChatLayout(parentRootId: string, layout: SplitPaneNode | null): void {
+    if (!accountRuntimeCurrent() || !parentRootId) return;
+    try {
+        const store = getDraftStorage();
+        const key = `${LAYOUT_KEY_PREFIX}${parentRootId}`;
+        if (!layout) {
+            store.delete(key);
+        } else {
+            store.set(key, JSON.stringify(layout));
+        }
+    } catch {
+        // Best-effort layout persistence.
+    }
 }

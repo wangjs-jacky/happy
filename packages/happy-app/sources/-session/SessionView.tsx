@@ -25,7 +25,7 @@ import { AnnotationComposer, useMessageAnnotations, prepareAnnotatedMessage, res
 import { getTransferredAnnotations, pinAnnotationDisplayNumbers, recordTransferredAnnotations, rebindTransferredAnnotationsById, removeTransferredAnnotation, resolveMessageAnnotationNumbers } from '@/components/annotations/annotationTransferTracker';
 import { decodePersistedComposerDraft, encodePersistedComposerDraft, type ComposerReference } from '@/sync/composerReferences';
 import { BringBackComposer, guardDirtyBringBackEditor, useBringBackSnippets, prepareBringBackMessage, restoreBringBackSnippets } from '@/components/sideChat/BringBackComposer';
-import { SideChatWorkspace } from '@/components/sideChat/SideChatWorkspace';
+import { SideChatSplitStage, SideChatWorkspace, type MainPaneBodyRect } from '@/components/sideChat/SideChatWorkspace';
 import { MainChatAnnotationDropZone } from '@/components/sideChat/MainChatAnnotationDropZone';
 import { SideChatHostContext } from '@/components/sideChat/SideChatHostContext';
 import { useSideChatWorkspaceStore } from '@/components/sideChat/useSideChatWorkspaceStore';
@@ -773,7 +773,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     const showSessionHeader = !hideEmbeddedHeader && !taskConversation && !(isLandscape && deviceType === 'phone' && Platform.OS !== 'web');
     const headerHeight = useHeaderHeight();
     const isTablet = useIsTablet();
-    const { width: windowWidth } = useWindowDimensions();
+    const { width: windowWidth, height: windowHeight } = useWindowDimensions();
     const inTauri = isTauri();
     const isMacTauri = inTauri && typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
     const fileDiffsSidebarEnabled = useSetting('fileDiffsSidebar');
@@ -791,6 +791,8 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     const { isPinned, togglePinned } = useSessionManagementPreferences(pinScope, { prune: false });
     const [desktopMainWidth, setDesktopMainWidth] = React.useState(0);
     const [workspaceRowWidth, setWorkspaceRowWidth] = React.useState(0);
+    const [workspaceRowHeight, setWorkspaceRowHeight] = React.useState(0);
+    const [orcaMainPaneRect, setOrcaMainPaneRect] = React.useState<MainPaneBodyRect | null>(null);
     const [rightDrawerOpen, setRightDrawerOpen] = React.useState(false);
     const [organizerOpen, setOrganizerOpen] = React.useState(false);
     const {
@@ -1063,14 +1065,33 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     const canShowSideChatPanel = Platform.OS === 'web' && desktopRightPanelAvailable && !props.embedded && isSideChatSourceSupported;
     const sideChatMaximized = useSideChatWorkspaceStore(state => Boolean(state.workspaces[sideChatRootId]?.maximized));
     const sideChatMaximizedActive = showDesktopRightPanel && desktopPanelMode === 'sideChat' && canShowSideChatPanel && sideChatMaximized;
+    const orcaSplitStageActive = Platform.OS === 'web'
+        && showDesktopRightPanel
+        && desktopPanelMode === 'sideChat'
+        && canShowSideChatPanel
+        && Boolean(session)
+        && !subagentSelection
+        && !fileWorkspaceOpen
+        && !desktopMotionWorkspace;
+    React.useEffect(() => {
+        if (!orcaSplitStageActive) {
+            setOrcaMainPaneRect(null);
+        }
+    }, [orcaSplitStageActive]);
+    const handleOrcaMainPaneRectChange = React.useCallback((rect: MainPaneBodyRect) => {
+        setOrcaMainPaneRect(rect);
+        if (rect.visible && rect.width > 0) {
+            setDesktopMainWidth(current => (current === rect.width ? current : rect.width));
+        }
+    }, []);
     React.useEffect(() => {
         if (props.embedded) return;
-        const active = showDesktopRightPanel && desktopPanelMode === 'sideChat' && canShowSideChatPanel;
+        const active = showDesktopRightPanel && desktopPanelMode === 'sideChat' && canShowSideChatPanel && !orcaSplitStageActive;
         setLayoutWideRightPanel?.(active);
         return () => {
             setLayoutWideRightPanel?.(false);
         };
-    }, [canShowSideChatPanel, desktopPanelMode, props.embedded, setLayoutWideRightPanel, showDesktopRightPanel]);
+    }, [canShowSideChatPanel, desktopPanelMode, orcaSplitStageActive, props.embedded, setLayoutWideRightPanel, showDesktopRightPanel]);
     const handledFileRequest = React.useRef<string | null>(null);
     React.useEffect(() => {
         const request = props.fileOpenRequest;
@@ -2117,15 +2138,20 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     ];
 
     const sideChatSplitActive = showDesktopRightPanel && desktopPanelMode === 'sideChat' && canShowSideChatPanel && !fileWorkspaceOpen && !desktopMotionWorkspace;
+    const orcaStageWidth = workspaceRowWidth || Math.max(0, windowWidth - (desktopLeftSidebarVisible ? desktopLeftSidebarWidth : 0));
+    const orcaStageHeight = workspaceRowHeight || windowHeight;
 
-    // Desktop layout: chat + one independently collapsible capability panel.
-    // File browsing is a tab in that panel, so enabling it never removes quick
-    // prompts or creates a fourth column.
+    // Desktop layout: chat + one independently collapsible capability panel, or full-stage
+    // Orca recursive free-split workspace (horizontal + vertical splits + 4-edge tab drag)
+    // when Side Chat is active. `desktop-workspace-main` stays mounted as Child #1 so
+    // splitting, moving, or collapsing never unmounts Main Chat.
     return (
         <View testID="desktop-workspace-row" onLayout={event => {
             const width = Math.round(event.nativeEvent.layout.width);
+            const height = Math.round(event.nativeEvent.layout.height);
             setWorkspaceRowWidth(current => current === width ? current : width);
-        }} style={{ flex: 1, flexDirection: 'row', backgroundColor: dreamskin ? 'transparent' : theme.colors.groupped.background }}>
+            setWorkspaceRowHeight(current => current === height ? current : height);
+        }} style={{ flex: 1, flexDirection: 'row', position: 'relative', backgroundColor: dreamskin ? 'transparent' : theme.colors.groupped.background }}>
             <View
                 onLayout={(event) => {
                     const width = Math.round(event.nativeEvent.layout.width);
@@ -2133,9 +2159,24 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                 }}
                 style={[
                     workspaceStyles.desktopMain,
-                    sideChatSplitActive && { minWidth: DESKTOP_WIDE_MAIN_MIN_WIDTH },
+                    orcaSplitStageActive && orcaMainPaneRect?.visible && {
+                        position: 'absolute',
+                        left: orcaMainPaneRect.x,
+                        top: orcaMainPaneRect.y,
+                        width: orcaMainPaneRect.width,
+                        height: orcaMainPaneRect.height,
+                        minWidth: 0,
+                        flex: undefined,
+                        zIndex: 2,
+                        borderBottomLeftRadius: 20,
+                        borderBottomRightRadius: 20,
+                        overflow: 'hidden',
+                        backgroundColor: 'transparent',
+                    },
+                    orcaSplitStageActive && orcaMainPaneRect !== null && !orcaMainPaneRect.visible && { display: 'none' },
+                    !orcaSplitStageActive && sideChatSplitActive && { minWidth: DESKTOP_WIDE_MAIN_MIN_WIDTH },
                     (fileWorkspaceOpen || desktopMotionWorkspace) && { flexGrow: 0, flexShrink: 0, flexBasis: workspaceChatWidth, width: workspaceChatWidth, minWidth: workspaceChatMinWidth },
-                    ((fileWorkspaceOpen && fileWorkspace?.maximized) || (desktopMotionWorkspace && motionLayout.chatCollapsed) || sideChatMaximizedActive) && { display: 'none' },
+                    ((fileWorkspaceOpen && fileWorkspace?.maximized) || (desktopMotionWorkspace && motionLayout.chatCollapsed) || (!orcaSplitStageActive && sideChatMaximizedActive)) && { display: 'none' },
                     dreamskin && { backgroundColor: 'transparent' },
                     // Web-only: isolate the chat subtree's layout from the
                     // parent flex-row so right-panel layout work stays local.
@@ -2143,7 +2184,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                 ]}
                 testID="desktop-workspace-main"
             >
-                {dreamskin && <DesktopSkinCanvas reading photo={false} readingWidth={desktopReadingWidth} skin={desktopSkinId} />}
+                {dreamskin && !orcaSplitStageActive && <DesktopSkinCanvas reading photo={false} readingWidth={desktopReadingWidth} skin={desktopSkinId} />}
                 <SideChatHostContext.Provider value={sideChatHostValue}>
                     <MainChatAnnotationDropZone
                         enabled={canShowSideChatPanel && showDesktopRightPanel && desktopPanelMode === 'sideChat'}
@@ -2222,17 +2263,18 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                 </View>
             </>}
             <Animated.View
-                {...(Platform.OS === 'web' ? { inert: showDesktopRightPanel ? undefined : true } as any : {})}
-                aria-hidden={!showDesktopRightPanel}
-                accessibilityElementsHidden={!showDesktopRightPanel}
-                importantForAccessibility={showDesktopRightPanel ? 'auto' : 'no-hide-descendants'}
-                pointerEvents={showDesktopRightPanel ? 'auto' : 'none'}
+                {...(Platform.OS === 'web' ? { inert: (showDesktopRightPanel && !orcaSplitStageActive) ? undefined : true } as any : {})}
+                aria-hidden={!showDesktopRightPanel || orcaSplitStageActive}
+                accessibilityElementsHidden={!showDesktopRightPanel || orcaSplitStageActive}
+                importantForAccessibility={(showDesktopRightPanel && !orcaSplitStageActive) ? 'auto' : 'no-hide-descendants'}
+                pointerEvents={(showDesktopRightPanel && !orcaSplitStageActive) ? 'auto' : 'none'}
                 style={[
                     workspaceStyles.desktopPanelClip,
                     Platform.OS === 'web'
-                        ? { width: showDesktopRightPanel ? rightPanelWidth : 0, opacity: 1 }
+                        ? { width: (showDesktopRightPanel && !orcaSplitStageActive) ? rightPanelWidth : 0, opacity: 1 }
                         : animatedRightPanelStyle,
-                    sideChatMaximizedActive && { flex: 1, width: undefined },
+                    orcaSplitStageActive && { display: 'none' },
+                    !orcaSplitStageActive && sideChatMaximizedActive && { flex: 1, width: undefined },
                 ]}
             >
                 <View
@@ -2292,13 +2334,13 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                                     selectedPath={sidebarMode === 'changes' ? scrollToFile : fileWorkspace?.snapshot.active ?? fileViewPath}
                                     sessionId={sessionId}
                                 />
-                            ) : desktopPanelMode === 'sideChat' && canShowSideChatPanel && session ? (
+                            ) : desktopPanelMode === 'sideChat' && !orcaSplitStageActive && canShowSideChatPanel && session ? (
                                 <SideChatWorkspace
                                     parentRootSessionId={sideChatRootId}
                                     parentExecutionSessionId={sessionId}
                                     parentConversationSessionIds={props.conversationSessionIds}
                                     parentSession={session}
-                                    active={showDesktopRightPanel && desktopPanelMode === 'sideChat' && isFocused && !subagentSelection}
+                                    active={showDesktopRightPanel && !orcaSplitStageActive && desktopPanelMode === 'sideChat' && isFocused && !subagentSelection}
                                     canShowFilePanel={canShowFilePanel}
                                     onOpenFiles={(mode) => {
                                         setSidebarMode(mode);
@@ -2320,6 +2362,48 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                     </DesktopRightPanel>}
                 </View>
             </Animated.View>
+            {orcaSplitStageActive && session && (
+                <SideChatSplitStage
+                    parentRootSessionId={sideChatRootId}
+                    parentExecutionSessionId={sessionId}
+                    parentConversationSessionIds={props.conversationSessionIds}
+                    parentSession={session}
+                    active={orcaSplitStageActive && isFocused}
+                    canShowFilePanel={canShowFilePanel}
+                    onOpenFiles={(mode) => {
+                        setSidebarMode(mode);
+                        setDesktopPanelMode('files');
+                    }}
+                    onOpenCapabilities={() => setDesktopPanelMode('capabilities')}
+                    renderEmbeddedSession={renderEmbeddedSideChat}
+                    onTransferAnnotationsToTarget={transferAnnotationsToSideChat}
+                    onReturnAnnotationsToParent={returnAnnotationsToParent}
+                    stageWidth={orcaStageWidth}
+                    stageHeight={orcaStageHeight}
+                    paneSurfaceColor={desktopPaneSurface}
+                    onMainPaneRectChange={handleOrcaMainPaneRectChange}
+                    renderFilesPane={canShowFilePanel ? (mode, onModeChange) => (
+                        <FilesSidebar
+                            transparentBackground={dreamskin}
+                            allFilesContent={fileWorkspace?.enabled ? <WorkspaceDirectoryTree sessionId={sessionId} /> : undefined}
+                            mode={mode}
+                            onAllFilesFilePress={handleAllFilesFilePress}
+                            onFilePress={handleSidebarFilePress}
+                            onModeChange={onModeChange}
+                            selectedPath={mode === 'changes' ? scrollToFile : fileWorkspace?.snapshot.active ?? fileViewPath}
+                            sessionId={sessionId}
+                        />
+                    ) : undefined}
+                    renderCapabilitiesPane={() => (
+                        <SessionRightPanelContent
+                            composerHandleRef={sessionComposerHandleRef}
+                            sessionId={sessionId}
+                            spaceAgent={null}
+                        />
+                    )}
+                    onCollapseSplit={() => setDesktopRightPanelCollapsed(true)}
+                />
+            )}
         </View>
     );
 });

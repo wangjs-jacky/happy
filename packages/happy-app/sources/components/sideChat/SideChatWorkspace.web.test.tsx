@@ -301,6 +301,8 @@ vi.mock('./sideChatDraftPersistence', async () => {
         doesSideChatReceiptMatchText: shared.doesSideChatReceiptMatchText,
         loadPersistedSideChatDrafts: () => [],
         savePersistedSideChatDrafts: () => {},
+        loadPersistedSideChatLayout: () => null,
+        savePersistedSideChatLayout: () => {},
         flushPersistedSideChatDrafts: (parentRootId?: string) => mocks.flushPersistedSideChatDrafts(parentRootId),
         getSideChatFirstTurnReceipt: (id: string) => mocks.firstTurnReceipts.get(id) ?? null,
         hasSideChatFirstTurnReceipt: (id: string) => mocks.firstTurnReceipts.has(id),

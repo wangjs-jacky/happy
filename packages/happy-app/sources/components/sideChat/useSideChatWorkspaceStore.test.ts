@@ -4,6 +4,7 @@ import type { Session } from '@/sync/storageTypes';
 const accountState = vi.hoisted(() => ({
     key: 'acct-a' as string | null,
     persisted: new Map<string, any[]>(),
+    persistedLayouts: new Map<string, any>(),
 }));
 
 vi.mock('@/auth/accountRuntime', () => ({
@@ -15,6 +16,12 @@ vi.mock('./sideChatDraftPersistence', () => ({
         const key = `${accountState.key}:${parentRootId}`;
         if (drafts.length === 0) accountState.persisted.delete(key);
         else accountState.persisted.set(key, JSON.parse(JSON.stringify(drafts)));
+    },
+    loadPersistedSideChatLayout: (parentRootId: string) => accountState.persistedLayouts.get(`${accountState.key}:${parentRootId}`) ?? null,
+    savePersistedSideChatLayout: (parentRootId: string, layout: any) => {
+        const key = `${accountState.key}:${parentRootId}`;
+        if (!layout) accountState.persistedLayouts.delete(key);
+        else accountState.persistedLayouts.set(key, JSON.parse(JSON.stringify(layout)));
     },
 }));
 
@@ -52,6 +59,7 @@ describe('useSideChatWorkspaceStore', () => {
     beforeEach(() => {
         accountState.key = 'acct-a';
         accountState.persisted.clear();
+        accountState.persistedLayouts.clear();
         useSideChatWorkspaceStore.getState().resetForTest();
     });
 

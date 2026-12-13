@@ -1,3 +1,4 @@
+import type { SplitPaneNode } from './splitPaneTree';
 import type { PersistedSideChatDraft, SideChatFirstTurnReceipt } from './sideChatDraftPersistence.shared';
 export {
     doesSideChatReceiptMatchText,
@@ -28,3 +29,9 @@ export function hasSideChatFirstTurnReceipt(_submissionId: string): boolean {
 export async function recordSideChatFirstTurnReceipt(_receiptOrSubmissionId: SideChatFirstTurnReceipt | string): Promise<void> {}
 
 export async function retireSideChatFirstTurnReceipt(_submissionId: string): Promise<void> {}
+
+export function loadPersistedSideChatLayout(_parentRootId: string): SplitPaneNode | null {
+    return null;
+}
+
+export function savePersistedSideChatLayout(_parentRootId: string, _layout: SplitPaneNode | null): void {}

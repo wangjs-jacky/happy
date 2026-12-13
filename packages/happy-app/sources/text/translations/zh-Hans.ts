@@ -1068,6 +1068,16 @@ export const zhHans: TranslationStructure = {
         useConfirmPolicy: '改用询问确认 (default)',
         permissionPolicySelected: '已明确确认：询问确认 (default)',
         resetLaunch: '放弃本次启动并重新选择',
+        mainSessionTab: '主对话',
+        splitHorizontal: '左右分屏',
+        splitVertical: '上下分屏',
+        dropSplitTop: '上下分屏 · 放上方',
+        dropSplitBottom: '上下分屏 · 放下方',
+        dropSplitLeft: '左右分屏 · 放左侧',
+        dropSplitRight: '左右分屏 · 放右侧',
+        dropMergePane: '合并到此窗格',
+        resizeVerticalHint: '上下拖动自由调节高度（双击恢复 50/50）',
+        collapseSplit: '收起分屏',
     },
 
     directoryPicker: {

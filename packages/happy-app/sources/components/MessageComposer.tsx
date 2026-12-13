@@ -755,8 +755,8 @@ export const MessageComposer = React.memo(React.forwardRef<MessageComposerHandle
         const isVisible = () => isElementVisible(composerElement);
         // Include the entire right-panel frame/header so drops on right-panel chrome
         // (outside sidechat-workspace) are owned by that frame and never stolen by Main (V2R2-P1-5).
-        const PANE_SELECTOR = '[data-testid="sidechat-workspace"], [data-testid="desktop-right-panel"], [data-testid="desktop-right-panel-motion"], [data-testid="desktop-workspace-main"]';
-        const RIGHT_FRAME_SELECTOR = '[data-testid="desktop-right-panel"], [data-testid="desktop-right-panel-motion"]';
+        const PANE_SELECTOR = '[data-split-pane], [data-testid="sidechat-workspace"], [data-testid="desktop-right-panel"], [data-testid="desktop-right-panel-motion"], [data-testid="desktop-workspace-main"]';
+        const RIGHT_FRAME_SELECTOR = '[data-testid="sidechat-split-stage"], [data-testid="desktop-right-panel"], [data-testid="desktop-right-panel-motion"]';
         const ownsFileDropTarget = (e: DragEvent): boolean => {
             const composerPane = composerElement.closest(PANE_SELECTOR);
             let targetElement = e.target instanceof Element ? e.target : null;

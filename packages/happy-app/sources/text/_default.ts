@@ -1064,6 +1064,16 @@ export const en = {
         useConfirmPolicy: 'Use Confirm (default)',
         permissionPolicySelected: 'Explicit policy: Confirm (default)',
         resetLaunch: 'Start fresh with another agent',
+        mainSessionTab: 'Main Chat',
+        splitHorizontal: 'Split Left / Right',
+        splitVertical: 'Split Top / Bottom',
+        dropSplitTop: 'Split Top',
+        dropSplitBottom: 'Split Bottom',
+        dropSplitLeft: 'Split Left',
+        dropSplitRight: 'Split Right',
+        dropMergePane: 'Move to Pane',
+        resizeVerticalHint: 'Drag vertically to resize (double-click to reset 50/50)',
+        collapseSplit: 'Close split view',
     },
 
     directoryPicker: {

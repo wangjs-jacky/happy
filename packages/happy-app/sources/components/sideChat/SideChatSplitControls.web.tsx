@@ -1,0 +1,374 @@
+import * as React from 'react';
+import { useUnistyles } from 'react-native-unistyles';
+import { t } from '@/text';
+import {
+    SPLIT_DEFAULT_GAP,
+    clampSplitRatio,
+    type SplitDividerRect,
+    type SplitDropZone,
+    type SplitLeafRect,
+} from './splitPaneTree';
+import {
+    registerSplitPaneDropZone,
+    type SplitTabDragPayload,
+} from './splitTabDrag';
+
+/** Crisp vector icon for horizontal (左右分屏) split action — uses currentColor, zero hardcoded hex. */
+export function SplitHorizontalIcon({ size = 14 }: { size?: number }) {
+    return (
+        <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" strokeWidth="1.35" />
+            <line x1="8" y1="2.5" x2="8" y2="13.5" stroke="currentColor" strokeWidth="1.35" />
+        </svg>
+    );
+}
+
+/** Crisp vector icon for vertical (上下分屏) split action — uses currentColor, zero hardcoded hex. */
+export function SplitVerticalIcon({ size = 14 }: { size?: number }) {
+    return (
+        <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" strokeWidth="1.35" />
+            <line x1="1.5" y1="8" x2="14.5" y2="8" stroke="currentColor" strokeWidth="1.35" />
+        </svg>
+    );
+}
+
+export const SplitStageDivider = React.memo(function SplitStageDivider({
+    divider,
+    onResize,
+    onReset,
+}: {
+    divider: SplitDividerRect;
+    onResize: (splitId: string, ratio: number, persist: boolean) => void;
+    onReset: (splitId: string) => void;
+}) {
+    const { theme } = useUnistyles();
+    const c = theme.colors;
+    const [hovered, setHovered] = React.useState(false);
+    const [dragging, setDragging] = React.useState(false);
+    const [focused, setFocused] = React.useState(false);
+
+    const activePointerIdRef = React.useRef<number | null>(null);
+    const startOriginRef = React.useRef<{
+        pointerPos: number;
+        startRatio: number;
+        usableSpan: number;
+        moved: boolean;
+        latestRatio: number;
+    } | null>(null);
+    const fallbackCleanupRef = React.useRef<(() => void) | null>(null);
+
+    const isHorizontalSplit = divider.direction === 'horizontal';
+
+    const releaseFallback = React.useCallback(() => {
+        fallbackCleanupRef.current?.();
+        fallbackCleanupRef.current = null;
+    }, []);
+
+    React.useEffect(() => () => {
+        releaseFallback();
+        activePointerIdRef.current = null;
+        startOriginRef.current = null;
+    }, [releaseFallback]);
+
+    const applyClientPosition = React.useCallback((clientPos: number) => {
+        const session = startOriginRef.current;
+        if (!session || session.usableSpan <= 0) return;
+        const delta = clientPos - session.pointerPos;
+        if (delta === 0 && !session.moved) return;
+        session.moved = true;
+        const nextRatio = clampSplitRatio(session.startRatio + delta / session.usableSpan);
+        session.latestRatio = nextRatio;
+        onResize(divider.splitId, nextRatio, false);
+    }, [divider.splitId, onResize]);
+
+    const finishDrag = React.useCallback((target?: HTMLDivElement | null, pointerId?: number) => {
+        if (activePointerIdRef.current === null) return;
+        if (pointerId !== undefined && activePointerIdRef.current !== pointerId) return;
+        const capturedId = activePointerIdRef.current;
+        const session = startOriginRef.current;
+        activePointerIdRef.current = null;
+        startOriginRef.current = null;
+        releaseFallback();
+        setDragging(false);
+        try {
+            if (target?.hasPointerCapture?.(capturedId)) {
+                target.releasePointerCapture?.(capturedId);
+            }
+        } catch {
+            // Ignore detach release errors.
+        }
+        if (session?.moved) {
+            onResize(divider.splitId, session.latestRatio, true);
+        }
+    }, [divider.splitId, onResize, releaseFallback]);
+
+    const handlePointerDown = React.useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+        if (event.isPrimary === false) return;
+        if (activePointerIdRef.current !== null) return;
+        if (event.button !== 0 && event.pointerType === 'mouse') return;
+        event.preventDefault();
+        event.stopPropagation();
+
+        const usableSpan = isHorizontalSplit
+            ? Math.max(1, divider.branchWidth - SPLIT_DEFAULT_GAP)
+            : Math.max(1, divider.branchHeight - SPLIT_DEFAULT_GAP);
+        const startPos = isHorizontalSplit ? event.clientX : event.clientY;
+        const pointerId = event.pointerId;
+        activePointerIdRef.current = pointerId;
+        startOriginRef.current = {
+            pointerPos: startPos,
+            startRatio: divider.ratio,
+            usableSpan,
+            moved: false,
+            latestRatio: divider.ratio,
+        };
+        setDragging(true);
+
+        let captured = false;
+        try {
+            if (typeof event.currentTarget.setPointerCapture === 'function') {
+                event.currentTarget.setPointerCapture(pointerId);
+                captured = typeof event.currentTarget.hasPointerCapture === 'function'
+                    ? event.currentTarget.hasPointerCapture(pointerId)
+                    : true;
+            }
+        } catch {
+            captured = false;
+        }
+        if (!captured && typeof window !== 'undefined') {
+            const onWinMove = (nativeEvent: PointerEvent) => {
+                if (activePointerIdRef.current !== nativeEvent.pointerId) return;
+                applyClientPosition(isHorizontalSplit ? nativeEvent.clientX : nativeEvent.clientY);
+            };
+            const onWinEnd = (nativeEvent: Event) => {
+                if (nativeEvent.type !== 'blur' && (nativeEvent as PointerEvent).pointerId !== pointerId) return;
+                finishDrag(null, pointerId);
+            };
+            window.addEventListener('pointermove', onWinMove);
+            window.addEventListener('pointerup', onWinEnd);
+            window.addEventListener('pointercancel', onWinEnd);
+            window.addEventListener('blur', onWinEnd);
+            fallbackCleanupRef.current = () => {
+                window.removeEventListener('pointermove', onWinMove);
+                window.removeEventListener('pointerup', onWinEnd);
+                window.removeEventListener('pointercancel', onWinEnd);
+                window.removeEventListener('blur', onWinEnd);
+            };
+        }
+    }, [applyClientPosition, divider.branchHeight, divider.branchWidth, divider.ratio, finishDrag, isHorizontalSplit]);
+
+    const handlePointerMove = React.useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+        if (activePointerIdRef.current !== event.pointerId) return;
+        applyClientPosition(isHorizontalSplit ? event.clientX : event.clientY);
+    }, [applyClientPosition, isHorizontalSplit]);
+
+    const handleKeyDown = React.useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+        const step = 0.04;
+        let next: number | null = null;
+        if (isHorizontalSplit) {
+            if (event.key === 'ArrowLeft') next = divider.ratio - step;
+            else if (event.key === 'ArrowRight') next = divider.ratio + step;
+        } else {
+            if (event.key === 'ArrowUp') next = divider.ratio - step;
+            else if (event.key === 'ArrowDown') next = divider.ratio + step;
+        }
+        if (event.key === 'Home') next = 0.25;
+        if (event.key === 'End') next = 0.75;
+        if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            onReset(divider.splitId);
+            return;
+        }
+        if (next === null) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onResize(divider.splitId, clampSplitRatio(next), true);
+    }, [divider.ratio, divider.splitId, isHorizontalSplit, onReset, onResize]);
+
+    const isActive = dragging || hovered || focused;
+    const gripColor = dragging || focused
+        ? c.accent
+        : hovered
+            ? c.textLink
+            : c.divider;
+
+    return (
+        <div
+            role="separator"
+            tabIndex={0}
+            aria-orientation={isHorizontalSplit ? 'vertical' : 'horizontal'}
+            aria-valuemin={18}
+            aria-valuemax={82}
+            aria-valuenow={Math.round(divider.ratio * 100)}
+            aria-label={t(isHorizontalSplit ? 'sideChat.resizeSplitHint' : 'sideChat.resizeVerticalHint')}
+            title={t(isHorizontalSplit ? 'sideChat.resizeSplitHint' : 'sideChat.resizeVerticalHint')}
+            data-testid={`split-divider-${divider.splitId}`}
+            data-direction={divider.direction}
+            onPointerEnter={() => setHovered(true)}
+            onPointerLeave={() => setHovered(false)}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={event => finishDrag(event.currentTarget, event.pointerId)}
+            onPointerCancel={event => finishDrag(event.currentTarget, event.pointerId)}
+            onLostPointerCapture={event => finishDrag(event.currentTarget, event.pointerId)}
+            onDoubleClick={event => {
+                event.preventDefault();
+                event.stopPropagation();
+                onReset(divider.splitId);
+            }}
+            onFocus={() => setFocused(true)}
+            onBlur={() => setFocused(false)}
+            onKeyDown={handleKeyDown}
+            style={{
+                position: 'absolute',
+                left: divider.x,
+                top: divider.y,
+                width: divider.width,
+                height: divider.height,
+                zIndex: 12,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                cursor: isHorizontalSplit ? 'col-resize' : 'row-resize',
+                touchAction: 'none',
+                userSelect: 'none',
+                outline: 'none',
+                pointerEvents: 'auto',
+            }}
+        >
+            <div
+                aria-hidden="true"
+                style={{
+                    width: isHorizontalSplit ? (isActive ? 4 : 3) : (isActive ? 60 : 40),
+                    height: isHorizontalSplit ? (isActive ? 60 : 40) : (isActive ? 4 : 3),
+                    borderRadius: 999,
+                    background: gripColor,
+                    opacity: isActive ? 1 : 0.72,
+                    pointerEvents: 'none',
+                    transition: 'background-color 120ms ease, width 120ms ease, height 120ms ease, opacity 120ms ease',
+                }}
+            />
+        </div>
+    );
+});
+
+function dropZoneLabel(zone: SplitDropZone): string {
+    switch (zone) {
+        case 'top': return t('sideChat.dropSplitTop');
+        case 'bottom': return t('sideChat.dropSplitBottom');
+        case 'left': return t('sideChat.dropSplitLeft');
+        case 'right': return t('sideChat.dropSplitRight');
+        case 'center': return t('sideChat.dropMergePane');
+    }
+}
+
+function dropZonePreviewStyle(zone: SplitDropZone): React.CSSProperties {
+    switch (zone) {
+        case 'top': return { top: 6, left: 6, right: 6, height: 'calc(50% - 9px)' };
+        case 'bottom': return { bottom: 6, left: 6, right: 6, height: 'calc(50% - 9px)' };
+        case 'left': return { top: 6, bottom: 6, left: 6, width: 'calc(50% - 9px)' };
+        case 'right': return { top: 6, bottom: 6, right: 6, width: 'calc(50% - 9px)' };
+        case 'center': return { top: 6, right: 6, bottom: 6, left: 6 };
+    }
+}
+
+export const SplitPaneDropOverlay = React.memo(function SplitPaneDropOverlay({
+    parentRootId,
+    leaf,
+    activeDrag,
+    onDropTab,
+}: {
+    parentRootId: string;
+    leaf: SplitLeafRect;
+    activeDrag: SplitTabDragPayload | null;
+    onDropTab: (payload: SplitTabDragPayload, targetPaneId: string, zone: SplitDropZone) => void;
+}) {
+    const { theme } = useUnistyles();
+    const c = theme.colors;
+    const ref = React.useRef<HTMLDivElement | null>(null);
+    const [hoveredZone, setHoveredZone] = React.useState<SplitDropZone | null>(null);
+    const onDropRef = React.useRef(onDropTab);
+    onDropRef.current = onDropTab;
+
+    const isRelevantDrag = activeDrag !== null && activeDrag.parentRootId === parentRootId;
+    const canSplitSelf = leaf.pane.tabIds.length > 1;
+
+    React.useEffect(() => {
+        if (!isRelevantDrag) {
+            setHoveredZone(null);
+            return;
+        }
+        return registerSplitPaneDropZone(ref.current, {
+            parentRootId,
+            paneId: leaf.pane.id,
+            canSplitSelf,
+            onZoneChange: setHoveredZone,
+            onDropTab: (payload, zone) => {
+                setHoveredZone(null);
+                onDropRef.current(payload, leaf.pane.id, zone);
+            },
+        });
+    }, [canSplitSelf, isRelevantDrag, leaf.pane.id, parentRootId]);
+
+    const isSelfSoleTab = Boolean(
+        activeDrag
+        && activeDrag.sourcePaneId === leaf.pane.id
+        && leaf.pane.tabIds.length <= 1,
+    );
+
+    return (
+        <div
+            ref={ref}
+            data-testid={`split-pane-drop-overlay-${leaf.pane.id}`}
+            data-hovered-zone={hoveredZone ?? undefined}
+            style={{
+                position: 'absolute',
+                left: leaf.x,
+                top: leaf.y,
+                width: leaf.width,
+                height: leaf.height,
+                zIndex: 25,
+                borderRadius: 20,
+                pointerEvents: isRelevantDrag ? 'auto' : 'none',
+                boxSizing: 'border-box',
+                overflow: 'hidden',
+            }}
+        >
+            {isRelevantDrag && hoveredZone && !isSelfSoleTab && (
+                <div
+                    data-testid={`split-pane-drop-preview-${leaf.pane.id}-${hoveredZone}`}
+                    style={{
+                        position: 'absolute',
+                        ...dropZonePreviewStyle(hoveredZone),
+                        borderRadius: 14,
+                        border: `2px dashed ${c.accent}`,
+                        background: c.surfaceSelected,
+                        opacity: 0.9,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        pointerEvents: 'none',
+                        transition: 'all 90ms ease',
+                        boxSizing: 'border-box',
+                    }}
+                >
+                    <span
+                        style={{
+                            padding: '5px 12px',
+                            borderRadius: 999,
+                            background: c.surface,
+                            color: c.accent,
+                            border: `1px solid ${c.accent}`,
+                            fontSize: 12,
+                            fontWeight: 600,
+                            whiteSpace: 'nowrap',
+                        }}
+                    >
+                        {dropZoneLabel(hoveredZone)}
+                    </span>
+                </div>
+            )}
+        </div>
+    );
+});
