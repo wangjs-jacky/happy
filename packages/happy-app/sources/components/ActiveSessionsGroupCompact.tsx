@@ -749,21 +749,19 @@ export const CompactSessionRow = React.memo(({ nested = false, onOrganize, sessi
         </View>
     );
 
-    if (!sideChatsExpanded) {
-        return parentRow;
-    }
-
     return (
         <View>
             {parentRow}
-            <SideChatChildTree
-                childrenList={sideChats}
-                nested={nested}
-                onSelectChild={handleOpenSideChat}
-                parentSelected={Boolean(selected)}
-                parentSessionId={session.id}
-                showLocation={showLocation}
-            />
+            {sideChatsExpanded ? (
+                <SideChatChildTree
+                    childrenList={sideChats}
+                    nested={nested}
+                    onSelectChild={handleOpenSideChat}
+                    parentSelected={Boolean(selected)}
+                    parentSessionId={session.id}
+                    showLocation={showLocation}
+                />
+            ) : null}
         </View>
     );
 });
