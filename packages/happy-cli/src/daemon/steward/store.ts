@@ -799,6 +799,7 @@ export class StewardStore {
     private applyPreferenceEvidenceInDraft(
         draft: PersistedStewardState,
         input: {
+            preferredMemoryId?: string | null;
             key: string;
             polarity: StewardMemoryPolarity;
             scope: StewardMemoryScope;
@@ -810,7 +811,16 @@ export class StewardStore {
             nowMs: number;
         },
     ): StewardMemoryRule | undefined {
-        const existing = draft.memories.find(
+        // When the judgment cited a specific matchedPreferenceId and polarity aligns,
+        // credit that exact rule instead of accidentally updating a different same-key rule (R6 P2-1).
+        const existingById = input.preferredMemoryId
+            ? draft.memories.find(
+                item => item.id === input.preferredMemoryId
+                    && item.kind === 'preference'
+                    && item.polarity === input.polarity,
+            )
+            : undefined;
+        const existing = existingById ?? draft.memories.find(
             item => item.kind === 'preference'
                 && item.key === input.key
                 && item.polarity === input.polarity
@@ -823,7 +833,10 @@ export class StewardStore {
                 return undefined;
             }
             existing.evidenceCount += 1;
-            existing.evidenceLabel = input.evidenceLabel;
+            // Preserve manual-edit authorship label so passive acceptance never re-exposes a manual rule to rollback (R6 P2-1).
+            if (!MANUAL_EDIT_LABELS.has(existing.evidenceLabel)) {
+                existing.evidenceLabel = input.evidenceLabel;
+            }
             if (input.note) {
                 existing.choice = input.choice.slice(0, 400);
                 existing.note = input.note.slice(0, 400);
@@ -908,7 +921,11 @@ export class StewardStore {
                 const choice = outcome === 'accepted'
                     ? (record.suggestion?.ctaLabel || record.optionRecommendation?.optionText || record.summary)
                     : copy.reduceHint(record.suggestion?.ctaLabel || record.summary);
+                const matchedPrefId = polarity === 'positive'
+                    ? (record.optionRecommendation?.matchedPreferenceId || record.suggestion?.matchedPreferenceId || null)
+                    : null;
                 memory = this.applyPreferenceEvidenceInDraft(draft, {
+                    preferredMemoryId: matchedPrefId,
                     key: memoryKey,
                     polarity,
                     scope: record.projectPath ? 'project' : 'global',
@@ -1007,7 +1024,11 @@ export class StewardStore {
                     ? (record.suggestion?.ctaLabel || record.optionRecommendation?.optionText || record.summary)
                     : copy.reduceOrCorrect(record.suggestion?.ctaLabel || record.summary);
 
+            const matchedPrefId = polarity === 'positive'
+                ? (record.optionRecommendation?.matchedPreferenceId || record.suggestion?.matchedPreferenceId || null)
+                : null;
             const memory = this.applyPreferenceEvidenceInDraft(draft, {
+                preferredMemoryId: matchedPrefId,
                 key: memoryKey,
                 polarity,
                 scope: record.projectPath ? 'project' : 'global',
@@ -1062,7 +1083,10 @@ export class StewardStore {
                 const copy = stewardMemoryCopy(input.language);
                 existing.polarity = input.polarity;
                 existing.scope = input.scope;
-                existing.scopeTarget = input.scope === 'global' ? null : (input.scopeTarget ?? existing.scopeTarget ?? null);
+                // Honor explicit `scopeTarget: null` to clear a project path back to wildcard (R6 P2-5).
+                existing.scopeTarget = input.scope === 'global'
+                    ? null
+                    : (input.scopeTarget !== undefined ? input.scopeTarget : (existing.scopeTarget ?? null));
                 existing.trigger = input.trigger.trim().slice(0, 400);
                 existing.choice = input.choice.trim().slice(0, 400);
                 existing.note = input.note !== undefined ? (input.note ? input.note.trim().slice(0, 400) : null) : (existing.note ?? null);

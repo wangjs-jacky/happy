@@ -24,6 +24,7 @@ import {
     deleteStewardMemory,
     fetchStewardState,
     findActiveStewardMachineId,
+    isMachineStewardCapable,
     isMachineStewardSupported,
     toggleStewardMemoryState,
     updateStewardConfig,
@@ -103,17 +104,23 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     const { theme } = useUnistyles();
     const capabilityVersion = useStewardCapabilityVersion();
     const machines = storage(s => s.machines);
-    const stewardMachines = React.useMemo(
-        () => Object.values(machines).filter(m => isMachineStewardSupported(m.id)),
-        [machines, capabilityVersion],
+    const [selectedMachineId, setSelectedMachineId] = React.useState<string | null>(
+        () => (props.initialMachineId && isMachineStewardCapable(props.initialMachineId)
+            ? props.initialMachineId
+            : findActiveStewardMachineId(props.initialMachineId)),
     );
 
-    const [selectedMachineId, setSelectedMachineId] = React.useState<string | null>(
-        () => findActiveStewardMachineId(props.initialMachineId),
+    // Keep the currently selected Steward-capable machine pinned across brief disconnects
+    // instead of silently switching to another online machine B (R6 P2-4).
+    const stewardMachines = React.useMemo(
+        () => Object.values(machines).filter(m =>
+            isMachineStewardSupported(m.id) || (m.id === selectedMachineId && isMachineStewardCapable(m.id)),
+        ),
+        [machines, capabilityVersion, selectedMachineId],
     );
 
     React.useEffect(() => {
-        if (selectedMachineId && isMachineStewardSupported(selectedMachineId)) {
+        if (selectedMachineId && isMachineStewardCapable(selectedMachineId)) {
             return;
         }
         setSelectedMachineId(findActiveStewardMachineId(props.initialMachineId));
@@ -126,6 +133,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
 
     const cache = useStewardMachineCache(selectedMachineId);
     const hasLoadedConfig = Boolean(selectedMachineId && cache?.hasSnapshot);
+    const canEditMachine = Boolean(hasLoadedConfig && selectedMachineActive);
     const snapshot: StewardStateSnapshot = cache?.snapshot ?? createDefaultStewardSnapshot();
     const config: StewardConfig = snapshot.config ?? DEFAULT_STEWARD_CONFIG;
 
@@ -206,7 +214,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
         }
     }, [selectedMachineId, applyAndReconcileSnapshot]);
 
-    // Load on machine switch AND auto-recover cold load when socket/daemon reconnects after a transient failure (R5 P2-4).
+    // Load on machine switch AND auto-recover when socket/selected machine reconnects (R5 P2-4, R6 P2-4).
     React.useEffect(() => {
         if (!selectedMachineId) {
             lastLoadAttemptKeyRef.current = null;
@@ -214,17 +222,19 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
         }
         const attemptKey = `${selectedMachineId}:${connectionReady ? 1 : 0}:${selectedMachineActive ? 1 : 0}:${selectedDaemonStateVersion}`;
         if (lastLoadAttemptKeyRef.current === attemptKey) return;
-        const prevMachine = lastLoadAttemptKeyRef.current?.split(':')[0] ?? null;
+        const prevParts = lastLoadAttemptKeyRef.current?.split(':') ?? [];
+        const prevMachine = prevParts[0] ?? null;
+        const wasOnline = prevParts[1] === '1' && prevParts[2] === '1';
         lastLoadAttemptKeyRef.current = attemptKey;
         if (!connectionReady || !selectedMachineActive) return;
-        if (prevMachine !== selectedMachineId || !hasLoadedConfig) {
+        if (prevMachine !== selectedMachineId || !hasLoadedConfig || !wasOnline) {
             void loadState();
         }
     }, [selectedMachineId, connectionReady, selectedMachineActive, selectedDaemonStateVersion, hasLoadedConfig, loadState]);
 
     // Serialize config writes per machine so rapid stepper/switch clicks never lose increments (P2-2, P2-3).
     const patchConfig = React.useCallback((patch: StewardConfigPatch) => {
-        if (!selectedMachineId || !hasLoadedConfig) return Promise.resolve();
+        if (!selectedMachineId || !canEditMachine) return Promise.resolve();
         const targetMachineId = selectedMachineId;
         pendingWritesRef.current += 1;
         pendingByMachineRef.current[targetMachineId] = (pendingByMachineRef.current[targetMachineId] ?? 0) + 1;
@@ -266,10 +276,10 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
         const next = writeQueueRef.current.then(job, job);
         writeQueueRef.current = next.then(() => undefined, () => undefined);
         return next;
-    }, [selectedMachineId, hasLoadedConfig, applyAndReconcileSnapshot]);
+    }, [selectedMachineId, canEditMachine, applyAndReconcileSnapshot]);
 
     const handleEngineChange = (engine: StewardEngine) => {
-        if (!selectedMachineId || !hasLoadedConfig) return;
+        if (!selectedMachineId || !canEditMachine) return;
         const defaultModel = MODEL_PRESETS[engine][0];
         const base = latestConfigByMachineRef.current[selectedMachineId] ?? config;
         latestConfigByMachineRef.current[selectedMachineId] = {
@@ -281,7 +291,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     };
 
     const handleModelSubmit = () => {
-        if (!selectedMachineId || !hasLoadedConfig) return;
+        if (!selectedMachineId || !canEditMachine) return;
         const trimmed = customModelDraft.trim();
         if (!trimmed || trimmed === config.model) return;
         const base = latestConfigByMachineRef.current[selectedMachineId] ?? config;
@@ -290,8 +300,8 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     };
 
     const stepThreshold = (field: 'minTurns' | 'minChars' | 'cooldownTurns', delta: number) => {
-        // Block mutations until target machine's real snapshot has loaded so defaults never clobber remote config (R4 P2-6).
-        if (!selectedMachineId || !hasLoadedConfig) return;
+        // Block mutations until target machine is online with a loaded snapshot (R4 P2-6, R6 P2-4).
+        if (!selectedMachineId || !canEditMachine) return;
         const limits = {
             minTurns: [1, 20] as const,
             minChars: [0, 2000] as const,
@@ -310,8 +320,8 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     };
 
     const openMemoryEditor = (rule?: StewardMemoryRule) => {
-        // Block preference mutations until target machine's real snapshot has loaded (R5 P2-5).
-        if (!selectedMachineId || !hasLoadedConfig) return;
+        // Block preference mutations until target machine is online with a loaded snapshot (R5 P2-5, R6 P2-4).
+        if (!selectedMachineId || !canEditMachine) return;
         if (rule) {
             setEditingMemory({
                 machineId: selectedMachineId,
@@ -335,7 +345,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     };
 
     const saveMemoryDraft = async () => {
-        if (!selectedMachineId || !hasLoadedConfig || !editingMemory) return;
+        if (!selectedMachineId || !canEditMachine || !editingMemory) return;
         // Refuse saving a draft bound to another machine (P1-4).
         if (editingMemory.machineId !== selectedMachineId) {
             setEditingMemory(null);
@@ -369,7 +379,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     };
 
     const handleToggleMemory = async (rule: StewardMemoryRule) => {
-        if (!selectedMachineId || !hasLoadedConfig) return;
+        if (!selectedMachineId || !canEditMachine) return;
         const targetMachineId = selectedMachineId;
         const nextState = rule.state === 'active' ? 'revoked' : 'active';
         pendingWritesRef.current += 1;
@@ -386,7 +396,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     };
 
     const handleDeleteMemory = async (id: string) => {
-        if (!selectedMachineId || !hasLoadedConfig) return;
+        if (!selectedMachineId || !canEditMachine) return;
         const targetMachineId = selectedMachineId;
         pendingWritesRef.current += 1;
         setSaving(true);
@@ -451,6 +461,12 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                 </ItemGroup>
             )}
 
+            {!selectedMachineActive && (
+                <View style={styles.errorBanner} testID="steward-machine-offline-banner">
+                    <Text style={styles.errorText}>{t('steward.offlineTitle')}</Text>
+                </View>
+            )}
+
             {errorText && (
                 <View style={styles.errorBanner} testID="steward-settings-error">
                     <Text style={styles.errorText}>{errorText}</Text>
@@ -469,7 +485,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                         <Switch
                             testID="steward-global-switch"
                             value={config.enabled}
-                            disabled={saving || !hasLoadedConfig}
+                            disabled={saving || !canEditMachine}
                             onValueChange={value => { void patchConfig({ enabled: value }); }}
                             accessibilityLabel={t('steward.title')}
                         />
@@ -511,7 +527,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                                     key={engine}
                                     testID={`steward-engine-${engine}`}
                                     accessibilityRole="button"
-                                    disabled={saving || !hasLoadedConfig}
+                                    disabled={saving || !canEditMachine}
                                     onPress={() => handleEngineChange(engine)}
                                     style={({ pressed }) => [
                                         styles.choiceChip,
@@ -537,7 +553,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                                     key={modelId}
                                     testID={`steward-model-preset-${modelId}`}
                                     accessibilityRole="button"
-                                    disabled={saving || !hasLoadedConfig}
+                                    disabled={saving || !canEditMachine}
                                     onPress={() => { void patchConfig({ model: modelId }); }}
                                     style={({ pressed }) => [
                                         styles.choiceChip,
@@ -567,7 +583,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                         <Pressable
                             testID="steward-custom-model-apply"
                             accessibilityRole="button"
-                            disabled={saving || !hasLoadedConfig || !customModelDraft.trim() || customModelDraft.trim() === config.model}
+                            disabled={saving || !canEditMachine || !customModelDraft.trim() || customModelDraft.trim() === config.model}
                             onPress={handleModelSubmit}
                             style={({ pressed }) => [
                                 styles.smallActionBtn,
@@ -589,7 +605,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                                             key={effort}
                                             testID={`steward-effort-${effort}`}
                                             accessibilityRole="button"
-                                            disabled={saving || !hasLoadedConfig}
+                                            disabled={saving || !canEditMachine}
                                             onPress={() => { void patchConfig({ effort }); }}
                                             style={({ pressed }) => [
                                                 styles.choiceChip,
@@ -618,11 +634,11 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                             <Text style={styles.thresholdHint}>{t('steward.minTurnsHint')}</Text>
                         </View>
                         <View style={styles.stepper}>
-                            <Pressable testID="steward-minTurns-dec" accessibilityRole="button" disabled={!hasLoadedConfig} onPress={() => stepThreshold('minTurns', -1)} style={({ pressed }) => [styles.stepBtn, !hasLoadedConfig && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}>
+                            <Pressable testID="steward-minTurns-dec" accessibilityRole="button" disabled={!canEditMachine} onPress={() => stepThreshold('minTurns', -1)} style={({ pressed }) => [styles.stepBtn, !canEditMachine && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}>
                                 <Text style={styles.stepBtnText}>−</Text>
                             </Pressable>
                             <Text testID="steward-minTurns-val" style={styles.stepValue}>{config.thresholds.minTurns}</Text>
-                            <Pressable testID="steward-minTurns-inc" accessibilityRole="button" disabled={!hasLoadedConfig} onPress={() => stepThreshold('minTurns', 1)} style={({ pressed }) => [styles.stepBtn, !hasLoadedConfig && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}>
+                            <Pressable testID="steward-minTurns-inc" accessibilityRole="button" disabled={!canEditMachine} onPress={() => stepThreshold('minTurns', 1)} style={({ pressed }) => [styles.stepBtn, !canEditMachine && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}>
                                 <Text style={styles.stepBtnText}>+</Text>
                             </Pressable>
                         </View>
@@ -634,11 +650,11 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                             <Text style={styles.thresholdHint}>{t('steward.minCharsHint')}</Text>
                         </View>
                         <View style={styles.stepper}>
-                            <Pressable testID="steward-minChars-dec" accessibilityRole="button" disabled={!hasLoadedConfig} onPress={() => stepThreshold('minChars', -20)} style={({ pressed }) => [styles.stepBtn, !hasLoadedConfig && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}>
+                            <Pressable testID="steward-minChars-dec" accessibilityRole="button" disabled={!canEditMachine} onPress={() => stepThreshold('minChars', -20)} style={({ pressed }) => [styles.stepBtn, !canEditMachine && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}>
                                 <Text style={styles.stepBtnText}>−</Text>
                             </Pressable>
                             <Text testID="steward-minChars-val" style={styles.stepValue}>{config.thresholds.minChars}</Text>
-                            <Pressable testID="steward-minChars-inc" accessibilityRole="button" disabled={!hasLoadedConfig} onPress={() => stepThreshold('minChars', 20)} style={({ pressed }) => [styles.stepBtn, !hasLoadedConfig && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}>
+                            <Pressable testID="steward-minChars-inc" accessibilityRole="button" disabled={!canEditMachine} onPress={() => stepThreshold('minChars', 20)} style={({ pressed }) => [styles.stepBtn, !canEditMachine && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}>
                                 <Text style={styles.stepBtnText}>+</Text>
                             </Pressable>
                         </View>
@@ -650,11 +666,11 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                             <Text style={styles.thresholdHint}>{t('steward.cooldownHint')}</Text>
                         </View>
                         <View style={styles.stepper}>
-                            <Pressable testID="steward-cooldown-dec" accessibilityRole="button" disabled={!hasLoadedConfig} onPress={() => stepThreshold('cooldownTurns', -1)} style={({ pressed }) => [styles.stepBtn, !hasLoadedConfig && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}>
+                            <Pressable testID="steward-cooldown-dec" accessibilityRole="button" disabled={!canEditMachine} onPress={() => stepThreshold('cooldownTurns', -1)} style={({ pressed }) => [styles.stepBtn, !canEditMachine && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}>
                                 <Text style={styles.stepBtnText}>−</Text>
                             </Pressable>
                             <Text testID="steward-cooldown-val" style={styles.stepValue}>{config.thresholds.cooldownTurns}</Text>
-                            <Pressable testID="steward-cooldown-inc" accessibilityRole="button" disabled={!hasLoadedConfig} onPress={() => stepThreshold('cooldownTurns', 1)} style={({ pressed }) => [styles.stepBtn, !hasLoadedConfig && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}>
+                            <Pressable testID="steward-cooldown-inc" accessibilityRole="button" disabled={!canEditMachine} onPress={() => stepThreshold('cooldownTurns', 1)} style={({ pressed }) => [styles.stepBtn, !canEditMachine && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}>
                                 <Text style={styles.stepBtnText}>+</Text>
                             </Pressable>
                         </View>
@@ -668,7 +684,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                         <Switch
                             testID="steward-allow-draft-switch"
                             value={config.thresholds.allowWithDraft}
-                            disabled={saving || !hasLoadedConfig}
+                            disabled={saving || !canEditMachine}
                             onValueChange={value => { void patchConfig({ thresholds: { allowWithDraft: value } }); }}
                             accessibilityLabel={t('steward.allowWithDraftTitle')}
                         />
@@ -779,9 +795,9 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                         <Pressable
                             testID="steward-memory-add-btn"
                             accessibilityRole="button"
-                            disabled={saving || !hasLoadedConfig}
+                            disabled={saving || !canEditMachine}
                             onPress={() => openMemoryEditor()}
-                            style={({ pressed }) => [styles.smallActionBtn, !hasLoadedConfig && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}
+                            style={({ pressed }) => [styles.smallActionBtn, !canEditMachine && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}
                         >
                             <Text style={styles.smallActionBtnText}>{t('steward.addPreference')}</Text>
                         </Pressable>
@@ -872,7 +888,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                                 <Pressable
                                     testID="steward-edit-save"
                                     accessibilityRole="button"
-                                    disabled={saving || !hasLoadedConfig || !editingMemory.trigger.trim() || !editingMemory.choice.trim()}
+                                    disabled={saving || !canEditMachine || !editingMemory.trigger.trim() || !editingMemory.choice.trim()}
                                     onPress={() => { void saveMemoryDraft(); }}
                                     style={({ pressed }) => [styles.primaryBtn, pressed && styles.choiceChipPressed]}
                                 >
@@ -913,18 +929,18 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                                                 <Pressable
                                                     testID={`steward-memory-edit-${rule.id}`}
                                                     accessibilityRole="button"
-                                                    disabled={saving || !hasLoadedConfig}
+                                                    disabled={saving || !canEditMachine}
                                                     onPress={() => openMemoryEditor(rule)}
-                                                    style={({ pressed }) => [styles.smallActionBtn, !hasLoadedConfig && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}
+                                                    style={({ pressed }) => [styles.smallActionBtn, !canEditMachine && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}
                                                 >
                                                     <Text style={styles.smallActionBtnText}>{t('steward.editRule')}</Text>
                                                 </Pressable>
                                                 <Pressable
                                                     testID={`steward-memory-toggle-${rule.id}`}
                                                     accessibilityRole="button"
-                                                    disabled={saving || !hasLoadedConfig}
+                                                    disabled={saving || !canEditMachine}
                                                     onPress={() => { void handleToggleMemory(rule); }}
-                                                    style={({ pressed }) => [styles.smallActionBtn, !hasLoadedConfig && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}
+                                                    style={({ pressed }) => [styles.smallActionBtn, !canEditMachine && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}
                                                 >
                                                     <Text style={styles.smallActionBtnText}>
                                                         {revoked ? t('steward.restoreRule') : t('steward.revokeRule')}
@@ -933,9 +949,9 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                                                 <Pressable
                                                     testID={`steward-memory-delete-${rule.id}`}
                                                     accessibilityRole="button"
-                                                    disabled={saving || !hasLoadedConfig}
+                                                    disabled={saving || !canEditMachine}
                                                     onPress={() => { void handleDeleteMemory(rule.id); }}
-                                                    style={({ pressed }) => [styles.smallActionBtn, !hasLoadedConfig && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}
+                                                    style={({ pressed }) => [styles.smallActionBtn, !canEditMachine && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}
                                                 >
                                                     <Ionicons name="trash-outline" size={14} color={theme.colors.textDestructive} />
                                                 </Pressable>

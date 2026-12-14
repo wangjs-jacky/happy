@@ -106,13 +106,27 @@ export function resetStewardCapabilityCache(): void {
     emitCapabilityChange();
 }
 
-function isMachineEligible(machine: Machine | undefined, accountKey: string): boolean {
-    if (!machine?.active || machine.metadata?.steward !== 1) return false;
+function isMachineCapable(machine: Machine | undefined, accountKey: string): boolean {
+    if (!machine || machine.metadata?.steward !== 1) return false;
     const blockedEpoch = unsupportedEpochByMachine.get(`${accountKey}::${machine.id}`);
     if (blockedEpoch && blockedEpoch === machineDaemonEpoch(machine)) {
         return false;
     }
     return true;
+}
+
+function isMachineEligible(machine: Machine | undefined, accountKey: string): boolean {
+    return Boolean(machine?.active && isMachineCapable(machine, accountKey));
+}
+
+/**
+ * Checks whether a machine supports Steward regardless of transient offline status,
+ * so Settings stays pinned to the selected machine across brief disconnects (R6 P2-4).
+ */
+export function isMachineStewardCapable(machineId?: string | null): boolean {
+    if (!machineId) return false;
+    const machine = storage.getState().machines?.[machineId];
+    return isMachineCapable(machine, safeOwnerKey());
 }
 
 export function isMachineStewardSupported(machineId?: string | null): boolean {

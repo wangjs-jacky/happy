@@ -69,7 +69,8 @@ function promptLanguageName(locale: StewardLocale): string {
 }
 
 function normalizePath(path?: string | null): string {
-    return (path ?? '').trim().replace(/\/+$/, '');
+    // Normalize Windows backslashes identically to App isMemoryInScope (R6 P2-2).
+    return (path ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
 }
 
 export function sanitizeSummary(text: string, fallback: string): string {
@@ -387,10 +388,17 @@ export function parseStewardJudgeOutput(
     }
 
     const memoryKey = canonicalKey;
-    const matchedPref = (decision.matchedPreferenceId
-        ? activePositives.find(rule => rule.id === decision.matchedPreferenceId)
-        : undefined)
-        ?? activePositives.find(rule => candidateKeys.includes(rule.key));
+    // If the judge explicitly cited matchedPreferenceId, require that exact active rule ID
+    // (never fall back to a different rule or emit a suggestion whose cited preference was revoked, R6 P2-1).
+    let matchedPref: StewardMemoryRule | undefined;
+    if (decision.matchedPreferenceId) {
+        matchedPref = activePositives.find(rule => rule.id === decision.matchedPreferenceId);
+        if (!matchedPref) {
+            return { outcome: 'silent', summary: defaultSilent };
+        }
+    } else {
+        matchedPref = activePositives.find(rule => candidateKeys.includes(rule.key));
+    }
 
     const suggestion: StewardSuggestion = {
         kind: decision.kind,

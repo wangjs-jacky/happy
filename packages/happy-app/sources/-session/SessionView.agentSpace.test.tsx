@@ -39,7 +39,7 @@ vi.mock('@/hooks/useSessionSteward', () => ({
     useSessionSteward: () => ({
         supported: false,
         machineId: null,
-        config: { enabled: true, mode: 'hint', engine: 'codex', model: 'gpt-6.3-astra', effort: 'low', thresholds: { minTurns: 2, minChars: 120, cooldownTurns: 2, allowWithDraft: true } },
+        config: { enabled: true, mode: 'hint', engine: 'codex', model: 'gpt-6.3-astra', effort: 'low', thresholds: { minTurns: 2, minChars: 80, cooldownTurns: 2, allowWithDraft: true } },
         sessionMuted: false,
         checking: false,
         recentLogs: [],

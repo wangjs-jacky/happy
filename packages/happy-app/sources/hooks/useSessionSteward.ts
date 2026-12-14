@@ -116,8 +116,13 @@ export function extractOptionGroupsFromMarkdown(text: string, optionKey: string)
                 // Check the FULL unfiltered group against parseImageStyleOptions BEFORE slicing to 12
                 // so a 13th+ image-style item matches MarkdownView's picker detection (R4 P2-5).
                 const rawItems = block.items.map(item => item.trim()).filter(Boolean);
-                if (rawItems.length > 0 && parseImageStyleOptions(rawItems).length === 0) {
-                    groups.push({ key: `${optionKey}:${keyPrefix}${index}`, items: rawItems.slice(0, 12) });
+                const groupKey = `${optionKey}:${keyPrefix}${index}`;
+                const cappedItems = rawItems.slice(0, 12);
+                // Skip groups whose key exceeds 256 chars or any option exceeds 400 chars (wire schema cap),
+                // so long option text never fails advise validation and drops normal suggestions (R6 P2-7).
+                const fitsWireLimit = groupKey.length <= 256 && cappedItems.every(item => item.length <= 400);
+                if (rawItems.length > 0 && fitsWireLimit && parseImageStyleOptions(rawItems).length === 0) {
+                    groups.push({ key: groupKey, items: cappedItems });
                 }
             }
         }
@@ -312,6 +317,8 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         lastAssistantRawText: string;
         lastCompletedTurnKey: string | null;
         capturedRunningTurnId: string | null;
+        activeRunningTurnId: string | null;
+        lastIdleTailTurnId: string | null;
     }>({
         sessionId,
         epoch: null,
@@ -319,6 +326,8 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         lastAssistantRawText: '',
         lastCompletedTurnKey: null,
         capturedRunningTurnId: null,
+        activeRunningTurnId: null,
+        lastIdleTailTurnId: null,
     });
     const inFlightRequestIdRef = React.useRef<string | null>(null);
     const hydratedKeyRef = React.useRef<string | null>(null);
@@ -342,6 +351,8 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
             lastAssistantRawText: '',
             lastCompletedTurnKey: null,
             capturedRunningTurnId: null,
+            activeRunningTurnId: null,
+            lastIdleTailTurnId: null,
         };
         inFlightRequestIdRef.current = null;
     }, [sessionId]);
@@ -411,15 +422,17 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
     const latestStableTurnId = summary.latestStableTurnId;
     const latestAssistantRawText = summary.latestAssistantRawText;
     const latestAssistantStreamTurnId = summary.latestAssistantStreamTurnId;
-    const runningTurnId = turnStatus?.status === 'running' ? (turnStatus.turnId ?? null) : null;
-    const completedTurnId = turnStatus?.status === 'completed' ? (turnStatus.turnId ?? null) : null;
-    const completedTurnKey = turnStatus?.status === 'completed'
-        ? `${turnStatus.turnId ?? ''}:${turnStatus.updatedAt}`
+    const rawTurnStatus = turnStatus?.status ?? null;
+    const runningTurnId = rawTurnStatus === 'running' ? (turnStatus?.turnId ?? null) : null;
+    const completedTurnId = rawTurnStatus === 'completed' ? (turnStatus?.turnId ?? null) : null;
+    const completedTurnKey = rawTurnStatus === 'completed'
+        ? `${turnStatus?.turnId ?? ''}:${turnStatus?.updatedAt ?? ''}`
         : null;
 
     // Trigger lightweight background judgment ONLY on genuinely NEW completed replies
     // within the SAME verified route owner epoch (prevents cached-reopen, refocus backfill,
-    // busy-refocus false triggers, and unrelated running turn C completing onto old B, R5 P1-1).
+    // busy-refocus false triggers, failed/cancelled B followed by empty C completion, and
+    // conflicting streamKey.turnId vs completedTurnId misattribution, R5/R6 P1-1).
     React.useEffect(() => {
         if (!isLoaded || verifiedTailEpoch === null || !isAtLatest || hasMoreNewer) return;
 
@@ -440,11 +453,79 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
                 lastAssistantRawText: latestAssistantRawText,
                 lastCompletedTurnKey: completedTurnKey,
                 capturedRunningTurnId: matchedRunningTurnId,
+                activeRunningTurnId: runningTurnId,
+                lastIdleTailTurnId: isTaskRunning ? null : latestStableTurnId,
             };
             return;
         }
 
-        if (!latestStableTurnId) return;
+        // 1. Terminal failed/cancelled turn consumes its tail assistant message so a later empty turn
+        //    completing without new assistant text can NEVER trigger advise on the failed/cancelled reply (R6 P1-1).
+        if ((rawTurnStatus === 'failed' || rawTurnStatus === 'cancelled') && !isTaskRunning) {
+            baselineRef.current = {
+                ...baselineRef.current,
+                lastTurnId: latestStableTurnId,
+                lastAssistantRawText: latestAssistantRawText,
+                capturedRunningTurnId: null,
+                activeRunningTurnId: null,
+                lastIdleTailTurnId: latestStableTurnId,
+            };
+            return;
+        }
+
+        // 2. Track running-turn transitions: if a NEW running turn starts while an older pre-existing tail
+        //    (from a prior idle/aborted state or a different turnId) is still sitting at the tail, consume that
+        //    stale tail into baseline unless streamKey.turnId proves it belongs to the new running turn (R6 P1-1).
+        if (isTaskRunning) {
+            const prevActive = baselineRef.current.activeRunningTurnId;
+            const switchedRunningTurn = runningTurnId !== null && prevActive !== null && runningTurnId !== prevActive;
+            const preExistingIdleTail = latestStableTurnId !== null && latestStableTurnId === baselineRef.current.lastIdleTailTurnId;
+            const tailMatchesRunningTurn = Boolean(
+                runningTurnId && latestAssistantStreamTurnId && latestAssistantStreamTurnId === runningTurnId,
+            );
+            if ((switchedRunningTurn || preExistingIdleTail) && latestStableTurnId !== null && !tailMatchesRunningTurn) {
+                baselineRef.current = {
+                    ...baselineRef.current,
+                    lastTurnId: latestStableTurnId,
+                    lastAssistantRawText: latestAssistantRawText,
+                    capturedRunningTurnId: null,
+                    activeRunningTurnId: runningTurnId,
+                };
+            } else if (runningTurnId !== null) {
+                baselineRef.current.activeRunningTurnId = runningTurnId;
+                if (tailMatchesRunningTurn && baselineRef.current.lastTurnId === latestStableTurnId) {
+                    baselineRef.current.capturedRunningTurnId = runningTurnId;
+                }
+            }
+            return;
+        }
+
+        // Not running right now: record current tail if turn did not complete cleanly.
+        if (!isTurnCompleted) {
+            baselineRef.current.activeRunningTurnId = null;
+            baselineRef.current.lastIdleTailTurnId = latestStableTurnId;
+            return;
+        }
+
+        if (!latestStableTurnId) {
+            baselineRef.current.activeRunningTurnId = null;
+            baselineRef.current.lastIdleTailTurnId = null;
+            return;
+        }
+
+        // 3. Reject explicitly conflicting turn identities: when BOTH the tail message's streamKey.turnId
+        //    and the completed turn's turnId are known and disagree, the completed turn did NOT produce this tail (R6 P1-1).
+        if (latestAssistantStreamTurnId && completedTurnId && latestAssistantStreamTurnId !== completedTurnId) {
+            baselineRef.current = {
+                ...baselineRef.current,
+                lastCompletedTurnKey: completedTurnKey,
+                capturedRunningTurnId: null,
+                activeRunningTurnId: null,
+                lastIdleTailTurnId: latestStableTurnId,
+            };
+            return;
+        }
+
         const sameTurnAsBaseline = baselineRef.current.lastTurnId === latestStableTurnId;
         const streamedDeltaOnCapturedTurn = sameTurnAsBaseline
             && latestAssistantRawText !== baselineRef.current.lastAssistantRawText;
@@ -455,9 +536,10 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
             && completedTurnKey !== null
             && completedTurnKey !== baselineRef.current.lastCompletedTurnKey;
         if (sameTurnAsBaseline && !streamedDeltaOnCapturedTurn && !capturedRunningTurnNowCompleted) {
+            baselineRef.current.activeRunningTurnId = null;
+            baselineRef.current.lastIdleTailTurnId = latestStableTurnId;
             return;
         }
-        if (isTaskRunning || !isTurnCompleted) return;
 
         // Advance baseline once this new completed reply is observed so later toggles never replay old history.
         baselineRef.current = {
@@ -467,6 +549,8 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
             lastAssistantRawText: latestAssistantRawText,
             lastCompletedTurnKey: completedTurnKey,
             capturedRunningTurnId: null,
+            activeRunningTurnId: null,
+            lastIdleTailTurnId: latestStableTurnId,
         };
 
         if (!supported || !machineId || !connectionReady || !isFocused || isDisconnected) return;
@@ -480,19 +564,22 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         setChecking(true);
 
         const targetStableTurnId = latestStableTurnId;
+        const clampedContextUsage = typeof currentInput.contextUsagePercent === 'number' && Number.isFinite(currentInput.contextUsagePercent)
+            ? Math.max(0, Math.min(100, currentInput.contextUsagePercent))
+            : null;
         void adviseSteward(machineId, {
             requestId,
             sessionId,
-            turnId: targetStableTurnId,
-            currentAgent: currentInput.currentAgent || 'antigravity',
+            turnId: targetStableTurnId.slice(0, 160),
+            currentAgent: (currentInput.currentAgent || 'antigravity').slice(0, 64),
             availableAgents: currentInput.availableAgents,
             canOpenSideChat: currentInput.canOpenSideChat,
-            projectPath: currentInput.projectPath ?? null,
-            language: getCurrentLanguage(),
-            turnCount: currentInput.summary.turnCount,
-            lastAssistantChars: currentInput.summary.latestAssistantText.length,
+            projectPath: currentInput.projectPath ? currentInput.projectPath.slice(0, 512) : null,
+            language: getCurrentLanguage().slice(0, 32),
+            turnCount: Math.max(0, Math.min(10000, currentInput.summary.turnCount)),
+            lastAssistantChars: Math.max(0, Math.min(500000, currentInput.summary.latestAssistantText.length)),
             hasDraft: currentInput.hasDraft(),
-            contextUsagePercent: currentInput.contextUsagePercent ?? null,
+            contextUsagePercent: clampedContextUsage,
             recentMessages: currentInput.summary.recentMessages,
             ...(currentInput.summary.latestOptions.length ? { options: currentInput.summary.latestOptions } : {}),
             ...(currentInput.summary.latestOptionGroups.length ? { optionGroups: currentInput.summary.latestOptionGroups } : {}),
@@ -540,6 +627,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         sessionMuted,
         isTaskRunning,
         isTurnCompleted,
+        rawTurnStatus,
         runningTurnId,
         completedTurnId,
         completedTurnKey,
@@ -668,17 +756,30 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         if (!supported || !config.enabled || sessionMuted) return null;
         if (!activeRecord?.record.suggestion) return null;
         if (activeRecord.stableTurnId !== summary.latestStableTurnId) return null;
-        if (hasNewerSnapshotThanActive && isSuppressedByLiveNegatives(
-            liveMemories,
-            sessionId,
-            projectPath,
-            [activeRecord.record.memoryKey, activeRecord.record.suggestion.memoryKey],
-            activeRecord.record.suggestion.kind,
-            activeRecord.record.suggestion.targetAgent,
-        )) {
-            return null;
+        const suggestion = activeRecord.record.suggestion;
+        if (hasNewerSnapshotThanActive) {
+            if (isSuppressedByLiveNegatives(
+                liveMemories,
+                sessionId,
+                projectPath,
+                [activeRecord.record.memoryKey, suggestion.memoryKey],
+                suggestion.kind,
+                suggestion.targetAgent,
+            )) {
+                return null;
+            }
+            // If suggestion explicitly cited matchedPreferenceId, hide capsule once that rule is revoked/deleted (R6 P2-1).
+            if (suggestion.matchedPreferenceId) {
+                const stillActive = liveMemories.some(
+                    rule => rule.id === suggestion.matchedPreferenceId
+                        && rule.state === 'active'
+                        && rule.polarity === 'positive'
+                        && isMemoryInScope(rule, sessionId, projectPath),
+                );
+                if (!stillActive) return null;
+            }
         }
-        return activeRecord.record.suggestion;
+        return suggestion;
     }, [supported, config.enabled, sessionMuted, activeRecord, summary.latestStableTurnId, hasNewerSnapshotThanActive, liveMemories, sessionId, projectPath]);
 
     const optionRecommendationForMessage = React.useMemo<ActiveStewardOptionRecommendation | null>(() => {

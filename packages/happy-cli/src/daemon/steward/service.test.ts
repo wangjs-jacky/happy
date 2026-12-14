@@ -1013,4 +1013,117 @@ describe('createStewardService', () => {
         }
         svc.dispose();
     });
+
+    it('covers Round 6 CLI fixes: suggest matchedPreferenceId strictness, exact ID evidence credit, Windows backslash paths, and clearing scopeTarget to null', async () => {
+        const dir = await makeTempDir();
+        let nextPayload = '';
+        const svc = createStewardService({
+            baseDir: dir,
+            executor: async () => ({
+                text: nextPayload,
+                usage: { inputTokens: 80, cachedInputTokens: 0, outputTokens: 15, reported: true },
+            }),
+        });
+
+        // Create two positive rules sharing the EXACT same key, scope, and scopeTarget!
+        const r1 = await svc.handle({
+            action: 'upsert_memory',
+            key: 'suggest-compact',
+            polarity: 'positive',
+            scope: 'project',
+            scopeTarget: 'C:\\Work\\Happy',
+            trigger: 'Rule 1',
+            choice: 'Compact rule 1',
+            language: 'en',
+        });
+        const r2 = await svc.handle({
+            action: 'upsert_memory',
+            key: 'suggest-compact',
+            polarity: 'positive',
+            scope: 'project',
+            scopeTarget: 'C:\\Work\\Happy',
+            trigger: 'Rule 2',
+            choice: 'Compact rule 2',
+            language: 'en',
+        });
+        if (!r1.success || !r1.memory || !r2.success || !r2.memory) throw new Error('expected rules');
+
+        // R6 P2-2: Windows backslash subdirectory matches C:\Work\Happy!
+        // R6 P2-1: Explicit matchedPreferenceId=r2 credits r2 (NOT r1) on accept!
+        nextPayload = JSON.stringify({
+            decision: 'suggest',
+            kind: 'compact',
+            reason: 'Long thread',
+            ctaLabel: 'Compact',
+            prefillText: '/compact',
+            memoryKey: 'suggest-compact',
+            matchedPreferenceId: r2.memory.id,
+            summary: 'Compact now',
+        });
+        const adv1 = await svc.handle({
+            action: 'advise',
+            requestId: 'req-r6-win',
+            sessionId: 'sess-r6',
+            turnId: 't-r6-1',
+            projectPath: 'C:\\Work\\Happy\\packages\\cli',
+            currentAgent: 'antigravity',
+            availableAgents: ['codex'],
+            canOpenSideChat: false,
+            language: 'en',
+            turnCount: 3,
+            lastAssistantChars: 200,
+            recentMessages: [{ role: 'assistant', text: 'Long answer' }],
+        });
+        expect(adv1.success).toBe(true);
+        if (!adv1.success || !adv1.record) throw new Error('expected adv1');
+        expect(adv1.record.outcome).toBe('suggested');
+        expect(adv1.record.suggestion?.matchedPreferenceId).toBe(r2.memory.id);
+
+        const acc = await svc.handle({ action: 'record_outcome', logId: adv1.record.id, outcome: 'accepted', language: 'en' });
+        expect(acc.success).toBe(true);
+        if (acc.success) {
+            expect(acc.memory?.id).toBe(r2.memory.id);
+            expect(acc.memory?.evidenceCount).toBe(2);
+            expect(acc.memory?.evidenceLabel).toBe('Manual edit');
+        }
+
+        // R6 P2-1: Revoking r2 while r1 (same key) is active MUST make suggest citing matchedPreferenceId=r2 silent!
+        await svc.handle({ action: 'toggle_memory_state', id: r2.memory.id, state: 'revoked' });
+        const adv2 = await svc.handle({
+            action: 'advise',
+            requestId: 'req-r6-revoked-sug',
+            sessionId: 'sess-r6-2',
+            turnId: 't-r6-2',
+            projectPath: 'C:\\Work\\Happy\\packages\\cli',
+            currentAgent: 'antigravity',
+            availableAgents: ['codex'],
+            canOpenSideChat: false,
+            language: 'en',
+            turnCount: 6,
+            lastAssistantChars: 200,
+            recentMessages: [{ role: 'assistant', text: 'Long answer 2' }],
+        });
+        expect(adv2.success).toBe(true);
+        if (adv2.success) {
+            expect(adv2.record?.outcome).toBe('silent');
+            expect(adv2.record?.suggestion).toBeNull();
+        }
+
+        // R6 P2-5: Clearing project scopeTarget to null restores wildcard (must NOT retain old C:\Work\Happy)!
+        const cleared = await svc.handle({
+            action: 'upsert_memory',
+            id: r1.memory.id,
+            polarity: 'positive',
+            scope: 'project',
+            scopeTarget: null,
+            trigger: 'Rule 1 wildcard',
+            choice: 'Compact everywhere',
+            language: 'en',
+        });
+        expect(cleared.success).toBe(true);
+        if (cleared.success) {
+            expect(cleared.memory?.scopeTarget).toBeNull();
+        }
+        svc.dispose();
+    });
 });

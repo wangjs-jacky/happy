@@ -14,6 +14,7 @@ export interface StewardMachineCache {
     snapshot: StewardStateSnapshot;
     configRevision: number;
     fullSnapshotRevision: number;
+    incrementalMemoriesById: Record<string, { revision: number; memory: StewardMemoryRule }>;
     sessionMutedById: Record<string, boolean>;
     sessionLogsById: Record<string, StewardJudgmentRecord[]>;
     sessionMuteRevisionById: Record<string, number>;
@@ -99,13 +100,30 @@ export function applyStewardSnapshot(
         return { machineApplied: false, sessionApplied: false, needsRefresh, needsSessionRefresh };
     }
 
+    // Retain any newer incremental memories (e.g. r7 record_outcome) above this snapshot's revision (r6)
+    // so an r6 full snapshot never drops an r7 memory even if catch-up refresh fails (R6 P2-3).
+    const survivingIncremental: Record<string, { revision: number; memory: StewardMemoryRule }> = {};
+    for (const [memId, entry] of Object.entries(prev?.incrementalMemoriesById ?? {})) {
+        if (entry.revision > snapshot.revision) {
+            survivingIncremental[memId] = entry;
+        }
+    }
+    const mergeNewerMemories = (base: StewardMemoryRule[]): StewardMemoryRule[] => {
+        const overlays = Object.values(survivingIncremental).sort((a, b) => a.revision - b.revision);
+        let merged = base;
+        for (const entry of overlays) {
+            merged = [entry.memory, ...merged.filter(item => item.id !== entry.memory.id)];
+        }
+        return merged;
+    };
+
     const nextSnapshot: StewardStateSnapshot = machineNewest
-        ? snapshot
+        ? { ...snapshot, memories: mergeNewerMemories(snapshot.memories) }
         : fullApplied && prev
             ? {
                 ...prev.snapshot,
                 config: snapshot.config,
-                memories: snapshot.memories,
+                memories: mergeNewerMemories(snapshot.memories),
             }
             : prev!.snapshot;
     const nextConfigRev = machineNewest || fullApplied
@@ -133,6 +151,7 @@ export function applyStewardSnapshot(
             snapshot: nextSnapshot,
             configRevision: nextConfigRev,
             fullSnapshotRevision: nextFullRev,
+            incrementalMemoriesById: survivingIncremental,
             sessionMutedById: nextMuted,
             sessionLogsById: nextSessionLogs,
             sessionMuteRevisionById: nextMuteRev,
@@ -154,12 +173,17 @@ export function applyStewardRecordUpdate(
 ): boolean {
     const key = cacheKey(machineId);
     const prev = cacheByMachine[key];
-    // Reject stale or already-superseded incremental updates so an older response (e.g. r6)
-    // can never clobber a newer snapshot (e.g. r7) or surface revoked recommendations (P2-1, P2-4).
-    if (prev && typeof revision === 'number' && revision <= prev.snapshot.revision) {
-        return false;
+    // Reject stale incremental updates ONLY when superseded by a newer/equal FULL snapshot
+    // (e.g. r7 revoke/feedback) OR a newer/equal update for THIS SAME session.
+    // Unrelated session B's r7 incremental log MUST NOT drop session A's r6 recommendation/log (R6 P2-6).
+    if (prev && typeof revision === 'number') {
+        const sameSessionRev = prev.sessionLogsRevisionById[record.sessionId] ?? 0;
+        if (prev.fullSnapshotRevision >= revision || sameSessionRev >= revision) {
+            return false;
+        }
     }
     const baseSnapshot = prev?.snapshot ?? createDefaultStewardSnapshot();
+    const isNewerThanMachine = !prev || typeof revision !== 'number' || revision > prev.snapshot.revision;
     const upsertLog = (list: StewardJudgmentRecord[]) => {
         const idx = list.findIndex(item => item.id === record.id);
         if (idx >= 0) {
@@ -169,9 +193,18 @@ export function applyStewardRecordUpdate(
         }
         return [record, ...list].slice(0, 30);
     };
-    const nextMemories = memory
-        ? [memory, ...baseSnapshot.memories.filter(item => item.id !== memory.id)]
-        : baseSnapshot.memories;
+    const nextIncrementalMemories = { ...(prev?.incrementalMemoriesById ?? {}) };
+    let nextMemories = baseSnapshot.memories;
+    if (memory) {
+        const existingInc = nextIncrementalMemories[memory.id];
+        const memoryIsFresh = typeof revision !== 'number' || !existingInc || revision > existingInc.revision;
+        if (memoryIsFresh) {
+            nextMemories = [memory, ...baseSnapshot.memories.filter(item => item.id !== memory.id)];
+            if (typeof revision === 'number') {
+                nextIncrementalMemories[memory.id] = { revision, memory };
+            }
+        }
+    }
     // Advance cached revision so an older in-flight get_state snapshot cannot clobber live updates (P2-4).
     const nextRevision = typeof revision === 'number'
         ? Math.max(baseSnapshot.revision, revision)
@@ -181,7 +214,7 @@ export function applyStewardRecordUpdate(
         revision: nextRevision,
         recentLogs: upsertLog(baseSnapshot.recentLogs),
         memories: nextMemories,
-        ...(stats ? { stats } : {}),
+        ...(stats && isNewerThanMachine ? { stats } : {}),
     };
     const prevSessionLogs = prev?.sessionLogsById[record.sessionId] ?? [];
     const nextLogsRev = { ...(prev?.sessionLogsRevisionById ?? {}) };
@@ -195,6 +228,7 @@ export function applyStewardRecordUpdate(
             // Incremental log updates do NOT carry full config/memories snapshots; keep full-snapshot revisions untouched (R5 P2-3).
             configRevision: prev?.configRevision ?? 0,
             fullSnapshotRevision: prev?.fullSnapshotRevision ?? 0,
+            incrementalMemoriesById: nextIncrementalMemories,
             sessionMutedById: { ...(prev?.sessionMutedById ?? {}) },
             sessionLogsById: {
                 ...(prev?.sessionLogsById ?? {}),
