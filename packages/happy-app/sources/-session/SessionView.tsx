@@ -1266,11 +1266,12 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         setSubagentSplitBridgeRef.current?.(null);
     }, []);
 
-    const openSideChatPanel = React.useCallback(() => {
-        if (!canShowSideChatPanel) return;
+    const openSideChatPanel = React.useCallback((): boolean => {
+        if (!canShowSideChatPanel) return false;
         subagentInspector?.close();
         setDesktopPanelMode('sideChat');
         expandRightPanelForSideChat();
+        return true;
     }, [canShowSideChatPanel, expandRightPanelForSideChat, subagentInspector]);
 
     const openOneClickSidebar = React.useCallback((direction: 'horizontal' | 'vertical') => {
@@ -2555,6 +2556,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                             desktopMainWidth={desktopMainWidth}
                             desktopMainHeight={desktopMainHeight}
                             tags={sessionTags}
+                            canOpenSideChat={canShowSideChatPanel}
                             onOpenSideChat={openSideChatPanel}
                         />
                     </DesktopReadingWidthContext.Provider>
@@ -3280,6 +3282,7 @@ function SessionViewLoaded({
     tags,
     emptyState,
     projectTaskContext = false,
+    canOpenSideChat = false,
     onOpenSideChat,
 }: {
     sessionId: string;
@@ -3300,7 +3303,8 @@ function SessionViewLoaded({
     tags: readonly SidebarTag[];
     emptyState?: SessionViewProps['emptyState'];
     projectTaskContext?: boolean;
-    onOpenSideChat?: () => void;
+    canOpenSideChat?: boolean;
+    onOpenSideChat?: () => boolean;
 }) {
     const { theme } = useUnistyles();
     const fileWorkspace = useFileWorkspace();
@@ -3818,35 +3822,45 @@ function SessionViewLoaded({
         () => null,
     );
     const stewardAvailableAgents = React.useMemo<StewardTargetAgent[]>(() => {
-        const fromComposer = agentComposer?.modeSelector?.agentSwitcher?.options
-            ?.filter(opt => ['codex', 'claude', 'antigravity'].includes(opt.key))
-            .map(opt => opt.key as StewardTargetAgent);
-        if (fromComposer && fromComposer.length > 0) return fromComposer;
-        const cli = machineId ? storage.getState().machines[machineId]?.metadata?.cliAvailability : undefined;
+        const switcher = agentComposer?.modeSelector?.agentSwitcher;
+        if (switcher) {
+            const set = new Set<StewardTargetAgent>();
+            if (['codex', 'claude', 'antigravity'].includes(switcher.id)) {
+                set.add(switcher.id as StewardTargetAgent);
+            }
+            for (const opt of switcher.options) {
+                if (['codex', 'claude', 'antigravity'].includes(opt.key)) {
+                    set.add(opt.key as StewardTargetAgent);
+                }
+            }
+            return [...set];
+        }
         const out: StewardTargetAgent[] = [];
-        if (cli?.codex) out.push('codex');
-        if (cli?.claude) out.push('claude');
-        if (cli?.antigravity) out.push('antigravity');
-        if (out.length === 0 && session.metadata?.flavor && ['codex', 'claude', 'antigravity'].includes(session.metadata.flavor)) {
+        if (session.metadata?.flavor && ['codex', 'claude', 'antigravity'].includes(session.metadata.flavor)) {
             out.push(session.metadata.flavor as StewardTargetAgent);
         }
         return out;
-    }, [agentComposer?.modeSelector?.agentSwitcher?.options, machineId, session.metadata?.flavor]);
+    }, [agentComposer?.modeSelector?.agentSwitcher, session.metadata?.flavor]);
 
     const stewardHasDraft = React.useCallback(() => {
         return Boolean(composerHandleRef.current?.getSubmission().rawText.trim());
     }, [composerHandleRef]);
 
-    const handleStewardPrefillPrompt = React.useCallback((text: string, targetAgent?: StewardTargetAgent) => {
+    const handleStewardPrefillPrompt = React.useCallback((text: string, targetAgent?: StewardTargetAgent): boolean => {
         const composer = composerHandleRef.current;
-        if (composer) {
-            const sub = composer.getSubmission();
-            const nextText = sub.rawText.trim() ? `${sub.rawText}\n\n${text}` : text;
-            composer.setMessage(nextText, { literal: sub.literalDraft, references: sub.references });
+        if (!composer) return false;
+        const switcher = agentComposer?.modeSelector?.agentSwitcher;
+        const activeAgent = switcher?.id ?? session.metadata?.flavor;
+        if (targetAgent && targetAgent !== activeAgent) {
+            if (!switcher || !switcher.options.some(opt => opt.key === targetAgent)) {
+                return false;
+            }
+            switcher.onSelect(targetAgent);
         }
-        if (targetAgent && targetAgent !== session.metadata?.flavor) {
-            agentComposer?.modeSelector?.agentSwitcher?.onSelect?.(targetAgent);
-        }
+        const sub = composer.getSubmission();
+        const nextText = sub.rawText.trim() ? `${sub.rawText}\n\n${text}` : text;
+        composer.setMessage(nextText, { literal: sub.literalDraft, references: sub.references });
+        return true;
     }, [composerHandleRef, session.metadata?.flavor, agentComposer?.modeSelector?.agentSwitcher]);
 
     const stewardContextPercent = React.useMemo(() => {
@@ -3855,22 +3869,30 @@ function SessionViewLoaded({
         return Math.min(100, Math.round((size / 200_000) * 100));
     }, [usageData?.contextSize]);
 
+    const handleStewardOpenSideChat = React.useCallback((): boolean => {
+        if (!canOpenSideChat || !onOpenSideChat) return false;
+        return Boolean(onOpenSideChat());
+    }, [canOpenSideChat, onOpenSideChat]);
+
     const steward = useSessionSteward({
         sessionId,
         machineId,
         projectPath: workingDirectory.currentPath ?? session.metadata?.path ?? null,
-        currentAgent: session.metadata?.flavor ?? null,
+        currentAgent: agentComposer?.modeSelector?.agentSwitcher?.id ?? session.metadata?.flavor ?? null,
         availableAgents: stewardAvailableAgents,
+        canOpenSideChat,
         messages,
         isFocused: isFocused && paneActive && !secondaryPane,
         isLoaded,
+        isAtLatest,
+        hasMoreNewer,
         isDisconnected,
         isTaskRunning,
         isTurnCompleted: sessionStatus.state === 'completed' || sessionStatus.state === 'idle',
         contextUsagePercent: stewardContextPercent,
         hasDraft: stewardHasDraft,
         onPrefillPrompt: handleStewardPrefillPrompt,
-        onOpenSideChat: () => { onOpenSideChat?.(); },
+        onOpenSideChat: handleStewardOpenSideChat,
     });
 
     const stewardNotifySentRef = React.useRef(steward.notifyUserSent);

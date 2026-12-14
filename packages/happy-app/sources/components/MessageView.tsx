@@ -485,7 +485,7 @@ function AgentTextBlock(props: {
     if (readOnly || props.optionsInactive || props.optionResponse || !props.sessionId) return;
     await sync.sendMessage(props.sessionId, option.title, { source: 'option' });
     if (stewardOptionRec?.messageId === props.message.id) {
-      stewardOptionRec.onOptionAnswered?.(option.title);
+      stewardOptionRec.onOptionAnswered?.({ answer: option.title, responseKey: option.responseKey });
     }
     // The durable outbox has accepted the reply. A receipt failure must not
     // expose a retry that would send the same answer twice.

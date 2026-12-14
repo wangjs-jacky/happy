@@ -57,6 +57,16 @@ describe('steward wire schemas', () => {
             choice: '优先建议交接给 Codex 交叉审阅',
         });
         expect(upsert.action).toBe('upsert_memory');
+
+        // Regression P2-3: partial threshold patch MUST NOT inject defaults for omitted fields
+        const patchReq = StewardRpcRequestSchema.parse({
+            action: 'update_config',
+            patch: { thresholds: { minTurns: 5 } },
+        });
+        expect(patchReq.action).toBe('update_config');
+        if (patchReq.action === 'update_config') {
+            expect(patchReq.patch.thresholds).toEqual({ minTurns: 5 });
+        }
     });
 
     it('validates full steward state snapshots and responses', () => {

@@ -1,9 +1,11 @@
+import * as React from 'react';
 import {
     StewardRpcRequestSchema,
     StewardRpcResponseSchema,
     type StewardAdviseRequest,
     type StewardConfigPatch,
     type StewardFeedback,
+    type StewardJudgmentRecord,
     type StewardMemoryPolarity,
     type StewardMemoryRule,
     type StewardMemoryScope,
@@ -11,32 +13,116 @@ import {
     type StewardRpcRequest,
     type StewardRpcResponse,
     type StewardStateSnapshot,
-    type StewardJudgmentRecord,
     type StewardUsageStats,
 } from '@slopus/happy-wire';
 import { assertAccountRuntime, getRuntimeAccountSelection } from '@/auth/accountRuntime';
 import { apiSocket } from './apiSocket';
 import { storage } from './storage';
+import type { Machine } from './storageTypes';
+
+export class StewardUnsupportedError extends Error {
+    readonly errorCode = 'unsupported' as const;
+
+    constructor(message = 'Steward is not supported by this daemon') {
+        super(message);
+        this.name = 'StewardUnsupportedError';
+    }
+}
+
+export class StewardRpcError extends Error {
+    readonly errorCode?: string;
+
+    constructor(message: string, errorCode?: string) {
+        super(message);
+        this.name = 'StewardRpcError';
+        this.errorCode = errorCode;
+    }
+}
+
+export function isStewardUnsupportedError(error: unknown): boolean {
+    if (error instanceof StewardUnsupportedError) return true;
+    const msg = error instanceof Error ? error.message : String(error ?? '');
+    return /rpc method not available|method not found|handler not found|unknown rpc|not registered|not supported by this daemon/i.test(msg);
+}
+
+function safeOwnerKey(): string {
+    try {
+        const account = getRuntimeAccountSelection();
+        return JSON.stringify([account?.key ?? null, account?.generation ?? null, account?.serverUrl ?? null]);
+    } catch {
+        return 'default';
+    }
+}
 
 function owner(): string {
     assertAccountRuntime();
-    const account = getRuntimeAccountSelection();
-    return JSON.stringify([account?.key, account?.generation, account?.serverUrl]);
+    return safeOwnerKey();
+}
+
+function machineDaemonEpoch(machine: Machine): string {
+    const daemonState = machine.daemonState && typeof machine.daemonState === 'object'
+        ? (machine.daemonState as Record<string, unknown>)
+        : null;
+    return JSON.stringify([
+        machine.metadataVersion,
+        machine.daemonStateVersion,
+        daemonState?.pid ?? null,
+        daemonState?.startedAt ?? null,
+        machine.metadata?.happyCliVersion ?? null,
+    ]);
+}
+
+// Tracks downgraded daemons whose persisted metadata.steward===1 is stale for the current daemon epoch (P2-13).
+const unsupportedEpochByMachine = new Map<string, string>();
+let capabilityVersion = 0;
+const capabilityListeners = new Set<() => void>();
+
+function emitCapabilityChange(): void {
+    capabilityVersion += 1;
+    capabilityListeners.forEach(listener => listener());
+}
+
+export function subscribeStewardCapability(listener: () => void): () => void {
+    capabilityListeners.add(listener);
+    return () => { capabilityListeners.delete(listener); };
+}
+
+export function useStewardCapabilityVersion(): number {
+    return React.useSyncExternalStore(
+        subscribeStewardCapability,
+        () => capabilityVersion,
+        () => 0,
+    );
+}
+
+export function resetStewardCapabilityCache(): void {
+    unsupportedEpochByMachine.clear();
+    emitCapabilityChange();
+}
+
+function isMachineEligible(machine: Machine | undefined, accountKey: string): boolean {
+    if (!machine?.active || machine.metadata?.steward !== 1) return false;
+    const blockedEpoch = unsupportedEpochByMachine.get(`${accountKey}::${machine.id}`);
+    if (blockedEpoch && blockedEpoch === machineDaemonEpoch(machine)) {
+        return false;
+    }
+    return true;
 }
 
 export function isMachineStewardSupported(machineId?: string | null): boolean {
     if (!machineId) return false;
     const machine = storage.getState().machines[machineId];
-    return Boolean(machine?.active && machine.metadata?.steward === 1);
+    return isMachineEligible(machine, safeOwnerKey());
 }
 
 export function findActiveStewardMachineId(preferredMachineId?: string | null): string | null {
     const machines = storage.getState().machines;
-    if (preferredMachineId && machines[preferredMachineId]?.active && machines[preferredMachineId]?.metadata?.steward === 1) {
+    const accountKey = safeOwnerKey();
+    if (preferredMachineId && isMachineEligible(machines[preferredMachineId], accountKey)) {
         return preferredMachineId;
     }
     for (const machine of Object.values(machines)) {
-        if (machine.active && machine.metadata?.steward === 1) {
+        if (isMachineEligible(machine, accountKey)) {
             return machine.id;
         }
     }
@@ -47,14 +133,29 @@ export async function stewardRpc(machineId: string, request: StewardRpcRequest):
     const account = owner();
     const machine = storage.getState().machines[machineId];
     if (!machine?.active) throw new Error('Machine is offline');
-    if (machine.metadata?.steward !== 1) throw new Error('Steward is not supported by this daemon');
+    const epoch = machineDaemonEpoch(machine);
+    if (!isMachineEligible(machine, account)) {
+        throw new StewardUnsupportedError();
+    }
     const validated = StewardRpcRequestSchema.parse(request);
     if (owner() !== account) throw new Error('Account changed');
-    const raw = await apiSocket.machineRPC<unknown, StewardRpcRequest>(machineId, 'steward', validated);
+    let raw: unknown;
+    try {
+        raw = await apiSocket.machineRPC<unknown, StewardRpcRequest>(machineId, 'steward', validated);
+    } catch (error) {
+        if (isStewardUnsupportedError(error)) {
+            unsupportedEpochByMachine.set(`${account}::${machineId}`, epoch);
+            emitCapabilityChange();
+            throw new StewardUnsupportedError();
+        }
+        throw error;
+    }
     if (owner() !== account) throw new Error('Account changed');
     const parsed = StewardRpcResponseSchema.safeParse(raw);
     if (!parsed.success) throw new Error('Invalid steward response');
-    if (!parsed.data.success) throw new Error(parsed.data.error || 'Steward request failed');
+    if (!parsed.data.success) {
+        throw new StewardRpcError(parsed.data.error || 'Steward request failed', parsed.data.errorCode);
+    }
     return parsed.data;
 }
 

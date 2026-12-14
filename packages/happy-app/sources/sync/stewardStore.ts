@@ -8,6 +8,7 @@ import {
     type StewardStateSnapshot,
     type StewardUsageStats,
 } from '@slopus/happy-wire';
+import { getRuntimeAccountSelection } from '@/auth/accountRuntime';
 
 export interface StewardMachineCache {
     snapshot: StewardStateSnapshot;
@@ -25,12 +26,22 @@ const emptyStats = (): StewardUsageStats => ({
 export function createDefaultStewardSnapshot(): StewardStateSnapshot {
     return {
         protocolVersion: STEWARD_PROTOCOL_VERSION,
+        revision: 0,
         config: { ...DEFAULT_STEWARD_CONFIG, thresholds: { ...DEFAULT_STEWARD_CONFIG.thresholds } },
         sessionMuted: false,
         recentLogs: [],
         memories: [],
         stats: emptyStats(),
     };
+}
+
+function cacheKey(machineId: string): string {
+    try {
+        const account = getRuntimeAccountSelection();
+        return `${account?.key ?? 'default'}::${machineId}`;
+    } catch {
+        return `default::${machineId}`;
+    }
 }
 
 let cacheByMachine: Record<string, StewardMachineCache> = {};
@@ -47,11 +58,16 @@ export function subscribeStewardStore(listener: () => void): () => void {
 
 export function getStewardMachineCache(machineId?: string | null): StewardMachineCache | null {
     if (!machineId) return null;
-    return cacheByMachine[machineId] ?? null;
+    return cacheByMachine[cacheKey(machineId)] ?? null;
 }
 
 export function applyStewardSnapshot(machineId: string, snapshot: StewardStateSnapshot, sessionId?: string): void {
-    const prev = cacheByMachine[machineId];
+    const key = cacheKey(machineId);
+    const prev = cacheByMachine[key];
+    // Monotonic revision guard: never let an older in-flight snapshot overwrite newer writes (P2-2).
+    if (prev && snapshot.revision < prev.snapshot.revision) {
+        return;
+    }
     const nextMuted = { ...(prev?.sessionMutedById ?? {}) };
     const nextSessionLogs = { ...(prev?.sessionLogsById ?? {}) };
     if (sessionId) {
@@ -60,7 +76,7 @@ export function applyStewardSnapshot(machineId: string, snapshot: StewardStateSn
     }
     cacheByMachine = {
         ...cacheByMachine,
-        [machineId]: {
+        [key]: {
             snapshot,
             sessionMutedById: nextMuted,
             sessionLogsById: nextSessionLogs,
@@ -76,7 +92,8 @@ export function applyStewardRecordUpdate(
     stats?: StewardUsageStats,
     memory?: StewardMemoryRule,
 ): void {
-    const prev = cacheByMachine[machineId];
+    const key = cacheKey(machineId);
+    const prev = cacheByMachine[key];
     const baseSnapshot = prev?.snapshot ?? createDefaultStewardSnapshot();
     const upsertLog = (list: StewardJudgmentRecord[]) => {
         const idx = list.findIndex(item => item.id === record.id);
@@ -99,7 +116,7 @@ export function applyStewardRecordUpdate(
     const prevSessionLogs = prev?.sessionLogsById[record.sessionId] ?? [];
     cacheByMachine = {
         ...cacheByMachine,
-        [machineId]: {
+        [key]: {
             snapshot: nextSnapshot,
             sessionMutedById: { ...(prev?.sessionMutedById ?? {}) },
             sessionLogsById: {

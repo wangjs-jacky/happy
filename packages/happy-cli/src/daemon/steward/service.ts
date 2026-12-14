@@ -7,9 +7,21 @@ import {
     type StewardRpcResponse,
     type StewardStateSnapshot,
 } from '@slopus/happy-wire';
-import { createStewardJudgeRunner, type StewardJudgeBinaryConfig, type StewardJudgeExecutor } from './judgeRunner';
-import { buildStewardJudgePrompt, parseStewardJudgeOutput, selectRelevantPreferences } from './prompt';
-import { StewardStore } from './store';
+import {
+    StewardJudgeError,
+    createStewardJudgeRunner,
+    emptyUsage,
+    type StewardJudgeBinaryConfig,
+    type StewardJudgeExecutor,
+    type StewardJudgeRunResult,
+} from './judgeRunner';
+import {
+    buildStewardJudgePrompt,
+    parseStewardJudgeOutput,
+    sanitizeSummary,
+    selectRelevantPreferences,
+} from './prompt';
+import { StewardStore, StewardStoreError } from './store';
 
 export interface StewardService {
     handle(request: StewardRpcRequest): Promise<StewardRpcResponse>;
@@ -30,28 +42,37 @@ interface InFlightAdvise {
     controller: AbortController;
 }
 
+function safeJudgeErrorCode(error: unknown): string {
+    if (error instanceof StewardJudgeError && /^[a-z0-9._-]{1,64}$/i.test(error.code)) {
+        return error.code;
+    }
+    if (error instanceof Error) {
+        const cleaned = error.message.trim().replace(/[^a-z0-9._ -]/gi, '').slice(0, 64).trim();
+        if (cleaned && !cleaned.includes('/') && !cleaned.includes('\\')) {
+            return cleaned;
+        }
+    }
+    return 'steward-judge-failed';
+}
+
 export function createStewardService(options: CreateStewardServiceOptions): StewardService {
     const store = new StewardStore(options.baseDir);
     const executor = options.executor ?? createStewardJudgeRunner(options.binaries);
     const now = options.now ?? (() => Date.now());
     const inFlightBySession = new Map<string, InFlightAdvise>();
     const inFlightByRequest = new Map<string, InFlightAdvise>();
+    let disposed = false;
 
     async function buildStateSnapshot(sessionId?: string): Promise<StewardStateSnapshot> {
-        const [config, sessionMuted, recentLogs, memories, stats] = await Promise.all([
-            store.getConfig(),
-            sessionId ? store.isSessionMuted(sessionId) : Promise.resolve(false),
-            store.getRecentLogs(sessionId, 30),
-            store.getMemories(),
-            store.getUsageStats(now()),
-        ]);
+        const snap = await store.getSnapshotData(sessionId, now());
         return {
             protocolVersion: STEWARD_PROTOCOL_VERSION,
-            config,
-            sessionMuted,
-            recentLogs,
-            memories,
-            stats,
+            revision: snap.revision,
+            config: snap.config,
+            sessionMuted: snap.sessionMuted,
+            recentLogs: snap.recentLogs,
+            memories: snap.memories,
+            stats: snap.stats,
         };
     }
 
@@ -80,37 +101,19 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
         return cancelled;
     }
 
+    function cancelAll(): void {
+        for (const active of inFlightByRequest.values()) {
+            active.controller.abort();
+        }
+        inFlightByRequest.clear();
+        inFlightBySession.clear();
+    }
+
     async function handleAdvise(request: StewardAdviseRequest): Promise<StewardRpcResponse> {
-        const [config, muted, memories, lastSuggestedTurn] = await Promise.all([
-            store.getConfig(),
-            store.isSessionMuted(request.sessionId),
-            store.getMemories(),
-            store.getLastSuggestedTurn(request.sessionId),
-        ]);
-
-        // Zero-cost pre-flight gates (never spawn judge subprocess when gated out!)
-        const hasOptions = Boolean(request.options?.length);
-        const relevantPrefs = selectRelevantPreferences(memories, request.sessionId, request.projectPath);
-        const hasActivePositivePref = relevantPrefs.some(rule => rule.polarity === 'positive' && rule.state === 'active');
-
-        if (!config.enabled || muted) {
-            return { success: true, record: null, stats: await store.getUsageStats(now()) };
+        // Register in-flight BEFORE any await so cold-start cancel/mute/disable/dispose never miss this run (P2-4).
+        if (disposed) {
+            return { success: true, record: null, cancelled: true };
         }
-        if (request.hasDraft && !config.thresholds.allowWithDraft) {
-            return { success: true, record: null, stats: await store.getUsageStats(now()) };
-        }
-        // Options with active preferences bypass minChars/minTurns so option recommendation still lights up cleanly.
-        const eligibleForOptionRec = hasOptions && hasActivePositivePref;
-        if (!eligibleForOptionRec) {
-            if (request.turnCount < config.thresholds.minTurns || request.lastAssistantChars < config.thresholds.minChars) {
-                return { success: true, record: null, stats: await store.getUsageStats(now()) };
-            }
-            if (lastSuggestedTurn !== null && (request.turnCount - lastSuggestedTurn) < config.thresholds.cooldownTurns) {
-                return { success: true, record: null, stats: await store.getUsageStats(now()) };
-            }
-        }
-
-        // Deduplicate same turn in-flight; abort older stale turn on the same session.
         const existing = inFlightBySession.get(request.sessionId);
         if (existing) {
             if (existing.turnId === request.turnId) {
@@ -129,20 +132,154 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
         inFlightBySession.set(request.sessionId, entry);
         inFlightByRequest.set(request.requestId, entry);
 
-        const startedAt = now();
-        const prompt = buildStewardJudgePrompt(request, relevantPrefs);
-
         try {
-            const run = await executor({
-                engine: config.engine,
-                model: config.model,
-                effort: config.effort,
-                systemPrompt: prompt.systemPrompt,
-                userPrompt: prompt.userPrompt,
-                signal: controller.signal,
-            });
+            const pre = await store.prepareAdvise(request.sessionId, request.turnId, Boolean(request.hasDraft), now());
+            if (disposed || controller.signal.aborted) {
+                return { success: true, record: null, stats: pre.stats, cancelled: true };
+            }
+
+            const { config, muted, memories, alreadyEvaluated, turnSeq, lastSuggestedSeq } = pre;
+            if (!config.enabled || muted || alreadyEvaluated) {
+                return { success: true, record: null, stats: pre.stats };
+            }
+            if (request.hasDraft && !config.thresholds.allowWithDraft) {
+                return { success: true, record: null, stats: pre.stats };
+            }
+
+            const hasOptions = Boolean(request.optionGroups?.length || request.options?.length);
+            const relevantPrefs = selectRelevantPreferences(memories, request.sessionId, request.projectPath);
+            const hasActivePositivePref = relevantPrefs.positives.length > 0;
+
+            // Cooldown uses daemon's monotonic observed turn ordinal, never paginated window length (P2-15).
+            const effectiveTurnCount = Math.max(request.turnCount, turnSeq);
+            const cooldownBlocked = lastSuggestedSeq !== null
+                && (turnSeq - lastSuggestedSeq) < config.thresholds.cooldownTurns;
+            const normalEligible = effectiveTurnCount >= config.thresholds.minTurns
+                && request.lastAssistantChars >= config.thresholds.minChars
+                && !cooldownBlocked;
+            const eligibleForOptionRec = hasOptions && hasActivePositivePref;
+
+            if (!normalEligible && !eligibleForOptionRec) {
+                return { success: true, record: null, stats: pre.stats };
+            }
+
+            // When a turn only bypassed normal gates because of <options>, forbid general capsule suggestions (P2-16).
+            const optionsOnly = !normalEligible && eligibleForOptionRec;
+            const startedAt = now();
+            const prompt = buildStewardJudgePrompt(request, relevantPrefs, { optionsOnly });
+
+            let run: StewardJudgeRunResult | null = null;
+            let judgeError: unknown = null;
+            try {
+                run = await executor({
+                    engine: config.engine,
+                    model: config.model,
+                    effort: config.effort,
+                    systemPrompt: prompt.systemPrompt,
+                    userPrompt: prompt.userPrompt,
+                    signal: controller.signal,
+                });
+            } catch (error) {
+                judgeError = error;
+            }
+
             const durationMs = Math.max(0, now() - startedAt);
-            const parsed = parseStewardJudgeOutput(run.text, request, relevantPrefs);
+            const zh = !request.language || request.language.toLowerCase().startsWith('zh');
+
+            if (disposed) {
+                return { success: true, record: null, cancelled: true };
+            }
+
+            if (judgeError !== null || !run) {
+                const observedUsage = judgeError instanceof StewardJudgeError ? judgeError.usage : emptyUsage();
+                const isCancelled = controller.signal.aborted
+                    || (judgeError instanceof StewardJudgeError && judgeError.code === 'cancelled')
+                    || (judgeError instanceof Error && (judgeError.message === 'cancelled' || judgeError.name === 'AbortError'));
+
+                if (isCancelled) {
+                    const record: StewardJudgmentRecord = {
+                        id: randomUUID(),
+                        sessionId: request.sessionId,
+                        turnId: request.turnId,
+                        projectPath: request.projectPath ?? null,
+                        createdAt: now(),
+                        durationMs,
+                        engine: config.engine,
+                        model: config.model,
+                        effort: config.engine === 'codex' ? config.effort : null,
+                        outcome: 'cancelled',
+                        summary: zh ? '已取消本轮后台判断' : 'Cancelled before completion',
+                        suggestion: null,
+                        optionRecommendation: null,
+                        feedback: null,
+                        feedbackNote: null,
+                        memoryKey: null,
+                        usage: observedUsage,
+                    };
+                    const saved = await store.appendJudgment(record, { recordUsage: true, markEvaluated: false });
+                    return { success: true, record: saved.record, stats: saved.stats, cancelled: true };
+                }
+
+                const code = safeJudgeErrorCode(judgeError);
+                const record: StewardJudgmentRecord = {
+                    id: randomUUID(),
+                    sessionId: request.sessionId,
+                    turnId: request.turnId,
+                    projectPath: request.projectPath ?? null,
+                    createdAt: now(),
+                    durationMs,
+                    engine: config.engine,
+                    model: config.model,
+                    effort: config.engine === 'codex' ? config.effort : null,
+                    outcome: 'error',
+                    summary: sanitizeSummary(
+                        zh ? `轻判断暂不可用（${code}）` : `Judge unavailable (${code})`,
+                        zh ? '轻判断暂不可用' : 'Judge unavailable',
+                    ),
+                    suggestion: null,
+                    optionRecommendation: null,
+                    feedback: null,
+                    feedbackNote: null,
+                    memoryKey: null,
+                    usage: observedUsage,
+                };
+                const saved = await store.appendJudgment(record, { recordUsage: true, markEvaluated: true });
+                return { success: true, record: saved.record, stats: saved.stats };
+            }
+
+            // Re-verify live enable/mute/cancel state before emitting any suggestion (P2-4).
+            const [liveConfig, liveMuted] = await Promise.all([
+                store.getConfig(),
+                store.isSessionMuted(request.sessionId),
+            ]);
+            if (disposed) {
+                return { success: true, record: null, cancelled: true };
+            }
+            if (controller.signal.aborted || !liveConfig.enabled || liveMuted) {
+                const record: StewardJudgmentRecord = {
+                    id: randomUUID(),
+                    sessionId: request.sessionId,
+                    turnId: request.turnId,
+                    projectPath: request.projectPath ?? null,
+                    createdAt: now(),
+                    durationMs,
+                    engine: config.engine,
+                    model: run.actualModel || config.model,
+                    effort: config.engine === 'codex' ? config.effort : null,
+                    outcome: 'cancelled',
+                    summary: zh ? '已取消本轮后台判断' : 'Cancelled before completion',
+                    suggestion: null,
+                    optionRecommendation: null,
+                    feedback: null,
+                    feedbackNote: null,
+                    memoryKey: null,
+                    usage: run.usage,
+                };
+                const saved = await store.appendJudgment(record, { recordUsage: true, markEvaluated: false });
+                return { success: true, record: saved.record, stats: saved.stats, cancelled: true };
+            }
+
+            const parsed = parseStewardJudgeOutput(run.text, request, relevantPrefs, { optionsOnly });
             const record: StewardJudgmentRecord = {
                 id: randomUUID(),
                 sessionId: request.sessionId,
@@ -164,59 +301,9 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
             };
             const saved = await store.appendJudgment(record, {
                 recordUsage: true,
-                suggestedTurnCount: (parsed.outcome === 'suggested' || parsed.outcome === 'option_recommended')
-                    ? request.turnCount
-                    : undefined,
+                markEvaluated: true,
+                suggestedTurnSeq: parsed.outcome === 'suggested' ? turnSeq : undefined,
             });
-            return { success: true, record: saved.record, stats: saved.stats };
-        } catch (error) {
-            const durationMs = Math.max(0, now() - startedAt);
-            const isCancelled = controller.signal.aborted
-                || (error instanceof Error && (error.message === 'cancelled' || error.name === 'AbortError'));
-            if (isCancelled) {
-                const record: StewardJudgmentRecord = {
-                    id: randomUUID(),
-                    sessionId: request.sessionId,
-                    turnId: request.turnId,
-                    projectPath: request.projectPath ?? null,
-                    createdAt: now(),
-                    durationMs,
-                    engine: config.engine,
-                    model: config.model,
-                    effort: config.engine === 'codex' ? config.effort : null,
-                    outcome: 'cancelled',
-                    summary: request.language?.startsWith('en') ? 'Cancelled before completion' : '已取消本轮后台判断',
-                    suggestion: null,
-                    optionRecommendation: null,
-                    feedback: null,
-                    feedbackNote: null,
-                    memoryKey: null,
-                    usage: { inputTokens: null, cachedInputTokens: null, outputTokens: null, reported: false },
-                };
-                const saved = await store.appendJudgment(record, { recordUsage: true });
-                return { success: true, record: saved.record, stats: saved.stats, cancelled: true };
-            }
-            const message = error instanceof Error ? error.message : 'steward-judge-failed';
-            const record: StewardJudgmentRecord = {
-                id: randomUUID(),
-                sessionId: request.sessionId,
-                turnId: request.turnId,
-                projectPath: request.projectPath ?? null,
-                createdAt: now(),
-                durationMs,
-                engine: config.engine,
-                model: config.model,
-                effort: config.engine === 'codex' ? config.effort : null,
-                outcome: 'error',
-                summary: request.language?.startsWith('en') ? `Judge unavailable (${message})` : `轻判断暂不可用（${message}）`,
-                suggestion: null,
-                optionRecommendation: null,
-                feedback: null,
-                feedbackNote: null,
-                memoryKey: null,
-                usage: { inputTokens: null, cachedInputTokens: null, outputTokens: null, reported: false },
-            };
-            const saved = await store.appendJudgment(record, { recordUsage: true });
             return { success: true, record: saved.record, stats: saved.stats };
         } finally {
             if (inFlightBySession.get(request.sessionId) === entry) {
@@ -237,11 +324,18 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                         return { success: true, state };
                     }
                     case 'update_config': {
-                        await store.updateConfig(request.patch);
+                        if (request.patch.enabled === false) {
+                            cancelAll();
+                        }
+                        const updated = await store.updateConfig(request.patch);
+                        if (!updated.enabled) {
+                            cancelAll();
+                        }
                         const state = await buildStateSnapshot();
                         return { success: true, state };
                     }
                     case 'set_session_mute': {
+                        if (request.muted) cancelMatching({ sessionId: request.sessionId });
                         await store.setSessionMuted(request.sessionId, request.muted);
                         if (request.muted) cancelMatching({ sessionId: request.sessionId });
                         const state = await buildStateSnapshot(request.sessionId);
@@ -292,18 +386,23 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                     }
                 }
             } catch (error) {
+                if (error instanceof StewardStoreError) {
+                    return {
+                        success: false,
+                        error: error.message,
+                        errorCode: error.errorCode,
+                    };
+                }
                 return {
                     success: false,
-                    error: error instanceof Error ? error.message : 'steward-internal-error',
+                    error: 'Steward persistence or internal error',
+                    errorCode: 'persistence-failed',
                 };
             }
         },
         dispose(): void {
-            for (const active of inFlightByRequest.values()) {
-                active.controller.abort();
-            }
-            inFlightByRequest.clear();
-            inFlightBySession.clear();
+            disposed = true;
+            cancelAll();
         },
     };
 }

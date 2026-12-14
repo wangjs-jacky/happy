@@ -1097,12 +1097,12 @@ export class ApiMachineClient {
     private advertiseDelegation(): void {
         if ((this.delegationAvailable && (this.machine.metadata?.delegation !== 1 || this.machine.metadata?.delegationGovernance !== 1))
             || (this.delegationRolesAvailable && this.machine.metadata?.delegationRoles !== 1)
-            || (this.stewardAvailable && this.machine.metadata?.steward !== 1)
+            || (this.stewardAvailable !== (this.machine.metadata?.steward === 1))
             || (this.conversationInputAvailable !== (this.machine.metadata?.conversationInputDispatch === 1))) {
             void this.updateMachineMetadata(metadata => ({ ...(metadata ?? this.machine.metadata),
                 ...(this.delegationAvailable ? { delegation: 1 as const, delegationGovernance: 1 as const } : {}),
                 ...(this.delegationRolesAvailable ? { delegationRoles: 1 as const } : {}),
-                ...(this.stewardAvailable ? { steward: 1 as const } : {}),
+                steward: this.stewardAvailable ? 1 as const : undefined,
                 conversationInputDispatch: this.conversationInputAvailable ? 1 as const : undefined,
             }))
                 .catch(error => logger.debug('[API MACHINE] Failed to advertise delegation:', error));

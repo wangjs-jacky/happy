@@ -1,10 +1,15 @@
 import * as React from 'react';
 import type { StewardOptionRecommendation } from '@slopus/happy-wire';
 
+export interface StewardOptionAnsweredPayload {
+    answer: string;
+    responseKey?: string;
+}
+
 export interface ActiveStewardOptionRecommendation {
     messageId: string;
     recommendation: StewardOptionRecommendation;
-    onOptionAnswered?: (answer: string) => void;
+    onOptionAnswered?: (payload: StewardOptionAnsweredPayload) => void;
 }
 
 /**

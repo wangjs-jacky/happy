@@ -5,25 +5,33 @@ import {
     type StewardDigestMessage,
     type StewardFeedback,
     type StewardJudgmentRecord,
+    type StewardOptionGroup,
     type StewardSuggestion,
     type StewardTargetAgent,
 } from '@slopus/happy-wire';
 import { parseMarkdown } from '@/components/markdown/parseMarkdown';
-import type { ActiveStewardOptionRecommendation } from '@/components/steward/StewardOptionContext';
+import type {
+    ActiveStewardOptionRecommendation,
+    StewardOptionAnsweredPayload,
+} from '@/components/steward/StewardOptionContext';
 import {
     adviseSteward,
     cancelStewardAdvise,
     fetchStewardState,
+    isMachineStewardSupported,
     recordStewardFeedback,
     recordStewardOutcome,
     setStewardSessionMute,
+    useStewardCapabilityVersion,
 } from '@/sync/apiSteward';
+import { messageOptionKey } from '@/sync/messageOptionResponses';
 import {
     applyStewardRecordUpdate,
     applyStewardSnapshot,
     useStewardMachineCache,
 } from '@/sync/stewardStore';
 import { storage, useSocketStatus } from '@/sync/storage';
+import { sync } from '@/sync/sync';
 import type { Message } from '@/sync/typesMessage';
 import { getCurrentLanguage } from '@/text';
 
@@ -36,16 +44,19 @@ export interface UseSessionStewardParams {
     projectPath?: string | null;
     currentAgent?: string | null;
     availableAgents: StewardTargetAgent[];
+    canOpenSideChat: boolean;
     messages: Message[];
     isFocused: boolean;
     isLoaded: boolean;
+    isAtLatest: boolean;
+    hasMoreNewer: boolean;
     isDisconnected: boolean;
     isTaskRunning: boolean;
     isTurnCompleted: boolean;
     contextUsagePercent?: number | null;
     hasDraft: () => boolean;
-    onPrefillPrompt: (text: string, targetAgent?: StewardTargetAgent) => void;
-    onOpenSideChat: () => void;
+    onPrefillPrompt: (text: string, targetAgent?: StewardTargetAgent) => boolean;
+    onOpenSideChat: () => boolean;
 }
 
 export interface SessionStewardController {
@@ -64,69 +75,118 @@ export interface SessionStewardController {
     rateLog: (logId: string, feedback: StewardFeedback, note?: string | null) => Promise<void>;
     refreshState: () => Promise<void>;
     notifyUserSent: () => void;
-    notifyOptionAnswered: (answer: string) => void;
+    notifyOptionAnswered: (payload: StewardOptionAnsweredPayload) => void;
 }
 
-function extractOptionsFromMarkdown(text: string): string[] {
+export interface ConversationStewardSummary {
+    latestAssistantId: string | null;
+    latestStableTurnId: string | null;
+    latestAssistantText: string;
+    latestOptionGroups: StewardOptionGroup[];
+    latestOptions: string[];
+    turnCount: number;
+    recentMessages: StewardDigestMessage[];
+}
+
+/**
+ * Mirrors MarkdownView.tsx's exact recursive block walk so every `<options>`
+ * group gets the identical `responseKey` (`${optionKey}:${keyPrefix}${index}`).
+ */
+export function extractOptionGroupsFromMarkdown(text: string, optionKey: string): StewardOptionGroup[] {
     if (!text.includes('<options>')) return [];
-    const blocks = parseMarkdown(text);
-    const items: string[] = [];
-    for (const block of blocks) {
-        if (block.type === 'options' && Array.isArray(block.items)) {
-            for (const item of block.items) {
-                const trimmed = item.trim();
-                if (trimmed) items.push(trimmed);
+    const groups: StewardOptionGroup[] = [];
+    const walk = (blocks: ReturnType<typeof parseMarkdown>, keyPrefix: string) => {
+        for (let index = 0; index < blocks.length; index++) {
+            const block = blocks[index];
+            if (block.type === 'blockquote' && Array.isArray(block.blocks)) {
+                walk(block.blocks, `${keyPrefix}q${index}:`);
+            } else if (block.type === 'options' && Array.isArray(block.items)) {
+                const items = block.items.map(item => item.trim()).filter(Boolean).slice(0, 12);
+                if (items.length > 0) {
+                    groups.push({ key: `${optionKey}:${keyPrefix}${index}`, items });
+                }
             }
         }
-    }
-    return items.slice(0, 12);
+    };
+    walk(parseMarkdown(text), '');
+    return groups.slice(0, 6);
 }
 
 function stripOptionsXml(text: string): string {
     return text.replace(/<options>[\s\S]*?<\/options>/g, '').trim();
 }
 
-function buildConversationSummary(messages: Message[]): {
-    latestAssistantId: string | null;
-    latestAssistantText: string;
-    latestOptions: string[];
-    turnCount: number;
-    recentMessages: StewardDigestMessage[];
-} {
-    const conversational: Array<{ id: string; role: 'user' | 'assistant'; text: string; rawText: string }> = [];
+/**
+ * `storage.ts` stores `sessionMessages.messages` in NEWEST-FIRST order (index 0
+ * is the newest message). Scan from index 0 forward for the latest visible
+ * conversational message and reverse the newest slice into chronological order (P1-1).
+ */
+export function buildConversationSummary(
+    messages: readonly Message[],
+    resolveIdentity?: (msg: Extract<Message, { kind: 'agent-text' }>) => { stableTurnId: string; optionKey: string },
+): ConversationStewardSummary {
+    const newestFirst: Array<{
+        msg: Message;
+        role: 'user' | 'assistant';
+        text: string;
+        rawText: string;
+    }> = [];
     let turnCount = 0;
-    for (const msg of messages) {
+
+    for (let i = 0; i < messages.length; i++) {
+        const msg = messages[i];
         if (msg.kind === 'user-text') {
             const raw = (msg.displayText ?? msg.text).trim();
             if (!raw) continue;
             turnCount += 1;
-            conversational.push({ id: msg.id, role: 'user', text: raw, rawText: raw });
+            if (newestFirst.length < MAX_DIGEST_MESSAGES) {
+                newestFirst.push({ msg, role: 'user', text: raw, rawText: raw });
+            }
         } else if (msg.kind === 'agent-text' && !msg.isThinking) {
             const raw = msg.text.trim();
             if (!raw) continue;
-            conversational.push({ id: msg.id, role: 'assistant', text: stripOptionsXml(raw), rawText: raw });
+            if (newestFirst.length < MAX_DIGEST_MESSAGES) {
+                newestFirst.push({ msg, role: 'assistant', text: stripOptionsXml(raw), rawText: raw });
+            }
         }
     }
-    const last = conversational[conversational.length - 1];
-    if (!last || last.role !== 'assistant') {
+
+    const latest = newestFirst[0];
+    if (!latest || latest.role !== 'assistant' || latest.msg.kind !== 'agent-text') {
         return {
             latestAssistantId: null,
+            latestStableTurnId: null,
             latestAssistantText: '',
+            latestOptionGroups: [],
             latestOptions: [],
             turnCount,
             recentMessages: [],
         };
     }
-    const recentMessages: StewardDigestMessage[] = conversational
-        .slice(-MAX_DIGEST_MESSAGES)
+
+    const identity = resolveIdentity
+        ? resolveIdentity(latest.msg)
+        : (() => {
+            const fallback = messageOptionKey(latest.msg, null, null);
+            return { stableTurnId: fallback, optionKey: fallback };
+        })();
+
+    const latestOptionGroups = extractOptionGroupsFromMarkdown(latest.rawText, identity.optionKey);
+    const latestOptions = latestOptionGroups.flatMap(g => g.items).slice(0, 12);
+
+    const recentMessages: StewardDigestMessage[] = [...newestFirst]
+        .reverse()
         .map(item => ({
             role: item.role,
             text: item.text.length > MAX_DIGEST_CHARS ? `${item.text.slice(0, MAX_DIGEST_CHARS)}…` : item.text,
         }));
+
     return {
-        latestAssistantId: last.id,
-        latestAssistantText: last.text,
-        latestOptions: extractOptionsFromMarkdown(last.rawText),
+        latestAssistantId: latest.msg.id,
+        latestStableTurnId: identity.stableTurnId,
+        latestAssistantText: latest.text,
+        latestOptionGroups,
+        latestOptions,
         turnCount,
         recentMessages,
     };
@@ -139,9 +199,12 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         projectPath,
         currentAgent,
         availableAgents,
+        canOpenSideChat,
         messages,
         isFocused,
         isLoaded,
+        isAtLatest,
+        hasMoreNewer,
         isDisconnected,
         isTaskRunning,
         isTurnCompleted,
@@ -152,8 +215,12 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
     } = params;
 
     const connectionReady = useSocketStatus().status === 'connected';
+    const capabilityVersion = useStewardCapabilityVersion();
     const machine = storage(s => (machineId ? s.machines[machineId] : undefined));
-    const supported = Boolean(machineId && machine?.active && machine.metadata?.steward === 1);
+    const supported = React.useMemo(
+        () => Boolean(machineId && machine?.active && isMachineStewardSupported(machineId)),
+        [machineId, machine, capabilityVersion],
+    );
     const cache = useStewardMachineCache(machineId);
 
     const config: StewardConfig = cache?.snapshot.config ?? DEFAULT_STEWARD_CONFIG;
@@ -166,7 +233,11 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         record: StewardJudgmentRecord;
     } | null>(null);
 
-    const evaluatedTurnRef = React.useRef<string | null>(null);
+    const baselineRef = React.useRef<{ sessionId: string; captured: boolean; lastTurnId: string | null }>({
+        sessionId,
+        captured: false,
+        lastTurnId: null,
+    });
     const inFlightRequestIdRef = React.useRef<string | null>(null);
     const hydratedKeyRef = React.useRef<string | null>(null);
     const mountedRef = React.useRef(true);
@@ -178,11 +249,11 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         };
     }, []);
 
-    // Reset session-scoped ephemeral state when switching sessions
+    // Reset session-scoped ephemeral state and baseline when switching sessions
     React.useEffect(() => {
         setActiveRecord(null);
         setChecking(false);
-        evaluatedTurnRef.current = null;
+        baselineRef.current = { sessionId, captured: false, lastTurnId: null };
         inFlightRequestIdRef.current = null;
     }, [sessionId]);
 
@@ -192,7 +263,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
             const snapshot = await fetchStewardState(machineId, sessionId);
             applyStewardSnapshot(machineId, snapshot, sessionId);
         } catch {
-            // Keep UI quiet if daemon is temporarily unreachable.
+            // Keep UI quiet if daemon is temporarily unreachable or downgraded.
         }
     }, [supported, machineId, sessionId, connectionReady]);
 
@@ -205,39 +276,88 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         void refreshState();
     }, [supported, machineId, sessionId, connectionReady, isFocused, refreshState]);
 
-    const summary = React.useMemo(() => buildConversationSummary(messages), [messages]);
-    const availableAgentsKey = availableAgents.join(',');
+    const summary = React.useMemo(
+        () => buildConversationSummary(messages, msg => {
+            const wireId = sync.getMessageWireId?.(sessionId, msg.id) ?? null;
+            const blockKey = sync.getMessageWireBlockKey?.(sessionId, msg.id) ?? null;
+            const optionKey = messageOptionKey(msg, wireId, blockKey);
+            const stableTurnId = wireId ? `${wireId}:${blockKey ?? 'text:0'}` : optionKey;
+            return { stableTurnId, optionKey };
+        }),
+        [messages, sessionId],
+    );
 
-    // Trigger lightweight background judgment once per completed assistant reply
+    // Keep volatile arrays/callbacks in a ref so object-identity churn never aborts in-flight checks (P2-1).
+    const volatileInputRef = React.useRef({
+        summary,
+        availableAgents,
+        canOpenSideChat,
+        projectPath,
+        currentAgent,
+        contextUsagePercent,
+        hasDraft,
+    });
+    volatileInputRef.current = {
+        summary,
+        availableAgents,
+        canOpenSideChat,
+        projectPath,
+        currentAgent,
+        contextUsagePercent,
+        hasDraft,
+    };
+
+    const latestStableTurnId = summary.latestStableTurnId;
+
+    // Trigger lightweight background judgment ONLY on genuinely NEW completed replies at the live tail (P1-2, P2-1).
     React.useEffect(() => {
-        if (!supported || !machineId || !connectionReady || !isFocused || !isLoaded || isDisconnected) return;
-        if (!config.enabled || sessionMuted) return;
-        if (isTaskRunning || !isTurnCompleted) return;
-        if (!summary.latestAssistantId || !summary.recentMessages.length) return;
+        if (!isLoaded || !isAtLatest || hasMoreNewer) return;
 
-        const turnKey = `${sessionId}:${summary.latestAssistantId}`;
-        if (evaluatedTurnRef.current === turnKey) return;
-        evaluatedTurnRef.current = turnKey;
+        // First observation of the loaded live tail captures baseline without spending tokens (reopen/reload/switch).
+        // If opened while a reply is mid-stream, record a sentinel so that reply still advises once it finishes.
+        if (baselineRef.current.sessionId !== sessionId || !baselineRef.current.captured) {
+            baselineRef.current = {
+                sessionId,
+                captured: true,
+                lastTurnId: isTaskRunning ? '__in_progress__' : latestStableTurnId,
+            };
+            return;
+        }
+
+        if (!latestStableTurnId) return;
+        if (baselineRef.current.lastTurnId === latestStableTurnId) return;
+        if (isTaskRunning || !isTurnCompleted) return;
+
+        // Advance baseline once this new completed reply is observed so later toggles never replay old history.
+        baselineRef.current.lastTurnId = latestStableTurnId;
+
+        if (!supported || !machineId || !connectionReady || !isFocused || isDisconnected) return;
+        if (!config.enabled || sessionMuted) return;
+
+        const currentInput = volatileInputRef.current;
+        const targetMessageId = currentInput.summary.latestAssistantId;
+        if (!targetMessageId || !currentInput.summary.recentMessages.length) return;
 
         const requestId = `stw-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         inFlightRequestIdRef.current = requestId;
         setChecking(true);
 
-        const targetMessageId = summary.latestAssistantId;
         void adviseSteward(machineId, {
             requestId,
             sessionId,
-            turnId: targetMessageId,
-            currentAgent: currentAgent || 'antigravity',
-            availableAgents: availableAgentsKey ? (availableAgentsKey.split(',') as StewardTargetAgent[]) : [],
-            projectPath: projectPath ?? null,
+            turnId: latestStableTurnId,
+            currentAgent: currentInput.currentAgent || 'antigravity',
+            availableAgents: currentInput.availableAgents,
+            canOpenSideChat: currentInput.canOpenSideChat,
+            projectPath: currentInput.projectPath ?? null,
             language: getCurrentLanguage(),
-            turnCount: summary.turnCount,
-            lastAssistantChars: summary.latestAssistantText.length,
-            hasDraft: hasDraft(),
-            contextUsagePercent: contextUsagePercent ?? null,
-            recentMessages: summary.recentMessages,
-            ...(summary.latestOptions.length ? { options: summary.latestOptions } : {}),
+            turnCount: currentInput.summary.turnCount,
+            lastAssistantChars: currentInput.summary.latestAssistantText.length,
+            hasDraft: currentInput.hasDraft(),
+            contextUsagePercent: currentInput.contextUsagePercent ?? null,
+            recentMessages: currentInput.summary.recentMessages,
+            ...(currentInput.summary.latestOptions.length ? { options: currentInput.summary.latestOptions } : {}),
+            ...(currentInput.summary.latestOptionGroups.length ? { optionGroups: currentInput.summary.latestOptionGroups } : {}),
         }).then(result => {
             if (!mountedRef.current || inFlightRequestIdRef.current !== requestId) return;
             inFlightRequestIdRef.current = null;
@@ -259,6 +379,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         return () => {
             if (inFlightRequestIdRef.current === requestId) {
                 inFlightRequestIdRef.current = null;
+                if (mountedRef.current) setChecking(false);
                 void cancelStewardAdvise(machineId, { requestId }).catch(() => undefined);
             }
         };
@@ -268,22 +389,15 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         connectionReady,
         isFocused,
         isLoaded,
+        isAtLatest,
+        hasMoreNewer,
         isDisconnected,
         config.enabled,
         sessionMuted,
         isTaskRunning,
         isTurnCompleted,
-        summary.latestAssistantId,
-        summary.turnCount,
-        summary.latestAssistantText.length,
-        summary.latestOptions,
-        summary.recentMessages,
         sessionId,
-        currentAgent,
-        availableAgentsKey,
-        projectPath,
-        contextUsagePercent,
-        hasDraft,
+        latestStableTurnId,
     ]);
 
     const notifyUserSent = React.useCallback(() => {
@@ -296,31 +410,31 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         }
     }, [machineId, supported]);
 
+    // Verify UI capability/action succeeds BEFORE recording 'accepted' (P2-11).
     const acceptSuggestion = React.useCallback(() => {
         const current = activeRecord;
         if (!current?.record.suggestion) return;
         const suggestion = current.record.suggestion;
         const logId = current.record.id;
-        setActiveRecord(null);
 
-        if (machineId && supported) {
-            void recordStewardOutcome(machineId, logId, 'accepted')
-                .then(res => {
-                    if (res.record) applyStewardRecordUpdate(machineId, res.record, res.stats, res.memory);
-                })
-                .catch(() => undefined);
-        }
-
+        let succeeded = false;
         if (suggestion.kind === 'sidechat') {
-            onOpenSideChat();
-            return;
-        }
-        if (suggestion.prefillText?.trim()) {
-            onPrefillPrompt(
+            succeeded = onOpenSideChat();
+        } else if (suggestion.prefillText?.trim()) {
+            succeeded = onPrefillPrompt(
                 suggestion.prefillText.trim(),
                 suggestion.kind === 'handoff' ? suggestion.targetAgent : undefined,
             );
         }
+
+        setActiveRecord(null);
+        if (!succeeded || !machineId || !supported) return;
+
+        void recordStewardOutcome(machineId, logId, 'accepted')
+            .then(res => {
+                if (res.record) applyStewardRecordUpdate(machineId, res.record, res.stats, res.memory);
+            })
+            .catch(() => undefined);
     }, [activeRecord, machineId, supported, onOpenSideChat, onPrefillPrompt]);
 
     const dismissSuggestion = React.useCallback(() => {
@@ -334,10 +448,15 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
             .catch(() => undefined);
     }, [activeRecord, machineId, supported]);
 
-    const notifyOptionAnswered = React.useCallback((answer: string) => {
+    const notifyOptionAnswered = React.useCallback((payload: StewardOptionAnsweredPayload) => {
         const current = activeRecord;
-        if (!current?.record.optionRecommendation) return;
-        const matched = current.record.optionRecommendation.optionText.trim() === answer.trim();
+        const rec = current?.record.optionRecommendation;
+        if (!current || !rec) return;
+        // Ignore answers belonging to a different `<options>` group in the same message (P2-12).
+        if (rec.optionGroupKey && payload.responseKey && rec.optionGroupKey !== payload.responseKey) {
+            return;
+        }
+        const matched = rec.optionText.trim() === payload.answer.trim();
         setActiveRecord(null);
         if (!machineId || !supported) return;
         void recordStewardOutcome(machineId, current.record.id, matched ? 'accepted' : 'dismissed')

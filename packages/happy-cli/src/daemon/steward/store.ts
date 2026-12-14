@@ -4,8 +4,11 @@ import { dirname, join } from 'node:path';
 import * as z from 'zod';
 import {
     DEFAULT_STEWARD_CONFIG,
+    StewardConfigPatchSchema,
     StewardConfigSchema,
+    StewardFeedbackSchema,
     StewardJudgmentRecordSchema,
+    StewardMemoryPolaritySchema,
     StewardMemoryRuleSchema,
     StewardUsageBucketSchema,
     createEmptyStewardUsageBucket,
@@ -17,18 +20,50 @@ import {
     type StewardMemoryRule,
     type StewardMemoryScope,
     type StewardMemoryState,
+    type StewardModelUsage,
     type StewardTokenUsage,
     type StewardUsageBucket,
     type StewardUsageStats,
 } from '@slopus/happy-wire';
+import { sanitizeSummary } from './prompt';
 
+const STATE_SCHEMA_VERSION = 2 as const;
 const MAX_PERSISTED_LOGS = 200;
 const MAX_PERSISTED_MEMORIES = 120;
 const MAX_DAILY_BUCKETS = 35;
+const MAX_MUTED_SESSIONS = 500;
+const MAX_EVALUATED_TURN_KEYS = 500;
+const MAX_TRACKED_SESSIONS = 200;
+const MAX_SEEN_TURNS_PER_SESSION = 80;
+const MAX_APPLIED_LOG_REFS = 400;
 
-const SessionStateSchema = z.object({
-    mutedSessionIds: z.array(z.string()).default([]),
-    lastSuggestedTurnBySession: z.record(z.string(), z.number().int().nonnegative()).default({}),
+export class StewardStoreError extends Error {
+    readonly errorCode: string;
+
+    constructor(errorCode: string, message: string) {
+        super(message);
+        this.name = 'StewardStoreError';
+        this.errorCode = errorCode;
+    }
+}
+
+const SessionTurnTrackerSchema = z.object({
+    turnSeq: z.number().int().nonnegative().default(0),
+    lastSuggestedSeq: z.number().int().nonnegative().nullable().default(null),
+    seenTurnIds: z.array(z.string()).default([]),
+    updatedAt: z.number().int().nonnegative().default(0),
+});
+
+const AppliedFeedbackRefSchema = z.object({
+    feedback: StewardFeedbackSchema,
+    memoryId: z.string().min(1),
+    polarity: StewardMemoryPolaritySchema,
+});
+
+const AppliedOutcomeRefSchema = z.object({
+    outcome: z.enum(['accepted', 'dismissed']),
+    memoryId: z.string().min(1).nullable().default(null),
+    polarity: StewardMemoryPolaritySchema.nullable().default(null),
 });
 
 const UsageStoreSchema = z.object({
@@ -36,8 +71,63 @@ const UsageStoreSchema = z.object({
     all: StewardUsageBucketSchema.default(() => createEmptyStewardUsageBucket()),
 });
 
+type SessionTurnTracker = z.infer<typeof SessionTurnTrackerSchema>;
+type AppliedFeedbackRef = z.infer<typeof AppliedFeedbackRefSchema>;
+type AppliedOutcomeRef = z.infer<typeof AppliedOutcomeRefSchema>;
 type UsageStoreData = z.infer<typeof UsageStoreSchema>;
-type SessionStateData = z.infer<typeof SessionStateSchema>;
+
+interface PersistedStewardState {
+    version: number;
+    revision: number;
+    config: StewardConfig;
+    memories: StewardMemoryRule[];
+    logs: StewardJudgmentRecord[];
+    mutedSessionIds: string[];
+    sessionTurns: Record<string, SessionTurnTracker>;
+    evaluatedTurnKeys: string[];
+    appliedFeedbackByLogId: Record<string, AppliedFeedbackRef>;
+    appliedOutcomeByLogId: Record<string, AppliedOutcomeRef>;
+    usage: UsageStoreData;
+}
+
+function createEmptyModelUsage(): StewardModelUsage {
+    return {
+        runs: 0,
+        reportedRuns: 0,
+        inputReportedRuns: 0,
+        cachedReportedRuns: 0,
+        outputReportedRuns: 0,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+    };
+}
+
+function createDefaultState(): PersistedStewardState {
+    return {
+        version: STATE_SCHEMA_VERSION,
+        revision: 0,
+        config: {
+            ...DEFAULT_STEWARD_CONFIG,
+            thresholds: { ...DEFAULT_STEWARD_CONFIG.thresholds },
+        },
+        memories: [],
+        logs: [],
+        mutedSessionIds: [],
+        sessionTurns: {},
+        evaluatedTurnKeys: [],
+        appliedFeedbackByLogId: {},
+        appliedOutcomeByLogId: {},
+        usage: {
+            daily: {},
+            all: createEmptyStewardUsageBucket(),
+        },
+    };
+}
+
+function cloneState(state: PersistedStewardState): PersistedStewardState {
+    return structuredClone(state);
+}
 
 function dayKey(timestampMs: number): string {
     const d = new Date(timestampMs);
@@ -52,6 +142,10 @@ function modelBucketKey(engine: string, model: string, effort?: string | null): 
     return effort ? `${label} · ${model} (${effort})` : `${label} · ${model}`;
 }
 
+function turnCacheKey(sessionId: string, turnId: string): string {
+    return `${sessionId}::${turnId}`;
+}
+
 function mergeUsageBuckets(buckets: StewardUsageBucket[]): StewardUsageBucket {
     const out = createEmptyStewardUsageBucket();
     for (const bucket of buckets) {
@@ -61,17 +155,15 @@ function mergeUsageBuckets(buckets: StewardUsageBucket[]): StewardUsageBucket {
         out.accepted += bucket.accepted;
         out.dismissed += bucket.dismissed;
         out.cancelled += bucket.cancelled;
+        out.errors += bucket.errors ?? 0;
         out.totalDurationMs += bucket.totalDurationMs;
         for (const [modelKey, row] of Object.entries(bucket.byModel)) {
-            const target = out.byModel[modelKey] ?? {
-                runs: 0,
-                reportedRuns: 0,
-                inputTokens: 0,
-                cachedInputTokens: 0,
-                outputTokens: 0,
-            };
+            const target = out.byModel[modelKey] ?? createEmptyModelUsage();
             target.runs += row.runs;
             target.reportedRuns += row.reportedRuns;
+            target.inputReportedRuns += row.inputReportedRuns ?? 0;
+            target.cachedReportedRuns += row.cachedReportedRuns ?? 0;
+            target.outputReportedRuns += row.outputReportedRuns ?? 0;
             target.inputTokens += row.inputTokens;
             target.cachedInputTokens += row.cachedInputTokens;
             target.outputTokens += row.outputTokens;
@@ -96,23 +188,31 @@ function applyRunToBucket(
         bucket.suggested += 1;
     } else if (input.outcome === 'cancelled') {
         bucket.cancelled += 1;
+    } else if (input.outcome === 'error') {
+        bucket.errors += 1;
     } else {
         bucket.silent += 1;
     }
 
-    const row = bucket.byModel[input.modelKey] ?? {
-        runs: 0,
-        reportedRuns: 0,
-        inputTokens: 0,
-        cachedInputTokens: 0,
-        outputTokens: 0,
-    };
+    const row = bucket.byModel[input.modelKey] ?? createEmptyModelUsage();
     row.runs += 1;
-    if (input.usage.reported) {
+    const hasInput = input.usage.inputTokens !== null;
+    const hasCached = input.usage.cachedInputTokens !== null;
+    const hasOutput = input.usage.outputTokens !== null;
+    if (input.usage.reported && (hasInput || hasCached || hasOutput)) {
         row.reportedRuns += 1;
-        row.inputTokens += input.usage.inputTokens ?? 0;
-        row.cachedInputTokens += input.usage.cachedInputTokens ?? 0;
-        row.outputTokens += input.usage.outputTokens ?? 0;
+        if (hasInput) {
+            row.inputReportedRuns += 1;
+            row.inputTokens += input.usage.inputTokens!;
+        }
+        if (hasCached) {
+            row.cachedReportedRuns += 1;
+            row.cachedInputTokens += input.usage.cachedInputTokens!;
+        }
+        if (hasOutput) {
+            row.outputReportedRuns += 1;
+            row.outputTokens += input.usage.outputTokens!;
+        }
     }
     bucket.byModel[input.modelKey] = row;
 }
@@ -124,39 +224,129 @@ async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
     await rename(tempPath, filePath);
 }
 
-async function readJsonSafe<T>(filePath: string, schema: z.ZodType<T>, fallback: T): Promise<T> {
-    try {
-        const raw = await readFile(filePath, 'utf8');
-        const parsed = schema.safeParse(JSON.parse(raw));
-        return parsed.success ? parsed.data : fallback;
-    } catch {
-        return fallback;
+/**
+ * Parse an array item-by-item so one malformed entry never drops the whole list (P2-7).
+ */
+function parseItemsSafely<T>(raw: unknown, schema: z.ZodType<T>, repair?: (item: unknown) => unknown): T[] {
+    if (!Array.isArray(raw)) return [];
+    const valid: T[] = [];
+    for (const item of raw) {
+        const direct = schema.safeParse(item);
+        if (direct.success) {
+            valid.push(direct.data);
+            continue;
+        }
+        if (repair) {
+            const repaired = schema.safeParse(repair(item));
+            if (repaired.success) {
+                valid.push(repaired.data);
+            }
+        }
     }
+    return valid;
+}
+
+function repairLegacyLogItem(item: unknown): unknown {
+    if (!item || typeof item !== 'object') return item;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.summary === 'string' && obj.summary.length > 320) {
+        return { ...obj, summary: sanitizeSummary(obj.summary, 'Steward record') };
+    }
+    return item;
+}
+
+function parseRecordSafely<T>(raw: unknown, schema: z.ZodType<T>): Record<string, T> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out: Record<string, T> = {};
+    for (const [k, v] of Object.entries(raw)) {
+        const parsed = schema.safeParse(v);
+        if (parsed.success) out[k] = parsed.data;
+    }
+    return out;
+}
+
+function parsePersistedState(raw: unknown): PersistedStewardState {
+    const base = createDefaultState();
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+    const obj = raw as Record<string, unknown>;
+
+    if (typeof obj.revision === 'number' && Number.isInteger(obj.revision) && obj.revision >= 0) {
+        base.revision = obj.revision;
+    }
+
+    const parsedConfig = StewardConfigSchema.safeParse(obj.config);
+    if (parsedConfig.success) base.config = parsedConfig.data;
+
+    base.memories = parseItemsSafely(obj.memories, StewardMemoryRuleSchema).slice(0, MAX_PERSISTED_MEMORIES);
+    base.logs = parseItemsSafely(obj.logs, StewardJudgmentRecordSchema, repairLegacyLogItem).slice(0, MAX_PERSISTED_LOGS);
+
+    if (Array.isArray(obj.mutedSessionIds)) {
+        base.mutedSessionIds = obj.mutedSessionIds.filter((x): x is string => typeof x === 'string').slice(-MAX_MUTED_SESSIONS);
+    }
+    base.sessionTurns = parseRecordSafely(obj.sessionTurns, SessionTurnTrackerSchema);
+    if (Array.isArray(obj.evaluatedTurnKeys)) {
+        base.evaluatedTurnKeys = obj.evaluatedTurnKeys.filter((x): x is string => typeof x === 'string').slice(-MAX_EVALUATED_TURN_KEYS);
+    }
+    base.appliedFeedbackByLogId = parseRecordSafely(obj.appliedFeedbackByLogId, AppliedFeedbackRefSchema);
+    base.appliedOutcomeByLogId = parseRecordSafely(obj.appliedOutcomeByLogId, AppliedOutcomeRefSchema);
+
+    const parsedUsage = UsageStoreSchema.safeParse(obj.usage);
+    if (parsedUsage.success) {
+        base.usage = parsedUsage.data;
+    }
+    return base;
+}
+
+async function readJsonRaw(filePath: string): Promise<unknown | null> {
+    try {
+        const text = await readFile(filePath, 'utf8');
+        return JSON.parse(text);
+    } catch {
+        return null;
+    }
+}
+
+function trimMapByCount<T>(record: Record<string, T>, maxEntries: number): void {
+    const keys = Object.keys(record);
+    if (keys.length <= maxEntries) return;
+    const drop = keys.length - maxEntries;
+    for (let i = 0; i < drop; i++) {
+        delete record[keys[i]];
+    }
+}
+
+function trimSessionTrackers(trackers: Record<string, SessionTurnTracker>): void {
+    const entries = Object.entries(trackers);
+    if (entries.length <= MAX_TRACKED_SESSIONS) return;
+    entries.sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+    const drop = entries.length - MAX_TRACKED_SESSIONS;
+    for (let i = 0; i < drop; i++) {
+        delete trackers[entries[i][0]];
+    }
+}
+
+export interface StewardAdvisePreFlight {
+    revision: number;
+    config: StewardConfig;
+    muted: boolean;
+    memories: StewardMemoryRule[];
+    alreadyEvaluated: boolean;
+    turnSeq: number;
+    lastSuggestedSeq: number | null;
+    stats: StewardUsageStats;
 }
 
 export class StewardStore {
     private readonly dir: string;
-    private readonly configPath: string;
-    private readonly memoriesPath: string;
-    private readonly logsPath: string;
-    private readonly sessionsPath: string;
-    private readonly usagePath: string;
+    private readonly statePath: string;
     private queue: Promise<unknown> = Promise.resolve();
 
     private loaded = false;
-    private config: StewardConfig = { ...DEFAULT_STEWARD_CONFIG, thresholds: { ...DEFAULT_STEWARD_CONFIG.thresholds } };
-    private memories: StewardMemoryRule[] = [];
-    private logs: StewardJudgmentRecord[] = [];
-    private sessions: SessionStateData = { mutedSessionIds: [], lastSuggestedTurnBySession: {} };
-    private usage: UsageStoreData = { daily: {}, all: createEmptyStewardUsageBucket() };
+    private state: PersistedStewardState = createDefaultState();
 
     constructor(baseDir: string) {
         this.dir = baseDir;
-        this.configPath = join(this.dir, 'config.json');
-        this.memoriesPath = join(this.dir, 'memories.json');
-        this.logsPath = join(this.dir, 'logs.json');
-        this.sessionsPath = join(this.dir, 'sessions.json');
-        this.usagePath = join(this.dir, 'usage.json');
+        this.statePath = join(this.dir, 'steward-state.json');
     }
 
     private runExclusive<T>(fn: () => Promise<T>): Promise<T> {
@@ -167,142 +357,248 @@ export class StewardStore {
 
     private async ensureLoaded(): Promise<void> {
         if (this.loaded) return;
-        this.config = await readJsonSafe(this.configPath, StewardConfigSchema, {
-            ...DEFAULT_STEWARD_CONFIG,
-            thresholds: { ...DEFAULT_STEWARD_CONFIG.thresholds },
-        });
-        this.memories = await readJsonSafe(this.memoriesPath, z.array(StewardMemoryRuleSchema), []);
-        this.logs = await readJsonSafe(this.logsPath, z.array(StewardJudgmentRecordSchema), []);
-        this.sessions = await readJsonSafe(this.sessionsPath, SessionStateSchema, {
-            mutedSessionIds: [],
-            lastSuggestedTurnBySession: {},
-        });
-        this.usage = await readJsonSafe(this.usagePath, UsageStoreSchema, {
-            daily: {},
-            all: createEmptyStewardUsageBucket(),
-        });
+        const single = await readJsonRaw(this.statePath);
+        if (single !== null) {
+            this.state = parsePersistedState(single);
+            this.loaded = true;
+            return;
+        }
+        // Seamless one-time read fallback if legacy split files exist on disk.
+        const [legacyConfig, legacyMemories, legacyLogs, legacySessions, legacyUsage] = await Promise.all([
+            readJsonRaw(join(this.dir, 'config.json')),
+            readJsonRaw(join(this.dir, 'memories.json')),
+            readJsonRaw(join(this.dir, 'logs.json')),
+            readJsonRaw(join(this.dir, 'sessions.json')),
+            readJsonRaw(join(this.dir, 'usage.json')),
+        ]);
+        const migrated = createDefaultState();
+        if (legacyConfig) {
+            const parsed = StewardConfigSchema.safeParse(legacyConfig);
+            if (parsed.success) migrated.config = parsed.data;
+        }
+        migrated.memories = parseItemsSafely(legacyMemories, StewardMemoryRuleSchema).slice(0, MAX_PERSISTED_MEMORIES);
+        migrated.logs = parseItemsSafely(legacyLogs, StewardJudgmentRecordSchema, repairLegacyLogItem).slice(0, MAX_PERSISTED_LOGS);
+        if (legacySessions && typeof legacySessions === 'object' && !Array.isArray(legacySessions)) {
+            const ls = legacySessions as Record<string, unknown>;
+            if (Array.isArray(ls.mutedSessionIds)) {
+                migrated.mutedSessionIds = ls.mutedSessionIds.filter((x): x is string => typeof x === 'string').slice(-MAX_MUTED_SESSIONS);
+            }
+        }
+        if (legacyUsage) {
+            const parsed = UsageStoreSchema.safeParse(legacyUsage);
+            if (parsed.success) migrated.usage = parsed.data;
+        }
+        this.state = migrated;
         this.loaded = true;
     }
 
-    async getConfig(): Promise<StewardConfig> {
+    /**
+     * Transactional atomic write: mutate a cloned copy, bump revision, persist to
+     * single file via tmp+rename, and only commit to memory once rename succeeds (P2-14).
+     */
+    private async mutate<T>(fn: (draft: PersistedStewardState) => { changed: boolean; result: T }): Promise<T> {
         return this.runExclusive(async () => {
             await this.ensureLoaded();
-            return { ...this.config, thresholds: { ...this.config.thresholds } };
+            const draft = cloneState(this.state);
+            const { changed, result } = fn(draft);
+            if (!changed) return result;
+            draft.revision += 1;
+            await atomicWriteJson(this.statePath, draft);
+            this.state = draft;
+            return result;
         });
     }
 
-    async updateConfig(patch: StewardConfigPatch): Promise<StewardConfig> {
-        return this.runExclusive(async () => {
-            await this.ensureLoaded();
-            const merged = StewardConfigSchema.parse({
-                ...this.config,
-                ...patch,
-                // Phase 1 keeps mode safely validated while schema supports future auto mode
-                thresholds: {
-                    ...this.config.thresholds,
-                    ...(patch.thresholds ?? {}),
-                },
-            });
-            this.config = merged;
-            await atomicWriteJson(this.configPath, merged);
-            return { ...merged, thresholds: { ...merged.thresholds } };
-        });
-    }
-
-    async isSessionMuted(sessionId: string): Promise<boolean> {
-        return this.runExclusive(async () => {
-            await this.ensureLoaded();
-            return this.sessions.mutedSessionIds.includes(sessionId);
-        });
-    }
-
-    async setSessionMuted(sessionId: string, muted: boolean): Promise<boolean> {
-        return this.runExclusive(async () => {
-            await this.ensureLoaded();
-            const set = new Set(this.sessions.mutedSessionIds);
-            if (muted) set.add(sessionId);
-            else set.delete(sessionId);
-            this.sessions.mutedSessionIds = [...set].slice(-500);
-            await atomicWriteJson(this.sessionsPath, this.sessions);
-            return muted;
-        });
-    }
-
-    async getLastSuggestedTurn(sessionId: string): Promise<number | null> {
-        return this.runExclusive(async () => {
-            await this.ensureLoaded();
-            const turn = this.sessions.lastSuggestedTurnBySession[sessionId];
-            return typeof turn === 'number' ? turn : null;
-        });
-    }
-
-    async getMemories(): Promise<StewardMemoryRule[]> {
-        return this.runExclusive(async () => {
-            await this.ensureLoaded();
-            return this.memories.map(m => ({ ...m }));
-        });
-    }
-
-    async getRecentLogs(sessionId?: string, limit = 30): Promise<StewardJudgmentRecord[]> {
-        return this.runExclusive(async () => {
-            await this.ensureLoaded();
-            const filtered = sessionId ? this.logs.filter(l => l.sessionId === sessionId) : this.logs;
-            return filtered.slice(0, limit).map(l => ({ ...l }));
-        });
-    }
-
-    async getUsageStats(nowMs = Date.now()): Promise<StewardUsageStats> {
-        return this.runExclusive(async () => {
-            await this.ensureLoaded();
-            return this.computeUsageStatsUnlocked(nowMs);
-        });
-    }
-
-    private computeUsageStatsUnlocked(nowMs: number): StewardUsageStats {
+    private computeUsageStatsFrom(state: PersistedStewardState, nowMs: number): StewardUsageStats {
         const todayKey = dayKey(nowMs);
-        const today = this.usage.daily[todayKey]
-            ? mergeUsageBuckets([this.usage.daily[todayKey]])
+        const today = state.usage.daily[todayKey]
+            ? mergeUsageBuckets([state.usage.daily[todayKey]])
             : createEmptyStewardUsageBucket();
 
         const last7Keys = new Set<string>();
         for (let i = 0; i < 7; i++) {
             last7Keys.add(dayKey(nowMs - i * 86_400_000));
         }
-        const last7Buckets = Object.entries(this.usage.daily)
+        const last7Buckets = Object.entries(state.usage.daily)
             .filter(([key]) => last7Keys.has(key))
             .map(([, bucket]) => bucket);
 
         return {
             today,
             last7d: mergeUsageBuckets(last7Buckets),
-            all: mergeUsageBuckets([this.usage.all]),
+            all: mergeUsageBuckets([state.usage.all]),
         };
     }
 
-    private trimOldDailyBucketsUnlocked(): void {
-        const keys = Object.keys(this.usage.daily).sort();
+    private trimOldDailyBuckets(state: PersistedStewardState): void {
+        const keys = Object.keys(state.usage.daily).sort();
         if (keys.length <= MAX_DAILY_BUCKETS) return;
         const dropCount = keys.length - MAX_DAILY_BUCKETS;
         for (let i = 0; i < dropCount; i++) {
-            delete this.usage.daily[keys[i]];
+            delete state.usage.daily[keys[i]];
         }
     }
 
-    async appendJudgment(
-        record: StewardJudgmentRecord,
-        opts?: { recordUsage?: boolean; suggestedTurnCount?: number },
-    ): Promise<{ record: StewardJudgmentRecord; stats: StewardUsageStats }> {
+    async getSnapshotData(sessionId?: string, nowMs = Date.now()): Promise<{
+        revision: number;
+        config: StewardConfig;
+        sessionMuted: boolean;
+        recentLogs: StewardJudgmentRecord[];
+        memories: StewardMemoryRule[];
+        stats: StewardUsageStats;
+    }> {
         return this.runExclusive(async () => {
             await this.ensureLoaded();
-            this.logs.unshift(record);
-            if (this.logs.length > MAX_PERSISTED_LOGS) {
-                this.logs = this.logs.slice(0, MAX_PERSISTED_LOGS);
+            const filtered = sessionId
+                ? this.state.logs.filter(l => l.sessionId === sessionId)
+                : this.state.logs;
+            return {
+                revision: this.state.revision,
+                config: structuredClone(this.state.config),
+                sessionMuted: sessionId ? this.state.mutedSessionIds.includes(sessionId) : false,
+                recentLogs: filtered.slice(0, 30).map(l => structuredClone(l)),
+                memories: this.state.memories.map(m => structuredClone(m)),
+                stats: this.computeUsageStatsFrom(this.state, nowMs),
+            };
+        });
+    }
+
+    async getConfig(): Promise<StewardConfig> {
+        return this.runExclusive(async () => {
+            await this.ensureLoaded();
+            return structuredClone(this.state.config);
+        });
+    }
+
+    async isSessionMuted(sessionId: string): Promise<boolean> {
+        return this.runExclusive(async () => {
+            await this.ensureLoaded();
+            return this.state.mutedSessionIds.includes(sessionId);
+        });
+    }
+
+    async getUsageStats(nowMs = Date.now()): Promise<StewardUsageStats> {
+        return this.runExclusive(async () => {
+            await this.ensureLoaded();
+            return this.computeUsageStatsFrom(this.state, nowMs);
+        });
+    }
+
+    async updateConfig(rawPatch: StewardConfigPatch): Promise<StewardConfig> {
+        const patch = StewardConfigPatchSchema.parse(rawPatch);
+        return this.mutate(draft => {
+            const nextThresholds = {
+                ...draft.config.thresholds,
+                ...(patch.thresholds?.minTurns !== undefined ? { minTurns: patch.thresholds.minTurns } : {}),
+                ...(patch.thresholds?.minChars !== undefined ? { minChars: patch.thresholds.minChars } : {}),
+                ...(patch.thresholds?.cooldownTurns !== undefined ? { cooldownTurns: patch.thresholds.cooldownTurns } : {}),
+                ...(patch.thresholds?.allowWithDraft !== undefined ? { allowWithDraft: patch.thresholds.allowWithDraft } : {}),
+            };
+            const merged = StewardConfigSchema.parse({
+                enabled: patch.enabled !== undefined ? patch.enabled : draft.config.enabled,
+                mode: patch.mode !== undefined ? patch.mode : draft.config.mode,
+                engine: patch.engine !== undefined ? patch.engine : draft.config.engine,
+                model: patch.model !== undefined ? patch.model : draft.config.model,
+                effort: patch.effort !== undefined ? patch.effort : draft.config.effort,
+                thresholds: nextThresholds,
+            });
+            draft.config = merged;
+            return { changed: true, result: structuredClone(merged) };
+        });
+    }
+
+    async setSessionMuted(sessionId: string, muted: boolean): Promise<boolean> {
+        return this.mutate(draft => {
+            const set = new Set(draft.mutedSessionIds);
+            if (muted) set.add(sessionId);
+            else set.delete(sessionId);
+            draft.mutedSessionIds = [...set].slice(-MAX_MUTED_SESSIONS);
+            return { changed: true, result: muted };
+        });
+    }
+
+    /**
+     * Reads current pre-flight gate inputs and durably advances the session's
+     * monotonic observed-turn ordinal once per distinct eligible turnId (P1-2, P2-15).
+     */
+    async prepareAdvise(
+        sessionId: string,
+        turnId: string,
+        hasDraft = false,
+        nowMs = Date.now(),
+    ): Promise<StewardAdvisePreFlight> {
+        return this.mutate(draft => {
+            const key = turnCacheKey(sessionId, turnId);
+            const alreadyEvaluated = draft.evaluatedTurnKeys.includes(key);
+            const muted = draft.mutedSessionIds.includes(sessionId);
+            const draftBlocked = hasDraft && !draft.config.thresholds.allowWithDraft;
+            const existingTracker = draft.sessionTurns[sessionId];
+            let changed = false;
+            let turnSeq = existingTracker?.turnSeq ?? 0;
+            const lastSuggestedSeq = existingTracker?.lastSuggestedSeq ?? null;
+
+            if (draft.config.enabled && !muted && !draftBlocked && !alreadyEvaluated) {
+                let tracker = existingTracker;
+                if (!tracker) {
+                    tracker = { turnSeq: 0, lastSuggestedSeq: null, seenTurnIds: [], updatedAt: nowMs };
+                    draft.sessionTurns[sessionId] = tracker;
+                }
+                if (!tracker.seenTurnIds.includes(turnId)) {
+                    tracker.turnSeq += 1;
+                    tracker.seenTurnIds.push(turnId);
+                    if (tracker.seenTurnIds.length > MAX_SEEN_TURNS_PER_SESSION) {
+                        tracker.seenTurnIds = tracker.seenTurnIds.slice(-MAX_SEEN_TURNS_PER_SESSION);
+                    }
+                    tracker.updatedAt = nowMs;
+                    trimSessionTrackers(draft.sessionTurns);
+                    changed = true;
+                }
+                turnSeq = tracker.turnSeq;
             }
-            await atomicWriteJson(this.logsPath, this.logs);
+
+            return {
+                changed,
+                result: {
+                    revision: changed ? draft.revision + 1 : draft.revision,
+                    config: structuredClone(draft.config),
+                    muted,
+                    memories: draft.memories.map(m => structuredClone(m)),
+                    alreadyEvaluated,
+                    turnSeq,
+                    lastSuggestedSeq,
+                    stats: this.computeUsageStatsFrom(draft, nowMs),
+                },
+            };
+        });
+    }
+
+    async appendJudgment(
+        rawRecord: StewardJudgmentRecord,
+        opts?: { recordUsage?: boolean; markEvaluated?: boolean; suggestedTurnSeq?: number },
+    ): Promise<{ record: StewardJudgmentRecord; stats: StewardUsageStats }> {
+        const record = StewardJudgmentRecordSchema.parse({
+            ...rawRecord,
+            summary: sanitizeSummary(rawRecord.summary, 'Steward judgment'),
+        });
+        return this.mutate(draft => {
+            draft.logs.unshift(record);
+            if (draft.logs.length > MAX_PERSISTED_LOGS) {
+                draft.logs = draft.logs.slice(0, MAX_PERSISTED_LOGS);
+            }
+
+            if (opts?.markEvaluated !== false && record.outcome !== 'cancelled') {
+                const key = turnCacheKey(record.sessionId, record.turnId);
+                if (!draft.evaluatedTurnKeys.includes(key)) {
+                    draft.evaluatedTurnKeys.push(key);
+                    if (draft.evaluatedTurnKeys.length > MAX_EVALUATED_TURN_KEYS) {
+                        draft.evaluatedTurnKeys = draft.evaluatedTurnKeys.slice(-MAX_EVALUATED_TURN_KEYS);
+                    }
+                }
+            }
 
             if (opts?.recordUsage !== false) {
                 const key = dayKey(record.createdAt);
-                const dailyBucket = this.usage.daily[key] ?? createEmptyStewardUsageBucket();
+                const dailyBucket = draft.usage.daily[key] ?? createEmptyStewardUsageBucket();
                 const mKey = modelBucketKey(record.engine, record.model, record.effort);
                 const payload = {
                     modelKey: mKey,
@@ -311,140 +607,59 @@ export class StewardStore {
                     usage: record.usage,
                 };
                 applyRunToBucket(dailyBucket, payload);
-                applyRunToBucket(this.usage.all, payload);
-                this.usage.daily[key] = dailyBucket;
-                this.trimOldDailyBucketsUnlocked();
-                await atomicWriteJson(this.usagePath, this.usage);
+                applyRunToBucket(draft.usage.all, payload);
+                draft.usage.daily[key] = dailyBucket;
+                this.trimOldDailyBuckets(draft);
             }
 
-            if (typeof opts?.suggestedTurnCount === 'number'
-                && (record.outcome === 'suggested' || record.outcome === 'option_recommended')) {
-                this.sessions.lastSuggestedTurnBySession[record.sessionId] = opts.suggestedTurnCount;
-                await atomicWriteJson(this.sessionsPath, this.sessions);
+            if (typeof opts?.suggestedTurnSeq === 'number' && record.outcome === 'suggested') {
+                const tracker = draft.sessionTurns[record.sessionId] ?? {
+                    turnSeq: opts.suggestedTurnSeq,
+                    lastSuggestedSeq: null,
+                    seenTurnIds: [record.turnId],
+                    updatedAt: record.createdAt,
+                };
+                tracker.lastSuggestedSeq = opts.suggestedTurnSeq;
+                tracker.updatedAt = record.createdAt;
+                draft.sessionTurns[record.sessionId] = tracker;
+                trimSessionTrackers(draft.sessionTurns);
             }
 
             return {
-                record: { ...record },
-                stats: this.computeUsageStatsUnlocked(record.createdAt),
+                changed: true,
+                result: {
+                    record: structuredClone(record),
+                    stats: this.computeUsageStatsFrom(draft, record.createdAt),
+                },
             };
         });
     }
 
-    async recordOutcome(
-        logId: string,
-        outcome: 'accepted' | 'dismissed',
-        nowMs = Date.now(),
-    ): Promise<{ record: StewardJudgmentRecord | null; stats: StewardUsageStats; memory?: StewardMemoryRule }> {
-        return this.runExclusive(async () => {
-            await this.ensureLoaded();
-            const record = this.logs.find(item => item.id === logId);
-            if (!record) {
-                return { record: null, stats: this.computeUsageStatsUnlocked(nowMs) };
-            }
-            const alreadyDecided = record.outcome === 'accepted' || record.outcome === 'dismissed';
-            record.outcome = outcome;
-            await atomicWriteJson(this.logsPath, this.logs);
-
-            if (!alreadyDecided) {
-                const key = dayKey(record.createdAt);
-                const daily = this.usage.daily[key] ?? createEmptyStewardUsageBucket();
-                if (outcome === 'accepted') {
-                    daily.accepted += 1;
-                    this.usage.all.accepted += 1;
-                } else {
-                    daily.dismissed += 1;
-                    this.usage.all.dismissed += 1;
-                }
-                this.usage.daily[key] = daily;
-                await atomicWriteJson(this.usagePath, this.usage);
-            }
-
-            let memory: StewardMemoryRule | undefined;
-            const memoryKey = record.memoryKey || record.suggestion?.memoryKey || record.optionRecommendation?.memoryKey;
-            if (memoryKey && !alreadyDecided) {
-                const polarity: StewardMemoryPolarity = outcome === 'accepted' ? 'positive' : 'negative';
-                const trigger = record.suggestion?.reason
-                    || record.optionRecommendation?.basis
-                    || record.summary;
-                const choice = outcome === 'accepted'
-                    ? (record.suggestion?.ctaLabel || record.optionRecommendation?.optionText || record.summary)
-                    : `减少提醒：${record.suggestion?.ctaLabel || record.summary}`;
-                memory = await this.recordPreferenceEvidenceUnlocked({
-                    key: memoryKey,
-                    polarity,
-                    scope: record.projectPath ? 'project' : 'global',
-                    scopeTarget: record.projectPath ?? null,
-                    trigger,
-                    choice,
-                    evidenceLabel: outcome === 'accepted' ? '采纳' : '忽略',
-                    nowMs,
-                });
-            }
-
-            return {
-                record: { ...record },
-                stats: this.computeUsageStatsUnlocked(nowMs),
-                ...(memory ? { memory } : {}),
-            };
-        });
+    private decrementMemoryEvidence(draft: PersistedStewardState, memoryId: string): void {
+        const idx = draft.memories.findIndex(item => item.id === memoryId);
+        if (idx === -1) return;
+        const target = draft.memories[idx];
+        target.evidenceCount = Math.max(0, target.evidenceCount - 1);
+        if (target.evidenceCount === 0 && target.evidenceLabel !== '手动编辑') {
+            draft.memories.splice(idx, 1);
+        }
     }
 
-    async recordFeedback(
-        logId: string,
-        feedback: StewardFeedback,
-        note?: string | null,
-        nowMs = Date.now(),
-    ): Promise<{ record: StewardJudgmentRecord | null; memory?: StewardMemoryRule }> {
-        return this.runExclusive(async () => {
-            await this.ensureLoaded();
-            const record = this.logs.find(item => item.id === logId);
-            if (!record) return { record: null };
-
-            const trimmedNote = note?.trim() || null;
-            record.feedback = feedback;
-            if (trimmedNote !== null) record.feedbackNote = trimmedNote;
-            await atomicWriteJson(this.logsPath, this.logs);
-
-            const memoryKey = record.memoryKey
-                || record.suggestion?.memoryKey
-                || record.optionRecommendation?.memoryKey
-                || `feedback-${record.id.slice(0, 8)}`;
-            const polarity: StewardMemoryPolarity = feedback === 'up' ? 'positive' : 'negative';
-            const trigger = record.suggestion?.reason || record.summary || '同类对话节点';
-            const choice = trimmedNote
-                ? trimmedNote
-                : feedback === 'up'
-                    ? (record.suggestion?.ctaLabel || record.optionRecommendation?.optionText || record.summary)
-                    : `减少或纠正这类提醒：${record.suggestion?.ctaLabel || record.summary}`;
-
-            const memory = await this.recordPreferenceEvidenceUnlocked({
-                key: memoryKey,
-                polarity,
-                scope: record.projectPath ? 'project' : 'global',
-                scopeTarget: record.projectPath ?? null,
-                trigger,
-                choice,
-                evidenceLabel: feedback === 'up' ? '点赞认可' : '点踩纠偏',
-                note: trimmedNote,
-                nowMs,
-            });
-
-            return { record: { ...record }, memory };
-        });
-    }
-
-    private async recordPreferenceEvidenceUnlocked(input: {
-        key: string;
-        polarity: StewardMemoryPolarity;
-        scope: StewardMemoryScope;
-        scopeTarget: string | null;
-        trigger: string;
-        choice: string;
-        evidenceLabel: string;
-        note?: string | null;
-        nowMs: number;
-    }): Promise<StewardMemoryRule> {
-        const existing = this.memories.find(
+    private applyPreferenceEvidenceInDraft(
+        draft: PersistedStewardState,
+        input: {
+            key: string;
+            polarity: StewardMemoryPolarity;
+            scope: StewardMemoryScope;
+            scopeTarget: string | null;
+            trigger: string;
+            choice: string;
+            evidenceLabel: string;
+            note?: string | null;
+            nowMs: number;
+        },
+    ): StewardMemoryRule | undefined {
+        const existing = draft.memories.find(
             item => item.kind === 'preference'
                 && item.key === input.key
                 && item.polarity === input.polarity
@@ -452,17 +667,19 @@ export class StewardStore {
                 && (item.scopeTarget ?? null) === input.scopeTarget,
         );
         if (existing) {
+            // Respect revoked rules: passive feedback/outcomes NEVER resurrect a revoked rule (P2-6).
+            if (existing.state === 'revoked') {
+                return undefined;
+            }
             existing.evidenceCount += 1;
             existing.evidenceLabel = input.evidenceLabel;
-            existing.state = 'active';
             if (input.note) {
-                existing.choice = input.choice;
-                existing.note = input.note;
+                existing.choice = input.choice.slice(0, 400);
+                existing.note = input.note.slice(0, 400);
             }
             existing.updatedAt = input.nowMs;
-            this.memories.sort((a, b) => b.updatedAt - a.updatedAt);
-            await atomicWriteJson(this.memoriesPath, this.memories);
-            return { ...existing };
+            draft.memories.sort((a, b) => b.updatedAt - a.updatedAt);
+            return structuredClone(existing);
         }
 
         const rule: StewardMemoryRule = StewardMemoryRuleSchema.parse({
@@ -477,17 +694,185 @@ export class StewardStore {
             state: 'active',
             evidenceCount: 1,
             evidenceLabel: input.evidenceLabel,
-            note: input.note ?? null,
+            note: input.note ? input.note.slice(0, 400) : null,
             supersedes: null,
             createdAt: input.nowMs,
             updatedAt: input.nowMs,
         });
-        this.memories.unshift(rule);
-        if (this.memories.length > MAX_PERSISTED_MEMORIES) {
-            this.memories = this.memories.slice(0, MAX_PERSISTED_MEMORIES);
+        draft.memories.unshift(rule);
+        if (draft.memories.length > MAX_PERSISTED_MEMORIES) {
+            draft.memories = draft.memories.slice(0, MAX_PERSISTED_MEMORIES);
         }
-        await atomicWriteJson(this.memoriesPath, this.memories);
-        return { ...rule };
+        return structuredClone(rule);
+    }
+
+    async recordOutcome(
+        logId: string,
+        outcome: 'accepted' | 'dismissed',
+        nowMs = Date.now(),
+    ): Promise<{ record: StewardJudgmentRecord | null; stats: StewardUsageStats; memory?: StewardMemoryRule }> {
+        return this.mutate<{ record: StewardJudgmentRecord | null; stats: StewardUsageStats; memory?: StewardMemoryRule }>(draft => {
+            const record = draft.logs.find(item => item.id === logId);
+            if (!record) {
+                return {
+                    changed: false,
+                    result: { record: null, stats: this.computeUsageStatsFrom(draft, nowMs) },
+                };
+            }
+            const alreadyDecided = record.outcome === 'accepted' || record.outcome === 'dismissed' || Boolean(draft.appliedOutcomeByLogId[logId]);
+            if (alreadyDecided) {
+                return {
+                    changed: false,
+                    result: {
+                        record: structuredClone(record),
+                        stats: this.computeUsageStatsFrom(draft, nowMs),
+                    },
+                };
+            }
+
+            record.outcome = outcome;
+            const key = dayKey(record.createdAt);
+            const daily = draft.usage.daily[key] ?? createEmptyStewardUsageBucket();
+            if (outcome === 'accepted') {
+                daily.accepted += 1;
+                draft.usage.all.accepted += 1;
+            } else {
+                daily.dismissed += 1;
+                draft.usage.all.dismissed += 1;
+            }
+            draft.usage.daily[key] = daily;
+
+            let memory: StewardMemoryRule | undefined;
+            const memoryKey = record.memoryKey || record.suggestion?.memoryKey || record.optionRecommendation?.memoryKey;
+            const polarity: StewardMemoryPolarity = outcome === 'accepted' ? 'positive' : 'negative';
+            if (memoryKey) {
+                const trigger = record.suggestion?.reason
+                    || record.optionRecommendation?.basis
+                    || record.summary;
+                const choice = outcome === 'accepted'
+                    ? (record.suggestion?.ctaLabel || record.optionRecommendation?.optionText || record.summary)
+                    : `减少提醒：${record.suggestion?.ctaLabel || record.summary}`;
+                memory = this.applyPreferenceEvidenceInDraft(draft, {
+                    key: memoryKey,
+                    polarity,
+                    scope: record.projectPath ? 'project' : 'global',
+                    scopeTarget: record.projectPath ?? null,
+                    trigger,
+                    choice,
+                    evidenceLabel: outcome === 'accepted' ? '采纳' : '忽略',
+                    nowMs,
+                });
+            }
+
+            draft.appliedOutcomeByLogId[logId] = {
+                outcome,
+                memoryId: memory?.id ?? null,
+                polarity: memory ? polarity : null,
+            };
+            trimMapByCount(draft.appliedOutcomeByLogId, MAX_APPLIED_LOG_REFS);
+
+            return {
+                changed: true,
+                result: {
+                    record: structuredClone(record),
+                    stats: this.computeUsageStatsFrom(draft, nowMs),
+                    ...(memory ? { memory } : {}),
+                },
+            };
+        });
+    }
+
+    async recordFeedback(
+        logId: string,
+        feedback: StewardFeedback,
+        note?: string | null,
+        nowMs = Date.now(),
+    ): Promise<{ record: StewardJudgmentRecord | null; memory?: StewardMemoryRule }> {
+        return this.mutate<{ record: StewardJudgmentRecord | null; memory?: StewardMemoryRule }>(draft => {
+            const record = draft.logs.find(item => item.id === logId);
+            if (!record) return { changed: false, result: { record: null } };
+
+            const trimmedNote = note?.trim() || null;
+            record.feedback = feedback;
+            if (trimmedNote !== null) {
+                record.feedbackNote = trimmedNote.slice(0, 400);
+            } else if (draft.appliedFeedbackByLogId[logId]?.feedback !== feedback) {
+                record.feedbackNote = null;
+            }
+
+            const polarity: StewardMemoryPolarity = feedback === 'up' ? 'positive' : 'negative';
+            const priorFeedback = draft.appliedFeedbackByLogId[logId];
+
+            // Case 1: Same polarity repeat (e.g., thumbs-down followed by adding a note) -> idempotent! (P2-6)
+            if (priorFeedback && priorFeedback.feedback === feedback) {
+                const existingMem = draft.memories.find(m => m.id === priorFeedback.memoryId);
+                if (existingMem && existingMem.state === 'active' && trimmedNote) {
+                    existingMem.choice = trimmedNote.slice(0, 400);
+                    existingMem.note = trimmedNote.slice(0, 400);
+                    existingMem.updatedAt = nowMs;
+                    draft.memories.sort((a, b) => b.updatedAt - a.updatedAt);
+                }
+                return {
+                    changed: true,
+                    result: {
+                        record: structuredClone(record),
+                        ...(existingMem && existingMem.state === 'active' ? { memory: structuredClone(existingMem) } : {}),
+                    },
+                };
+            }
+
+            // Case 2: Flipping feedback polarity -> roll back prior opposite evidence cleanly (P2-6).
+            if (priorFeedback) {
+                this.decrementMemoryEvidence(draft, priorFeedback.memoryId);
+                delete draft.appliedFeedbackByLogId[logId];
+            }
+            const priorOutcome = draft.appliedOutcomeByLogId[logId];
+            if (priorOutcome?.memoryId && priorOutcome.polarity && priorOutcome.polarity !== polarity) {
+                this.decrementMemoryEvidence(draft, priorOutcome.memoryId);
+                priorOutcome.memoryId = null;
+                priorOutcome.polarity = null;
+            }
+
+            const memoryKey = record.memoryKey
+                || record.suggestion?.memoryKey
+                || record.optionRecommendation?.memoryKey
+                || `feedback-${record.id.slice(0, 8)}`;
+            const trigger = record.suggestion?.reason || record.summary || '同类对话节点';
+            const choice = trimmedNote
+                ? trimmedNote
+                : feedback === 'up'
+                    ? (record.suggestion?.ctaLabel || record.optionRecommendation?.optionText || record.summary)
+                    : `减少或纠正这类提醒：${record.suggestion?.ctaLabel || record.summary}`;
+
+            const memory = this.applyPreferenceEvidenceInDraft(draft, {
+                key: memoryKey,
+                polarity,
+                scope: record.projectPath ? 'project' : 'global',
+                scopeTarget: record.projectPath ?? null,
+                trigger,
+                choice,
+                evidenceLabel: feedback === 'up' ? '点赞认可' : '点踩纠偏',
+                note: trimmedNote,
+                nowMs,
+            });
+
+            if (memory) {
+                draft.appliedFeedbackByLogId[logId] = {
+                    feedback,
+                    memoryId: memory.id,
+                    polarity,
+                };
+                trimMapByCount(draft.appliedFeedbackByLogId, MAX_APPLIED_LOG_REFS);
+            }
+
+            return {
+                changed: true,
+                result: {
+                    record: structuredClone(record),
+                    ...(memory ? { memory } : {}),
+                },
+            };
+        });
     }
 
     async upsertMemory(input: {
@@ -500,26 +885,26 @@ export class StewardStore {
         choice: string;
         note?: string | null;
     }, nowMs = Date.now()): Promise<StewardMemoryRule> {
-        return this.runExclusive(async () => {
-            await this.ensureLoaded();
+        return this.mutate(draft => {
             if (input.id) {
-                const existing = this.memories.find(item => item.id === input.id);
-                if (existing) {
-                    if (existing.kind !== 'preference') {
-                        throw new Error('Only preference rules can be edited in Phase 1');
-                    }
-                    existing.polarity = input.polarity;
-                    existing.scope = input.scope;
-                    existing.scopeTarget = input.scope === 'global' ? null : (input.scopeTarget ?? existing.scopeTarget ?? null);
-                    existing.trigger = input.trigger.trim();
-                    existing.choice = input.choice.trim();
-                    existing.note = input.note ?? existing.note ?? null;
-                    existing.state = 'active';
-                    existing.updatedAt = nowMs;
-                    this.memories.sort((a, b) => b.updatedAt - a.updatedAt);
-                    await atomicWriteJson(this.memoriesPath, this.memories);
-                    return { ...existing };
+                const existing = draft.memories.find(item => item.id === input.id);
+                // Reject editing an unknown ID instead of silently inserting on a different machine (P1-4).
+                if (!existing) {
+                    throw new StewardStoreError('not-found', 'Preference rule not found on this machine');
                 }
+                if (existing.kind !== 'preference') {
+                    throw new StewardStoreError('forbidden', 'Only preference rules can be edited in Phase 1');
+                }
+                existing.polarity = input.polarity;
+                existing.scope = input.scope;
+                existing.scopeTarget = input.scope === 'global' ? null : (input.scopeTarget ?? existing.scopeTarget ?? null);
+                existing.trigger = input.trigger.trim().slice(0, 400);
+                existing.choice = input.choice.trim().slice(0, 400);
+                existing.note = input.note !== undefined ? (input.note ? input.note.trim().slice(0, 400) : null) : (existing.note ?? null);
+                existing.state = 'active';
+                existing.updatedAt = nowMs;
+                draft.memories.sort((a, b) => b.updatedAt - a.updatedAt);
+                return { changed: true, result: structuredClone(existing) };
             }
 
             const rule: StewardMemoryRule = StewardMemoryRuleSchema.parse({
@@ -529,45 +914,40 @@ export class StewardStore {
                 polarity: input.polarity,
                 scope: input.scope,
                 scopeTarget: input.scope === 'global' ? null : (input.scopeTarget ?? null),
-                trigger: input.trigger.trim(),
-                choice: input.choice.trim(),
+                trigger: input.trigger.trim().slice(0, 400),
+                choice: input.choice.trim().slice(0, 400),
                 state: 'active',
                 evidenceCount: 1,
                 evidenceLabel: '手动编辑',
-                note: input.note ?? null,
+                note: input.note ? input.note.trim().slice(0, 400) : null,
                 supersedes: null,
                 createdAt: nowMs,
                 updatedAt: nowMs,
             });
-            this.memories.unshift(rule);
-            if (this.memories.length > MAX_PERSISTED_MEMORIES) {
-                this.memories = this.memories.slice(0, MAX_PERSISTED_MEMORIES);
+            draft.memories.unshift(rule);
+            if (draft.memories.length > MAX_PERSISTED_MEMORIES) {
+                draft.memories = draft.memories.slice(0, MAX_PERSISTED_MEMORIES);
             }
-            await atomicWriteJson(this.memoriesPath, this.memories);
-            return { ...rule };
+            return { changed: true, result: structuredClone(rule) };
         });
     }
 
     async toggleMemoryState(id: string, state: StewardMemoryState, nowMs = Date.now()): Promise<StewardMemoryRule | null> {
-        return this.runExclusive(async () => {
-            await this.ensureLoaded();
-            const existing = this.memories.find(item => item.id === id);
-            if (!existing) return null;
+        return this.mutate(draft => {
+            const existing = draft.memories.find(item => item.id === id);
+            if (!existing) return { changed: false, result: null };
             existing.state = state;
             existing.updatedAt = nowMs;
-            await atomicWriteJson(this.memoriesPath, this.memories);
-            return { ...existing };
+            return { changed: true, result: structuredClone(existing) };
         });
     }
 
     async deleteMemory(id: string): Promise<boolean> {
-        return this.runExclusive(async () => {
-            await this.ensureLoaded();
-            const before = this.memories.length;
-            this.memories = this.memories.filter(item => item.id !== id);
-            if (this.memories.length === before) return false;
-            await atomicWriteJson(this.memoriesPath, this.memories);
-            return true;
+        return this.mutate(draft => {
+            const before = draft.memories.length;
+            draft.memories = draft.memories.filter(item => item.id !== id);
+            if (draft.memories.length === before) return { changed: false, result: false };
+            return { changed: true, result: true };
         });
     }
 }

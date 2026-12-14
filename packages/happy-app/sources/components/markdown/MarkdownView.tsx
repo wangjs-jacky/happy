@@ -560,10 +560,16 @@ function RenderQuestionOptions(props: {
                 {props.question && <Text selectable={props.selectable} style={style.questionText}><RenderSpans spans={props.question} baseStyle={style.questionText} selectable={props.selectable} onLinkPress={props.onLinkPress} /></Text>}
             </>}
             {props.items.map((item, index) => {
-                const isRecommended = Boolean(
+                const groupMatches = Boolean(
                     props.optionRecommendation
-                    && (props.optionRecommendation.optionIndex === index
-                        || props.optionRecommendation.optionText.trim() === item.trim()),
+                    && (!props.optionRecommendation.optionGroupKey
+                        || (props.responseKey && props.optionRecommendation.optionGroupKey === props.responseKey)),
+                );
+                const isRecommended = Boolean(
+                    groupMatches
+                    && props.optionRecommendation
+                    && props.optionRecommendation.optionIndex === index
+                    && props.optionRecommendation.optionText.trim() === item.trim(),
                 );
                 if (props.onOptionPress) {
                     return (

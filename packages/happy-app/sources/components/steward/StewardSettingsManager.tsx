@@ -24,9 +24,11 @@ import {
     deleteStewardMemory,
     fetchStewardState,
     findActiveStewardMachineId,
+    isMachineStewardSupported,
     toggleStewardMemoryState,
     updateStewardConfig,
     upsertStewardMemory,
+    useStewardCapabilityVersion,
 } from '@/sync/apiSteward';
 import {
     applyStewardSnapshot,
@@ -44,6 +46,7 @@ const MODEL_PRESETS: Record<StewardEngine, readonly string[]> = {
 type StatsRange = 'today' | 'last7d' | 'all';
 
 interface MemoryDraft {
+    machineId: string;
     id?: string;
     polarity: StewardMemoryPolarity;
     scope: StewardMemoryScope;
@@ -71,10 +74,11 @@ function formatDuration(bucket: StewardUsageBucket): string {
 
 export const StewardSettingsManager = React.memo(function StewardSettingsManager(props: StewardSettingsManagerProps) {
     const { theme } = useUnistyles();
+    const capabilityVersion = useStewardCapabilityVersion();
     const machines = storage(s => s.machines);
     const stewardMachines = React.useMemo(
-        () => Object.values(machines).filter(m => m.active && m.metadata?.steward === 1),
-        [machines],
+        () => Object.values(machines).filter(m => isMachineStewardSupported(m.id)),
+        [machines, capabilityVersion],
     );
 
     const [selectedMachineId, setSelectedMachineId] = React.useState<string | null>(
@@ -82,11 +86,11 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     );
 
     React.useEffect(() => {
-        if (selectedMachineId && machines[selectedMachineId]?.active && machines[selectedMachineId]?.metadata?.steward === 1) {
+        if (selectedMachineId && isMachineStewardSupported(selectedMachineId)) {
             return;
         }
         setSelectedMachineId(findActiveStewardMachineId(props.initialMachineId));
-    }, [machines, props.initialMachineId, selectedMachineId]);
+    }, [machines, capabilityVersion, props.initialMachineId, selectedMachineId]);
 
     const cache = useStewardMachineCache(selectedMachineId);
     const snapshot: StewardStateSnapshot = cache?.snapshot ?? createDefaultStewardSnapshot();
@@ -99,21 +103,56 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     const [customModelDraft, setCustomModelDraft] = React.useState(config.model);
     const [editingMemory, setEditingMemory] = React.useState<MemoryDraft | null>(null);
 
+    const loadSeqRef = React.useRef(0);
+    const writeQueueRef = React.useRef<Promise<void>>(Promise.resolve());
+    const pendingWritesRef = React.useRef(0);
+    const selectedMachineIdRef = React.useRef<string | null>(selectedMachineId);
+    selectedMachineIdRef.current = selectedMachineId;
+    const latestConfigRef = React.useRef<{ machineId: string | null; config: StewardConfig }>({
+        machineId: selectedMachineId,
+        config,
+    });
+
+    // Clear machine-bound preference editor whenever active machine changes or disconnects (P1-4).
+    React.useEffect(() => {
+        setEditingMemory(null);
+        setErrorText(null);
+        latestConfigRef.current = {
+            machineId: selectedMachineId,
+            config: { ...config, thresholds: { ...config.thresholds } },
+        };
+    }, [selectedMachineId]);
+
+    React.useEffect(() => {
+        if (pendingWritesRef.current === 0) {
+            latestConfigRef.current = {
+                machineId: selectedMachineId,
+                config: { ...config, thresholds: { ...config.thresholds } },
+            };
+        }
+    }, [selectedMachineId, cache?.snapshot.revision, config]);
+
     React.useEffect(() => {
         setCustomModelDraft(config.model);
     }, [config.model]);
 
     const loadState = React.useCallback(async () => {
         if (!selectedMachineId) return;
+        const seq = ++loadSeqRef.current;
+        const targetMachineId = selectedMachineId;
         setLoading(true);
         setErrorText(null);
         try {
-            const fresh = await fetchStewardState(selectedMachineId);
-            applyStewardSnapshot(selectedMachineId, fresh);
+            const fresh = await fetchStewardState(targetMachineId);
+            applyStewardSnapshot(targetMachineId, fresh);
         } catch (error) {
-            setErrorText(error instanceof Error ? error.message : t('common.error'));
+            if (loadSeqRef.current === seq) {
+                setErrorText(error instanceof Error ? error.message : t('common.error'));
+            }
         } finally {
-            setLoading(false);
+            if (loadSeqRef.current === seq) {
+                setLoading(false);
+            }
         }
     }, [selectedMachineId]);
 
@@ -121,46 +160,90 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
         void loadState();
     }, [loadState]);
 
-    const patchConfig = React.useCallback(async (patch: StewardConfigPatch) => {
-        if (!selectedMachineId) return;
+    // Serialize config writes per machine so rapid stepper/switch clicks never lose increments (P2-2).
+    const patchConfig = React.useCallback((patch: StewardConfigPatch) => {
+        if (!selectedMachineId) return Promise.resolve();
+        const targetMachineId = selectedMachineId;
+        pendingWritesRef.current += 1;
         setSaving(true);
         setErrorText(null);
-        try {
-            const fresh = await updateStewardConfig(selectedMachineId, patch);
-            applyStewardSnapshot(selectedMachineId, fresh);
-        } catch (error) {
-            setErrorText(error instanceof Error ? error.message : t('common.error'));
-        } finally {
-            setSaving(false);
-        }
+
+        const job = async () => {
+            try {
+                const fresh = await updateStewardConfig(targetMachineId, patch);
+                applyStewardSnapshot(targetMachineId, fresh);
+                if (latestConfigRef.current.machineId === targetMachineId) {
+                    latestConfigRef.current.config = {
+                        ...fresh.config,
+                        thresholds: { ...fresh.config.thresholds },
+                    };
+                }
+            } catch (error) {
+                if (selectedMachineIdRef.current === targetMachineId) {
+                    setErrorText(error instanceof Error ? error.message : t('common.error'));
+                }
+            } finally {
+                pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+                if (pendingWritesRef.current === 0) {
+                    setSaving(false);
+                }
+            }
+        };
+        const next = writeQueueRef.current.then(job, job);
+        writeQueueRef.current = next.then(() => undefined, () => undefined);
+        return next;
     }, [selectedMachineId]);
 
     const handleEngineChange = (engine: StewardEngine) => {
         const defaultModel = MODEL_PRESETS[engine][0];
+        if (latestConfigRef.current.machineId === selectedMachineId) {
+            latestConfigRef.current.config = {
+                ...latestConfigRef.current.config,
+                engine,
+                model: defaultModel,
+            };
+        }
         void patchConfig({ engine, model: defaultModel });
     };
 
     const handleModelSubmit = () => {
         const trimmed = customModelDraft.trim();
         if (!trimmed || trimmed === config.model) return;
+        if (latestConfigRef.current.machineId === selectedMachineId) {
+            latestConfigRef.current.config = { ...latestConfigRef.current.config, model: trimmed };
+        }
         void patchConfig({ model: trimmed });
     };
 
     const stepThreshold = (field: 'minTurns' | 'minChars' | 'cooldownTurns', delta: number) => {
+        if (!selectedMachineId) return;
         const limits = {
             minTurns: [1, 20] as const,
             minChars: [0, 2000] as const,
             cooldownTurns: [0, 20] as const,
         };
         const [min, max] = limits[field];
-        const nextVal = Math.max(min, Math.min(max, config.thresholds[field] + delta));
-        if (nextVal === config.thresholds[field]) return;
+        const baseConfig = latestConfigRef.current.machineId === selectedMachineId
+            ? latestConfigRef.current.config
+            : config;
+        const currentVal = baseConfig.thresholds[field];
+        const nextVal = Math.max(min, Math.min(max, currentVal + delta));
+        if (nextVal === currentVal) return;
+        latestConfigRef.current = {
+            machineId: selectedMachineId,
+            config: {
+                ...baseConfig,
+                thresholds: { ...baseConfig.thresholds, [field]: nextVal },
+            },
+        };
         void patchConfig({ thresholds: { [field]: nextVal } });
     };
 
     const openMemoryEditor = (rule?: StewardMemoryRule) => {
+        if (!selectedMachineId) return;
         if (rule) {
             setEditingMemory({
+                machineId: selectedMachineId,
                 id: rule.id,
                 polarity: rule.polarity,
                 scope: rule.scope,
@@ -170,6 +253,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
             });
         } else {
             setEditingMemory({
+                machineId: selectedMachineId,
                 polarity: 'positive',
                 scope: 'project',
                 scopeTarget: '',
@@ -181,13 +265,20 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
 
     const saveMemoryDraft = async () => {
         if (!selectedMachineId || !editingMemory) return;
+        // Refuse saving a draft bound to another machine (P1-4).
+        if (editingMemory.machineId !== selectedMachineId) {
+            setEditingMemory(null);
+            return;
+        }
+        const targetMachineId = editingMemory.machineId;
         const trigger = editingMemory.trigger.trim();
         const choice = editingMemory.choice.trim();
         if (!trigger || !choice) return;
+        pendingWritesRef.current += 1;
         setSaving(true);
         setErrorText(null);
         try {
-            const res = await upsertStewardMemory(selectedMachineId, {
+            const res = await upsertStewardMemory(targetMachineId, {
                 ...(editingMemory.id ? { id: editingMemory.id } : {}),
                 polarity: editingMemory.polarity,
                 scope: editingMemory.scope,
@@ -195,39 +286,46 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                 trigger,
                 choice,
             });
-            if (res.state) applyStewardSnapshot(selectedMachineId, res.state);
-            setEditingMemory(null);
+            if (res.state) applyStewardSnapshot(targetMachineId, res.state);
+            setEditingMemory(prev => (prev?.machineId === targetMachineId ? null : prev));
         } catch (error) {
             setErrorText(error instanceof Error ? error.message : t('common.error'));
         } finally {
-            setSaving(false);
+            pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+            if (pendingWritesRef.current === 0) setSaving(false);
         }
     };
 
     const handleToggleMemory = async (rule: StewardMemoryRule) => {
         if (!selectedMachineId) return;
+        const targetMachineId = selectedMachineId;
         const nextState = rule.state === 'active' ? 'revoked' : 'active';
+        pendingWritesRef.current += 1;
         setSaving(true);
         try {
-            const res = await toggleStewardMemoryState(selectedMachineId, rule.id, nextState);
-            if (res.state) applyStewardSnapshot(selectedMachineId, res.state);
+            const res = await toggleStewardMemoryState(targetMachineId, rule.id, nextState);
+            if (res.state) applyStewardSnapshot(targetMachineId, res.state);
         } catch (error) {
             setErrorText(error instanceof Error ? error.message : t('common.error'));
         } finally {
-            setSaving(false);
+            pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+            if (pendingWritesRef.current === 0) setSaving(false);
         }
     };
 
     const handleDeleteMemory = async (id: string) => {
         if (!selectedMachineId) return;
+        const targetMachineId = selectedMachineId;
+        pendingWritesRef.current += 1;
         setSaving(true);
         try {
-            const fresh = await deleteStewardMemory(selectedMachineId, id);
-            if (fresh) applyStewardSnapshot(selectedMachineId, fresh);
+            const fresh = await deleteStewardMemory(targetMachineId, id);
+            if (fresh) applyStewardSnapshot(targetMachineId, fresh);
         } catch (error) {
             setErrorText(error instanceof Error ? error.message : t('common.error'));
         } finally {
-            setSaving(false);
+            pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+            if (pendingWritesRef.current === 0) setSaving(false);
         }
     };
 
@@ -563,7 +661,11 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                         <View style={styles.kpiCard}>
                             <Text style={styles.kpiValue}>{formatDuration(activeBucket)}</Text>
                             <Text style={styles.kpiLabel}>{t('steward.kpiAvgDuration')}</Text>
-                            <Text style={styles.kpiSub}>{t('steward.kpiCancelled', { count: activeBucket.cancelled })}</Text>
+                            <Text style={styles.kpiSub}>
+                                {activeBucket.errors > 0
+                                    ? `${t('steward.kpiCancelled', { count: activeBucket.cancelled })} · ${t('steward.outcome.error')} ${activeBucket.errors}`
+                                    : t('steward.kpiCancelled', { count: activeBucket.cancelled })}
+                            </Text>
                         </View>
                     </View>
 
@@ -580,9 +682,9 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                                     <Text style={styles.modelUsageTokens}>
                                         {row.reportedRuns > 0
                                             ? t('steward.tokenBreakdown', {
-                                                input: row.inputTokens.toLocaleString(),
-                                                cached: row.cachedInputTokens.toLocaleString(),
-                                                output: row.outputTokens.toLocaleString(),
+                                                input: row.inputReportedRuns > 0 ? row.inputTokens.toLocaleString() : '—',
+                                                cached: row.cachedReportedRuns > 0 ? row.cachedInputTokens.toLocaleString() : '—',
+                                                output: row.outputReportedRuns > 0 ? row.outputTokens.toLocaleString() : '—',
                                             })
                                             : t('steward.tokensUnreported')}
                                     </Text>

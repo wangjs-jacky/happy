@@ -17,20 +17,32 @@ export type StewardTargetAgent = z.infer<typeof StewardTargetAgentSchema>;
 export const StewardSuggestionKindSchema = z.enum(['handoff', 'delegate', 'parallel', 'sidechat', 'compact']);
 export type StewardSuggestionKind = z.infer<typeof StewardSuggestionKindSchema>;
 
-export const StewardThresholdsSchema = z.object({
-    minTurns: z.number().int().min(1).max(20).default(2),
-    minChars: z.number().int().min(0).max(2000).default(80),
-    cooldownTurns: z.number().int().min(0).max(20).default(2),
-    allowWithDraft: z.boolean().default(true),
-});
-export type StewardThresholds = z.infer<typeof StewardThresholdsSchema>;
-
-export const DEFAULT_STEWARD_THRESHOLDS: StewardThresholds = {
+export const DEFAULT_STEWARD_THRESHOLDS = {
     minTurns: 2,
     minChars: 80,
     cooldownTurns: 2,
     allowWithDraft: true,
-};
+} as const;
+
+export const StewardThresholdsSchema = z.object({
+    minTurns: z.number().int().min(1).max(20).default(DEFAULT_STEWARD_THRESHOLDS.minTurns),
+    minChars: z.number().int().min(0).max(2000).default(DEFAULT_STEWARD_THRESHOLDS.minChars),
+    cooldownTurns: z.number().int().min(0).max(20).default(DEFAULT_STEWARD_THRESHOLDS.cooldownTurns),
+    allowWithDraft: z.boolean().default(DEFAULT_STEWARD_THRESHOLDS.allowWithDraft),
+});
+export type StewardThresholds = z.infer<typeof StewardThresholdsSchema>;
+
+/**
+ * Explicit default-free patch schema so Zod v4 never materializes inner field
+ * defaults and resets untouched thresholds on partial updates.
+ */
+export const StewardThresholdsPatchSchema = z.object({
+    minTurns: z.number().int().min(1).max(20).optional(),
+    minChars: z.number().int().min(0).max(2000).optional(),
+    cooldownTurns: z.number().int().min(0).max(20).optional(),
+    allowWithDraft: z.boolean().optional(),
+}).strict();
+export type StewardThresholdsPatch = z.infer<typeof StewardThresholdsPatchSchema>;
 
 export const StewardConfigSchema = z.object({
     enabled: z.boolean().default(true),
@@ -57,8 +69,8 @@ export const StewardConfigPatchSchema = z.object({
     engine: StewardEngineSchema.optional(),
     model: z.string().trim().min(1).max(128).optional(),
     effort: StewardEffortSchema.optional(),
-    thresholds: StewardThresholdsSchema.partial().optional(),
-});
+    thresholds: StewardThresholdsPatchSchema.optional(),
+}).strict();
 export type StewardConfigPatch = z.infer<typeof StewardConfigPatchSchema>;
 
 export const StewardMemoryKindSchema = z.enum(['preference', 'action_grant']);
@@ -107,7 +119,14 @@ export const StewardSuggestionSchema = z.object({
 });
 export type StewardSuggestion = z.infer<typeof StewardSuggestionSchema>;
 
+export const StewardOptionGroupSchema = z.object({
+    key: z.string().min(1).max(256),
+    items: z.array(z.string().trim().min(1).max(400)).min(1).max(12),
+});
+export type StewardOptionGroup = z.infer<typeof StewardOptionGroupSchema>;
+
 export const StewardOptionRecommendationSchema = z.object({
+    optionGroupKey: z.string().min(1).max(256).optional(),
     optionIndex: z.number().int().min(0).max(50),
     optionText: z.string().trim().min(1).max(400),
     basis: z.string().trim().min(1).max(240),
@@ -164,6 +183,9 @@ export type StewardJudgmentRecord = z.infer<typeof StewardJudgmentRecordSchema>;
 export const StewardModelUsageSchema = z.object({
     runs: z.number().int().nonnegative(),
     reportedRuns: z.number().int().nonnegative(),
+    inputReportedRuns: z.number().int().nonnegative().default(0),
+    cachedReportedRuns: z.number().int().nonnegative().default(0),
+    outputReportedRuns: z.number().int().nonnegative().default(0),
     inputTokens: z.number().int().nonnegative(),
     cachedInputTokens: z.number().int().nonnegative(),
     outputTokens: z.number().int().nonnegative(),
@@ -177,6 +199,7 @@ export const StewardUsageBucketSchema = z.object({
     accepted: z.number().int().nonnegative(),
     dismissed: z.number().int().nonnegative(),
     cancelled: z.number().int().nonnegative(),
+    errors: z.number().int().nonnegative().default(0),
     totalDurationMs: z.number().int().nonnegative(),
     byModel: z.record(z.string(), StewardModelUsageSchema),
 });
@@ -197,6 +220,7 @@ export function createEmptyStewardUsageBucket(): StewardUsageBucket {
         accepted: 0,
         dismissed: 0,
         cancelled: 0,
+        errors: 0,
         totalDurationMs: 0,
         byModel: {},
     };
@@ -215,6 +239,7 @@ export const StewardAdviseRequestSchema = z.object({
     turnId: z.string().min(1).max(160),
     currentAgent: z.string().min(1).max(64),
     availableAgents: z.array(StewardTargetAgentSchema).max(6).default([]),
+    canOpenSideChat: z.boolean().default(false),
     projectPath: z.string().max(512).nullable().optional(),
     language: z.string().max(32).optional(),
     turnCount: z.number().int().min(0).max(10000),
@@ -223,6 +248,7 @@ export const StewardAdviseRequestSchema = z.object({
     contextUsagePercent: z.number().min(0).max(100).nullable().optional(),
     recentMessages: z.array(StewardDigestMessageSchema).min(1).max(8),
     options: z.array(z.string().trim().min(1).max(400)).max(12).optional(),
+    optionGroups: z.array(StewardOptionGroupSchema).max(6).optional(),
 });
 export type StewardAdviseRequest = z.infer<typeof StewardAdviseRequestSchema>;
 
@@ -285,6 +311,7 @@ export type StewardRpcRequest = z.infer<typeof StewardRpcRequestSchema>;
 
 export const StewardStateSnapshotSchema = z.object({
     protocolVersion: z.literal(STEWARD_PROTOCOL_VERSION),
+    revision: z.number().int().nonnegative().default(0),
     config: StewardConfigSchema,
     sessionMuted: z.boolean(),
     recentLogs: z.array(StewardJudgmentRecordSchema),

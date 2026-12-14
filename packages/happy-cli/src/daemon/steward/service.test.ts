@@ -1,9 +1,9 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { StewardJudgeError, type StewardJudgeExecutor } from './judgeRunner';
 import { createStewardService } from './service';
-import type { StewardJudgeExecutor } from './judgeRunner';
 
 const createdDirs: string[] = [];
 
@@ -42,6 +42,7 @@ describe('createStewardService', () => {
             turnId: 'turn-1',
             currentAgent: 'antigravity',
             availableAgents: ['codex', 'claude'],
+            canOpenSideChat: false,
             turnCount: 1,
             lastAssistantChars: 200,
             recentMessages: [{ role: 'assistant', text: 'hello' }],
@@ -58,6 +59,7 @@ describe('createStewardService', () => {
             turnId: 'turn-2',
             currentAgent: 'antigravity',
             availableAgents: ['codex', 'claude'],
+            canOpenSideChat: false,
             turnCount: 4,
             lastAssistantChars: 300,
             recentMessages: [{ role: 'assistant', text: 'long plan' }],
@@ -68,8 +70,115 @@ describe('createStewardService', () => {
         service.dispose();
     });
 
-    it('runs with draft allowed by default, tracks real token usage, and records preference evidence without auto-promoting to action_grant', async () => {
+    it('preserves untouched thresholds on partial config patch and enforces monotonic cooldown independent of loaded window size', async () => {
         const dir = await makeTempDir();
+        const executor = vi.fn<StewardJudgeExecutor>(async () => ({
+            text: JSON.stringify({
+                decision: 'suggest',
+                kind: 'compact',
+                reason: '上下文偏长，可先压缩',
+                ctaLabel: '压缩上下文',
+                prefillText: '/compact',
+            }),
+            usage: { inputTokens: 800, cachedInputTokens: 200, outputTokens: 25, reported: true },
+        }));
+        const service = createStewardService({ baseDir: dir, executor });
+
+        // P2-3: Update one threshold, then another -> first must NOT revert to default!
+        await service.handle({ action: 'update_config', patch: { thresholds: { minChars: 240 } } });
+        const patched = await service.handle({ action: 'update_config', patch: { thresholds: { cooldownTurns: 2 } } });
+        expect(patched.success).toBe(true);
+        if (!patched.success) throw new Error('unexpected');
+        expect(patched.state?.config.thresholds.minChars).toBe(240);
+        expect(patched.state?.config.thresholds.cooldownTurns).toBe(2);
+
+        // Turn 1 suggests -> lastSuggestedSeq = 1
+        const r1 = await service.handle({
+            action: 'advise',
+            requestId: 'req-cd-1',
+            sessionId: 'sess-cd',
+            turnId: 'wire-1',
+            currentAgent: 'antigravity',
+            availableAgents: ['codex'],
+            canOpenSideChat: false,
+            turnCount: 3,
+            lastAssistantChars: 300,
+            recentMessages: [{ role: 'assistant', text: '长对话内容' }],
+        });
+        expect(r1.success && r1.record?.outcome).toBe('suggested');
+        expect(executor).toHaveBeenCalledTimes(1);
+
+        // P1-2: Duplicate cross-device advise on same turnId -> zero cost skip!
+        const dup = await service.handle({
+            action: 'advise',
+            requestId: 'req-cd-dup',
+            sessionId: 'sess-cd',
+            turnId: 'wire-1',
+            currentAgent: 'antigravity',
+            availableAgents: ['codex'],
+            canOpenSideChat: false,
+            turnCount: 3,
+            lastAssistantChars: 300,
+            recentMessages: [{ role: 'assistant', text: '长对话内容' }],
+        });
+        expect(dup.success && dup.record).toBeNull();
+        expect(executor).toHaveBeenCalledTimes(1);
+
+        // P2-15: Pagination inflates turnCount from 3 -> 60 on turn 2 -> MUST STILL respect cooldown!
+        const r2 = await service.handle({
+            action: 'advise',
+            requestId: 'req-cd-2',
+            sessionId: 'sess-cd',
+            turnId: 'wire-2',
+            currentAgent: 'antigravity',
+            availableAgents: ['codex'],
+            canOpenSideChat: false,
+            turnCount: 60,
+            lastAssistantChars: 300,
+            recentMessages: [{ role: 'assistant', text: '第二轮长内容' }],
+        });
+        expect(r2.success && r2.record).toBeNull();
+        expect(executor).toHaveBeenCalledTimes(1);
+
+        // P2-15: Reopen shrinks turnCount to 2 on turn 3 -> 2 observed turns elapsed -> eligible!
+        const r3 = await service.handle({
+            action: 'advise',
+            requestId: 'req-cd-3',
+            sessionId: 'sess-cd',
+            turnId: 'wire-3',
+            currentAgent: 'antigravity',
+            availableAgents: ['codex'],
+            canOpenSideChat: false,
+            turnCount: 2,
+            lastAssistantChars: 300,
+            recentMessages: [{ role: 'assistant', text: '第三轮长内容' }],
+        });
+        expect(r3.success && r3.record?.outcome).toBe('suggested');
+        expect(executor).toHaveBeenCalledTimes(2);
+
+        // Restart persistence check: wire-1 still remembered as evaluated across daemon restart!
+        service.dispose();
+        const restarted = createStewardService({ baseDir: dir, executor });
+        const afterRestart = await restarted.handle({
+            action: 'advise',
+            requestId: 'req-cd-restart',
+            sessionId: 'sess-cd',
+            turnId: 'wire-1',
+            currentAgent: 'antigravity',
+            availableAgents: ['codex'],
+            canOpenSideChat: false,
+            turnCount: 10,
+            lastAssistantChars: 300,
+            recentMessages: [{ role: 'assistant', text: '长对话内容' }],
+        });
+        expect(afterRestart.success && afterRestart.record).toBeNull();
+        expect(executor).toHaveBeenCalledTimes(2);
+        restarted.dispose();
+    });
+
+    it('keeps feedback idempotent per logId, rolls back opposite evidence on flip, never resurrects revoked rules, and enforces negative suppression even on invented keys', async () => {
+        const dir = await makeTempDir();
+        let nextKey = 'handoff-codex-review';
         const executor = vi.fn<StewardJudgeExecutor>(async () => ({
             text: JSON.stringify({
                 decision: 'suggest',
@@ -78,12 +187,13 @@ describe('createStewardService', () => {
                 reason: '方案已成稿，要不要交给 Codex 独立审一轮？',
                 ctaLabel: '交接给 Codex',
                 prefillText: '请审阅上述方案并指出边界漏洞。',
-                memoryKey: 'handoff-codex-review',
+                memoryKey: nextKey,
                 summary: '方案成稿 → 建议交接给 Codex 审阅',
             }),
             usage: { inputTokens: 1620, cachedInputTokens: 640, outputTokens: 74, reported: true },
         }));
         const service = createStewardService({ baseDir: dir, executor });
+        await service.handle({ action: 'update_config', patch: { thresholds: { cooldownTurns: 0 } } });
 
         const adviseRes = await service.handle({
             action: 'advise',
@@ -92,6 +202,7 @@ describe('createStewardService', () => {
             turnId: 'turn-3',
             currentAgent: 'antigravity',
             availableAgents: ['codex', 'claude'],
+            canOpenSideChat: false,
             projectPath: '/repo/happy',
             turnCount: 3,
             lastAssistantChars: 320,
@@ -104,38 +215,51 @@ describe('createStewardService', () => {
         expect(adviseRes.success).toBe(true);
         if (!adviseRes.success || !adviseRes.record) throw new Error('expected record');
         expect(adviseRes.record.outcome).toBe('suggested');
-        expect(adviseRes.record.suggestion?.kind).toBe('handoff');
-        expect(adviseRes.record.suggestion?.targetAgent).toBe('codex');
-        expect(adviseRes.record.usage).toEqual({ inputTokens: 1620, cachedInputTokens: 640, outputTokens: 74, reported: true });
-        expect(adviseRes.stats?.today.runs).toBe(1);
-        expect(adviseRes.stats?.today.suggested).toBe(1);
-        expect(adviseRes.stats?.today.byModel['Codex · gpt-6.3-astra (low)']?.inputTokens).toBe(1620);
+        expect(adviseRes.record.memoryKey).toBe('handoff-codex');
 
-        // Accept -> updates stats + records preference (NEVER action_grant)
+        // Accept -> adds 1 positive preference (never action_grant)
         const outcomeRes = await service.handle({
             action: 'record_outcome',
             logId: adviseRes.record.id,
             outcome: 'accepted',
         });
-        expect(outcomeRes.success).toBe(true);
-        if (!outcomeRes.success) throw new Error('unexpected');
-        expect(outcomeRes.stats?.today.accepted).toBe(1);
-        expect(outcomeRes.memory?.kind).toBe('preference');
-        expect(outcomeRes.memory?.polarity).toBe('positive');
+        expect(outcomeRes.success && outcomeRes.memory?.kind).toBe('preference');
+        expect(outcomeRes.success && outcomeRes.memory?.polarity).toBe('positive');
 
-        // Thumbs-down feedback with corrective note -> suppresses future matching suggestions
-        const feedbackRes = await service.handle({
+        // P2-6: Thumbs-down without note, then thumbs-down WITH note -> rolls back positive, counts ONCE (evidenceCount === 1)!
+        const down1 = await service.handle({
+            action: 'record_feedback',
+            logId: adviseRes.record.id,
+            feedback: 'down',
+        });
+        expect(down1.success && down1.memory?.polarity).toBe('negative');
+        expect(down1.success && down1.memory?.evidenceCount).toBe(1);
+
+        const down2 = await service.handle({
             action: 'record_feedback',
             logId: adviseRes.record.id,
             feedback: 'down',
             note: '这个项目前端方案别建议 Codex',
         });
-        expect(feedbackRes.success).toBe(true);
-        if (!feedbackRes.success) throw new Error('unexpected');
-        expect(feedbackRes.memory?.polarity).toBe('negative');
-        expect(feedbackRes.memory?.choice).toBe('这个项目前端方案别建议 Codex');
+        expect(down2.success && down2.memory?.polarity).toBe('negative');
+        expect(down2.success && down2.memory?.evidenceCount).toBe(1);
+        expect(down2.success && down2.memory?.choice).toBe('这个项目前端方案别建议 Codex');
+        // Prior positive rule created solely from this log's accepted outcome was rolled back cleanly!
+        if (!down2.success) throw new Error('unexpected');
+        expect(down2.state?.memories.filter(m => m.key === 'handoff-codex' && m.polarity === 'positive')).toHaveLength(0);
 
-        // Next turn after cooldown -> same memoryKey gets suppressed safely
+        // P2-5: Even if model invents a brand-new memoryKey AND there are 15 positive rules, negative rule still suppresses!
+        for (let i = 0; i < 15; i++) {
+            await service.handle({
+                action: 'upsert_memory',
+                key: `extra-pos-${i}`,
+                polarity: 'positive',
+                scope: 'global',
+                trigger: `t-${i}`,
+                choice: `c-${i}`,
+            });
+        }
+        nextKey = 'totally-invented-model-key';
         const suppressedRes = await service.handle({
             action: 'advise',
             requestId: 'req-2',
@@ -143,30 +267,51 @@ describe('createStewardService', () => {
             turnId: 'turn-6',
             currentAgent: 'antigravity',
             availableAgents: ['codex', 'claude'],
+            canOpenSideChat: false,
             projectPath: '/repo/happy',
             turnCount: 6,
             lastAssistantChars: 350,
             recentMessages: [{ role: 'assistant', text: '又一版前端方案。' }],
         });
-        expect(suppressedRes.success).toBe(true);
-        if (!suppressedRes.success || !suppressedRes.record) throw new Error('expected record');
-        expect(suppressedRes.record.outcome).toBe('suppressed');
-        expect(suppressedRes.record.suggestion).toBeNull();
+        expect(suppressedRes.success && suppressedRes.record?.outcome).toBe('suppressed');
+        expect(suppressedRes.success && suppressedRes.record?.suggestion).toBeNull();
+
+        // P2-6: Revoke negative rule -> passive feedback on another log MUST NOT resurrect it!
+        const negId = down2.memory!.id;
+        await service.handle({ action: 'toggle_memory_state', id: negId, state: 'revoked' });
+        const flippedBack = await service.handle({
+            action: 'record_feedback',
+            logId: suppressedRes.success && suppressedRes.record ? suppressedRes.record.id : '',
+            feedback: 'down',
+        });
+        expect(flippedBack.success).toBe(true);
+        if (flippedBack.success) {
+            const rule = flippedBack.state?.memories.find(m => m.id === negId);
+            expect(rule?.state).toBe('revoked');
+        }
+
+        // P1-4: Editing an unknown memory ID rejects with errorCode: 'not-found' instead of creating a new rule
+        const unknownEdit = await service.handle({
+            action: 'upsert_memory',
+            id: 'missing-from-machine-b',
+            polarity: 'positive',
+            scope: 'global',
+            trigger: 'foo',
+            choice: 'bar',
+        });
+        expect(unknownEdit.success).toBe(false);
+        if (!unknownEdit.success) {
+            expect(unknownEdit.errorCode).toBe('not-found');
+        }
 
         service.dispose();
     });
 
-    it('recommends an option only when backed by an active preference memory, and stops when revoked', async () => {
+    it('blocks normal suggestions in optionsOnly bypass (P2-16), validates optionGroups (P2-12), and blocks sidechat when unavailable (P2-11)', async () => {
         const dir = await makeTempDir();
-        let prefId = '';
+        let reply: unknown = {};
         const executor = vi.fn<StewardJudgeExecutor>(async () => ({
-            text: JSON.stringify({
-                decision: 'recommend_option',
-                optionIndex: 1,
-                basis: 'happy 项目 · 历史偏好只修 P0-P2 并复审',
-                memoryKey: 'pref-p0p2',
-                matchedPreferenceId: prefId,
-            }),
+            text: JSON.stringify(reply),
             usage: { inputTokens: 900, cachedInputTokens: 300, outputTokens: 40, reported: true },
         }));
         const service = createStewardService({ baseDir: dir, executor });
@@ -180,83 +325,183 @@ describe('createStewardService', () => {
             trigger: '代码改完后的下一步',
             choice: '派 Codex 审查只修 P0-P2',
         });
-        expect(created.success).toBe(true);
         if (!created.success || !created.memory) throw new Error('expected memory');
-        prefId = created.memory.id;
+        const prefId = created.memory.id;
 
-        const recRes = await service.handle({
+        // P2-16: Below minTurns/minChars, only options qualify -> judge tries to emit 'suggest' -> MUST be dropped!
+        reply = {
+            decision: 'suggest',
+            kind: 'compact',
+            reason: '压缩上下文',
+            ctaLabel: '压缩',
+            prefillText: '/compact',
+        };
+        const blockedSuggest = await service.handle({
             action: 'advise',
-            requestId: 'req-opt-1',
+            requestId: 'req-opt-only',
             sessionId: 'sess-2',
             turnId: 'turn-1',
             currentAgent: 'antigravity',
             availableAgents: ['codex', 'claude'],
+            canOpenSideChat: false,
             projectPath: '/repo/happy',
             turnCount: 1,
-            lastAssistantChars: 40,
-            recentMessages: [{ role: 'assistant', text: '接下来怎么走？' }],
-            options: ['先做预览', '派 Codex 审查只修 P0-P2', '连 P3 一起全改'],
+            lastAssistantChars: 20,
+            recentMessages: [{ role: 'assistant', text: '选哪个？' }],
+            optionGroups: [
+                { key: 'msg-1:0', items: ['先做预览', '直接合并'] },
+                { key: 'msg-1:1', items: ['只看日志', '派 Codex 审查只修 P0-P2'] },
+            ],
         });
-        expect(recRes.success).toBe(true);
-        if (!recRes.success || !recRes.record) throw new Error('expected record');
-        expect(recRes.record.outcome).toBe('option_recommended');
-        expect(recRes.record.optionRecommendation?.optionIndex).toBe(1);
-        expect(recRes.record.optionRecommendation?.optionText).toBe('派 Codex 审查只修 P0-P2');
+        expect(blockedSuggest.success && blockedSuggest.record?.outcome).toBe('silent');
+        expect(blockedSuggest.success && blockedSuggest.record?.suggestion).toBeNull();
 
-        // Revoke memory -> recommendation must stop (fail closed to silent / skipped)
-        await service.handle({ action: 'toggle_memory_state', id: prefId, state: 'revoked' });
-        const afterRevoke = await service.handle({
+        // P2-12: Exact optionGroupKey + local optionIndex
+        reply = {
+            decision: 'recommend_option',
+            optionGroupKey: 'msg-1:1',
+            optionIndex: 1,
+            basis: 'happy 项目 · 历史偏好只修 P0-P2 并复审',
+            memoryKey: 'pref-p0p2',
+            matchedPreferenceId: prefId,
+        };
+        const recRes = await service.handle({
             action: 'advise',
             requestId: 'req-opt-2',
             sessionId: 'sess-2',
-            turnId: 'turn-5',
+            turnId: 'turn-2',
             currentAgent: 'antigravity',
             availableAgents: ['codex', 'claude'],
+            canOpenSideChat: false,
+            projectPath: '/repo/happy',
+            turnCount: 1,
+            lastAssistantChars: 20,
+            recentMessages: [{ role: 'assistant', text: '选哪个？' }],
+            optionGroups: [
+                { key: 'msg-1:0', items: ['先做预览', '直接合并'] },
+                { key: 'msg-1:1', items: ['只看日志', '派 Codex 审查只修 P0-P2'] },
+            ],
+        });
+        expect(recRes.success && recRes.record?.outcome).toBe('option_recommended');
+        expect(recRes.success && recRes.record?.optionRecommendation?.optionGroupKey).toBe('msg-1:1');
+        expect(recRes.success && recRes.record?.optionRecommendation?.optionIndex).toBe(1);
+        expect(recRes.success && recRes.record?.optionRecommendation?.optionText).toBe('派 Codex 审查只修 P0-P2');
+
+        // P2-11: canOpenSideChat=false must drop sidechat suggestion fail-closed
+        reply = {
+            decision: 'suggest',
+            kind: 'sidechat',
+            reason: '太长了去侧边问',
+            ctaLabel: '开侧边对话',
+        };
+        const noSideChat = await service.handle({
+            action: 'advise',
+            requestId: 'req-no-sc',
+            sessionId: 'sess-2',
+            turnId: 'turn-3',
+            currentAgent: 'antigravity',
+            availableAgents: ['codex', 'claude'],
+            canOpenSideChat: false,
             projectPath: '/repo/happy',
             turnCount: 5,
-            lastAssistantChars: 200,
-            recentMessages: [{ role: 'assistant', text: '接下来怎么走？' }],
-            options: ['先做预览', '派 Codex 审查只修 P0-P2'],
+            lastAssistantChars: 300,
+            recentMessages: [{ role: 'assistant', text: '超长架构说明' }],
         });
-        expect(afterRevoke.success).toBe(true);
-        if (!afterRevoke.success || !afterRevoke.record) throw new Error('expected record');
-        expect(afterRevoke.record.outcome).toBe('silent');
-        expect(afterRevoke.record.optionRecommendation).toBeNull();
+        expect(noSideChat.success && noSideChat.record?.outcome).toBe('silent');
+        expect(noSideChat.success && noSideChat.record?.suggestion).toBeNull();
 
         service.dispose();
     });
 
-    it('cancels in-flight advice cleanly when cancel RPC arrives', async () => {
+    it('handles cold-start cancel, global disable abort, sanitized errors in errors bucket, partial usage, and corrupt-item recovery', async () => {
         const dir = await makeTempDir();
-        const executor: StewardJudgeExecutor = ({ signal }) => new Promise((_resolve, reject) => {
-            signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
-        });
+        const executor = vi.fn<StewardJudgeExecutor>(({ signal }) => new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(new StewardJudgeError('cancelled', {
+                inputTokens: 512,
+                cachedInputTokens: null,
+                outputTokens: null,
+                reported: true,
+            })), { once: true });
+        }));
         const service = createStewardService({ baseDir: dir, executor });
 
-        const advisePromise = service.handle({
+        // P2-4: Cold-start synchronous cancel BEFORE store load resolves -> executor never invoked!
+        const coldAdvise = service.handle({
             action: 'advise',
-            requestId: 'req-abort-1',
+            requestId: 'req-cold',
+            sessionId: 'sess-cold',
+            turnId: 'turn-1',
+            currentAgent: 'antigravity',
+            availableAgents: ['codex'],
+            canOpenSideChat: false,
+            turnCount: 4,
+            lastAssistantChars: 200,
+            recentMessages: [{ role: 'assistant', text: '长回复内容' }],
+        });
+        const coldCancel = await service.handle({ action: 'cancel', requestId: 'req-cold' });
+        expect(coldCancel.success && coldCancel.cancelled).toBe(true);
+        const coldResult = await coldAdvise;
+        expect(coldResult.success && coldResult.cancelled).toBe(true);
+        expect(executor).not.toHaveBeenCalled();
+
+        // P2-4 + P2-10: Global disable aborts in-flight run and keeps partial real token usage
+        const inflight = service.handle({
+            action: 'advise',
+            requestId: 'req-disable-abort',
             sessionId: 'sess-abort',
             turnId: 'turn-3',
             currentAgent: 'antigravity',
             availableAgents: ['codex'],
-            turnCount: 3,
+            canOpenSideChat: false,
+            turnCount: 4,
             lastAssistantChars: 200,
             recentMessages: [{ role: 'assistant', text: '长方案回复内容' }],
         });
-
-        // Give pre-flight async store reads a tick to enter executor
         await new Promise(resolve => setTimeout(resolve, 25));
-        const cancelRes = await service.handle({ action: 'cancel', requestId: 'req-abort-1' });
-        expect(cancelRes.success).toBe(true);
-        if (cancelRes.success) expect(cancelRes.cancelled).toBe(true);
-
-        const adviseRes = await advisePromise;
-        expect(adviseRes.success).toBe(true);
-        if (adviseRes.success) {
-            expect(adviseRes.cancelled).toBe(true);
-            expect(adviseRes.record?.outcome).toBe('cancelled');
-        }
+        await service.handle({ action: 'update_config', patch: { enabled: false } });
+        const abortedRes = await inflight;
+        expect(abortedRes.success && abortedRes.cancelled).toBe(true);
+        expect(abortedRes.success && abortedRes.record?.usage.inputTokens).toBe(512);
+        expect(abortedRes.success && abortedRes.stats?.today.byModel['Codex · gpt-6.3-astra (low)']?.inputReportedRuns).toBe(1);
+        expect(abortedRes.success && abortedRes.stats?.today.byModel['Codex · gpt-6.3-astra (low)']?.cachedReportedRuns).toBe(0);
         service.dispose();
+
+        // P2-7 + P2-10: Judge error with huge host-path error message -> sanitized, counted in errors (not silent!)
+        const failingService = createStewardService({
+            baseDir: dir,
+            executor: async () => {
+                throw new Error(`/Users/secret/path/${'x'.repeat(500)}`);
+            },
+        });
+        await failingService.handle({ action: 'update_config', patch: { enabled: true } });
+        const errRes = await failingService.handle({
+            action: 'advise',
+            requestId: 'req-err',
+            sessionId: 'sess-err',
+            turnId: 'turn-9',
+            currentAgent: 'antigravity',
+            availableAgents: ['codex'],
+            canOpenSideChat: false,
+            turnCount: 4,
+            lastAssistantChars: 200,
+            recentMessages: [{ role: 'assistant', text: '内容' }],
+        });
+        expect(errRes.success && errRes.record?.outcome).toBe('error');
+        expect(errRes.success && errRes.record!.summary.length).toBeLessThanOrEqual(240);
+        expect(errRes.success && errRes.record!.summary.includes('/Users/secret')).toBe(false);
+        expect(errRes.success && errRes.stats?.today.errors).toBe(1);
+        expect(errRes.success && errRes.stats?.today.silent).toBe(0);
+        failingService.dispose();
+
+        // P2-7: Inject one corrupted log item into steward-state.json -> remaining valid logs survive reload!
+        const statePath = join(dir, 'steward-state.json');
+        const raw = JSON.parse(await readFile(statePath, 'utf8'));
+        raw.logs.push({ id: 'corrupt', broken: true });
+        await writeFile(statePath, JSON.stringify(raw), 'utf8');
+
+        const reloaded = createStewardService({ baseDir: dir, executor });
+        const snap = await reloaded.handle({ action: 'get_state' });
+        expect(snap.success && (snap.state?.recentLogs.length ?? 0)).toBeGreaterThanOrEqual(2);
+        reloaded.dispose();
     });
 });

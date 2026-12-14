@@ -39,6 +39,7 @@ function outcomeLabel(outcome: StewardJudgmentRecord['outcome']): string {
 
 function formatTotalTokens(record: StewardJudgmentRecord): string | null {
     if (!record.usage.reported) return null;
+    if (record.usage.inputTokens === null && record.usage.outputTokens === null) return null;
     const total = (record.usage.inputTokens ?? 0) + (record.usage.outputTokens ?? 0);
     return `${total.toLocaleString()} tok`;
 }
@@ -58,15 +59,18 @@ export const StewardContextMenuSection = React.memo(function StewardContextMenuS
     const visibleLogs = props.recentLogs.slice(0, 4);
     const activeInSession = props.config.enabled && !props.sessionMuted;
 
-    const handleThumbUp = (logId: string) => {
-        setDownNoteLogId(prev => (prev === logId ? null : prev));
-        void props.onRateLog(logId, 'up');
+    const handleThumbUp = (log: StewardJudgmentRecord) => {
+        setDownNoteLogId(prev => (prev === log.id ? null : prev));
+        if (log.feedback === 'up') return;
+        void props.onRateLog(log.id, 'up');
     };
 
-    const handleThumbDown = (logId: string) => {
-        setDownNoteLogId(logId);
-        setDownNoteText('');
-        void props.onRateLog(logId, 'down');
+    const handleThumbDown = (log: StewardJudgmentRecord) => {
+        setDownNoteLogId(log.id);
+        setDownNoteText(log.feedbackNote ?? '');
+        if (log.feedback !== 'down') {
+            void props.onRateLog(log.id, 'down');
+        }
     };
 
     const submitDownNote = (logId: string) => {
@@ -161,7 +165,7 @@ export const StewardContextMenuSection = React.memo(function StewardContextMenuS
                                                 testID={`steward-log-up-${log.id}`}
                                                 accessibilityRole="button"
                                                 accessibilityLabel={t('steward.thumbsUp')}
-                                                onPress={() => handleThumbUp(log.id)}
+                                                onPress={() => handleThumbUp(log)}
                                                 style={({ pressed }) => [
                                                     styles.thumbBtn,
                                                     log.feedback === 'up' && styles.thumbBtnActive,
@@ -178,7 +182,7 @@ export const StewardContextMenuSection = React.memo(function StewardContextMenuS
                                                 testID={`steward-log-down-${log.id}`}
                                                 accessibilityRole="button"
                                                 accessibilityLabel={t('steward.thumbsDown')}
-                                                onPress={() => handleThumbDown(log.id)}
+                                                onPress={() => handleThumbDown(log)}
                                                 style={({ pressed }) => [
                                                     styles.thumbBtn,
                                                     log.feedback === 'down' && styles.thumbBtnActive,

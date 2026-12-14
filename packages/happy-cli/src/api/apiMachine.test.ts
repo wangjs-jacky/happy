@@ -499,6 +499,9 @@ describe('ApiMachineClient socket reconnection', () => {
                 error: 'Invalid steward request',
                 errorCode: 'invalid-request',
             });
+            // Withdrawing steward handler clears capability advertisement symmetrically (P2-13)
+            client.setRPCHandlers({ spawnSession: vi.fn(), stopSession: vi.fn(), requestShutdown: vi.fn() });
+            expect(machine.metadata?.steward).toBeUndefined();
         } finally { client.shutdown(); }
     });
 

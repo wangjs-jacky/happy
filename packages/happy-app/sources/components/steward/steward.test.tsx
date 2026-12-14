@@ -8,19 +8,33 @@ import {
     STEWARD_PROTOCOL_VERSION,
     createEmptyStewardUsageBucket,
     type StewardJudgmentRecord,
+    type StewardStateSnapshot,
 } from '@slopus/happy-wire';
-import { StewardSuggestionCapsule } from './StewardSuggestionCapsule';
-import { StewardContextMenuSection } from './StewardContextMenuSection';
-import {
-    applyStewardRecordUpdate,
-    applyStewardSnapshot,
-    getStewardMachineCache,
-    resetStewardStore,
-} from '@/sync/stewardStore';
+import type { Message } from '@/sync/typesMessage';
+
+const mockApi = vi.hoisted(() => ({
+    fetchStewardState: vi.fn(),
+    updateStewardConfig: vi.fn(),
+    upsertStewardMemory: vi.fn(),
+    toggleStewardMemoryState: vi.fn(),
+    deleteStewardMemory: vi.fn(),
+    isMachineStewardSupported: vi.fn((_machineId?: string | null) => true),
+    findActiveStewardMachineId: vi.fn((preferred?: string | null) => preferred ?? 'm-a'),
+    useStewardCapabilityVersion: vi.fn(() => 0),
+}));
+
+const mockStorageState = vi.hoisted(() => ({
+    machines: {
+        'm-a': { id: 'm-a', active: true, metadata: { host: 'mac-a', steward: 1 }, metadataVersion: 1, daemonState: null, daemonStateVersion: 1 },
+        'm-b': { id: 'm-b', active: true, metadata: { host: 'mac-b', steward: 1 }, metadataVersion: 1, daemonState: null, daemonStateVersion: 1 },
+    } as Record<string, any>,
+}));
 
 vi.mock('react-native', () => ({
+    ActivityIndicator: (props: any) => React.createElement('ActivityIndicator', props),
     Platform: { OS: 'web', select: (map: Record<string, unknown>) => map.web ?? map.default },
     Pressable: (props: any) => React.createElement('Pressable', props, props.children),
+    ScrollView: (props: any) => React.createElement('ScrollView', props, props.children),
     Text: (props: any) => React.createElement('Text', props, props.children),
     TextInput: (props: any) => React.createElement('TextInput', props),
     View: (props: any) => React.createElement('View', props, props.children),
@@ -40,6 +54,7 @@ vi.mock('react-native-unistyles', () => ({
                 textSecondary: '#857566',
                 textLink: '#3e84b0',
                 textDestructive: '#ff3b30',
+                button: { primary: { background: '#000', tint: '#fff' } },
                 shadow: { color: '#000', opacity: 0.1 },
             },
         },
@@ -58,6 +73,7 @@ vi.mock('react-native-unistyles', () => ({
                 textSecondary: '#857566',
                 textLink: '#3e84b0',
                 textDestructive: '#ff3b30',
+                button: { primary: { background: '#000', tint: '#fff' } },
                 shadow: { color: '#000', opacity: 0.1 },
             },
         }) : factory),
@@ -67,14 +83,81 @@ vi.mock('react-native-unistyles', () => ({
 vi.mock('@expo/vector-icons', () => ({ Ionicons: (props: any) => React.createElement('Ionicons', props) }));
 vi.mock('@/components/codingAgents/CodingAgentIcon', () => ({ CodingAgentIcon: (props: any) => React.createElement('CodingAgentIcon', props) }));
 vi.mock('@/components/Switch', () => ({ Switch: (props: any) => React.createElement('Switch', props) }));
+vi.mock('@/components/Item', () => ({ Item: (props: any) => React.createElement('Item', props, props.rightElement) }));
+vi.mock('@/components/ItemGroup', () => ({ ItemGroup: (props: any) => React.createElement('ItemGroup', props, props.children) }));
+vi.mock('@/components/ItemList', () => ({ ItemList: (props: any) => React.createElement('ItemList', props, props.children) }));
 vi.mock('@/constants/Typography', () => ({ Typography: { default: () => ({}), mono: () => ({}) } }));
-vi.mock('@/text', () => ({ t: (key: string) => key }));
+vi.mock('@/text', () => ({
+    t: (key: string, params?: Record<string, unknown>) => (params ? `${key}:${JSON.stringify(params)}` : key),
+    getCurrentLanguage: () => 'zh-Hans',
+}));
+vi.mock('@/auth/accountRuntime', () => ({
+    getRuntimeAccountSelection: () => ({ key: 'acct-1', generation: 1, serverUrl: 'https://test' }),
+    assertAccountRuntime: () => undefined,
+}));
+vi.mock('@/sync/storage', () => ({
+    storage: Object.assign(
+        (selector: (state: any) => any) => selector(mockStorageState),
+        { getState: () => mockStorageState },
+    ),
+    useSocketStatus: () => ({ status: 'connected' }),
+}));
+vi.mock('@/sync/sync', () => ({
+    sync: {
+        getMessageWireId: () => null,
+        getMessageWireBlockKey: () => null,
+    },
+}));
+vi.mock('@/sync/apiSteward', () => ({
+    fetchStewardState: (...args: any[]) => mockApi.fetchStewardState(...args),
+    updateStewardConfig: (...args: any[]) => mockApi.updateStewardConfig(...args),
+    upsertStewardMemory: (...args: any[]) => mockApi.upsertStewardMemory(...args),
+    toggleStewardMemoryState: (...args: any[]) => mockApi.toggleStewardMemoryState(...args),
+    deleteStewardMemory: (...args: any[]) => mockApi.deleteStewardMemory(...args),
+    isMachineStewardSupported: (machineId?: string | null) => mockApi.isMachineStewardSupported(machineId),
+    findActiveStewardMachineId: (preferred?: string | null) => mockApi.findActiveStewardMachineId(preferred),
+    useStewardCapabilityVersion: () => mockApi.useStewardCapabilityVersion(),
+    adviseSteward: vi.fn(),
+    cancelStewardAdvise: vi.fn(),
+    recordStewardFeedback: vi.fn(),
+    recordStewardOutcome: vi.fn(),
+    setStewardSessionMute: vi.fn(),
+}));
+
+import { StewardSuggestionCapsule } from './StewardSuggestionCapsule';
+import { StewardContextMenuSection } from './StewardContextMenuSection';
+import { StewardSettingsManager } from './StewardSettingsManager';
+import { buildConversationSummary, extractOptionGroupsFromMarkdown } from '@/hooks/useSessionSteward';
+import {
+    applyStewardRecordUpdate,
+    applyStewardSnapshot,
+    getStewardMachineCache,
+    resetStewardStore,
+} from '@/sync/stewardStore';
 
 let renderer: TestRenderer.ReactTestRenderer | null = null;
+
+function makeSnapshot(overrides: Partial<StewardStateSnapshot> = {}): StewardStateSnapshot {
+    return {
+        protocolVersion: STEWARD_PROTOCOL_VERSION,
+        revision: 1,
+        config: { ...DEFAULT_STEWARD_CONFIG, thresholds: { ...DEFAULT_STEWARD_CONFIG.thresholds } },
+        sessionMuted: false,
+        recentLogs: [],
+        memories: [],
+        stats: {
+            today: createEmptyStewardUsageBucket(),
+            last7d: createEmptyStewardUsageBucket(),
+            all: createEmptyStewardUsageBucket(),
+        },
+        ...overrides,
+    };
+}
 
 beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     resetStewardStore();
+    vi.clearAllMocks();
 });
 
 afterEach(() => {
@@ -143,7 +226,7 @@ describe('StewardContextMenuSection (+ menu integration)', () => {
         usage: { inputTokens: 1500, cachedInputTokens: 500, outputTokens: 60, reported: true },
     };
 
-    it('supports session mute, expands recent logs for thumbs up/down + note, and opens settings', () => {
+    it('supports session mute, expands recent logs for thumbs up/down + note, avoids redundant repeat votes, and opens settings', () => {
         const onToggleSessionMute = vi.fn();
         const onRateLog = vi.fn();
         const onOpenSettings = vi.fn();
@@ -164,22 +247,18 @@ describe('StewardContextMenuSection (+ menu integration)', () => {
             );
         });
 
-        // Logs collapsed by default to keep + menu compact
         expect(renderer!.root.findAllByProps({ testID: 'steward-menu-logs-list' })).toHaveLength(0);
 
-        // Expand recent logs
         act(() => {
             renderer!.root.findByProps({ testID: 'steward-menu-toggle-logs' }).props.onPress();
         });
         expect(renderer!.root.findByProps({ testID: 'steward-log-item-log-1' })).toBeTruthy();
 
-        // Thumbs up
         act(() => {
             renderer!.root.findByProps({ testID: 'steward-log-up-log-1' }).props.onPress();
         });
         expect(onRateLog).toHaveBeenCalledWith('log-1', 'up');
 
-        // Thumbs down + optional corrective note
         act(() => {
             renderer!.root.findByProps({ testID: 'steward-log-down-log-1' }).props.onPress();
         });
@@ -192,7 +271,27 @@ describe('StewardContextMenuSection (+ menu integration)', () => {
         });
         expect(onRateLog).toHaveBeenLastCalledWith('log-1', 'down', '前端别推 Codex');
 
-        // Open Settings dismisses + menu cleanly
+        // Re-render with log already marked down -> tapping down opens note editor WITHOUT firing redundant RPC (P2-6)
+        onRateLog.mockClear();
+        act(() => {
+            renderer!.update(
+                <StewardContextMenuSection
+                    config={DEFAULT_STEWARD_CONFIG}
+                    sessionMuted={false}
+                    checking={false}
+                    recentLogs={[{ ...sampleLog, feedback: 'down', feedbackNote: '前端别推 Codex' }]}
+                    onToggleSessionMute={onToggleSessionMute}
+                    onRateLog={onRateLog}
+                    onOpenSettings={onOpenSettings}
+                    onBeforeAction={onBeforeAction}
+                />,
+            );
+        });
+        act(() => {
+            renderer!.root.findByProps({ testID: 'steward-log-down-log-1' }).props.onPress();
+        });
+        expect(onRateLog).not.toHaveBeenCalled();
+
         act(() => {
             renderer!.root.findByProps({ testID: 'steward-menu-open-settings' }).props.onPress();
         });
@@ -201,21 +300,78 @@ describe('StewardContextMenuSection (+ menu integration)', () => {
     });
 });
 
-describe('stewardStore', () => {
-    it('tracks snapshots, per-session mute, and live judgment record updates', () => {
-        applyStewardSnapshot('m-1', {
-            protocolVersion: STEWARD_PROTOCOL_VERSION,
-            config: DEFAULT_STEWARD_CONFIG,
-            sessionMuted: true,
-            recentLogs: [],
-            memories: [],
-            stats: {
-                today: createEmptyStewardUsageBucket(),
-                last7d: createEmptyStewardUsageBucket(),
-                all: createEmptyStewardUsageBucket(),
-            },
-        }, 'sess-a');
+describe('buildConversationSummary & extractOptionGroupsFromMarkdown (P1-1, P2-12)', () => {
+    it('reads NEWEST-FIRST messages from index 0, skips thinking rows, and reverses digest into chronological order', () => {
+        const newestFirst: Message[] = [
+            { kind: 'agent-text', id: 'thinking-top', localId: null, createdAt: 500, text: 'internal thought', isThinking: true },
+            { kind: 'agent-text', id: 'a-newest', localId: null, createdAt: 400, text: '最新方案回复\n\n<options>\n<option>一</option>\n<option>二</option>\n</options>' },
+            { kind: 'user-text', id: 'u-2', localId: null, createdAt: 300, text: '第二问', displayText: '第二问' },
+            { kind: 'agent-text', id: 'a-older', localId: null, createdAt: 200, text: '旧回复' },
+            { kind: 'user-text', id: 'u-1', localId: null, createdAt: 100, text: '第一问', displayText: '第一问' },
+        ];
+        const summary = buildConversationSummary(newestFirst, msg => ({
+            stableTurnId: `wire:${msg.id}`,
+            optionKey: `opt:${msg.id}`,
+        }));
 
+        expect(summary.latestAssistantId).toBe('a-newest');
+        expect(summary.latestStableTurnId).toBe('wire:a-newest');
+        expect(summary.turnCount).toBe(2);
+        expect(summary.recentMessages.map(m => `${m.role}:${m.text}`)).toEqual([
+            'user:第一问',
+            'assistant:旧回复',
+            'user:第二问',
+            'assistant:最新方案回复',
+        ]);
+        expect(summary.latestOptionGroups).toEqual([
+            { key: 'opt:a-newest:1', items: ['一', '二'] },
+        ]);
+    });
+
+    it('returns null latestAssistantId when the newest message at index 0 is from the user', () => {
+        const newestFirst: Message[] = [
+            { kind: 'user-text', id: 'u-newest', localId: null, createdAt: 300, text: '刚发的新问题', displayText: '刚发的新问题' },
+            { kind: 'agent-text', id: 'a-prev', localId: null, createdAt: 200, text: '上一轮回答' },
+        ];
+        const summary = buildConversationSummary(newestFirst);
+        expect(summary.latestAssistantId).toBeNull();
+        expect(summary.latestStableTurnId).toBeNull();
+    });
+
+    it('extracts multiple <options> groups with exact MarkdownView responseKey indices', () => {
+        const md = [
+            '第一题？',
+            '',
+            '<options>\n<option>A</option>\n<option>B</option>\n</options>',
+            '',
+            '第二题？',
+            '',
+            '<options>\n<option>C</option>\n<option>D</option>\n</options>',
+        ].join('\n');
+        expect(extractOptionGroupsFromMarkdown(md, 'wire')).toEqual([
+            { key: 'wire:1', items: ['A', 'B'] },
+            { key: 'wire:3', items: ['C', 'D'] },
+        ]);
+    });
+});
+
+describe('stewardStore (P2-2)', () => {
+    it('tracks snapshots, ignores stale lower-revision snapshots, and applies live record updates', () => {
+        applyStewardSnapshot('m-1', makeSnapshot({
+            revision: 5,
+            sessionMuted: true,
+            config: { ...DEFAULT_STEWARD_CONFIG, model: 'gpt-6.3-astra', thresholds: { ...DEFAULT_STEWARD_CONFIG.thresholds, minTurns: 4 } },
+        }), 'sess-a');
+
+        // Stale older snapshot (revision 4 < 5) must NOT overwrite revision 5!
+        applyStewardSnapshot('m-1', makeSnapshot({
+            revision: 4,
+            sessionMuted: false,
+            config: { ...DEFAULT_STEWARD_CONFIG, model: 'stale-model', thresholds: { ...DEFAULT_STEWARD_CONFIG.thresholds, minTurns: 2 } },
+        }), 'sess-a');
+
+        expect(getStewardMachineCache('m-1')?.snapshot.revision).toBe(5);
+        expect(getStewardMachineCache('m-1')?.snapshot.config.thresholds.minTurns).toBe(4);
         expect(getStewardMachineCache('m-1')?.sessionMutedById['sess-a']).toBe(true);
 
         applyStewardRecordUpdate('m-1', {
@@ -232,5 +388,95 @@ describe('stewardStore', () => {
             usage: { inputTokens: 900, cachedInputTokens: 200, outputTokens: 25, reported: true },
         });
         expect(getStewardMachineCache('m-1')?.sessionLogsById['sess-a']).toHaveLength(1);
+    });
+});
+
+describe('StewardSettingsManager (P1-4, P2-2, P2-10)', () => {
+    it('closes machine-A preference editor when switching to machine B and serializes rapid stepper clicks without dropping increments', async () => {
+        const ruleA = {
+            id: 'rule-a-1',
+            key: 'k-a',
+            kind: 'preference' as const,
+            polarity: 'positive' as const,
+            scope: 'global' as const,
+            scopeTarget: null,
+            trigger: 'trigger A',
+            choice: 'choice A',
+            state: 'active' as const,
+            evidenceCount: 2,
+            evidenceLabel: '采纳',
+            createdAt: 100,
+            updatedAt: 100,
+        };
+        const snapA = makeSnapshot({
+            revision: 2,
+            memories: [ruleA],
+            stats: {
+                today: {
+                    ...createEmptyStewardUsageBucket(),
+                    runs: 1,
+                    byModel: {
+                        'Codex · gpt-6.3-astra (low)': {
+                            runs: 1,
+                            reportedRuns: 1,
+                            inputReportedRuns: 1,
+                            cachedReportedRuns: 0,
+                            outputReportedRuns: 0,
+                            inputTokens: 420,
+                            cachedInputTokens: 0,
+                            outputTokens: 0,
+                        },
+                    },
+                },
+                last7d: createEmptyStewardUsageBucket(),
+                all: createEmptyStewardUsageBucket(),
+            },
+        });
+        const snapB = makeSnapshot({ revision: 1, memories: [] });
+
+        mockApi.fetchStewardState.mockImplementation(async (machineId: string) => (machineId === 'm-a' ? snapA : snapB));
+        let rev = 2;
+        mockApi.updateStewardConfig.mockImplementation(async (_machineId: string, patch: any) => {
+            rev += 1;
+            return makeSnapshot({
+                revision: rev,
+                memories: [ruleA],
+                config: {
+                    ...DEFAULT_STEWARD_CONFIG,
+                    thresholds: { ...DEFAULT_STEWARD_CONFIG.thresholds, ...(patch.thresholds ?? {}) },
+                },
+            });
+        });
+
+        await act(async () => {
+            renderer = TestRenderer.create(<StewardSettingsManager initialMachineId="m-a" />);
+        });
+
+        // P2-10: Unreported cached/output metrics display '—' instead of '0'
+        const tokenTexts = renderer!.root.findAllByType('Text' as any)
+            .map((node: any): string => String(node.props.children ?? ''))
+            .filter((text: string) => text.includes('steward.tokenBreakdown'));
+        expect(tokenTexts[0]).toContain('"input":"420"');
+        expect(tokenTexts[0]).toContain('"cached":"—"');
+        expect(tokenTexts[0]).toContain('"output":"—"');
+
+        // P2-2: Two rapid stepper clicks on minTurns (2 -> 3 -> 4) must both queue with consecutive values!
+        await act(async () => {
+            renderer!.root.findByProps({ testID: 'steward-minTurns-inc' }).props.onPress();
+            renderer!.root.findByProps({ testID: 'steward-minTurns-inc' }).props.onPress();
+        });
+        expect(mockApi.updateStewardConfig).toHaveBeenNthCalledWith(1, 'm-a', { thresholds: { minTurns: 3 } });
+        expect(mockApi.updateStewardConfig).toHaveBeenNthCalledWith(2, 'm-a', { thresholds: { minTurns: 4 } });
+
+        // P1-4: Open editor for Machine A's rule, then switch to Machine B -> editor MUST close immediately!
+        act(() => {
+            renderer!.root.findByProps({ testID: 'steward-memory-edit-rule-a-1' }).props.onPress();
+        });
+        expect(renderer!.root.findAllByProps({ testID: 'steward-memory-editor' }).length).toBeGreaterThan(0);
+
+        await act(async () => {
+            renderer!.root.findByProps({ testID: 'steward-machine-m-b' }).props.onPress();
+        });
+        expect(renderer!.root.findAllByProps({ testID: 'steward-memory-editor' })).toHaveLength(0);
     });
 });
