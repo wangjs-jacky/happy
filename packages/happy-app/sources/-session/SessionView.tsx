@@ -1311,7 +1311,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     const canOpenStewardSideChat = orcaSplitStageCanOwnStage;
     const openStewardSideChat = React.useCallback((): boolean => {
         if (!canOpenStewardSideChat) return false;
-        openOneClickSidebar('horizontal', false);
+        openOneClickSidebar('horizontal');
         return true;
     }, [canOpenStewardSideChat, openOneClickSidebar]);
 
