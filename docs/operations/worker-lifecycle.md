@@ -19,7 +19,7 @@ Other providers, legacy workers and uncertain identities remain protected. This
 does not impose a total machine-memory limit. Session file/tool RPCs require a
 live executor; dormant sessions wake on user input.
 
-Defaults are one idle hour and ten eligible idle workers. Optional daemon
+Defaults are one idle hour and 25 eligible idle workers. Optional daemon
 settings are `HAPPY_WORKER_IDLE_LIMIT` and worker `HAPPY_WORKER_IDLE_MS`.
 Timeout values must be integers between zero and 2,147,483,647 milliseconds;
 unsupported values use the one-hour default instead of Node's 1ms overflow.

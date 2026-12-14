@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { WorkerIdleLifecycle, selectIdleWorkers } from './workerLifecycle';
+import { WorkerIdleLifecycle, selectIdleWorkers, workerIdleLimit } from './workerLifecycle';
 
 afterEach(() => vi.useRealTimers());
 
@@ -68,4 +68,16 @@ it('LRU selects only surplus eligible idle workers, oldest first', () => {
         { pid: 5, phase: 'idle', idleSince: 30 },
     ];
     expect(selectIdleWorkers(workers, 2).map(row => row.pid)).toEqual([3]);
+});
+
+it('keeps 25 eligible workers by default and respects an explicit non-negative limit', () => {
+    for (const input of [undefined, '', '  ', '-1', 'NaN', '1.5', '9007199254740992']) {
+        expect(workerIdleLimit(input)).toBe(25);
+    }
+    expect(workerIdleLimit('0')).toBe(0);
+    expect(workerIdleLimit(' 8 ')).toBe(8);
+    const idle = Array.from({ length: 25 }, (_, i) => ({ phase: 'idle', idleSince: i + 1 }));
+    const busy = { phase: 'busy', idleSince: 0 };
+    expect(selectIdleWorkers([...idle, busy], workerIdleLimit())).toEqual([]);
+    expect(selectIdleWorkers([...idle, busy, { phase: 'idle', idleSince: 26 }], workerIdleLimit())).toEqual([idle[0]]);
 });

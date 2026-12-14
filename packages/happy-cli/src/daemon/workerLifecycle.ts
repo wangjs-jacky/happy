@@ -51,6 +51,15 @@ export class WorkerIdleLifecycle {
     private clearTimer() { if (this.timer) clearTimeout(this.timer); this.timer = undefined; }
 }
 
+const DEFAULT_IDLE_LIMIT = 25;
+
+export function workerIdleLimit(setting?: string): number {
+    const value = setting?.trim();
+    if (!value || !/^\d+$/.test(value)) return DEFAULT_IDLE_LIMIT;
+    const count = Number(value);
+    return Number.isSafeInteger(count) ? count : DEFAULT_IDLE_LIMIT;
+}
+
 export function selectIdleWorkers<T extends { phase: string; idleSince?: number }>(workers: T[], limit: number): T[] {
     const idle = workers.filter(worker => worker.phase === 'idle' && Number.isFinite(worker.idleSince))
         .sort((a, b) => a.idleSince! - b.idleSince!);

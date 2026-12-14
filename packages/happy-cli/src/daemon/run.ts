@@ -83,6 +83,7 @@ import { retiredAgentMessage } from '@/utils/retiredAgent';
 import { isUnusedCodexSession } from './emptyCodexSession';
 import { HibernatedSessionWake, readHibernatedWorkerMarker } from './hibernatedSessionWake';
 import { WorkerLifecycleManager } from './workerLifecycleManager';
+import { workerIdleLimit } from './workerLifecycle';
 import { isWorkerLifetimeAlive } from './workerLifecycleSocket';
 import { WorkerExitWaiter } from './workerExitWaiter';
 import { stopDetachedCodexWorker } from './stopDetachedCodexWorker';
@@ -1693,9 +1694,8 @@ export async function startDaemon(): Promise<void> {
       if (saved.encryption && saved.happySessionMetadataFromLocalWebhook) wakeBroker.track(id, saved.encryption, saved.happySessionMetadataFromLocalWebhook);
     }
     wakeBroker.start();
-    const configuredIdleLimit = Number(process.env.HAPPY_WORKER_IDLE_LIMIT ?? 10);
     workerLifecycleManager = new WorkerLifecycleManager({ happyHome: configuration.happyHomeDir,
-      idleLimit: Number.isSafeInteger(configuredIdleLimit) && configuredIdleLimit >= 0 ? configuredIdleLimit : 10,
+      idleLimit: workerIdleLimit(process.env.HAPPY_WORKER_IDLE_LIMIT),
       wakeReady: () => wakeBroker?.ready() === true,
       owns: record => {
         const saved = findTrackedSessionById(record.sessionId);
