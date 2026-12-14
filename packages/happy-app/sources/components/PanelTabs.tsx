@@ -13,8 +13,8 @@ export type PanelTab = {
 };
 
 /** Shared panel navigation, including keyboard selection and focus on Web. */
-export function PanelTabs({ activeTab, tabs, onTabChange, testIDPrefix, touchTarget = false }: {
-    activeTab: string; tabs: readonly PanelTab[]; onTabChange: (key: string) => void; testIDPrefix: string; touchTarget?: boolean;
+export function PanelTabs({ activeTab, tabs, onTabChange, testIDPrefix, idPrefix, touchTarget = false }: {
+    activeTab: string; tabs: readonly PanelTab[]; onTabChange: (key: string) => void; testIDPrefix: string; idPrefix?: string; touchTarget?: boolean;
 }) {
     const { theme } = useUnistyles();
     const refs = React.useRef(new Map<string, View>());
@@ -27,7 +27,7 @@ export function PanelTabs({ activeTab, tabs, onTabChange, testIDPrefix, touchTar
             const accessibleLabel = showBadge ? `${tab.label} (${tab.badge})` : tab.label;
             return <Pressable key={tab.key} ref={(node) => { if (node) refs.current.set(tab.key, node); else refs.current.delete(tab.key); }}
                 accessibilityRole="tab" accessibilityLabel={accessibleLabel} accessibilityState={{ selected }}
-                nativeID={`${testIDPrefix}-${tab.key}-tab`} testID={`${testIDPrefix}-${tab.key}-tab`}
+                nativeID={`${idPrefix ?? testIDPrefix}-${tab.key}-tab`} testID={`${testIDPrefix}-${tab.key}-tab`}
                 onPress={() => onTabChange(tab.key)}
                 onHoverIn={() => setHoveredKey(tab.key)} onHoverOut={() => setHoveredKey(null)}
                 onFocus={() => setFocusedKey(tab.key)} onBlur={() => setFocusedKey(null)}
