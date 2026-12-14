@@ -1,3 +1,4 @@
+import { runtimeOnly } from '@/daemon/workerDescendants';
 import { ARTIFACT_PROTOCOL, createEnvelope, getAsyncQuestions, type AsyncQuestionAction, type AsyncQuestionResponse } from '@slopus/happy-wire';
 import { prepareCodexArtifactScope } from '@/modules/artifacts/turn';
 import { nativeLaunchPolicy, nativeCodexMode } from '@/daemon/appDelegation/nativeLaunchPolicy';
@@ -25,6 +26,14 @@ import { CodexPermissionHandler } from './utils/permissionHandler';
 import { ReasoningProcessor } from './utils/reasoningProcessor';
 import { DiffProcessor } from './utils/diffProcessor';
 import { randomUUID } from 'node:crypto';
+import { stat as statFile } from 'node:fs/promises';
+import { createWorkerLifecycleSocket, readWorkerProcessIdentity } from '@/daemon/workerLifecycleSocket';
+import { daemonWorkerWakeReady, notifyDaemonWorkerCheckpoint } from '@/daemon/controlClient';
+import { retireIdleCodexWorker } from './idleRetirement';
+import { createCodexIdleMetadataEligibility } from './idleMetadata';
+import { EventRetriedIdleRollback } from './idleRollback';
+import { retainFailedAutomaticWake } from './automaticWakeStartup';
+import { markCodexNativeExitUnconfirmed } from './codexSessionHome';
 import { execFileSync } from 'node:child_process';
 import { homedir, hostname } from 'node:os';
 import { logger } from '@/ui/logger';
@@ -54,6 +63,7 @@ import { connectionState } from '@/utils/serverConnectionErrors';
 import { setupOfflineReconnection } from '@/utils/setupOfflineReconnection';
 import type { PermissionMode } from '@/api/types';
 import type { ApiSessionClient } from '@/api/apiSession';
+import { reconnectReceiveCursor } from '@/api/apiSession';
 import { isRemoteCodexPermissionMode, resolveCodexExecutionPolicy } from './executionPolicy';
 import { scheduledLaunchPermission, assertScheduledRuntimeSupported } from '@/daemon/scheduledTasks/permissions';
 import {
@@ -128,7 +138,7 @@ export async function completeCodexProcessorStartup(
     session: Pick<ApiSessionClient, 'processorReady' | 'sendSessionEvent' | 'updateMetadataAndAwait' | 'getMetadata'> & Partial<Pick<ApiSessionClient, 'updateMetadataAndVerify'>>,
     ensureThreadAvailable: () => Promise<CodexSessionConfigSnapshot>,
     reportReady?: () => Promise<void>,
-    options?: { metadataDeadlineAt?: number },
+    options?: { beforeReady?: () => Promise<void>; metadataTimeoutMs?: number; metadataDeadlineAt?: number },
 ): Promise<void> {
     const configuration = await ensureThreadAvailable();
     // Thread startup alone is not readiness: default-model delegation reads
@@ -147,13 +157,14 @@ export async function completeCodexProcessorStartup(
             synced = await session.updateMetadataAndVerify(updater, { timeoutMs: remaining }).catch(() => false);
         }
     } else {
-        await session.updateMetadataAndAwait(updater);
+        await session.updateMetadataAndAwait(updater, options?.metadataTimeoutMs === undefined ? undefined : { timeoutMs: options.metadataTimeoutMs });
     }
     const acknowledged = session.getMetadata();
     if (!synced || !expected || !acknowledged || acknowledged.currentModelCode !== expected.currentModelCode
         || acknowledged.currentThoughtLevelCode !== expected.currentThoughtLevelCode) {
         throw new Error('The native Codex startup configuration was not acknowledged');
     }
+    await options?.beforeReady?.();
     session.processorReady();
     session.sendSessionEvent({ type: 'ready' });
     await reportReady?.();
@@ -564,6 +575,10 @@ export async function runCodex(opts: {
     const reconnectMetadataVersion = process.env.HAPPY_RECONNECT_METADATA_VERSION;
     const reconnectAgentStateVersion = process.env.HAPPY_RECONNECT_AGENT_STATE_VERSION;
     const reconnectServerMetadata = process.env.HAPPY_RECONNECT_METADATA_JSON;
+    const reconnectReceiveEnvironment = {
+        HAPPY_RECONNECT_RECEIVE_SEQ: process.env.HAPPY_RECONNECT_RECEIVE_SEQ,
+        HAPPY_RECONNECT_WORKER_TOKEN: process.env.HAPPY_RECONNECT_WORKER_TOKEN,
+    };
     // Reconnect credentials and decrypted metadata belong only to this wrapper.
     // Do not leak them to app-server or commands spawned later in the session.
     for (const key of Object.keys(process.env)) {
@@ -589,6 +604,7 @@ export async function runCodex(opts: {
             && basename(process.env.CODEX_HOME).startsWith('happy-codex-home-')) },
         codexPawsOriginToken,
     };
+    const idleMetadataEligible = createCodexIdleMetadataEligibility(metadata, crossAgentRequestId);
 
     let response: ApiSession | null;
     if (reconnectSessionId && reconnectKeyBase64 && reconnectVariant) {
@@ -603,6 +619,10 @@ export async function runCodex(opts: {
             agentState: state,
             agentStateVersion: parseInt(reconnectAgentStateVersion || '0', 10),
         };
+        // Environment is deliberately consumed before launching providers. Keep
+        // the validated cursor in this wrapper's response rather than restoring
+        // secrets/transport metadata to its future child process environment.
+        response.seq = reconnectReceiveCursor(response, reconnectReceiveEnvironment) ?? response.seq;
     } else {
         try {
             response = await raceMagpieDeadline(api.getOrCreateSession({ tag: sessionTag, metadata, state }), 'getOrCreateSession');
@@ -618,9 +638,23 @@ export async function runCodex(opts: {
         await reportEarlyMagpieStartupFailure(err);
         throw err;
     }
+    const automaticWakeMarker = reconnectReceiveEnvironment.HAPPY_RECONNECT_WORKER_TOKEN ? metadata.workerLifecycle : undefined;
+    let automaticWakeReadyConsumed = false;
 
     // Handle server unreachable case - create offline stub with hot reconnection
     let session: ApiSessionClient;
+    let idleLifecycle: Awaited<ReturnType<typeof createWorkerLifecycleSocket>> | undefined;
+    let workerHibernating = false;
+    let refreshIdleEligibility = () => {};
+    const observeIdleMetadata = (current: Metadata | null) => {
+        idleMetadataEligible(current);
+        refreshIdleEligibility();
+    };
+    let idleRollback: EventRetriedIdleRollback | undefined;
+    const recheckIdleWake = () => {
+        void idleRollback?.connectionEvent().then(refreshIdleEligibility).catch(error =>
+            logger.debug('[Codex] Idle rollback remains protected until the next connection event', error));
+    };
     // Permission handler declared here so it can be updated in onSessionSwap callback
     // (assigned later at line ~385 after client setup)
     let permissionHandler: CodexPermissionHandler;
@@ -649,7 +683,11 @@ export async function runCodex(opts: {
         state,
         response,
         onSessionSwap: (newSession) => {
+            session?.off('metadata-updated', observeIdleMetadata);
             session = newSession;
+            newSession.on('metadata-updated', observeIdleMetadata);
+            observeIdleMetadata(newSession.getMetadata());
+            if (automaticWakeMarker && !automaticWakeReadyConsumed) newSession.beginWorkerHibernation();
             void queuedMessageStatus.sync();
             // Update permission handler with new session to avoid stale reference
             if (permissionHandler) {
@@ -676,6 +714,12 @@ export async function runCodex(opts: {
         }
     });
     session = initialSession;
+    session.on('metadata-updated', observeIdleMetadata);
+    observeIdleMetadata(session.getMetadata());
+    if (automaticWakeMarker) {
+        workerHibernating = true;
+        session.beginWorkerHibernation();
+    }
     messageQueue.setOnDiscard(localIds => session.discardUserInputs(localIds));
     let codexCursorSync: Promise<void> = Promise.resolve();
     void queuedMessageStatus.sync();
@@ -685,25 +729,27 @@ export async function runCodex(opts: {
     // server's current metadata (including codexSyncCursor) before replay.
     let reconnectMetadataReady: Promise<boolean> = Promise.resolve(true);
     if (reconnectSessionId) {
-        session.suppressNextArchiveSignal();
         session.skipExistingMessages();
-        const reconnectTimeoutMs = magpieStartupDeadline !== undefined
-            ? Math.max(1, Math.min(15_000, magpieStartupDeadline - Date.now()))
-            : 15_000;
-        reconnectMetadataReady = session.updateMetadataAndVerify(
-            (meta) => applyCodexReconnectUpdate(meta, metadata),
-            { timeoutMs: reconnectTimeoutMs },
-        ).then((synced) => {
-            codexPawsOriginToken = session.getMetadata()?.codexPawsOriginToken ?? codexPawsOriginToken;
-            return synced;
-        });
+        if (!automaticWakeMarker) {
+            session.suppressNextArchiveSignal();
+            const reconnectTimeoutMs = magpieStartupDeadline !== undefined
+                ? Math.max(1, Math.min(15_000, magpieStartupDeadline - Date.now()))
+                : 15_000;
+            reconnectMetadataReady = session.updateMetadataAndVerify(
+                (meta) => applyCodexReconnectUpdate(meta, metadata),
+                { timeoutMs: reconnectTimeoutMs },
+            ).then((synced) => {
+                codexPawsOriginToken = session.getMetadata()?.codexPawsOriginToken ?? codexPawsOriginToken;
+                return synced;
+            });
+        }
     }
 
     // Fork callers navigate as soon as the daemon receives this report. Keep
     // them on the source session until inherited history is durable.
     const deferForkReport = Boolean(forkedFromSessionId && !reconnectSessionId);
     let sessionStartReported = false;
-    const reportSessionStarted = async (startupError?: string) => {
+    const reportSessionStarted = async (startupError?: string, requireAcknowledgement = false) => {
         if (response && !sessionStartReported) {
             sessionStartReported = true;
             try {
@@ -712,13 +758,7 @@ export async function runCodex(opts: {
                     metadataSynced = await reconnectMetadataReady.catch(() => false);
                 }
                 logger.debug(`[START] Reporting session ${response.id} to daemon`);
-                const result = await notifyDaemonSessionStarted(response.id, { ...(session.getMetadata() ?? metadata), hostPid: process.pid }, {
-                    encryptionKey: encodeBase64(response.encryptionKey),
-                    encryptionVariant: response.encryptionVariant,
-                    seq: response.seq,
-                    metadataVersion: response.metadataVersion,
-                    agentStateVersion: response.agentStateVersion,
-                }, {
+                const result = await notifyDaemonSessionStarted(response.id, { ...(session.getMetadata() ?? metadata), hostPid: process.pid }, session.getResumeCheckpoint(), {
                     perTurnPermissions: 1,
                     sandboxEnabled: Boolean(localMetadata.sandbox),
                     metadataSynced,
@@ -726,16 +766,18 @@ export async function runCodex(opts: {
                     controlProof: opts.credentials.token ? scheduledTaskControlProof(opts.credentials.token) : undefined,
                 }, independentReceipt);
                 if (result.error) {
+                    if (requireAcknowledgement) throw new Error('Daemon did not acknowledge the ready Codex worker');
                     logger.debug(`[START] Failed to report to daemon (may not be running):`, result.error);
                 } else {
                     logger.debug(`[START] Reported session ${response.id} to daemon`);
                 }
             } catch (error) {
+                if (requireAcknowledgement) throw error;
                 logger.debug('[START] Failed to report to daemon (may not be running):', error);
             }
         }
     };
-    if (!deferForkReport && !expectMagpieConnection && !delegatedLaunch && !independent) await reportSessionStarted();
+    if (!automaticWakeMarker && !deferForkReport && !expectMagpieConnection && !delegatedLaunch && !independent) await reportSessionStarted();
 
     // Track current overrides to apply per message
     // Use shared PermissionMode type from api/types for cross-agent compatibility
@@ -843,6 +885,7 @@ export async function runCodex(opts: {
         logger.debug('[Codex] Failed to process remote user message:', error);
     });
     session.onUserMessage((message) => {
+        idleLifecycle?.state.update(false);
         if (delegationRetiring) return;
         if (readOnlyLocked && !message.meta?.delegation) {
             if (message.localId) session.discardUserInputs([message.localId]);
@@ -1033,6 +1076,25 @@ export async function runCodex(opts: {
     // Turn cancellation uses client.interruptTurn() — no AbortController hack needed.
     let abortController = new AbortController();
     let shouldExit = false;
+    let stoppingForUnavailableSession = false;
+    const requestWorkerExit = () => {
+        shouldExit = true;
+        messageQueue.close();
+        abortController.abort();
+    };
+    const onWorkerTerminated = () => {
+        requestWorkerExit();
+        void handleAbort();
+    };
+    const onSessionUnavailable = () => {
+        stoppingForUnavailableSession = true;
+        onWorkerTerminated();
+    };
+    // These paths reach the same finally block as normal completion, including
+    // app-server/MCP exit and credential history retention. They do not archive.
+    process.once('SIGTERM', onWorkerTerminated);
+    session.on('session-unavailable', onSessionUnavailable);
+    session.on('archived', onWorkerTerminated);
 
     /**
      * Handles aborting the current task/inference without exiting the process.
@@ -2228,12 +2290,90 @@ export async function runCodex(opts: {
             }
             if (!currentModel) throw new Error('The native Codex thread did not report its startup model');
             return { models: codexModelCatalog, modelsUpdatedAt, currentModel, currentEffort: currentEffort ?? null };
-        }, expectMagpieConnection || independent ? () => reportSessionStarted() : undefined, magpieStartupDeadline !== undefined ? { metadataDeadlineAt: magpieStartupDeadline } : undefined);
+        }, automaticWakeMarker ? () => reportSessionStarted(undefined, true) : expectMagpieConnection || independent ? () => reportSessionStarted() : undefined,
+        automaticWakeMarker ? { metadataTimeoutMs: 10_000, beforeReady: async () => {
+            if (shouldExit) throw new Error('Idle wake was cancelled during startup');
+            // A timed-out consumption may have committed remotely. The failure
+            // path can restore it only while this exact process still owns it.
+            automaticWakeReadyConsumed = true;
+            await session.updateMetadataAndAwait(meta => applyCodexReconnectUpdate(meta, metadata, automaticWakeMarker.token), { timeoutMs: 10_000 });
+            const acknowledged = session.getMetadata();
+            if (shouldExit || acknowledged?.hostPid !== process.pid || acknowledged.workerLifecycle
+                || acknowledged.lifecycleState === 'archived' || acknowledged.lifecycleState === 'archiveRequested') {
+                throw new Error('Idle wake readiness was not acknowledged');
+            }
+            codexPawsOriginToken = acknowledged.codexPawsOriginToken ?? codexPawsOriginToken;
+            workerHibernating = false;
+            session.cancelWorkerHibernation();
+        } } : magpieStartupDeadline !== undefined ? { metadataDeadlineAt: magpieStartupDeadline } : undefined);
         processorStartupComplete = true;
         delegationPreparation.ready();
         session.reportDelegationReady();
 
+        const idleEligible = () => idleMetadataEligible(session.getMetadata())
+            && !shouldExit && !workerHibernating && !thinking && !pending
+            && messageQueue.size() === 0 && !session.hasPendingWorkerActivity()
+            && codexActiveSubagents.size === 0 && !applicationPolicy && !delegatedLaunch;
+        if (!hasTTY && process.platform !== 'win32' && !applicationPolicy && !delegatedLaunch) {
+            const configuredIdleMs = Number(process.env.HAPPY_WORKER_IDLE_MS ?? 60 * 60 * 1000);
+            const idleMs = Number.isSafeInteger(configuredIdleMs) && configuredIdleMs >= 0 && configuredIdleMs <= 2_147_483_647
+                ? configuredIdleMs : 60 * 60 * 1000;
+            try {
+                idleRollback = new EventRetriedIdleRollback(async () => {
+                    // Force CAS even if a lost checkpoint ACK left our local
+                    // snapshot stale, then unfreeze only after the rollback ACK.
+                    await session.updateMetadataAndAwait(meta => ({ ...meta,
+                        workerLifecycle: meta.workerLifecycle?.pid === process.pid ? undefined : meta.workerLifecycle,
+                    }), { timeoutMs: 10_000 });
+                    workerHibernating = false;
+                    session.cancelWorkerHibernation();
+                    refreshIdleEligibility();
+                });
+                idleLifecycle = await createWorkerLifecycleSocket({ happyHome: configuration.happyHomeDir,
+                    sessionId: session.sessionId, idleMs,
+                    reevaluate: () => { recheckIdleWake(); idleLifecycle?.state.update(idleEligible()); },
+                    retire: reason => retireIdleCodexWorker({
+                        idle: idleEligible,
+                        freeze: () => { workerHibernating = true; session.beginWorkerHibernation(); },
+                        cancel: () => idleRollback!.request(),
+                        cursor: () => session.getReceiveCursor(),
+                        prepare: async () => {
+                            if (!await daemonWorkerWakeReady() || !await runtimeOnly('codex')) return false;
+                            const threadId = session.getMetadata()?.codexThreadId;
+                            if (!threadId) return false;
+                            const { thread } = await client.readThread({ threadId, includeTurns: false });
+                            // A ready-only thread may have no durable rollout.
+                            // Never retire it merely because thread/start returned an ID.
+                            return !!thread.path && (await statFile(thread.path)).isFile();
+                        },
+                        persist: async resumeAfterSeq => {
+                            await codexCursorSync;
+                            await session.flushOutboxAndAwait(10_000);
+                            const token = randomUUID();
+                            await session.updateMetadataAndAwait(meta => !idleMetadataEligible(meta) || meta.workerLifecycle
+                                || meta.hostPid !== process.pid || meta.lifecycleState !== 'running' || shouldExit || thinking
+                                || pending || messageQueue.size() || session.hasPendingWorkerActivity() || codexActiveSubagents.size
+                                ? meta : ({ ...meta, workerLifecycle: {
+                                state: 'hibernating', token, pid: process.pid, since: Date.now(), reason, resumeAfterSeq,
+                                processIdentity: { startedAt: idleLifecycle!.identity.startedAt, commandDigest: idleLifecycle!.identity.commandDigest },
+                            } }), { timeoutMs: 10_000 });
+                            if (session.getMetadata()?.workerLifecycle?.token !== token) throw new Error('Idle checkpoint was not acknowledged');
+                        },
+                        retain: async () => {
+                            const result = await notifyDaemonSessionStarted(session.sessionId, session.getMetadata()!, session.getResumeCheckpoint());
+                            if (result?.status !== 'ok') throw new Error('Daemon did not retain the idle checkpoint');
+                        },
+                        exit: requestWorkerExit,
+                    }),
+                });
+                refreshIdleEligibility = () => idleLifecycle?.state.update(idleEligible());
+                session.on('worker-activity', refreshIdleEligibility);
+                session.on('connected', recheckIdleWake);
+            } catch (error) { logger.debug('[Codex] Cooperative idle retirement unavailable; worker retained', error); }
+        }
+
         while (!shouldExit) {
+            idleLifecycle?.state.update(idleEligible());
             logActiveHandles('loop-top');
             let message: { message: string; mode: EnhancedMode; isolate: boolean; hash: string; attachments?: PendingAttachment[]; localIds?: string[] } | null = pending;
             pending = null;
@@ -2463,6 +2603,31 @@ export async function runCodex(opts: {
         // Clean up resources when main loop exits
         logger.debug('[codex]: Final cleanup start');
         archivedBinder?.unbind();
+        if (automaticWakeMarker && !processorStartupComplete) {
+            workerHibernating = true;
+            session.beginWorkerHibernation();
+            if (!stoppingForUnavailableSession) {
+                try {
+                    const workerIdentity = await readWorkerProcessIdentity(process.pid);
+                    await retainFailedAutomaticWake({ session, source: metadata, marker: automaticWakeMarker, workerPid: process.pid,
+                        workerIdentity: { startedAt: workerIdentity.startedAt, commandDigest: workerIdentity.commandDigest },
+                        readyConsumed: automaticWakeReadyConsumed,
+                        checkpoint: async (checkpointMetadata, receiveCursor) => {
+                            const accepted = await notifyDaemonWorkerCheckpoint(session.sessionId, checkpointMetadata,
+                                { ...session.getResumeCheckpoint(), seq: receiveCursor });
+                            if (!accepted) throw new Error('Daemon did not retain the failed wake checkpoint');
+                        } });
+                } catch (error) { logger.debug('[codex]: Failed wake checkpoint could not be fully retained', error); }
+            }
+        }
+        idleLifecycle?.state.dispose();
+        idleRollback?.dispose();
+        process.removeListener('SIGTERM', onWorkerTerminated);
+        session.off('session-unavailable', onSessionUnavailable);
+        session.off('archived', onWorkerTerminated);
+        session.off('worker-activity', refreshIdleEligibility);
+        session.off('metadata-updated', observeIdleMetadata);
+        session.off('connected', recheckIdleWake);
         messageQueue.close();
         if (abortInProgress) {
             await abortInProgress.catch(error => logger.debug('[Codex] Abort failed during shutdown:', error));
@@ -2474,7 +2639,7 @@ export async function runCodex(opts: {
         let queueClearTimeout: ReturnType<typeof setTimeout> | undefined;
         try {
             await Promise.race([
-                updateQueuedMessageCount(session, 0),
+                stoppingForUnavailableSession ? Promise.resolve() : updateQueuedMessageCount(session, 0),
                 new Promise<void>((resolve) => {
                     queueClearTimeout = setTimeout(() => {
                         logger.debug('[Codex] Timed out waiting for queued message state to clear during shutdown');
@@ -2496,10 +2661,10 @@ export async function runCodex(opts: {
 
         try {
             logger.debug('[codex]: sendSessionDeath');
-            await codexCursorSync;
+            if (!stoppingForUnavailableSession) await codexCursorSync;
             // A failed thread/start otherwise leaves an inactive but resumable
             // session with no durable stop proof for its caller to reconcile.
-            if (!processorStartupComplete) {
+            if (!processorStartupComplete && !reconnectReceiveEnvironment.HAPPY_RECONNECT_WORKER_TOKEN && !stoppingForUnavailableSession) {
                 try {
                     await archiveFailedCodexProcessorStartup(session, processorStartupError);
                 } catch (error) {
@@ -2517,8 +2682,29 @@ export async function runCodex(opts: {
             logger.debug('[codex]: Error while closing session', e);
         }
         logger.debug('[codex]: client.disconnect begin');
-        await client.disconnect({ waitForExit: true });
-        await accountObserver.finish();
+        const nativeWriterPid = client.artifactWriterPid;
+        let nativeExitConfirmed = false;
+        try {
+            await client.disconnect({ waitForExit: true });
+            nativeExitConfirmed = true;
+        } catch (error) {
+            logger.debug('[codex]: Native exit unconfirmed', error);
+            let retained = false;
+            try { retained = await markCodexNativeExitUnconfirmed(process.env.CODEX_HOME, nativeWriterPid); }
+            catch (markerError) { logger.debug('[codex]: Could not retain native-exit recovery evidence', markerError); }
+            if (!retained && process.env.HAPPY_CODEX_ACCOUNT_PROFILE_ID && process.env.CODEX_HOME) {
+                // Exiting would let the daemon delete a possibly live writer's
+                // only login. Keep this wrapper and its existing lifetime handle
+                // until an operator can reconcile the unconfirmed native exit.
+                logger.warn('[Codex] Native shutdown failed and its recovery home could not be protected; worker retained for recovery');
+                await new Promise<void>(() => {});
+            }
+        }
+        if (nativeExitConfirmed) {
+            try { await accountObserver.finish(); }
+            catch (error) { logger.debug('[codex]: Credential finalization incomplete', error); }
+        }
+        await idleLifecycle?.dispose().catch(error => logger.debug('[codex]: Idle endpoint cleanup incomplete', error));
         logger.debug('[codex]: client.disconnect done');
         // Stop Happy MCP server
         logger.debug('[codex]: happyServer.stop');

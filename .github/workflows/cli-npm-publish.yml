@@ -3,8 +3,13 @@ name: CLI npm publish
 on:
   pull_request:
     paths:
+      - 'packages/happy-cli/scripts/pack-release.cjs'
+      - 'packages/happy-cli/scripts/build-atomic.cjs'
       - 'scripts/verify-npm-publication.mjs'
       - 'scripts/verify-npm-publication.test.mjs'
+      - 'scripts/runtime-storage.test.mjs'
+      - 'scripts/stage-cli-release.mjs'
+      - 'scripts/audit-session-storage.mjs'
       - '.github/workflows/cli-npm-publish.yml'
   push:
     branches: [main]
@@ -13,6 +18,9 @@ on:
       - 'packages/happy-wire/**'
       - 'scripts/verify-npm-publication.mjs'
       - 'scripts/verify-npm-publication.test.mjs'
+      - 'scripts/runtime-storage.test.mjs'
+      - 'scripts/stage-cli-release.mjs'
+      - 'scripts/audit-session-storage.mjs'
       - '.github/workflows/cli-npm-publish.yml'
   workflow_dispatch:
 
@@ -38,7 +46,7 @@ jobs:
           node-version: 24
 
       - name: Test npm publication verification
-        run: node --test scripts/verify-npm-publication.test.mjs
+        run: node --test scripts/verify-npm-publication.test.mjs scripts/runtime-storage.test.mjs
 
   publish:
     if: github.event_name != 'pull_request'
@@ -71,7 +79,7 @@ jobs:
           node --version
 
       - name: Test npm publication verification
-        run: node --test scripts/verify-npm-publication.test.mjs
+        run: node --test scripts/verify-npm-publication.test.mjs scripts/runtime-storage.test.mjs
 
       - name: Read package version
         id: pkg
@@ -87,13 +95,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if npm view "@wangjs-jacky/paws@${{ steps.pkg.outputs.version }}" version --json >/tmp/paws-version.json 2>/dev/null; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "@wangjs-jacky/paws@${{ steps.pkg.outputs.version }} already exists on npm."
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "@wangjs-jacky/paws@${{ steps.pkg.outputs.version }} is not on npm yet."
-          fi
+          npm view '@wangjs-jacky/paws' versions --json > "$RUNNER_TEMP/paws-versions.json"
+          node - "$RUNNER_TEMP/paws-versions.json" "${{ steps.pkg.outputs.version }}" <<'NODE' >> "$GITHUB_OUTPUT"
+          const [file, version] = process.argv.slice(2);
+          const versions = JSON.parse(require('node:fs').readFileSync(file, 'utf8'));
+          if (!Array.isArray(versions) || !versions.length || !versions.every(v => typeof v === 'string')) {
+            throw new Error('Cannot verify published CLI versions');
+          }
+          console.log('exists=' + versions.includes(version));
+          NODE
 
       - name: Install ripgrep test dependency
         if: steps.npm.outputs.exists == 'false'
@@ -114,14 +124,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p /tmp/paws-publish
-          pnpm --filter @wangjs-jacky/paws pack --pack-destination /tmp/paws-publish
-          TARBALL="$(find /tmp/paws-publish -maxdepth 1 -name '*.tgz' -print -quit)"
+          DESTINATION="$(mktemp -d)"
+          pnpm --filter @wangjs-jacky/paws run build --pack-destination "$DESTINATION"
+          TARBALL="$(find "$DESTINATION" -maxdepth 1 -name '*.tgz' -print -quit)"
           if [ -z "${TARBALL}" ]; then
             echo "::error::Package tarball was not generated."
             exit 1
           fi
           echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
+
+          (cd "$DESTINATION" && sha256sum *.tgz > SHA256SUMS)
+          echo "directory=$DESTINATION" >> "$GITHUB_OUTPUT"
 
       - name: Smoke test packed package
         if: steps.npm.outputs.exists == 'false'
@@ -138,6 +151,16 @@ jobs:
             exit 1
           fi
           echo "Verified installed paws reports '$EXPECTED_VERSION'."
+
+      - name: Save verified CLI tarball and checksum
+        if: steps.npm.outputs.exists == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: paws-cli-${{ steps.pkg.outputs.version }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ steps.pack.outputs.directory }}
+          retention-days: 30
+          if-no-files-found: error
+          compression-level: 0
 
       - name: Publish package
         if: steps.npm.outputs.exists == 'false'

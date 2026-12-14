@@ -1,3 +1,4 @@
+import { validAcpId } from '@/agent/acp/sessionLedger';
 import { existsSync } from 'node:fs';
 
 import type { Metadata } from '@/api/types';
@@ -54,6 +55,9 @@ export function buildResumeLaunch(session: ResumableHappySession, options: Resum
     const { metadata } = session;
     const retired = retiredAgentMessage(metadata.flavor);
     if (retired) throw new Error(retired);
+    if (metadata.flavor === 'antigravity' && metadata.workerLifecycle && validAcpId(metadata.acpSessionId) && options.startedBy === 'daemon') {
+        return { cwd: metadata.path, args: ['acp', 'antigravity', '--started-by', 'daemon'] };
+    }
     const flavor = resolveFlavor(metadata);
 
     if (flavor === 'codex') {
