@@ -30,11 +30,18 @@ const mockApi = vi.hoisted(() => ({
 }));
 
 const mockStorageState = vi.hoisted(() => ({
+    socketStatus: 'connected' as 'connected' | 'disconnected',
+    socketListeners: new Set<() => void>(),
     machines: {
         'm-a': { id: 'm-a', active: true, metadata: { host: 'mac-a', steward: 1 }, metadataVersion: 1, daemonState: null, daemonStateVersion: 1 },
         'm-b': { id: 'm-b', active: true, metadata: { host: 'mac-b', steward: 1 }, metadataVersion: 1, daemonState: null, daemonStateVersion: 1 },
     } as Record<string, any>,
 }));
+
+function setMockSocketStatus(next: 'connected' | 'disconnected') {
+    mockStorageState.socketStatus = next;
+    mockStorageState.socketListeners.forEach(listener => listener());
+}
 
 vi.mock('react-native', () => ({
     ActivityIndicator: (props: any) => React.createElement('ActivityIndicator', props),
@@ -106,7 +113,17 @@ vi.mock('@/sync/storage', () => ({
         (selector: (state: any) => any) => selector(mockStorageState),
         { getState: () => mockStorageState },
     ),
-    useSocketStatus: () => ({ status: 'connected' }),
+    useMachine: (machineId: string) => mockStorageState.machines[machineId] ?? null,
+    useSocketStatus: () => {
+        const status = React.useSyncExternalStore(
+            listener => {
+                mockStorageState.socketListeners.add(listener);
+                return () => { mockStorageState.socketListeners.delete(listener); };
+            },
+            () => mockStorageState.socketStatus,
+        );
+        return { status };
+    },
 }));
 vi.mock('@/sync/sync', () => ({
     sync: {
@@ -172,6 +189,7 @@ beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     resetStewardStore();
     vi.clearAllMocks();
+    mockStorageState.socketStatus = 'connected';
     mockApi.wireIds = {};
 });
 
@@ -708,7 +726,7 @@ describe('useSessionSteward (P1-1, P2-2, P2-12)', () => {
                 usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 5, reported: true },
             }],
         }), 'sess-a');
-        expect(snapApplied).toEqual({ machineApplied: false, sessionApplied: true, needsSessionRefresh: true });
+        expect(snapApplied).toEqual({ machineApplied: true, sessionApplied: true, needsRefresh: true, needsSessionRefresh: true });
         expect(getStewardMachineCache('m-r4')?.snapshot.revision).toBe(7);
         expect(getStewardMachineCache('m-r4')?.sessionMutedById['sess-a']).toBe(true);
         expect(getStewardMachineCache('m-r4')?.sessionLogsById['sess-a']?.map(l => l.id)).toEqual(['log-a-6']);
@@ -837,5 +855,261 @@ describe('useSessionSteward (P1-1, P2-2, P2-12)', () => {
             renderer!.root.findByProps({ testID: 'steward-minTurns-inc' }).props.onPress();
         });
         expect(mockApi.updateStewardConfig).toHaveBeenCalledWith('m-b', { thresholds: { minTurns: 10 } });
+    });
+
+    it('covers Round 5 regressions: streamKey.turnId proof, matchedPreferenceId & subdir scope, r6 full snapshot after r7 log, reconnect cold-load, and cold memory guard', async () => {
+        // R5 P2-3: Warm r5 -> r7 incremental log -> r6 config/memories snapshot MUST apply r6 config/memories AND signal needsRefresh!
+        applyStewardSnapshot('m-r5', makeSnapshot({ revision: 5 }));
+        applyStewardRecordUpdate('m-r5', {
+            id: 'log-other-7',
+            sessionId: 'sess-other',
+            turnId: 't-other-7',
+            createdAt: 700,
+            durationMs: 100,
+            engine: 'codex',
+            model: 'gpt-6.3-astra',
+            effort: 'low',
+            outcome: 'silent',
+            summary: 'Other session log',
+            usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 5, reported: true },
+        }, undefined, undefined, 7);
+        const r6Res = applyStewardSnapshot('m-r5', makeSnapshot({
+            revision: 6,
+            config: {
+                ...makeSnapshot().config,
+                thresholds: { ...makeSnapshot().config.thresholds, minTurns: 8 },
+            },
+        }));
+        expect(r6Res).toEqual({ machineApplied: true, sessionApplied: false, needsRefresh: true, needsSessionRefresh: false });
+        expect(getStewardMachineCache('m-r5')?.snapshot.revision).toBe(7);
+        expect(getStewardMachineCache('m-r5')?.snapshot.config.thresholds.minTurns).toBe(8);
+        expect(getStewardMachineCache('m-r5')?.configRevision).toBe(6);
+
+        // R5 P1-1: Refocus while unrelated turn C (turnId='turn-c') is running and tail still holds old B (streamKey.turnId='turn-b') ->
+        // completing turn-c without changing B MUST NOT advise on old B!
+        mockApi.fetchStewardState.mockResolvedValue(makeSnapshot({ revision: 1 }));
+        let ctrl!: SessionStewardController;
+        function Harness(props: UseSessionStewardParams) {
+            ctrl = useSessionSteward(props);
+            return null;
+        }
+        const msgOldB: Message = {
+            kind: 'agent-text',
+            id: 'r5-b',
+            localId: null,
+            createdAt: 100,
+            text: '旧回复 B',
+            streamKey: { turnId: 'turn-b' },
+        };
+        const msgLiveC: Message = {
+            kind: 'agent-text',
+            id: 'r5-c',
+            localId: null,
+            createdAt: 200,
+            text: '新回复 C\n\n<options>\n<option>甲</option>\n<option>乙</option>\n</options>',
+            streamKey: { turnId: 'turn-c' },
+        };
+        mockApi.wireIds = { 'r5-b': 'w-r5-b', 'r5-c': 'w-r5-c' };
+        const baseR5: UseSessionStewardParams = {
+            sessionId: 'sess-r5',
+            machineId: 'm-a',
+            projectPath: '/repo/happy/packages/happy-app',
+            currentAgent: 'antigravity',
+            availableAgents: ['antigravity', 'codex'],
+            canOpenSideChat: false,
+            messages: [msgOldB],
+            isFocused: true,
+            isLoaded: true,
+            verifiedTailEpoch: 1,
+            isAtLatest: true,
+            hasMoreNewer: false,
+            isDisconnected: false,
+            isTaskRunning: true,
+            isTurnCompleted: false,
+            turnStatus: { status: 'running', updatedAt: 1500, turnId: 'turn-c' },
+            hasDraft: () => false,
+            onPrefillPrompt: () => true,
+            onOpenSideChat: () => true,
+        };
+        await act(async () => {
+            renderer = TestRenderer.create(<Harness {...baseR5} />);
+        });
+        await act(async () => {
+            renderer!.update(<Harness
+                {...baseR5}
+                isTaskRunning={false}
+                isTurnCompleted={true}
+                turnStatus={{ status: 'completed', updatedAt: 1600, turnId: 'turn-c' }}
+            />);
+        });
+        expect(mockApi.adviseSteward).not.toHaveBeenCalled();
+
+        // R5 P2-1 & P2-2: Live optionRecommendation bound to matchedPreferenceId='pref-a' hides immediately on newer
+        // snapshot when 'pref-a' is revoked even though same-key 'pref-a2' remains active; and subdir project negative rule hides suggestion!
+        mockApi.adviseSteward.mockResolvedValueOnce({
+            revision: 2,
+            record: {
+                id: 'log-opt-2',
+                sessionId: 'sess-r5',
+                turnId: 'w-r5-c:text:0',
+                createdAt: 210,
+                durationMs: 100,
+                engine: 'codex',
+                model: 'gpt-6.3-astra',
+                effort: 'low',
+                outcome: 'option_recommended',
+                summary: '推荐甲',
+                memoryKey: 'same-key',
+                optionRecommendation: {
+                    optionGroupKey: `${JSON.stringify(['w-r5-c', 'text:0'])}:1`,
+                    optionIndex: 0,
+                    optionText: '甲',
+                    basis: '偏好甲',
+                    memoryKey: 'same-key',
+                    matchedPreferenceId: 'pref-a',
+                },
+                usage: { inputTokens: 60, cachedInputTokens: 0, outputTokens: 10, reported: true },
+            },
+        });
+        await act(async () => {
+            renderer!.update(<Harness
+                {...baseR5}
+                messages={[msgLiveC, msgOldB]}
+                isTaskRunning={false}
+                isTurnCompleted={true}
+                turnStatus={{ status: 'completed', updatedAt: 2000, turnId: 'turn-c2' }}
+            />);
+        });
+        expect(ctrl.optionRecommendationForMessage?.recommendation.matchedPreferenceId).toBe('pref-a');
+
+        // Newer snapshot r3 revokes pref-a while another active rule pref-a2 shares the exact same key 'same-key' -> MUST hide!
+        await act(async () => {
+            applyStewardSnapshot('m-a', makeSnapshot({
+                revision: 3,
+                memories: [
+                    {
+                        id: 'pref-a',
+                        key: 'same-key',
+                        kind: 'preference',
+                        polarity: 'positive',
+                        scope: 'project',
+                        scopeTarget: '/repo/happy',
+                        trigger: 'A',
+                        choice: '甲',
+                        state: 'revoked',
+                        evidenceCount: 1,
+                        evidenceLabel: '采纳',
+                        createdAt: 1,
+                        updatedAt: 2,
+                    },
+                    {
+                        id: 'pref-a2',
+                        key: 'same-key',
+                        kind: 'preference',
+                        polarity: 'positive',
+                        scope: 'project',
+                        scopeTarget: '/repo/happy',
+                        trigger: 'A2',
+                        choice: '乙',
+                        state: 'active',
+                        evidenceCount: 1,
+                        evidenceLabel: '采纳',
+                        createdAt: 1,
+                        updatedAt: 3,
+                    },
+                ],
+            }), 'sess-r5');
+        });
+        expect(ctrl.optionRecommendationForMessage).toBeNull();
+
+        // R5 P2-2: Project subdirectory '/repo/happy/packages/happy-app' matches negative suppression scoped to '/repo/happy'
+        const msgLiveD: Message = { kind: 'agent-text', id: 'r5-d', localId: null, createdAt: 300, text: '新回复 D' };
+        mockApi.wireIds['r5-d'] = 'w-r5-d';
+        mockApi.adviseSteward.mockResolvedValueOnce({
+            revision: 4,
+            record: {
+                id: 'log-sug-4',
+                sessionId: 'sess-r5',
+                turnId: 'w-r5-d:text:0',
+                createdAt: 310,
+                durationMs: 100,
+                engine: 'codex',
+                model: 'gpt-6.3-astra',
+                effort: 'low',
+                outcome: 'suggested',
+                summary: '建议压缩',
+                memoryKey: 'suggest-compact',
+                suggestion: { kind: 'compact', reason: '长会话', ctaLabel: '压缩', prefillText: '/compact', memoryKey: 'suggest-compact' },
+                usage: { inputTokens: 60, cachedInputTokens: 0, outputTokens: 10, reported: true },
+            },
+        });
+        await act(async () => {
+            renderer!.update(<Harness
+                {...baseR5}
+                messages={[msgLiveD, msgLiveC, msgOldB]}
+                isTaskRunning={false}
+                isTurnCompleted={true}
+                turnStatus={{ status: 'completed', updatedAt: 3000, turnId: 'turn-d' }}
+            />);
+        });
+        expect(ctrl.activeSuggestion?.kind).toBe('compact');
+        await act(async () => {
+            applyStewardSnapshot('m-a', makeSnapshot({
+                revision: 5,
+                memories: [{
+                    id: 'neg-parent-dir',
+                    key: 'suggest-compact',
+                    kind: 'preference',
+                    polarity: 'negative',
+                    scope: 'project',
+                    scopeTarget: '/repo/happy',
+                    trigger: 'Subdir',
+                    choice: 'Do not suggest compact',
+                    state: 'active',
+                    evidenceCount: 1,
+                    evidenceLabel: '点踩纠偏',
+                    createdAt: 1,
+                    updatedAt: 5,
+                }],
+            }), 'sess-r5');
+        });
+        expect(ctrl.activeSuggestion).toBeNull();
+
+        // R5 P2-4 & P2-5: Cold-machine blocks add-memory editor while loading; reconnect auto-recovers failed cold load!
+        renderer!.unmount();
+        resetStewardStore();
+        mockApi.fetchStewardState.mockReset();
+        let resolveRetry!: (snap: StewardStateSnapshot) => void;
+        mockApi.fetchStewardState
+            .mockRejectedValueOnce(new Error('RPC method not available'))
+            .mockImplementationOnce(async () => await new Promise<StewardStateSnapshot>(resolve => { resolveRetry = resolve; }));
+
+        await act(async () => {
+            renderer = TestRenderer.create(<StewardSettingsManager initialMachineId="m-a" />);
+        });
+        expect(mockApi.fetchStewardState).toHaveBeenCalledTimes(1);
+        // Cold machine failed load -> clicking Add Preference MUST be blocked (R5 P2-5)!
+        act(() => {
+            renderer!.root.findByProps({ testID: 'steward-memory-add-btn' }).props.onPress();
+        });
+        expect(renderer!.root.findAllByProps({ testID: 'steward-memory-editor' })).toHaveLength(0);
+
+        // Socket drops then reconnects -> StewardSettingsManager auto-retries cold load (R5 P2-4)!
+        await act(async () => {
+            setMockSocketStatus('disconnected');
+        });
+        await act(async () => {
+            setMockSocketStatus('connected');
+        });
+        expect(mockApi.fetchStewardState).toHaveBeenCalledTimes(2);
+        await act(async () => {
+            resolveRetry(makeSnapshot({ revision: 9 }));
+            await new Promise(resolve => setTimeout(resolve, 0));
+        });
+        // Now loaded -> clicking Add Preference opens the editor cleanly!
+        act(() => {
+            renderer!.root.findByProps({ testID: 'steward-memory-add-btn' }).props.onPress();
+        });
+        expect(renderer!.root.findAllByProps({ testID: 'steward-memory-editor' }).length).toBeGreaterThan(0);
     });
 });

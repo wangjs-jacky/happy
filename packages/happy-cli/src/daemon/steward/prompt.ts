@@ -298,10 +298,11 @@ export function parseStewardJudgeOutput(
         if (!matchedGroup || decision.optionIndex < 0 || decision.optionIndex >= matchedGroup.items.length) {
             return { outcome: 'silent', summary: defaultSilent };
         }
-        const matchedPref = (decision.matchedPreferenceId
+        // If the judge explicitly cited matchedPreferenceId, require that exact active rule ID
+        // (never fall back to a different rule sharing the same memoryKey after revocation, R5 P2-1).
+        const matchedPref = decision.matchedPreferenceId
             ? activePositives.find(rule => rule.id === decision.matchedPreferenceId)
-            : undefined)
-            ?? (decision.memoryKey ? activePositives.find(rule => rule.key === decision.memoryKey) : undefined);
+            : (decision.memoryKey ? activePositives.find(rule => rule.key === decision.memoryKey) : undefined);
         if (!matchedPref) {
             return { outcome: 'silent', summary: defaultSilent };
         }

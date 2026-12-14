@@ -117,12 +117,12 @@ function isMachineEligible(machine: Machine | undefined, accountKey: string): bo
 
 export function isMachineStewardSupported(machineId?: string | null): boolean {
     if (!machineId) return false;
-    const machine = storage.getState().machines[machineId];
+    const machine = storage.getState().machines?.[machineId];
     return isMachineEligible(machine, safeOwnerKey());
 }
 
 export function findActiveStewardMachineId(preferredMachineId?: string | null): string | null {
-    const machines = storage.getState().machines;
+    const machines = storage.getState().machines ?? {};
     const accountKey = safeOwnerKey();
     if (preferredMachineId && isMachineEligible(machines[preferredMachineId], accountKey)) {
         return preferredMachineId;
@@ -137,7 +137,7 @@ export function findActiveStewardMachineId(preferredMachineId?: string | null): 
 
 export async function stewardRpc(machineId: string, request: StewardRpcRequest): Promise<Extract<StewardRpcResponse, { success: true }>> {
     const account = owner();
-    const machine = storage.getState().machines[machineId];
+    const machine = storage.getState().machines?.[machineId];
     if (!machine?.active) throw new Error('Machine is offline');
     const epoch = machineDaemonEpoch(machine);
     if (!isMachineEligible(machine, account)) {

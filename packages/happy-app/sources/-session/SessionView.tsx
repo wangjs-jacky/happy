@@ -3901,7 +3901,7 @@ function SessionViewLoaded({
         && !(session.agentState?.queuedMessages ?? 0)
         && !stagedSnapshot.messages.some(message => message.sessionId === sessionId)
         && !stagedSnapshot.barriers[sessionId]
-        && !sync.hasPendingOutboxMessagesForSession(sessionId)
+        && !(sync.hasPendingOutboxMessagesForSession?.(sessionId) ?? false)
         && (rawTurnStatus === 'completed'
             || (rawTurnStatus === undefined && sessionStatus.state === 'idle'));
 

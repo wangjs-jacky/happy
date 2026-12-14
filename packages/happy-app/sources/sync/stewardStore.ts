@@ -12,6 +12,8 @@ import { getRuntimeAccountSelection } from '@/auth/accountRuntime';
 
 export interface StewardMachineCache {
     snapshot: StewardStateSnapshot;
+    configRevision: number;
+    fullSnapshotRevision: number;
     sessionMutedById: Record<string, boolean>;
     sessionLogsById: Record<string, StewardJudgmentRecord[]>;
     sessionMuteRevisionById: Record<string, number>;
@@ -23,6 +25,7 @@ export interface StewardMachineCache {
 export interface ApplyStewardSnapshotResult {
     machineApplied: boolean;
     sessionApplied: boolean;
+    needsRefresh: boolean;
     needsSessionRefresh: boolean;
 }
 
@@ -77,20 +80,40 @@ export function applyStewardSnapshot(
 ): ApplyStewardSnapshotResult {
     const key = cacheKey(machineId);
     const prev = cacheByMachine[key];
-    // Monotonic revision guard for machine-wide state, while tracking per-session mute & logs
-    // independently so B's r7 update never drops A's r6 sessionMuted and A's r6 snapshot never
-    // wipes A's r7 incremental log update (R4 P2-2).
-    const machineApplied = !prev || snapshot.revision >= prev.snapshot.revision;
+    // Track full-snapshot (config/memories) revisions independently from partial incremental log revisions
+    // so an unrelated r7 log update never drops an r6 config/memory mutation snapshot, while still signaling
+    // callers to run one bounded reconciliation refresh when snapshot.revision < prev.snapshot.revision (R5 P2-3).
+    const machineNewest = !prev || snapshot.revision >= prev.snapshot.revision;
+    const fullApplied = !prev || !prev.hasSnapshot || snapshot.revision >= prev.fullSnapshotRevision;
+    const machineApplied = machineNewest || fullApplied;
+
     const prevMuteRev = sessionId ? prev?.sessionMuteRevisionById[sessionId] : undefined;
     const prevLogsRev = sessionId ? prev?.sessionLogsRevisionById[sessionId] : undefined;
     const muteApplied = Boolean(sessionId && (prevMuteRev === undefined || snapshot.revision >= prevMuteRev));
     const logsApplied = Boolean(sessionId && (prevLogsRev === undefined || snapshot.revision >= prevLogsRev));
     const sessionApplied = muteApplied || logsApplied;
-    const needsSessionRefresh = Boolean(sessionId && prev && snapshot.revision < prev.snapshot.revision);
+    const needsRefresh = Boolean(prev && snapshot.revision < prev.snapshot.revision);
+    const needsSessionRefresh = Boolean(sessionId && needsRefresh);
 
     if (!machineApplied && !sessionApplied) {
-        return { machineApplied: false, sessionApplied: false, needsSessionRefresh };
+        return { machineApplied: false, sessionApplied: false, needsRefresh, needsSessionRefresh };
     }
+
+    const nextSnapshot: StewardStateSnapshot = machineNewest
+        ? snapshot
+        : fullApplied && prev
+            ? {
+                ...prev.snapshot,
+                config: snapshot.config,
+                memories: snapshot.memories,
+            }
+            : prev!.snapshot;
+    const nextConfigRev = machineNewest || fullApplied
+        ? Math.max(prev?.configRevision ?? 0, snapshot.revision)
+        : (prev?.configRevision ?? 0);
+    const nextFullRev = machineNewest || fullApplied
+        ? Math.max(prev?.fullSnapshotRevision ?? 0, snapshot.revision)
+        : (prev?.fullSnapshotRevision ?? 0);
 
     const nextMuted = { ...(prev?.sessionMutedById ?? {}) };
     const nextSessionLogs = { ...(prev?.sessionLogsById ?? {}) };
@@ -107,7 +130,9 @@ export function applyStewardSnapshot(
     cacheByMachine = {
         ...cacheByMachine,
         [key]: {
-            snapshot: machineApplied ? snapshot : prev!.snapshot,
+            snapshot: nextSnapshot,
+            configRevision: nextConfigRev,
+            fullSnapshotRevision: nextFullRev,
             sessionMutedById: nextMuted,
             sessionLogsById: nextSessionLogs,
             sessionMuteRevisionById: nextMuteRev,
@@ -117,7 +142,7 @@ export function applyStewardSnapshot(
         },
     };
     emit();
-    return { machineApplied, sessionApplied, needsSessionRefresh };
+    return { machineApplied, sessionApplied, needsRefresh, needsSessionRefresh };
 }
 
 export function applyStewardRecordUpdate(
@@ -167,6 +192,9 @@ export function applyStewardRecordUpdate(
         ...cacheByMachine,
         [key]: {
             snapshot: nextSnapshot,
+            // Incremental log updates do NOT carry full config/memories snapshots; keep full-snapshot revisions untouched (R5 P2-3).
+            configRevision: prev?.configRevision ?? 0,
+            fullSnapshotRevision: prev?.fullSnapshotRevision ?? 0,
             sessionMutedById: { ...(prev?.sessionMutedById ?? {}) },
             sessionLogsById: {
                 ...(prev?.sessionLogsById ?? {}),

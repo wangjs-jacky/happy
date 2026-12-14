@@ -36,7 +36,7 @@ import {
     getStewardMachineCache,
     useStewardMachineCache,
 } from '@/sync/stewardStore';
-import { storage } from '@/sync/storage';
+import { storage, useSocketStatus } from '@/sync/storage';
 import { getCurrentLanguage, t } from '@/text';
 
 const MODEL_PRESETS: Record<StewardEngine, readonly string[]> = {
@@ -119,6 +119,11 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
         setSelectedMachineId(findActiveStewardMachineId(props.initialMachineId));
     }, [machines, capabilityVersion, props.initialMachineId, selectedMachineId]);
 
+    const connectionReady = useSocketStatus().status === 'connected';
+    const selectedMachine = selectedMachineId ? machines[selectedMachineId] : undefined;
+    const selectedMachineActive = Boolean(selectedMachine?.active);
+    const selectedDaemonStateVersion = selectedMachine?.daemonStateVersion ?? 0;
+
     const cache = useStewardMachineCache(selectedMachineId);
     const hasLoadedConfig = Boolean(selectedMachineId && cache?.hasSnapshot);
     const snapshot: StewardStateSnapshot = cache?.snapshot ?? createDefaultStewardSnapshot();
@@ -132,6 +137,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     const [editingMemory, setEditingMemory] = React.useState<MemoryDraft | null>(null);
 
     const loadSeqRef = React.useRef(0);
+    const lastLoadAttemptKeyRef = React.useRef<string | null>(null);
     const writeQueueRef = React.useRef<Promise<void>>(Promise.resolve());
     const pendingWritesRef = React.useRef(0);
     const pendingByMachineRef = React.useRef<Record<string, number>>({});
@@ -139,6 +145,25 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     selectedMachineIdRef.current = selectedMachineId;
     // Track optimistic config per machine so A -> B -> A switches never clobber A's queued writes (P2-3).
     const latestConfigByMachineRef = React.useRef<Record<string, StewardConfig>>({});
+
+    const applyAndReconcileSnapshot = React.useCallback(async (
+        targetMachineId: string,
+        fresh: StewardStateSnapshot,
+    ): Promise<StewardStateSnapshot> => {
+        const applied = applyStewardSnapshot(targetMachineId, fresh);
+        // When an unrelated incremental update (e.g. r7) landed ahead of this full snapshot (r6),
+        // run one bounded catch-up read so config/memories/stats converge cleanly (R5 P2-3).
+        if (applied.needsRefresh || !getStewardMachineCache(targetMachineId)?.hasSnapshot) {
+            try {
+                const latest = await fetchStewardState(targetMachineId);
+                applyStewardSnapshot(targetMachineId, latest);
+                return latest;
+            } catch {
+                // Keep already-applied config/memories; caller can retry on next refresh/reconnect.
+            }
+        }
+        return fresh;
+    }, []);
 
     // Clear machine-bound preference editor whenever active machine changes or disconnects (P1-4).
     React.useEffect(() => {
@@ -169,11 +194,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
         setErrorText(null);
         try {
             const fresh = await fetchStewardState(targetMachineId);
-            const applied = applyStewardSnapshot(targetMachineId, fresh);
-            if (!applied.machineApplied && !getStewardMachineCache(targetMachineId)?.hasSnapshot) {
-                const retryFresh = await fetchStewardState(targetMachineId);
-                applyStewardSnapshot(targetMachineId, retryFresh);
-            }
+            await applyAndReconcileSnapshot(targetMachineId, fresh);
         } catch (error) {
             if (loadSeqRef.current === seq) {
                 setErrorText(error instanceof Error ? error.message : t('common.error'));
@@ -183,11 +204,23 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                 setLoading(false);
             }
         }
-    }, [selectedMachineId]);
+    }, [selectedMachineId, applyAndReconcileSnapshot]);
 
+    // Load on machine switch AND auto-recover cold load when socket/daemon reconnects after a transient failure (R5 P2-4).
     React.useEffect(() => {
-        void loadState();
-    }, [loadState]);
+        if (!selectedMachineId) {
+            lastLoadAttemptKeyRef.current = null;
+            return;
+        }
+        const attemptKey = `${selectedMachineId}:${connectionReady ? 1 : 0}:${selectedMachineActive ? 1 : 0}:${selectedDaemonStateVersion}`;
+        if (lastLoadAttemptKeyRef.current === attemptKey) return;
+        const prevMachine = lastLoadAttemptKeyRef.current?.split(':')[0] ?? null;
+        lastLoadAttemptKeyRef.current = attemptKey;
+        if (!connectionReady || !selectedMachineActive) return;
+        if (prevMachine !== selectedMachineId || !hasLoadedConfig) {
+            void loadState();
+        }
+    }, [selectedMachineId, connectionReady, selectedMachineActive, selectedDaemonStateVersion, hasLoadedConfig, loadState]);
 
     // Serialize config writes per machine so rapid stepper/switch clicks never lose increments (P2-2, P2-3).
     const patchConfig = React.useCallback((patch: StewardConfigPatch) => {
@@ -201,12 +234,12 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
         const job = async () => {
             try {
                 const fresh = await updateStewardConfig(targetMachineId, patch);
-                applyStewardSnapshot(targetMachineId, fresh);
+                const reconciled = await applyAndReconcileSnapshot(targetMachineId, fresh);
                 // Only sync optimistic ref from server once this is the final queued write for this machine (P2-3).
                 if ((pendingByMachineRef.current[targetMachineId] ?? 0) <= 1) {
                     latestConfigByMachineRef.current[targetMachineId] = {
-                        ...fresh.config,
-                        thresholds: { ...fresh.config.thresholds },
+                        ...reconciled.config,
+                        thresholds: { ...reconciled.config.thresholds },
                     };
                 }
             } catch (error) {
@@ -233,7 +266,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
         const next = writeQueueRef.current.then(job, job);
         writeQueueRef.current = next.then(() => undefined, () => undefined);
         return next;
-    }, [selectedMachineId, hasLoadedConfig]);
+    }, [selectedMachineId, hasLoadedConfig, applyAndReconcileSnapshot]);
 
     const handleEngineChange = (engine: StewardEngine) => {
         if (!selectedMachineId || !hasLoadedConfig) return;
@@ -277,7 +310,8 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     };
 
     const openMemoryEditor = (rule?: StewardMemoryRule) => {
-        if (!selectedMachineId) return;
+        // Block preference mutations until target machine's real snapshot has loaded (R5 P2-5).
+        if (!selectedMachineId || !hasLoadedConfig) return;
         if (rule) {
             setEditingMemory({
                 machineId: selectedMachineId,
@@ -301,7 +335,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     };
 
     const saveMemoryDraft = async () => {
-        if (!selectedMachineId || !editingMemory) return;
+        if (!selectedMachineId || !hasLoadedConfig || !editingMemory) return;
         // Refuse saving a draft bound to another machine (P1-4).
         if (editingMemory.machineId !== selectedMachineId) {
             setEditingMemory(null);
@@ -324,7 +358,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                 choice,
                 language: getCurrentLanguage(),
             });
-            if (res.state) applyStewardSnapshot(targetMachineId, res.state);
+            if (res.state) await applyAndReconcileSnapshot(targetMachineId, res.state);
             setEditingMemory(prev => (prev?.machineId === targetMachineId ? null : prev));
         } catch (error) {
             setErrorText(error instanceof Error ? error.message : t('common.error'));
@@ -335,14 +369,14 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     };
 
     const handleToggleMemory = async (rule: StewardMemoryRule) => {
-        if (!selectedMachineId) return;
+        if (!selectedMachineId || !hasLoadedConfig) return;
         const targetMachineId = selectedMachineId;
         const nextState = rule.state === 'active' ? 'revoked' : 'active';
         pendingWritesRef.current += 1;
         setSaving(true);
         try {
             const res = await toggleStewardMemoryState(targetMachineId, rule.id, nextState);
-            if (res.state) applyStewardSnapshot(targetMachineId, res.state);
+            if (res.state) await applyAndReconcileSnapshot(targetMachineId, res.state);
         } catch (error) {
             setErrorText(error instanceof Error ? error.message : t('common.error'));
         } finally {
@@ -352,13 +386,13 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     };
 
     const handleDeleteMemory = async (id: string) => {
-        if (!selectedMachineId) return;
+        if (!selectedMachineId || !hasLoadedConfig) return;
         const targetMachineId = selectedMachineId;
         pendingWritesRef.current += 1;
         setSaving(true);
         try {
             const fresh = await deleteStewardMemory(targetMachineId, id);
-            if (fresh) applyStewardSnapshot(targetMachineId, fresh);
+            if (fresh) await applyAndReconcileSnapshot(targetMachineId, fresh);
         } catch (error) {
             setErrorText(error instanceof Error ? error.message : t('common.error'));
         } finally {
@@ -745,8 +779,9 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                         <Pressable
                             testID="steward-memory-add-btn"
                             accessibilityRole="button"
+                            disabled={saving || !hasLoadedConfig}
                             onPress={() => openMemoryEditor()}
-                            style={({ pressed }) => [styles.smallActionBtn, pressed && styles.choiceChipPressed]}
+                            style={({ pressed }) => [styles.smallActionBtn, !hasLoadedConfig && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}
                         >
                             <Text style={styles.smallActionBtnText}>{t('steward.addPreference')}</Text>
                         </Pressable>
@@ -837,7 +872,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                                 <Pressable
                                     testID="steward-edit-save"
                                     accessibilityRole="button"
-                                    disabled={saving || !editingMemory.trigger.trim() || !editingMemory.choice.trim()}
+                                    disabled={saving || !hasLoadedConfig || !editingMemory.trigger.trim() || !editingMemory.choice.trim()}
                                     onPress={() => { void saveMemoryDraft(); }}
                                     style={({ pressed }) => [styles.primaryBtn, pressed && styles.choiceChipPressed]}
                                 >
@@ -878,16 +913,18 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                                                 <Pressable
                                                     testID={`steward-memory-edit-${rule.id}`}
                                                     accessibilityRole="button"
+                                                    disabled={saving || !hasLoadedConfig}
                                                     onPress={() => openMemoryEditor(rule)}
-                                                    style={({ pressed }) => [styles.smallActionBtn, pressed && styles.choiceChipPressed]}
+                                                    style={({ pressed }) => [styles.smallActionBtn, !hasLoadedConfig && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}
                                                 >
                                                     <Text style={styles.smallActionBtnText}>{t('steward.editRule')}</Text>
                                                 </Pressable>
                                                 <Pressable
                                                     testID={`steward-memory-toggle-${rule.id}`}
                                                     accessibilityRole="button"
+                                                    disabled={saving || !hasLoadedConfig}
                                                     onPress={() => { void handleToggleMemory(rule); }}
-                                                    style={({ pressed }) => [styles.smallActionBtn, pressed && styles.choiceChipPressed]}
+                                                    style={({ pressed }) => [styles.smallActionBtn, !hasLoadedConfig && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}
                                                 >
                                                     <Text style={styles.smallActionBtnText}>
                                                         {revoked ? t('steward.restoreRule') : t('steward.revokeRule')}
@@ -896,8 +933,9 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                                                 <Pressable
                                                     testID={`steward-memory-delete-${rule.id}`}
                                                     accessibilityRole="button"
+                                                    disabled={saving || !hasLoadedConfig}
                                                     onPress={() => { void handleDeleteMemory(rule.id); }}
-                                                    style={({ pressed }) => [styles.smallActionBtn, pressed && styles.choiceChipPressed]}
+                                                    style={({ pressed }) => [styles.smallActionBtn, !hasLoadedConfig && styles.stepBtnDisabled, pressed && styles.choiceChipPressed]}
                                                 >
                                                     <Ionicons name="trash-outline" size={14} color={theme.colors.textDestructive} />
                                                 </Pressable>

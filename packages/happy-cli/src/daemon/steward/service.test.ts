@@ -948,4 +948,69 @@ describe('createStewardService', () => {
         }
         svc.dispose();
     });
+
+    it('rejects revoked explicit matchedPreferenceId without falling back to another active rule with the same memoryKey (R5 P2-1)', async () => {
+        const dir = await makeTempDir();
+        let capturedRuleAId = '';
+        const svc = createStewardService({
+            baseDir: dir,
+            executor: async () => ({
+                text: JSON.stringify({
+                    decision: 'recommend_option',
+                    optionGroupKey: 'msg-same-key:0',
+                    optionIndex: 0,
+                    basis: 'Matched rule A',
+                    memoryKey: 'shared-opt-key',
+                    matchedPreferenceId: capturedRuleAId,
+                    summary: 'Recommend Alpha',
+                }),
+                usage: { inputTokens: 80, cachedInputTokens: 0, outputTokens: 15, reported: true },
+            }),
+        });
+        const ruleA = await svc.handle({
+            action: 'upsert_memory',
+            key: 'shared-opt-key',
+            polarity: 'positive',
+            scope: 'global',
+            trigger: 'Trigger A',
+            choice: 'Alpha',
+            language: 'en',
+        });
+        const ruleB = await svc.handle({
+            action: 'upsert_memory',
+            key: 'shared-opt-key',
+            polarity: 'positive',
+            scope: 'project',
+            scopeTarget: '/repo/happy',
+            trigger: 'Trigger B',
+            choice: 'Beta',
+            language: 'en',
+        });
+        if (!ruleA.success || !ruleA.memory || !ruleB.success || !ruleB.memory) throw new Error('expected rules');
+        capturedRuleAId = ruleA.memory.id;
+        // Revoke ruleA while ruleB with the EXACT SAME memoryKey remains active!
+        await svc.handle({ action: 'toggle_memory_state', id: ruleA.memory.id, state: 'revoked' });
+
+        const adv = await svc.handle({
+            action: 'advise',
+            requestId: 'req-r5-p2-1',
+            sessionId: 'sess-r5',
+            turnId: 't-r5-1',
+            projectPath: '/repo/happy',
+            currentAgent: 'antigravity',
+            availableAgents: ['codex'],
+            canOpenSideChat: false,
+            language: 'en',
+            turnCount: 3,
+            lastAssistantChars: 200,
+            recentMessages: [{ role: 'assistant', text: 'Pick one' }],
+            optionGroups: [{ key: 'msg-same-key:0', items: ['Alpha', 'Beta'] }],
+        });
+        expect(adv.success).toBe(true);
+        if (adv.success) {
+            expect(adv.record?.outcome).toBe('silent');
+            expect(adv.record?.optionRecommendation).toBeNull();
+        }
+        svc.dispose();
+    });
 });
