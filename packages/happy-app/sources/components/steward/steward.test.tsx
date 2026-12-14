@@ -1338,5 +1338,68 @@ describe('useSessionSteward (P1-1, P2-2, P2-12)', () => {
         });
         expect(mockApi.fetchStewardState).toHaveBeenCalledTimes(2);
         expect(mockApi.fetchStewardState).toHaveBeenLastCalledWith('m-a');
+
+        // R7 P1 & P2: StreamKey-less Claude messages across transient isSyncingResults (verifiedTailEpoch=null) gaps
+        // AND B->C running first frame already carrying new streamKey-less C!
+        renderer!.unmount();
+        resetStewardStore();
+        mockApi.fetchStewardState.mockResolvedValue(makeSnapshot({ revision: 1 }));
+        mockApi.adviseSteward.mockReset();
+        const claudeA: Message = { kind: 'agent-text', id: 'cl-a', localId: null, createdAt: 100, text: 'Claude A' };
+        const claudeB: Message = { kind: 'agent-text', id: 'cl-b', localId: null, createdAt: 200, text: 'Claude B (no streamKey)' };
+        const claudeC: Message = { kind: 'agent-text', id: 'cl-c', localId: null, createdAt: 300, text: 'Claude C (new on first frame)' };
+        mockApi.wireIds = { 'cl-a': 'w-cl-a', 'cl-b': 'w-cl-b', 'cl-c': 'w-cl-c' };
+
+        const claudeBase: UseSessionStewardParams = {
+            sessionId: 'sess-r7',
+            machineId: 'm-a',
+            projectPath: '/repo/happy',
+            currentAgent: 'claude',
+            availableAgents: ['claude', 'codex'],
+            canOpenSideChat: false,
+            messages: [claudeA],
+            isFocused: true,
+            isLoaded: true,
+            verifiedTailEpoch: 1,
+            isAtLatest: true,
+            hasMoreNewer: false,
+            isDisconnected: false,
+            isTaskRunning: false,
+            isTurnCompleted: true,
+            turnStatus: { status: 'completed', updatedAt: 1000, turnId: 'turn-a' },
+            hasDraft: () => false,
+            onPrefillPrompt: () => true,
+            onOpenSideChat: () => true,
+        };
+        await act(async () => {
+            renderer = TestRenderer.create(<Harness {...claudeBase} />);
+        });
+        // B arrives while turn-b is running (no streamKey!)
+        await act(async () => {
+            renderer!.update(<Harness {...claudeBase} messages={[claudeB, claudeA]} isTaskRunning={true} isTurnCompleted={false} turnStatus={{ status: 'running', updatedAt: 1100, turnId: 'turn-b' }} />);
+        });
+        // Transient isSyncingResults hides BOTH B failed and C running (verifiedTailEpoch=null)!
+        await act(async () => {
+            renderer!.update(<Harness {...claudeBase} messages={[claudeB, claudeA]} verifiedTailEpoch={null} isTaskRunning={true} isTurnCompleted={false} turnStatus={{ status: 'running', updatedAt: 1200, turnId: 'turn-c' }} />);
+        });
+        // Same owner epoch returns with turn-c completed and tail STILL unchanged claudeB -> ZERO advise(B) (R7 P1)!
+        await act(async () => {
+            renderer!.update(<Harness {...claudeBase} messages={[claudeB, claudeA]} verifiedTailEpoch={1} isTaskRunning={false} isTurnCompleted={true} turnStatus={{ status: 'completed', updatedAt: 1300, turnId: 'turn-c' }} />);
+        });
+        expect(mockApi.adviseSteward).not.toHaveBeenCalled();
+
+        // R7 P2: B running -> C running first frame ALREADY carries brand-new streamKey-less claudeC -> MUST NOT swallow C!
+        mockApi.adviseSteward.mockResolvedValueOnce({ revision: 2, record: null });
+        await act(async () => {
+            renderer!.update(<Harness {...claudeBase} messages={[claudeB, claudeA]} verifiedTailEpoch={1} isTaskRunning={true} isTurnCompleted={false} turnStatus={{ status: 'running', updatedAt: 1400, turnId: 'turn-d' }} />);
+        });
+        await act(async () => {
+            renderer!.update(<Harness {...claudeBase} messages={[claudeC, claudeB, claudeA]} verifiedTailEpoch={1} isTaskRunning={true} isTurnCompleted={false} turnStatus={{ status: 'running', updatedAt: 1500, turnId: 'turn-e' }} />);
+        });
+        await act(async () => {
+            renderer!.update(<Harness {...claudeBase} messages={[claudeC, claudeB, claudeA]} verifiedTailEpoch={1} isTaskRunning={false} isTurnCompleted={true} turnStatus={{ status: 'completed', updatedAt: 1600, turnId: 'turn-e' }} />);
+        });
+        expect(mockApi.adviseSteward).toHaveBeenCalledTimes(1);
+        expect(mockApi.adviseSteward).toHaveBeenCalledWith('m-a', expect.objectContaining({ turnId: 'w-cl-c:text:0' }));
     });
 });

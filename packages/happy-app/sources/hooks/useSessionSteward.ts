@@ -319,6 +319,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         capturedRunningTurnId: string | null;
         activeRunningTurnId: string | null;
         lastIdleTailTurnId: string | null;
+        observedTailByTurn: { tailTurnId: string; rawText: string; ownerTurnId: string } | null;
     }>({
         sessionId,
         epoch: null,
@@ -328,6 +329,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         capturedRunningTurnId: null,
         activeRunningTurnId: null,
         lastIdleTailTurnId: null,
+        observedTailByTurn: null,
     });
     const inFlightRequestIdRef = React.useRef<string | null>(null);
     const hydratedKeyRef = React.useRef<string | null>(null);
@@ -353,6 +355,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
             capturedRunningTurnId: null,
             activeRunningTurnId: null,
             lastIdleTailTurnId: null,
+            observedTailByTurn: null,
         };
         inFlightRequestIdRef.current = null;
     }, [sessionId]);
@@ -431,10 +434,27 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
 
     // Trigger lightweight background judgment ONLY on genuinely NEW completed replies
     // within the SAME verified route owner epoch (prevents cached-reopen, refocus backfill,
-    // busy-refocus false triggers, failed/cancelled B followed by empty C completion, and
-    // conflicting streamKey.turnId vs completedTurnId misattribution, R5/R6 P1-1).
+    // busy-refocus false triggers, failed/cancelled B followed by empty C completion even across
+    // transient isSyncingResults gaps on streamKey-less Claude messages, and conflicting turnIds, R7 P1).
     React.useEffect(() => {
-        if (!isLoaded || verifiedTailEpoch === null || !isAtLatest || hasMoreNewer) return;
+        // Even while verifiedTailEpoch is momentarily null (e.g. isSyncingResults gap between B fail
+        // and C running), still observe terminal failure/cancellation on an already-captured session
+        // so failed B is consumed instead of surviving into a later empty C completion (R7 P1).
+        if (!isLoaded || verifiedTailEpoch === null || !isAtLatest || hasMoreNewer) {
+            if (baselineRef.current.sessionId === sessionId && baselineRef.current.epoch !== null) {
+                if ((rawTurnStatus === 'failed' || rawTurnStatus === 'cancelled') && !isTaskRunning && latestStableTurnId) {
+                    baselineRef.current = {
+                        ...baselineRef.current,
+                        lastTurnId: latestStableTurnId,
+                        lastAssistantRawText: latestAssistantRawText,
+                        capturedRunningTurnId: null,
+                        activeRunningTurnId: null,
+                        lastIdleTailTurnId: latestStableTurnId,
+                    };
+                }
+            }
+            return;
+        }
 
         // First observation of each verified route owner epoch ALWAYS preserves the real baseline
         // turn identity & text. Only bind capturedRunningTurnId when tail assistant's streamKey.turnId
@@ -455,6 +475,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
                 capturedRunningTurnId: matchedRunningTurnId,
                 activeRunningTurnId: runningTurnId,
                 lastIdleTailTurnId: isTaskRunning ? null : latestStableTurnId,
+                observedTailByTurn: null,
             };
             return;
         }
@@ -473,17 +494,35 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
             return;
         }
 
-        // 2. Track running-turn transitions: if a NEW running turn starts while an older pre-existing tail
-        //    (from a prior idle/aborted state or a different turnId) is still sitting at the tail, consume that
-        //    stale tail into baseline unless streamKey.turnId proves it belongs to the new running turn (R6 P1-1).
+        // 2. Track running-turn tail ownership:
+        //    - Remember `(tailTurnId, rawText, ownerTurnId)` for tails first observed during a running turn
+        //      so even streamKey-less Claude messages retain their owning turnId across isSyncingResults gaps (R7 P1).
+        //    - Only consume an existing tail when switching turns if it is STILL the SAME tail observed from an
+        //      earlier turn or idle state (never swallow a brand-new C text already present on C's first frame, R7 P2).
         if (isTaskRunning) {
             const prevActive = baselineRef.current.activeRunningTurnId;
+            const prevObs = baselineRef.current.observedTailByTurn;
             const switchedRunningTurn = runningTurnId !== null && prevActive !== null && runningTurnId !== prevActive;
-            const preExistingIdleTail = latestStableTurnId !== null && latestStableTurnId === baselineRef.current.lastIdleTailTurnId;
             const tailMatchesRunningTurn = Boolean(
                 runningTurnId && latestAssistantStreamTurnId && latestAssistantStreamTurnId === runningTurnId,
             );
-            if ((switchedRunningTurn || preExistingIdleTail) && latestStableTurnId !== null && !tailMatchesRunningTurn) {
+            const sameTailAsPriorOwner = Boolean(
+                latestStableTurnId
+                && prevObs
+                && prevObs.tailTurnId === latestStableTurnId
+                && prevObs.rawText === latestAssistantRawText
+                && runningTurnId !== null
+                && prevObs.ownerTurnId !== runningTurnId,
+            );
+            const preExistingIdleTail = latestStableTurnId !== null
+                && latestStableTurnId === baselineRef.current.lastIdleTailTurnId;
+            const staleOldTailOnSwitch = Boolean(
+                switchedRunningTurn
+                && latestStableTurnId !== null
+                && (sameTailAsPriorOwner || preExistingIdleTail),
+            );
+
+            if ((staleOldTailOnSwitch || preExistingIdleTail) && latestStableTurnId !== null && !tailMatchesRunningTurn) {
                 baselineRef.current = {
                     ...baselineRef.current,
                     lastTurnId: latestStableTurnId,
@@ -491,10 +530,24 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
                     capturedRunningTurnId: null,
                     activeRunningTurnId: runningTurnId,
                 };
-            } else if (runningTurnId !== null) {
-                baselineRef.current.activeRunningTurnId = runningTurnId;
-                if (tailMatchesRunningTurn && baselineRef.current.lastTurnId === latestStableTurnId) {
-                    baselineRef.current.capturedRunningTurnId = runningTurnId;
+            } else {
+                if (runningTurnId !== null) {
+                    baselineRef.current.activeRunningTurnId = runningTurnId;
+                    if (tailMatchesRunningTurn && baselineRef.current.lastTurnId === latestStableTurnId) {
+                        baselineRef.current.capturedRunningTurnId = runningTurnId;
+                    }
+                    // Record tail-to-turn ownership for genuinely new running tails (including streamKey-less Claude messages).
+                    if (
+                        latestStableTurnId !== null
+                        && latestStableTurnId !== baselineRef.current.lastTurnId
+                        && !sameTailAsPriorOwner
+                    ) {
+                        baselineRef.current.observedTailByTurn = {
+                            tailTurnId: latestStableTurnId,
+                            rawText: latestAssistantRawText,
+                            ownerTurnId: runningTurnId,
+                        };
+                    }
                 }
             }
             return;
@@ -513,15 +566,24 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
             return;
         }
 
-        // 3. Reject explicitly conflicting turn identities: when BOTH the tail message's streamKey.turnId
-        //    and the completed turn's turnId are known and disagree, the completed turn did NOT produce this tail (R6 P1-1).
-        if (latestAssistantStreamTurnId && completedTurnId && latestAssistantStreamTurnId !== completedTurnId) {
+        // 3. Reject conflicting turn identities: check explicit streamKey.turnId OR the running-turn
+        //    owner observed for this exact unchanged (tailTurnId, rawText) pair (covers streamKey-less
+        //    Claude messages even if failed/cancelled & C running occurred during an isSyncingResults gap, R7 P1).
+        const observedOwnerTurnId = baselineRef.current.observedTailByTurn?.tailTurnId === latestStableTurnId
+            && baselineRef.current.observedTailByTurn.rawText === latestAssistantRawText
+            ? baselineRef.current.observedTailByTurn.ownerTurnId
+            : null;
+        const effectiveTailTurnId = latestAssistantStreamTurnId ?? observedOwnerTurnId;
+        if (effectiveTailTurnId && completedTurnId && effectiveTailTurnId !== completedTurnId) {
             baselineRef.current = {
                 ...baselineRef.current,
+                lastTurnId: latestStableTurnId,
+                lastAssistantRawText: latestAssistantRawText,
                 lastCompletedTurnKey: completedTurnKey,
                 capturedRunningTurnId: null,
                 activeRunningTurnId: null,
                 lastIdleTailTurnId: latestStableTurnId,
+                observedTailByTurn: null,
             };
             return;
         }
@@ -551,6 +613,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
             capturedRunningTurnId: null,
             activeRunningTurnId: null,
             lastIdleTailTurnId: latestStableTurnId,
+            observedTailByTurn: null,
         };
 
         if (!supported || !machineId || !connectionReady || !isFocused || isDisconnected) return;
