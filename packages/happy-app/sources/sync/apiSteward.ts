@@ -63,10 +63,11 @@ function machineDaemonEpoch(machine: Machine): string {
     const daemonState = machine.daemonState && typeof machine.daemonState === 'object'
         ? (machine.daemonState as Record<string, unknown>)
         : null;
-    // Bind strictly to daemon process identity / CLI version (never noisy heartbeat versions) (P2-13).
+    // Bind strictly to daemon process identity & CLI version — exclude startedAt because
+    // apiMachine.ts refreshes startedAt on same-process WebSocket reconnects (P2-13).
     return JSON.stringify([
         daemonState?.pid ?? null,
-        daemonState?.startedAt ?? null,
+        daemonState?.httpPort ?? null,
         machine.metadata?.happyCliVersion ?? null,
         machine.metadata?.steward ?? null,
     ]);
@@ -207,8 +208,14 @@ export async function recordStewardOutcome(
     machineId: string,
     logId: string,
     outcome: 'accepted' | 'dismissed',
+    language?: string,
 ): Promise<{ record: StewardJudgmentRecord | null; stats?: StewardUsageStats; memory?: StewardMemoryRule; revision?: number }> {
-    const res = await stewardRpc(machineId, { action: 'record_outcome', logId, outcome });
+    const res = await stewardRpc(machineId, {
+        action: 'record_outcome',
+        logId,
+        outcome,
+        ...(language ? { language } : {}),
+    });
     return { record: res.record ?? null, stats: res.stats, memory: res.memory, revision: res.revision };
 }
 
@@ -217,8 +224,16 @@ export async function recordStewardFeedback(
     logId: string,
     feedback: StewardFeedback,
     note?: string | null,
+    opts?: { sessionId?: string; language?: string },
 ): Promise<{ record: StewardJudgmentRecord | null; memory?: StewardMemoryRule; state?: StewardStateSnapshot }> {
-    const res = await stewardRpc(machineId, { action: 'record_feedback', logId, feedback, ...(note !== undefined ? { note } : {}) });
+    const res = await stewardRpc(machineId, {
+        action: 'record_feedback',
+        logId,
+        feedback,
+        ...(note !== undefined ? { note } : {}),
+        ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+        ...(opts?.language ? { language: opts.language } : {}),
+    });
     return { record: res.record ?? null, memory: res.memory, state: res.state };
 }
 
@@ -233,6 +248,7 @@ export async function upsertStewardMemory(
         trigger: string;
         choice: string;
         note?: string | null;
+        language?: string;
     },
 ): Promise<{ memory?: StewardMemoryRule; state?: StewardStateSnapshot }> {
     const res = await stewardRpc(machineId, { action: 'upsert_memory', ...input });

@@ -164,6 +164,7 @@ export const StewardJudgmentRecordSchema = z.object({
     sessionId: z.string().min(1).max(128),
     turnId: z.string().min(1).max(160),
     projectPath: z.string().max(512).nullable().optional(),
+    language: z.string().max(32).optional(),
     createdAt: z.number().int().nonnegative(),
     durationMs: z.number().int().nonnegative(),
     engine: StewardEngineSchema,
@@ -262,6 +263,7 @@ export const StewardUpsertMemoryRequestSchema = z.object({
     trigger: z.string().trim().min(1).max(400),
     choice: z.string().trim().min(1).max(400),
     note: z.string().max(400).nullable().optional(),
+    language: z.string().max(32).optional(),
 });
 export type StewardUpsertMemoryRequest = z.infer<typeof StewardUpsertMemoryRequestSchema>;
 
@@ -289,12 +291,15 @@ export const StewardRpcRequestSchema = z.discriminatedUnion('action', [
         action: z.literal('record_outcome'),
         logId: z.string().min(1).max(128),
         outcome: z.enum(['accepted', 'dismissed']),
+        language: z.string().max(32).optional(),
     }),
     z.object({
         action: z.literal('record_feedback'),
         logId: z.string().min(1).max(128),
         feedback: StewardFeedbackSchema,
         note: z.string().max(400).nullable().optional(),
+        sessionId: z.string().min(1).max(128).optional(),
+        language: z.string().max(32).optional(),
     }),
     StewardUpsertMemoryRequestSchema,
     z.object({

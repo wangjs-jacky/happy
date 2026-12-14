@@ -95,6 +95,11 @@ export function applyStewardRecordUpdate(
 ): void {
     const key = cacheKey(machineId);
     const prev = cacheByMachine[key];
+    // Reject stale or already-superseded incremental updates so an older response (e.g. r6)
+    // can never clobber a newer snapshot (e.g. r7) (P2-4).
+    if (prev && typeof revision === 'number' && revision <= prev.snapshot.revision) {
+        return;
+    }
     const baseSnapshot = prev?.snapshot ?? createDefaultStewardSnapshot();
     const upsertLog = (list: StewardJudgmentRecord[]) => {
         const idx = list.findIndex(item => item.id === record.id);

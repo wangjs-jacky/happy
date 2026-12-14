@@ -6,10 +6,13 @@ import {
     DEFAULT_STEWARD_CONFIG,
     StewardConfigPatchSchema,
     StewardConfigSchema,
+    StewardEffortSchema,
+    StewardEngineSchema,
     StewardFeedbackSchema,
     StewardJudgmentRecordSchema,
     StewardMemoryPolaritySchema,
     StewardMemoryRuleSchema,
+    StewardModeSchema,
     StewardUsageBucketSchema,
     createEmptyStewardUsageBucket,
     type StewardConfig,
@@ -25,7 +28,7 @@ import {
     type StewardUsageBucket,
     type StewardUsageStats,
 } from '@slopus/happy-wire';
-import { sanitizeSummary } from './prompt';
+import { resolveStewardLocale, sanitizeSummary } from './prompt';
 
 const STATE_SCHEMA_VERSION = 2 as const;
 const MAX_PERSISTED_LOGS = 200;
@@ -36,6 +39,64 @@ const MAX_EVALUATED_TURN_KEYS = 500;
 const MAX_TRACKED_SESSIONS = 200;
 const MAX_SEEN_TURNS_PER_SESSION = 80;
 const MAX_APPLIED_LOG_REFS = 400;
+
+/**
+ * Default-free persisted config schema so an existing state file with missing
+ * or empty `{}` config NEVER silently materializes `enabled: true` (P1-3).
+ */
+const PersistedStewardConfigSchema = z.object({
+    enabled: z.boolean(),
+    mode: StewardModeSchema,
+    engine: StewardEngineSchema,
+    model: z.string().trim().min(1).max(128),
+    effort: StewardEffortSchema,
+    thresholds: z.object({
+        minTurns: z.number().int().min(1).max(20),
+        minChars: z.number().int().min(0).max(2000),
+        cooldownTurns: z.number().int().min(0).max(20),
+        allowWithDraft: z.boolean(),
+    }),
+});
+
+const MANUAL_EDIT_LABELS = new Set(['手动编辑', '手動編輯', 'Manual edit']);
+
+function stewardMemoryCopy(language?: string | null) {
+    const locale = resolveStewardLocale(language);
+    if (locale === 'en') {
+        return {
+            accepted: 'Accepted',
+            dismissed: 'Dismissed',
+            thumbsUp: 'Upvoted',
+            thumbsDown: 'Downvoted',
+            manualEdit: 'Manual edit',
+            similarTurn: 'Similar conversation step',
+            reduceHint: (label: string) => `Show less: ${label}`,
+            reduceOrCorrect: (label: string) => `Reduce or adjust this hint: ${label}`,
+        };
+    }
+    if (locale === 'zh-Hant') {
+        return {
+            accepted: '採納',
+            dismissed: '忽略',
+            thumbsUp: '按讚認可',
+            thumbsDown: '倒讚糾偏',
+            manualEdit: '手動編輯',
+            similarTurn: '同類對話節點',
+            reduceHint: (label: string) => `減少提醒：${label}`,
+            reduceOrCorrect: (label: string) => `減少或糾正這類提醒：${label}`,
+        };
+    }
+    return {
+        accepted: '采纳',
+        dismissed: '忽略',
+        thumbsUp: '点赞认可',
+        thumbsDown: '点踩纠偏',
+        manualEdit: '手动编辑',
+        similarTurn: '同类对话节点',
+        reduceHint: (label: string) => `减少提醒：${label}`,
+        reduceOrCorrect: (label: string) => `减少或纠正这类提醒：${label}`,
+    };
+}
 
 export class StewardStoreError extends Error {
     readonly errorCode: string;
@@ -56,7 +117,7 @@ const SessionTurnTrackerSchema = z.object({
 
 const AppliedFeedbackRefSchema = z.object({
     feedback: StewardFeedbackSchema,
-    memoryId: z.string().min(1),
+    memoryId: z.string().min(1).nullable().default(null),
     polarity: StewardMemoryPolaritySchema,
 });
 
@@ -276,13 +337,12 @@ function parsePersistedState(raw: unknown): PersistedStewardState {
         base.revision = obj.revision;
     }
 
-    if (obj.config !== undefined) {
-        const parsedConfig = StewardConfigSchema.safeParse(obj.config);
-        if (!parsedConfig.success) {
-            throw new StewardStoreError('storage-corrupt', 'Steward config is corrupted');
-        }
-        base.config = parsedConfig.data;
+    // Existing v2 state file MUST contain an explicit valid config (never default enabled=true on `{}` or missing config, P1-3).
+    const parsedConfig = PersistedStewardConfigSchema.safeParse(obj.config);
+    if (!parsedConfig.success) {
+        throw new StewardStoreError('storage-corrupt', 'Steward config is missing or corrupted');
     }
+    base.config = parsedConfig.data;
 
     base.memories = trimMemoriesPreservingNegatives(parseItemsSafely(obj.memories, StewardMemoryRuleSchema));
     base.logs = parseItemsSafely(obj.logs, StewardJudgmentRecordSchema, repairLegacyLogItem).slice(0, MAX_PERSISTED_LOGS);
@@ -410,7 +470,7 @@ export class StewardStore {
         ]);
         const migrated = createDefaultState();
         if (legacyConfig.status === 'ok') {
-            const parsed = StewardConfigSchema.safeParse(legacyConfig.data);
+            const parsed = PersistedStewardConfigSchema.safeParse(legacyConfig.data);
             if (!parsed.success) {
                 throw new StewardStoreError('storage-corrupt', 'Legacy steward config is corrupted');
             }
@@ -686,7 +746,7 @@ export class StewardStore {
         const target = draft.memories[idx];
         target.evidenceCount = Math.max(0, target.evidenceCount - 1);
         // Never delete a revoked rule tombstone so later feedback flips cannot resurrect it (P2-7).
-        if (target.evidenceCount === 0 && target.state !== 'revoked' && target.evidenceLabel !== '手动编辑') {
+        if (target.evidenceCount === 0 && target.state !== 'revoked' && !MANUAL_EDIT_LABELS.has(target.evidenceLabel)) {
             draft.memories.splice(idx, 1);
         }
     }
@@ -747,13 +807,16 @@ export class StewardStore {
         });
         draft.memories.unshift(rule);
         draft.memories = trimMemoriesPreservingNegatives(draft.memories);
-        return structuredClone(rule);
+        // Never return a ghost rule if capacity trimming dropped it (P2-6).
+        const persisted = draft.memories.find(item => item.id === rule.id);
+        return persisted ? structuredClone(persisted) : undefined;
     }
 
     async recordOutcome(
         logId: string,
         outcome: 'accepted' | 'dismissed',
         nowMs = Date.now(),
+        language?: string,
     ): Promise<{ record: StewardJudgmentRecord | null; stats: StewardUsageStats; memory?: StewardMemoryRule; revision: number }> {
         return this.mutate<{ record: StewardJudgmentRecord | null; stats: StewardUsageStats; memory?: StewardMemoryRule; revision: number }>(draft => {
             const record = draft.logs.find(item => item.id === logId);
@@ -788,6 +851,7 @@ export class StewardStore {
             draft.usage.daily[key] = daily;
 
             let memory: StewardMemoryRule | undefined;
+            const copy = stewardMemoryCopy(language ?? record.language);
             const memoryKey = record.memoryKey || record.suggestion?.memoryKey || record.optionRecommendation?.memoryKey;
             const polarity: StewardMemoryPolarity = outcome === 'accepted' ? 'positive' : 'negative';
             // Explicit thumbs feedback already recorded for this log takes precedence over passive outcome (P2-7).
@@ -798,7 +862,7 @@ export class StewardStore {
                     || record.summary;
                 const choice = outcome === 'accepted'
                     ? (record.suggestion?.ctaLabel || record.optionRecommendation?.optionText || record.summary)
-                    : `减少提醒：${record.suggestion?.ctaLabel || record.summary}`;
+                    : copy.reduceHint(record.suggestion?.ctaLabel || record.summary);
                 memory = this.applyPreferenceEvidenceInDraft(draft, {
                     key: memoryKey,
                     polarity,
@@ -806,7 +870,7 @@ export class StewardStore {
                     scopeTarget: record.projectPath ?? null,
                     trigger,
                     choice,
-                    evidenceLabel: outcome === 'accepted' ? '采纳' : '忽略',
+                    evidenceLabel: outcome === 'accepted' ? copy.accepted : copy.dismissed,
                     nowMs,
                 });
             }
@@ -835,6 +899,7 @@ export class StewardStore {
         feedback: StewardFeedback,
         note?: string | null,
         nowMs = Date.now(),
+        language?: string,
     ): Promise<{ record: StewardJudgmentRecord | null; memory?: StewardMemoryRule }> {
         return this.mutate<{ record: StewardJudgmentRecord | null; memory?: StewardMemoryRule }>(draft => {
             const record = draft.logs.find(item => item.id === logId);
@@ -853,7 +918,9 @@ export class StewardStore {
 
             // Case 1: Same polarity repeat (e.g., thumbs-down followed by adding a note) -> idempotent! (P2-6)
             if (priorFeedback && priorFeedback.feedback === feedback) {
-                const existingMem = draft.memories.find(m => m.id === priorFeedback.memoryId);
+                const existingMem = priorFeedback.memoryId
+                    ? draft.memories.find(m => m.id === priorFeedback.memoryId)
+                    : undefined;
                 if (existingMem && existingMem.state === 'active' && trimmedNote) {
                     existingMem.choice = trimmedNote.slice(0, 400);
                     existingMem.note = trimmedNote.slice(0, 400);
@@ -871,7 +938,9 @@ export class StewardStore {
 
             // Case 2: Flipping feedback polarity -> roll back prior opposite evidence cleanly (P2-6).
             if (priorFeedback) {
-                this.decrementMemoryEvidence(draft, priorFeedback.memoryId);
+                if (priorFeedback.memoryId) {
+                    this.decrementMemoryEvidence(draft, priorFeedback.memoryId);
+                }
                 delete draft.appliedFeedbackByLogId[logId];
             }
             const priorOutcome = draft.appliedOutcomeByLogId[logId];
@@ -881,16 +950,17 @@ export class StewardStore {
                 priorOutcome.polarity = null;
             }
 
+            const copy = stewardMemoryCopy(language ?? record.language);
             const memoryKey = record.memoryKey
                 || record.suggestion?.memoryKey
                 || record.optionRecommendation?.memoryKey
                 || `feedback-${record.id.slice(0, 8)}`;
-            const trigger = record.suggestion?.reason || record.summary || '同类对话节点';
+            const trigger = record.suggestion?.reason || record.summary || copy.similarTurn;
             const choice = trimmedNote
                 ? trimmedNote
                 : feedback === 'up'
                     ? (record.suggestion?.ctaLabel || record.optionRecommendation?.optionText || record.summary)
-                    : `减少或纠正这类提醒：${record.suggestion?.ctaLabel || record.summary}`;
+                    : copy.reduceOrCorrect(record.suggestion?.ctaLabel || record.summary);
 
             const memory = this.applyPreferenceEvidenceInDraft(draft, {
                 key: memoryKey,
@@ -899,19 +969,19 @@ export class StewardStore {
                 scopeTarget: record.projectPath ?? null,
                 trigger,
                 choice,
-                evidenceLabel: feedback === 'up' ? '点赞认可' : '点踩纠偏',
+                evidenceLabel: feedback === 'up' ? copy.thumbsUp : copy.thumbsDown,
                 note: trimmedNote,
                 nowMs,
             });
 
-            if (memory) {
-                draft.appliedFeedbackByLogId[logId] = {
-                    feedback,
-                    memoryId: memory.id,
-                    polarity,
-                };
-                trimMapByCount(draft.appliedFeedbackByLogId, MAX_APPLIED_LOG_REFS);
-            }
+            // ALWAYS record appliedFeedbackByLogId even if matching rule is revoked/capped so
+            // subsequent passive recordOutcome never injects conflicting evidence (P2-7).
+            draft.appliedFeedbackByLogId[logId] = {
+                feedback,
+                memoryId: memory?.id ?? null,
+                polarity,
+            };
+            trimMapByCount(draft.appliedFeedbackByLogId, MAX_APPLIED_LOG_REFS);
 
             return {
                 changed: true,
@@ -932,6 +1002,7 @@ export class StewardStore {
         trigger: string;
         choice: string;
         note?: string | null;
+        language?: string;
     }, nowMs = Date.now()): Promise<StewardMemoryRule> {
         return this.mutate(draft => {
             if (input.id) {
@@ -955,6 +1026,7 @@ export class StewardStore {
                 return { changed: true, result: structuredClone(existing) };
             }
 
+            const copy = stewardMemoryCopy(input.language);
             const rule: StewardMemoryRule = StewardMemoryRuleSchema.parse({
                 id: randomUUID(),
                 key: input.key?.trim() || `custom-${randomUUID().slice(0, 8)}`,
@@ -966,7 +1038,7 @@ export class StewardStore {
                 choice: input.choice.trim().slice(0, 400),
                 state: 'active',
                 evidenceCount: 1,
-                evidenceLabel: '手动编辑',
+                evidenceLabel: copy.manualEdit,
                 note: input.note ? input.note.trim().slice(0, 400) : null,
                 supersedes: null,
                 createdAt: nowMs,
@@ -974,6 +1046,10 @@ export class StewardStore {
             });
             draft.memories.unshift(rule);
             draft.memories = trimMemoriesPreservingNegatives(draft.memories);
+            // Reject explicitly when 120-rule negative priority cap prevents persisting a new positive rule (P2-6).
+            if (!draft.memories.some(item => item.id === rule.id)) {
+                throw new StewardStoreError('memory-limit-reached', 'Preference memory limit reached; remove an existing rule first');
+            }
             return { changed: true, result: structuredClone(rule) };
         });
     }

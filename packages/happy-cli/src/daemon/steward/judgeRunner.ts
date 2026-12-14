@@ -326,48 +326,53 @@ async function runCodexJudge(
             } catch {
                 return;
             }
-            if (event.id != null && event.method) {
-                send({ id: event.id, error: { code: -32601, message: 'Tools unavailable in steward judge' } });
-                fail('tool-request-denied');
-                return;
-            }
-            if (event.id != null) {
-                const call = pending.get(event.id);
-                if (!call) return;
-                pending.delete(event.id);
-                if (event.error) {
-                    call.reject(new StewardJudgeError('codex-rpc-error', usage));
-                } else {
-                    call.resolve(event.result);
-                }
-                return;
-            }
-            if (event.method === 'thread/tokenUsage/updated') {
-                usage = mergeTokenUsage(usage, extractCodexTokenUsage(event.params?.tokenUsage ?? event.params));
-                return;
-            }
-            if (event.method === 'item/started') {
-                const itemType = event.params?.item?.type;
-                if (itemType && !['userMessage', 'agentMessage', 'reasoning', 'plan'].includes(itemType)) {
+            if (!event || typeof event !== 'object' || Array.isArray(event)) return;
+            try {
+                if (event.id != null && event.method) {
+                    send({ id: event.id, error: { code: -32601, message: 'Tools unavailable in steward judge' } });
                     fail('tool-request-denied');
                     return;
                 }
-            }
-            if (event.method === 'item/agentMessage/delta' && typeof event.params?.delta === 'string') {
-                text += event.params.delta;
-                if (Buffer.byteLength(text) > MAX_OUTPUT_BYTES) {
-                    fail('output-limit');
+                if (event.id != null) {
+                    const call = pending.get(event.id);
+                    if (!call) return;
+                    pending.delete(event.id);
+                    if (event.error) {
+                        call.reject(new StewardJudgeError('codex-rpc-error', usage));
+                    } else {
+                        call.resolve(event.result);
+                    }
+                    return;
                 }
-                return;
-            }
-            if (event.method === 'turn/completed') {
-                usage = mergeTokenUsage(usage, extractCodexTokenUsage(event.params?.turn?.usage ?? event.params?.usage));
-                if (event.params?.turn?.status !== 'completed' || !text.trim()) {
-                    fail('codex-turn-failed');
-                } else if (!turnCompleted) {
-                    turnCompleted = true;
-                    resolveTurn({ text: text.trim(), usage, actualModel });
+                if (event.method === 'thread/tokenUsage/updated') {
+                    usage = mergeTokenUsage(usage, extractCodexTokenUsage(event.params?.tokenUsage ?? event.params));
+                    return;
                 }
+                if (event.method === 'item/started') {
+                    const itemType = event.params?.item?.type;
+                    if (itemType && !['userMessage', 'agentMessage', 'reasoning', 'plan'].includes(itemType)) {
+                        fail('tool-request-denied');
+                        return;
+                    }
+                }
+                if (event.method === 'item/agentMessage/delta' && typeof event.params?.delta === 'string') {
+                    text += event.params.delta;
+                    if (Buffer.byteLength(text) > MAX_OUTPUT_BYTES) {
+                        fail('output-limit');
+                    }
+                    return;
+                }
+                if (event.method === 'turn/completed') {
+                    usage = mergeTokenUsage(usage, extractCodexTokenUsage(event.params?.turn?.usage ?? event.params?.usage));
+                    if (event.params?.turn?.status !== 'completed' || !text.trim()) {
+                        fail('codex-turn-failed');
+                    } else if (!turnCompleted) {
+                        turnCompleted = true;
+                        resolveTurn({ text: text.trim(), usage, actualModel });
+                    }
+                }
+            } catch {
+                fail('codex-rpc-error');
             }
         });
 
@@ -524,72 +529,77 @@ async function runClaudeJudge(
         } catch {
             return;
         }
-        if (event.type === 'system' && event.subtype === 'init') {
-            // Require positive proof of empty tools, empty MCP servers, and dontAsk mode (P1-2).
-            if (!Array.isArray(event.tools) || event.tools.length > 0
-                || !Array.isArray(event.mcp_servers) || event.mcp_servers.length > 0) {
-                fail('tool-surface-not-empty');
+        if (!event || typeof event !== 'object' || Array.isArray(event)) return;
+        try {
+            if (event.type === 'system' && event.subtype === 'init') {
+                // Require positive proof of empty tools, empty MCP servers, and dontAsk mode (P1-2).
+                if (!Array.isArray(event.tools) || event.tools.length > 0
+                    || !Array.isArray(event.mcp_servers) || event.mcp_servers.length > 0) {
+                    fail('tool-surface-not-empty');
+                    return;
+                }
+                if (event.permissionMode !== 'dontAsk') {
+                    fail('permission-denied');
+                    return;
+                }
+                initVerified = true;
+                if (typeof event.model === 'string' && event.model) actualModel = event.model;
                 return;
             }
-            if (event.permissionMode !== 'dontAsk') {
-                fail('permission-denied');
+            if (event.type === 'stream_event') {
+                if (event.event?.content_block?.type === 'tool_use') {
+                    fail('tool-request-denied');
+                    return;
+                }
+                // Capture streaming usage from message_start / message_delta so aborted runs retain observed tokens (P2-10).
+                if (event.event?.message?.usage) {
+                    usage = mergeTokenUsage(usage, extractClaudeTokenUsage(event.event.message.usage));
+                }
+                if (event.event?.usage) {
+                    usage = mergeTokenUsage(usage, extractClaudeTokenUsage(event.event.usage));
+                }
+                if (event.event?.delta?.type === 'text_delta' && typeof event.event.delta.text === 'string') {
+                    text += event.event.delta.text;
+                    if (Buffer.byteLength(text) > MAX_OUTPUT_BYTES) fail('output-limit');
+                }
                 return;
             }
-            initVerified = true;
-            if (typeof event.model === 'string' && event.model) actualModel = event.model;
-            return;
-        }
-        if (event.type === 'stream_event') {
-            if (event.event?.content_block?.type === 'tool_use') {
-                fail('tool-request-denied');
+            if (event.type === 'assistant') {
+                if (event.error) {
+                    fail('claude-error');
+                    return;
+                }
+                const parts = Array.isArray(event.message?.content) ? event.message.content : [];
+                if (parts.some((p: any) => p?.type === 'tool_use')) {
+                    fail('tool-request-denied');
+                    return;
+                }
+                const full = parts.filter((p: any) => p?.type === 'text').map((p: any) => p.text).join('');
+                if (full) text = full;
+                if (typeof event.message?.model === 'string') actualModel = event.message.model;
+                usage = mergeTokenUsage(usage, extractClaudeTokenUsage(event.message?.usage));
                 return;
             }
-            // Capture streaming usage from message_start / message_delta so aborted runs retain observed tokens (P2-10).
-            if (event.event?.message?.usage) {
-                usage = mergeTokenUsage(usage, extractClaudeTokenUsage(event.event.message.usage));
+            if (event.type === 'result') {
+                usage = mergeTokenUsage(usage, extractClaudeTokenUsage(event.usage));
+                if (!initVerified) {
+                    fail('tool-surface-unverified');
+                    return;
+                }
+                if (event.is_error || event.subtype !== 'success') {
+                    fail('claude-turn-failed');
+                    return;
+                }
+                if (!text && typeof event.result === 'string') text = event.result;
+                if (!text.trim()) {
+                    fail('empty-reply');
+                    return;
+                }
+                settled = true;
+                resolveDone({ text: text.trim(), usage, actualModel });
             }
-            if (event.event?.usage) {
-                usage = mergeTokenUsage(usage, extractClaudeTokenUsage(event.event.usage));
-            }
-            if (event.event?.delta?.type === 'text_delta' && typeof event.event.delta.text === 'string') {
-                text += event.event.delta.text;
-                if (Buffer.byteLength(text) > MAX_OUTPUT_BYTES) fail('output-limit');
-            }
-            return;
-        }
-        if (event.type === 'assistant') {
-            if (event.error) {
-                fail('claude-error');
-                return;
-            }
-            const parts = Array.isArray(event.message?.content) ? event.message.content : [];
-            if (parts.some((p: any) => p?.type === 'tool_use')) {
-                fail('tool-request-denied');
-                return;
-            }
-            const full = parts.filter((p: any) => p?.type === 'text').map((p: any) => p.text).join('');
-            if (full) text = full;
-            if (typeof event.message?.model === 'string') actualModel = event.message.model;
-            usage = mergeTokenUsage(usage, extractClaudeTokenUsage(event.message?.usage));
-            return;
-        }
-        if (event.type === 'result') {
-            usage = mergeTokenUsage(usage, extractClaudeTokenUsage(event.usage));
-            if (!initVerified) {
-                fail('tool-surface-unverified');
-                return;
-            }
-            if (event.is_error || event.subtype !== 'success') {
-                fail('claude-turn-failed');
-                return;
-            }
-            if (!text && typeof event.result === 'string') text = event.result;
-            if (!text.trim()) {
-                fail('empty-reply');
-                return;
-            }
-            settled = true;
-            resolveDone({ text: text.trim(), usage, actualModel });
+        } catch {
+            fail('claude-error');
         }
     });
 

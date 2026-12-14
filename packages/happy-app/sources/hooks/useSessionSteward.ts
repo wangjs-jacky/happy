@@ -9,6 +9,7 @@ import {
     type StewardSuggestion,
     type StewardTargetAgent,
 } from '@slopus/happy-wire';
+import { parseImageStyleOptions } from '@/components/agents/imageStyleOptions';
 import { parseMarkdown } from '@/components/markdown/parseMarkdown';
 import type {
     ActiveStewardOptionRecommendation,
@@ -48,7 +49,7 @@ export interface UseSessionStewardParams {
     messages: Message[];
     isFocused: boolean;
     isLoaded: boolean;
-    isTailVerified: boolean;
+    verifiedTailEpoch: number | null;
     isAtLatest: boolean;
     hasMoreNewer: boolean;
     isDisconnected: boolean;
@@ -103,7 +104,9 @@ export function extractOptionGroupsFromMarkdown(text: string, optionKey: string)
                 walk(block.blocks, `${keyPrefix}q${index}:`);
             } else if (block.type === 'options' && Array.isArray(block.items)) {
                 const items = block.items.map(item => item.trim()).filter(Boolean).slice(0, 12);
-                if (items.length > 0) {
+                // Skip image-style picker blocks: MarkdownView renders them via RenderImageStyleOptionsBlock
+                // (no Steward option badge, submits generated prompt text rather than raw option labels, P2-12).
+                if (items.length > 0 && parseImageStyleOptions(items).length === 0) {
                     groups.push({ key: `${optionKey}:${keyPrefix}${index}`, items });
                 }
             }
@@ -204,7 +207,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         messages,
         isFocused,
         isLoaded,
-        isTailVerified,
+        verifiedTailEpoch,
         isAtLatest,
         hasMoreNewer,
         isDisconnected,
@@ -236,9 +239,9 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         record: StewardJudgmentRecord;
     } | null>(null);
 
-    const baselineRef = React.useRef<{ sessionId: string; captured: boolean; lastTurnId: string | null }>({
+    const baselineRef = React.useRef<{ sessionId: string; epoch: number | null; lastTurnId: string | null }>({
         sessionId,
-        captured: false,
+        epoch: null,
         lastTurnId: null,
     });
     const inFlightRequestIdRef = React.useRef<string | null>(null);
@@ -256,7 +259,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
     React.useEffect(() => {
         setActiveRecord(null);
         setChecking(false);
-        baselineRef.current = { sessionId, captured: false, lastTurnId: null };
+        baselineRef.current = { sessionId, epoch: null, lastTurnId: null };
         inFlightRequestIdRef.current = null;
     }, [sessionId]);
 
@@ -313,16 +316,16 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
     const latestStableTurnId = summary.latestStableTurnId;
 
     // Trigger lightweight background judgment ONLY on genuinely NEW completed replies
-    // AFTER initial server tail verification finishes (prevents cached-reopen double spend, P1-1).
+    // within the SAME verified route owner epoch (prevents cached-reopen and refocus backfill spend, P1-1).
     React.useEffect(() => {
-        if (!isLoaded || !isTailVerified || !isAtLatest || hasMoreNewer) return;
+        if (!isLoaded || verifiedTailEpoch === null || !isAtLatest || hasMoreNewer) return;
 
-        // First observation of the verified live tail captures baseline without spending tokens (reopen/reload/switch).
-        // If opened while a reply is mid-stream, record a sentinel so that reply still advises once it finishes.
-        if (baselineRef.current.sessionId !== sessionId || !baselineRef.current.captured) {
+        // First observation of each verified route owner epoch captures baseline without spending tokens.
+        // If opened/refocused while a reply is mid-stream, record a sentinel so that reply still advises once it finishes.
+        if (baselineRef.current.sessionId !== sessionId || baselineRef.current.epoch !== verifiedTailEpoch) {
             baselineRef.current = {
                 sessionId,
-                captured: true,
+                epoch: verifiedTailEpoch,
                 lastTurnId: isTaskRunning ? '__in_progress__' : latestStableTurnId,
             };
             return;
@@ -393,7 +396,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         connectionReady,
         isFocused,
         isLoaded,
-        isTailVerified,
+        verifiedTailEpoch,
         isAtLatest,
         hasMoreNewer,
         isDisconnected,
@@ -435,7 +438,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         setActiveRecord(null);
         if (!succeeded || !machineId || !supported) return;
 
-        void recordStewardOutcome(machineId, logId, 'accepted')
+        void recordStewardOutcome(machineId, logId, 'accepted', getCurrentLanguage())
             .then(res => {
                 if (res.record) applyStewardRecordUpdate(machineId, res.record, res.stats, res.memory, res.revision);
             })
@@ -446,7 +449,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         const current = activeRecord;
         setActiveRecord(null);
         if (!current || !machineId || !supported) return;
-        void recordStewardOutcome(machineId, current.record.id, 'dismissed')
+        void recordStewardOutcome(machineId, current.record.id, 'dismissed', getCurrentLanguage())
             .then(res => {
                 if (res.record) applyStewardRecordUpdate(machineId, res.record, res.stats, res.memory, res.revision);
             })
@@ -467,7 +470,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
             : rec.optionText.trim() === payload.answer.trim();
         setActiveRecord(null);
         if (!machineId || !supported) return;
-        void recordStewardOutcome(machineId, current.record.id, matched ? 'accepted' : 'dismissed')
+        void recordStewardOutcome(machineId, current.record.id, matched ? 'accepted' : 'dismissed', getCurrentLanguage())
             .then(res => {
                 if (res.record) applyStewardRecordUpdate(machineId, res.record, res.stats, res.memory, res.revision);
             })
@@ -492,7 +495,10 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
     const rateLog = React.useCallback(async (logId: string, feedback: StewardFeedback, note?: string | null) => {
         if (!machineId || !supported) return;
         try {
-            const res = await recordStewardFeedback(machineId, logId, feedback, note);
+            const res = await recordStewardFeedback(machineId, logId, feedback, note, {
+                sessionId,
+                language: getCurrentLanguage(),
+            });
             if (res.state) {
                 applyStewardSnapshot(machineId, res.state, sessionId);
             } else if (res.record) {

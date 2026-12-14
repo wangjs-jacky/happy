@@ -3915,7 +3915,7 @@ function SessionViewLoaded({
         messages,
         isFocused: isFocused && paneActive && !secondaryPane,
         isLoaded,
-        isTailVerified: verifiedRouteOwnerEpoch !== null && !isSyncingResults && !newerError,
+        verifiedTailEpoch: !isSyncingResults && !newerError ? verifiedRouteOwnerEpoch : null,
         isAtLatest,
         hasMoreNewer,
         isDisconnected,

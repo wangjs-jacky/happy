@@ -607,4 +607,185 @@ describe('createStewardService', () => {
         }
         service.dispose();
     });
+
+    it('closes Round 3 CLI edge cases: partial/empty config corruption, mid-flight pref revoke, 120-negative cap, revoked feedback+outcome, evicted feedback scoping, and locale fidelity', async () => {
+        // P1-3: Existing v2 file with `{}` or `{"config":{}}`, and legacy `config.json` with `{}`, ALL fail closed!
+        for (const [fileName, body] of [
+            ['steward-state.json', '{}'],
+            ['steward-state.json', '{"version":2,"config":{}}'],
+            ['config.json', '{}'],
+        ] as const) {
+            const d = await makeTempDir();
+            const target = join(d, fileName);
+            await writeFile(target, body, 'utf8');
+            const ex = vi.fn<StewardJudgeExecutor>();
+            const svc = createStewardService({ baseDir: d, executor: ex });
+            const res = await svc.handle({
+                action: 'advise',
+                requestId: 'r-partial',
+                sessionId: 's-1',
+                turnId: 't-1',
+                currentAgent: 'antigravity',
+                availableAgents: ['codex'],
+                canOpenSideChat: false,
+                turnCount: 4,
+                lastAssistantChars: 200,
+                recentMessages: [{ role: 'assistant', text: 'content' }],
+            });
+            expect(res.success).toBe(false);
+            if (!res.success) expect(res.errorCode).toBe('storage-corrupt');
+            expect(ex).not.toHaveBeenCalled();
+            expect(await readFile(target, 'utf8')).toBe(body);
+            svc.dispose();
+        }
+
+        // Other P2-2: Revoking the only positive preference WHILE executor is running drops returning option_recommended to silent!
+        const dir = await makeTempDir();
+        let releaseExec!: () => void;
+        let seenPrompt = '';
+        let activePrefId = '';
+        const svc = createStewardService({
+            baseDir: dir,
+            executor: async input => {
+                seenPrompt = input.systemPrompt;
+                await new Promise<void>(resolve => { releaseExec = resolve; });
+                return {
+                    text: JSON.stringify({
+                        decision: 'recommend_option',
+                        optionIndex: 0,
+                        basis: 'matched pref',
+                        memoryKey: 'pref-midflight',
+                        matchedPreferenceId: activePrefId,
+                    }),
+                    usage: { inputTokens: 100, cachedInputTokens: 0, outputTokens: 10, reported: true },
+                };
+            },
+        });
+        const createdPref = await svc.handle({
+            action: 'upsert_memory',
+            key: 'pref-midflight',
+            polarity: 'positive',
+            scope: 'global',
+            trigger: 'Next step',
+            choice: 'Run review',
+            language: 'en',
+        });
+        expect(createdPref.success && createdPref.memory?.evidenceLabel).toBe('Manual edit');
+        if (!createdPref.success || !createdPref.memory) throw new Error('expected pref');
+        activePrefId = createdPref.memory.id;
+
+        const pendingAdvise = svc.handle({
+            action: 'advise',
+            requestId: 'req-mf',
+            sessionId: 'sess-mf',
+            turnId: 't-mf',
+            currentAgent: 'antigravity',
+            availableAgents: ['codex'],
+            canOpenSideChat: false,
+            language: 'zh-Hant',
+            turnCount: 1,
+            lastAssistantChars: 20,
+            recentMessages: [{ role: 'assistant', text: '下一步？' }],
+            options: ['Run review', 'Skip'],
+        });
+        await new Promise(resolve => setTimeout(resolve, 20));
+        await svc.handle({ action: 'toggle_memory_state', id: activePrefId, state: 'revoked' });
+        releaseExec();
+        const mfRes = await pendingAdvise;
+        expect(seenPrompt).toContain('Traditional Chinese');
+        expect(mfRes.success && mfRes.record?.outcome).toBe('silent');
+        expect(mfRes.success && mfRes.record?.optionRecommendation).toBeNull();
+
+        // Other P2-3: Feedback on an evicted/missing logId preserves sessionMuted and never leaks another session's logs!
+        await svc.handle({ action: 'set_session_mute', sessionId: 'sess-muted-other', muted: true });
+        const evictedScoped = await svc.handle({
+            action: 'record_feedback',
+            logId: 'evicted-log-id',
+            feedback: 'down',
+            sessionId: 'sess-muted-other',
+            language: 'en',
+        });
+        expect(evictedScoped.success).toBe(true);
+        if (evictedScoped.success) {
+            expect(evictedScoped.record).toBeNull();
+            expect(evictedScoped.state?.sessionMuted).toBe(true);
+            expect(evictedScoped.state?.recentLogs).toHaveLength(0);
+        }
+        const evictedUnscoped = await svc.handle({ action: 'record_feedback', logId: 'evicted-log-id', feedback: 'down' });
+        expect(evictedUnscoped.success && evictedUnscoped.state).toBeUndefined();
+        svc.dispose();
+
+        // P2-7 + Other P2-4: Revoked negative rule + thumbs-down on new log + accepted outcome does NOT create opposite positive rule, and English labels stay English!
+        const dir2 = await makeTempDir();
+        const svc2 = createStewardService({
+            baseDir: dir2,
+            executor: async () => ({
+                text: JSON.stringify({
+                    decision: 'suggest',
+                    kind: 'compact',
+                    reason: 'Context is long',
+                    ctaLabel: 'Compact context',
+                    prefillText: '/compact',
+                }),
+                usage: { inputTokens: 100, cachedInputTokens: 0, outputTokens: 10, reported: true },
+            }),
+        });
+        const negRule = await svc2.handle({
+            action: 'upsert_memory',
+            key: 'suggest-compact',
+            polarity: 'negative',
+            scope: 'global',
+            trigger: 'Long thread',
+            choice: 'Do not suggest compact',
+            language: 'en',
+        });
+        if (!negRule.success || !negRule.memory) throw new Error('expected neg');
+        await svc2.handle({ action: 'toggle_memory_state', id: negRule.memory.id, state: 'revoked' });
+
+        const enAdv = await svc2.handle({
+            action: 'advise',
+            requestId: 'req-en-1',
+            sessionId: 'sess-en',
+            turnId: 't-en-1',
+            currentAgent: 'antigravity',
+            availableAgents: ['codex'],
+            canOpenSideChat: false,
+            language: 'en',
+            turnCount: 3,
+            lastAssistantChars: 200,
+            recentMessages: [{ role: 'assistant', text: 'Long English answer' }],
+        });
+        if (!enAdv.success || !enAdv.record) throw new Error('expected record');
+        // Thumbs-down hits revoked negative rule (memory: undefined), yet STILL records appliedFeedbackByLogId!
+        const downOnRevoked = await svc2.handle({ action: 'record_feedback', logId: enAdv.record.id, feedback: 'down', language: 'en' });
+        expect(downOnRevoked.success && downOnRevoked.memory).toBeUndefined();
+        // Subsequent record_outcome('accepted') MUST NOT create a conflicting positive rule!
+        const accAfterDown = await svc2.handle({ action: 'record_outcome', logId: enAdv.record.id, outcome: 'accepted', language: 'en' });
+        expect(accAfterDown.success && accAfterDown.memory).toBeUndefined();
+
+        // P2-6: Fill 120 negative rules -> adding positive rule explicitly rejects with memory-limit-reached (no ghost rule!)
+        for (let i = 0; i < 119; i++) {
+            await svc2.handle({
+                action: 'upsert_memory',
+                key: `neg-cap-${i}`,
+                polarity: 'negative',
+                scope: 'global',
+                trigger: `neg-${i}`,
+                choice: `avoid-${i}`,
+                language: 'en',
+            });
+        }
+        const overflowPos = await svc2.handle({
+            action: 'upsert_memory',
+            key: 'pos-overflow',
+            polarity: 'positive',
+            scope: 'global',
+            trigger: 'overflow',
+            choice: 'cannot fit',
+            language: 'en',
+        });
+        expect(overflowPos.success).toBe(false);
+        if (!overflowPos.success) expect(overflowPos.errorCode).toBe('memory-limit-reached');
+        svc2.dispose();
+    });
 });

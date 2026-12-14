@@ -37,7 +37,7 @@ import {
     useStewardMachineCache,
 } from '@/sync/stewardStore';
 import { storage } from '@/sync/storage';
-import { t } from '@/text';
+import { getCurrentLanguage, t } from '@/text';
 
 const MODEL_PRESETS: Record<StewardEngine, readonly string[]> = {
     codex: ['gpt-6.3-astra', 'gpt-6-astra', 'gpt-5.4-mini'],
@@ -65,6 +65,32 @@ function rangeLabel(range: StatsRange): string {
         case 'today': return t('steward.range.today');
         case 'last7d': return t('steward.range.last7d');
         case 'all': return t('steward.range.all');
+    }
+}
+
+function localizeEvidenceLabel(raw: string): string {
+    switch (raw) {
+        case '采纳':
+        case '採納':
+        case 'Accepted':
+            return t('steward.outcome.accepted');
+        case '忽略':
+        case 'Dismissed':
+            return t('steward.outcome.dismissed');
+        case '点赞认可':
+        case '按讚認可':
+        case 'Upvoted':
+            return t('steward.thumbsUp');
+        case '点踩纠偏':
+        case '倒讚糾偏':
+        case 'Downvoted':
+            return t('steward.thumbsDown');
+        case '手动编辑':
+        case '手動編輯':
+        case 'Manual edit':
+            return t('steward.editRule');
+        default:
+            return raw;
     }
 }
 
@@ -110,26 +136,26 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     const pendingByMachineRef = React.useRef<Record<string, number>>({});
     const selectedMachineIdRef = React.useRef<string | null>(selectedMachineId);
     selectedMachineIdRef.current = selectedMachineId;
-    const latestConfigRef = React.useRef<{ machineId: string | null; config: StewardConfig }>({
-        machineId: selectedMachineId,
-        config,
-    });
+    // Track optimistic config per machine so A -> B -> A switches never clobber A's queued writes (P2-3).
+    const latestConfigByMachineRef = React.useRef<Record<string, StewardConfig>>({});
 
     // Clear machine-bound preference editor whenever active machine changes or disconnects (P1-4).
     React.useEffect(() => {
         setEditingMemory(null);
         setErrorText(null);
-        latestConfigRef.current = {
-            machineId: selectedMachineId,
-            config: { ...config, thresholds: { ...config.thresholds } },
-        };
+        if (selectedMachineId && (pendingByMachineRef.current[selectedMachineId] ?? 0) === 0) {
+            latestConfigByMachineRef.current[selectedMachineId] = {
+                ...config,
+                thresholds: { ...config.thresholds },
+            };
+        }
     }, [selectedMachineId]);
 
     React.useEffect(() => {
-        if (!selectedMachineId || (pendingByMachineRef.current[selectedMachineId] ?? 0) === 0) {
-            latestConfigRef.current = {
-                machineId: selectedMachineId,
-                config: { ...config, thresholds: { ...config.thresholds } },
+        if (selectedMachineId && (pendingByMachineRef.current[selectedMachineId] ?? 0) === 0) {
+            latestConfigByMachineRef.current[selectedMachineId] = {
+                ...config,
+                thresholds: { ...config.thresholds },
             };
         }
     }, [selectedMachineId, cache?.snapshot.revision, config]);
@@ -177,19 +203,17 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                 const fresh = await updateStewardConfig(targetMachineId, patch);
                 applyStewardSnapshot(targetMachineId, fresh);
                 // Only sync optimistic ref from server once this is the final queued write for this machine (P2-3).
-                if ((pendingByMachineRef.current[targetMachineId] ?? 0) <= 1
-                    && latestConfigRef.current.machineId === targetMachineId) {
-                    latestConfigRef.current.config = {
+                if ((pendingByMachineRef.current[targetMachineId] ?? 0) <= 1) {
+                    latestConfigByMachineRef.current[targetMachineId] = {
                         ...fresh.config,
                         thresholds: { ...fresh.config.thresholds },
                     };
                 }
             } catch (error) {
-                if ((pendingByMachineRef.current[targetMachineId] ?? 0) <= 1
-                    && latestConfigRef.current.machineId === targetMachineId) {
+                if ((pendingByMachineRef.current[targetMachineId] ?? 0) <= 1) {
                     const confirmed = getStewardMachineCache(targetMachineId)?.snapshot.config;
                     if (confirmed) {
-                        latestConfigRef.current.config = {
+                        latestConfigByMachineRef.current[targetMachineId] = {
                             ...confirmed,
                             thresholds: { ...confirmed.thresholds },
                         };
@@ -212,23 +236,23 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     }, [selectedMachineId]);
 
     const handleEngineChange = (engine: StewardEngine) => {
+        if (!selectedMachineId) return;
         const defaultModel = MODEL_PRESETS[engine][0];
-        if (latestConfigRef.current.machineId === selectedMachineId) {
-            latestConfigRef.current.config = {
-                ...latestConfigRef.current.config,
-                engine,
-                model: defaultModel,
-            };
-        }
+        const base = latestConfigByMachineRef.current[selectedMachineId] ?? config;
+        latestConfigByMachineRef.current[selectedMachineId] = {
+            ...base,
+            engine,
+            model: defaultModel,
+        };
         void patchConfig({ engine, model: defaultModel });
     };
 
     const handleModelSubmit = () => {
+        if (!selectedMachineId) return;
         const trimmed = customModelDraft.trim();
         if (!trimmed || trimmed === config.model) return;
-        if (latestConfigRef.current.machineId === selectedMachineId) {
-            latestConfigRef.current.config = { ...latestConfigRef.current.config, model: trimmed };
-        }
+        const base = latestConfigByMachineRef.current[selectedMachineId] ?? config;
+        latestConfigByMachineRef.current[selectedMachineId] = { ...base, model: trimmed };
         void patchConfig({ model: trimmed });
     };
 
@@ -240,18 +264,13 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
             cooldownTurns: [0, 20] as const,
         };
         const [min, max] = limits[field];
-        const baseConfig = latestConfigRef.current.machineId === selectedMachineId
-            ? latestConfigRef.current.config
-            : config;
+        const baseConfig = latestConfigByMachineRef.current[selectedMachineId] ?? config;
         const currentVal = baseConfig.thresholds[field];
         const nextVal = Math.max(min, Math.min(max, currentVal + delta));
         if (nextVal === currentVal) return;
-        latestConfigRef.current = {
-            machineId: selectedMachineId,
-            config: {
-                ...baseConfig,
-                thresholds: { ...baseConfig.thresholds, [field]: nextVal },
-            },
+        latestConfigByMachineRef.current[selectedMachineId] = {
+            ...baseConfig,
+            thresholds: { ...baseConfig.thresholds, [field]: nextVal },
         };
         void patchConfig({ thresholds: { [field]: nextVal } });
     };
@@ -302,6 +321,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                 scopeTarget: editingMemory.scope === 'global' ? null : (editingMemory.scopeTarget.trim() || null),
                 trigger,
                 choice,
+                language: getCurrentLanguage(),
             });
             if (res.state) applyStewardSnapshot(targetMachineId, res.state);
             setEditingMemory(prev => (prev?.machineId === targetMachineId ? null : prev));
@@ -851,7 +871,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
                                         <Text style={styles.memoryChoice}>{`→ ${rule.choice}`}</Text>
                                         <View style={styles.memoryFooter}>
                                             <Text style={styles.memoryEvidence}>
-                                                {t('steward.memoryEvidence', { count: rule.evidenceCount, label: rule.evidenceLabel })}
+                                                {t('steward.memoryEvidence', { count: rule.evidenceCount, label: localizeEvidenceLabel(rule.evidenceLabel) })}
                                             </Text>
                                             <View style={styles.memoryRowActions}>
                                                 <Pressable

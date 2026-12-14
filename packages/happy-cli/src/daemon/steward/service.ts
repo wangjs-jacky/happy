@@ -18,6 +18,7 @@ import {
 import {
     buildStewardJudgePrompt,
     parseStewardJudgeOutput,
+    resolveStewardLocale,
     sanitizeSummary,
     selectRelevantPreferences,
 } from './prompt';
@@ -203,7 +204,12 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
             }
 
             const durationMs = Math.max(0, now() - startedAt);
-            const zh = !request.language || request.language.toLowerCase().startsWith('zh');
+            const locale = resolveStewardLocale(request.language);
+            const cancelledSummary = locale === 'en'
+                ? 'Cancelled before completion'
+                : locale === 'zh-Hant'
+                    ? '已取消本輪後台判斷'
+                    : '已取消本轮后台判断';
 
             if (disposed) {
                 return { success: true, record: null, cancelled: true };
@@ -223,13 +229,14 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                         sessionId: request.sessionId,
                         turnId: request.turnId,
                         projectPath: request.projectPath ?? null,
+                        language: request.language,
                         createdAt: now(),
                         durationMs,
                         engine: config.engine,
                         model: config.model,
                         effort: config.engine === 'codex' ? config.effort : null,
                         outcome: 'cancelled',
-                        summary: zh ? '已取消本轮后台判断' : 'Cancelled before completion',
+                        summary: cancelledSummary,
                         suggestion: null,
                         optionRecommendation: null,
                         feedback: null,
@@ -249,6 +256,7 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                     sessionId: request.sessionId,
                     turnId: request.turnId,
                     projectPath: request.projectPath ?? null,
+                    language: request.language,
                     createdAt: now(),
                     durationMs,
                     engine: config.engine,
@@ -256,8 +264,12 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                     effort: config.engine === 'codex' ? config.effort : null,
                     outcome: 'error',
                     summary: sanitizeSummary(
-                        zh ? `轻判断暂不可用（${code}）` : `Judge unavailable (${code})`,
-                        zh ? '轻判断暂不可用' : 'Judge unavailable',
+                        locale === 'en'
+                            ? `Judge unavailable (${code})`
+                            : locale === 'zh-Hant'
+                                ? `輕判斷暫不可用（${code}）`
+                                : `轻判断暂不可用（${code}）`,
+                        locale === 'en' ? 'Judge unavailable' : locale === 'zh-Hant' ? '輕判斷暫不可用' : '轻判断暂不可用',
                     ),
                     suggestion: null,
                     optionRecommendation: null,
@@ -270,11 +282,8 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                 return { success: true, revision: saved.revision, record: saved.record, stats: saved.stats };
             }
 
-            // Re-verify live enable/mute/cancel state before passing the commit point (P2-4, P2-5).
-            const [liveConfig, liveMuted] = await Promise.all([
-                store.getConfig(),
-                store.isSessionMuted(request.sessionId),
-            ]);
+            // Re-verify live enable/mute/cancel AND fresh preference memories before committing (P2-4, P2-5, Other P2-2).
+            const liveSnap = await store.getSnapshotData(request.sessionId, now());
             if (disposed) {
                 return { success: true, record: null, cancelled: true };
             }
@@ -283,19 +292,20 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
             if (inFlightBySession.get(request.sessionId) === entry) inFlightBySession.delete(request.sessionId);
             if (inFlightByRequest.get(request.requestId) === entry) inFlightByRequest.delete(request.requestId);
 
-            if (controller.signal.aborted || !liveConfig.enabled || liveMuted) {
+            if (controller.signal.aborted || !liveSnap.config.enabled || liveSnap.sessionMuted) {
                 const record: StewardJudgmentRecord = {
                     id: randomUUID(),
                     sessionId: request.sessionId,
                     turnId: request.turnId,
                     projectPath: request.projectPath ?? null,
+                    language: request.language,
                     createdAt: now(),
                     durationMs,
                     engine: config.engine,
                     model: run.actualModel || config.model,
                     effort: config.engine === 'codex' ? config.effort : null,
                     outcome: 'cancelled',
-                    summary: zh ? '已取消本轮后台判断' : 'Cancelled before completion',
+                    summary: cancelledSummary,
                     suggestion: null,
                     optionRecommendation: null,
                     feedback: null,
@@ -307,12 +317,14 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                 return { success: true, revision: saved.revision, record: saved.record, stats: saved.stats, cancelled: true };
             }
 
-            const parsed = parseStewardJudgeOutput(run.text, request, relevantPrefs, { optionsOnly });
+            const liveRelevantPrefs = selectRelevantPreferences(liveSnap.memories, request.sessionId, request.projectPath);
+            const parsed = parseStewardJudgeOutput(run.text, request, liveRelevantPrefs, { optionsOnly });
             const record: StewardJudgmentRecord = {
                 id: randomUUID(),
                 sessionId: request.sessionId,
                 turnId: request.turnId,
                 projectPath: request.projectPath ?? null,
+                language: request.language,
                 createdAt: now(),
                 durationMs,
                 engine: config.engine,
@@ -379,7 +391,7 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                         return { success: true, cancelled };
                     }
                     case 'record_outcome': {
-                        const result = await store.recordOutcome(request.logId, request.outcome, now());
+                        const result = await store.recordOutcome(request.logId, request.outcome, now(), request.language);
                         return {
                             success: true,
                             revision: result.revision,
@@ -389,13 +401,16 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                         };
                     }
                     case 'record_feedback': {
-                        const result = await store.recordFeedback(request.logId, request.feedback, request.note, now());
-                        const state = await buildStateSnapshot(result.record?.sessionId);
+                        const result = await store.recordFeedback(request.logId, request.feedback, request.note, now(), request.language);
+                        // Scope snapshot to the log's sessionId (or explicit request.sessionId); never return a
+                        // machine-wide snapshot as if it were session-scoped when an evicted log wasn't found (Other P2-3).
+                        const scopedSessionId = result.record?.sessionId ?? request.sessionId;
+                        const state = scopedSessionId ? await buildStateSnapshot(scopedSessionId) : undefined;
                         return {
                             success: true,
                             record: result.record,
                             ...(result.memory ? { memory: result.memory } : {}),
-                            state,
+                            ...(state ? { state } : {}),
                         };
                     }
                     case 'upsert_memory': {

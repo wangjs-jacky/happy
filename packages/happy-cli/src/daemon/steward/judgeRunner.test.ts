@@ -42,6 +42,9 @@ rl.on('line', line => {
   const m = JSON.parse(line);
   if (m.id == null) return;
   if (m.method === 'initialize') {
+    console.log('null');
+    console.log('123');
+    console.log('[]');
     console.log(JSON.stringify({ id: m.id, result: {} }));
     return;
   }
@@ -61,6 +64,9 @@ rl.on('line', line => {
       proxy: process.env.HTTPS_PROXY,
       allProxy: process.env.ALL_PROXY,
     });
+    console.log('null');
+    console.log('123');
+    console.log('[]');
     console.log(JSON.stringify({ id: m.id, result: {} }));
     console.log(JSON.stringify({ method: 'thread/tokenUsage/updated', params: { tokenUsage: { last: { inputTokens: 1450, cachedInputTokens: 520, outputTokens: 61 } } } }));
     console.log(JSON.stringify({ method: 'item/agentMessage/delta', params: { delta: summary } }));
@@ -152,6 +158,9 @@ rl.on('line', line => {
   if (m.method === 'initialize') console.log(JSON.stringify({ id: m.id, result: {} }));
   if (m.method === 'thread/start') console.log(JSON.stringify({ id: m.id, result: { thread: { id: 't-1' }, sandbox: { type: 'readOnly' }, approvalPolicy: 'never' } }));
   if (m.method === 'turn/start') {
+    console.log('null');
+    console.log('123');
+    console.log('[]');
     console.log(JSON.stringify({ id: m.id, result: {} }));
     console.log(JSON.stringify({ method: 'item/started', params: { item: { type: 'commandExecution' } } }));
   }
@@ -208,6 +217,9 @@ rl.on('line', line => {
   if (m.method === 'initialize') console.log(JSON.stringify({ id: m.id, result: {} }));
   if (m.method === 'thread/start') console.log(JSON.stringify({ id: m.id, result: { thread: { id: 't-1' }, sandbox: { type: 'readOnly' }, approvalPolicy: 'never' } }));
   if (m.method === 'turn/start') {
+    console.log('null');
+    console.log('123');
+    console.log('[]');
     console.log(JSON.stringify({ id: m.id, result: {} }));
     console.log(JSON.stringify({ method: 'thread/tokenUsage/updated', params: { tokenUsage: { last: { inputTokens: 777, outputTokens: 15 } } } }));
     fs.writeFileSync(${JSON.stringify(markerFile)}, 'ready');
@@ -250,6 +262,7 @@ rl.on('line', line => {
 const rl = require('node:readline').createInterface({ input: process.stdin });
 rl.on('line', () => {
   if (!process.argv.includes('--safe-mode')) process.exit(2);
+  console.log('null');
   console.log(JSON.stringify({ type: 'system', subtype: 'init', model: 'claude-haiku-4-5', permissionMode: 'dontAsk', tools: [], mcp_servers: [] }));
   console.log(JSON.stringify({ type: 'assistant', message: { model: 'claude-haiku-4-5', content: [{ type: 'text', text: '{"decision":"silent","summary":"ok"}' }] } }));
   console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 980, cache_read_input_tokens: 310, output_tokens: 45 } }));
@@ -319,6 +332,7 @@ rl.on('line', () => {
         await writeFile(jsEntry, `
 const rl = require('node:readline').createInterface({ input: process.stdin });
 rl.on('line', () => {
+  console.log('null');
   console.log(JSON.stringify({ type: 'system', subtype: 'init', model: 'claude-haiku-4-5', permissionMode: 'dontAsk', tools: [], mcp_servers: [] }));
   console.log(JSON.stringify({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 610, cache_read_input_tokens: 180 } } } }));
   console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '{"decision":"silent","summary":"js"}' } } }));

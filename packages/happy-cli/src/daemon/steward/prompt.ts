@@ -48,9 +48,24 @@ export type ParsedStewardDecision =
     | { outcome: 'suggested'; summary: string; suggestion: StewardSuggestion; memoryKey?: string | null }
     | { outcome: 'option_recommended'; summary: string; optionRecommendation: StewardOptionRecommendation; memoryKey?: string | null };
 
-function isChineseLanguage(language?: string): boolean {
-    if (!language) return true;
-    return language.toLowerCase().startsWith('zh');
+export type StewardLocale = 'zh-Hans' | 'zh-Hant' | 'en';
+
+export function resolveStewardLocale(language?: string | null): StewardLocale {
+    if (!language) return 'zh-Hans';
+    const lower = language.toLowerCase();
+    if (lower.startsWith('zh-hant') || lower.startsWith('zh-tw') || lower.startsWith('zh-hk') || lower.startsWith('zh-mo')) {
+        return 'zh-Hant';
+    }
+    if (lower.startsWith('zh')) return 'zh-Hans';
+    return 'en';
+}
+
+function promptLanguageName(locale: StewardLocale): string {
+    switch (locale) {
+        case 'zh-Hans': return 'Simplified Chinese';
+        case 'zh-Hant': return 'Traditional Chinese';
+        case 'en': return 'English';
+    }
 }
 
 function normalizePath(path?: string | null): string {
@@ -107,7 +122,7 @@ export function buildStewardJudgePrompt(
     relevantPreferences: { positives: StewardMemoryRule[]; negatives: StewardMemoryRule[]; all: StewardMemoryRule[] },
     opts?: { optionsOnly?: boolean },
 ): StewardJudgePrompt {
-    const zh = isChineseLanguage(request.language);
+    const locale = resolveStewardLocale(request.language);
     const otherAgents = request.availableAgents.filter(agent => agent !== request.currentAgent);
     const optionsOnly = Boolean(opts?.optionsOnly);
     const optionGroups = normalizedOptionGroups(request);
@@ -125,7 +140,7 @@ export function buildStewardJudgePrompt(
         'You are Paws Steward (大总管), a silent, lightweight post-turn collaboration advisor.',
         'You have NO tools, NO file access, and NO authority to execute actions. Return ONLY a single valid JSON object (no markdown fences, no commentary).',
         'Default to {"decision":"silent","summary":"..."} for ~80% of normal Q&A, casual follow-ups, clarifications, or whenever you are not confident.',
-        'Use plain, concise human language in ' + (zh ? 'Simplified Chinese' : 'English') + '; NEVER use backend jargon.',
+        'Use plain, concise human language in ' + promptLanguageName(locale) + '; NEVER use backend jargon.',
         '',
         'Allowed JSON outputs:',
         '1. {"decision":"silent","summary":"short reason"}',
@@ -242,8 +257,12 @@ export function parseStewardJudgeOutput(
     relevantPreferences: { positives: StewardMemoryRule[]; negatives: StewardMemoryRule[]; all: StewardMemoryRule[] },
     opts?: { optionsOnly?: boolean },
 ): ParsedStewardDecision {
-    const zh = isChineseLanguage(request.language);
-    const defaultSilent = zh ? '继续当前对话，无需打扰' : 'Continue current conversation';
+    const locale = resolveStewardLocale(request.language);
+    const defaultSilent = locale === 'zh-Hans'
+        ? '继续当前对话，无需打扰'
+        : locale === 'zh-Hant'
+            ? '繼續目前對話，無需打擾'
+            : 'Continue current conversation';
     const json = extractJsonObject(rawText);
     const parsed = RawJudgeDecisionSchema.safeParse(json);
     if (!parsed.success) {
@@ -287,7 +306,11 @@ export function parseStewardJudgeOutput(
             return {
                 outcome: 'suppressed',
                 memoryKey,
-                summary: zh ? '命中你的减少提醒偏好，本轮保持隐身' : 'Suppressed by your negative preference',
+                summary: locale === 'zh-Hans'
+                    ? '命中你的减少提醒偏好，本轮保持隐身'
+                    : locale === 'zh-Hant'
+                        ? '命中你的減少提醒偏好，本輪保持隱身'
+                        : 'Suppressed by your negative preference',
             };
         }
         const optionRecommendation: StewardOptionRecommendation = {
@@ -302,7 +325,11 @@ export function parseStewardJudgeOutput(
             outcome: 'option_recommended',
             summary: sanitizeSummary(
                 decision.summary ?? '',
-                zh ? `命中偏好 → 推荐「${optionText.slice(0, 32)}」` : `Preference match → ${optionText.slice(0, 32)}`,
+                locale === 'zh-Hans'
+                    ? `命中偏好 → 推荐「${optionText.slice(0, 32)}」`
+                    : locale === 'zh-Hant'
+                        ? `命中偏好 → 推薦「${optionText.slice(0, 32)}」`
+                        : `Preference match → ${optionText.slice(0, 32)}`,
             ),
             optionRecommendation,
             memoryKey,
@@ -343,7 +370,11 @@ export function parseStewardJudgeOutput(
             outcome: 'suppressed',
             memoryKey: suppressedBy.key,
             summary: sanitizeSummary(
-                zh ? `按你的偏好已跳过：${decision.summary?.trim() || decision.ctaLabel}` : `Suppressed by preference: ${decision.ctaLabel}`,
+                locale === 'zh-Hans'
+                    ? `按你的偏好已跳过：${decision.summary?.trim() || decision.ctaLabel}`
+                    : locale === 'zh-Hant'
+                        ? `按你的偏好已略過：${decision.summary?.trim() || decision.ctaLabel}`
+                        : `Suppressed by preference: ${decision.ctaLabel}`,
                 defaultSilent,
             ),
         };
