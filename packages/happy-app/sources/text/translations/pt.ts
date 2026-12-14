@@ -16,6 +16,7 @@ function plural({ count, singular, plural }: { count: number; singular: string; 
  * Must match the exact structure of the English translations
  */
 export const pt: TranslationStructure = {
+    liveActivity: projectGoalsBase.liveActivity,
     motionWorkbench: {
         ...projectGoalsBase.motionWorkbench,
         title: "Editor de vídeo",

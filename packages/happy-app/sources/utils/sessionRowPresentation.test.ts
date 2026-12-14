@@ -83,6 +83,22 @@ describe('buildSessionRowPresentation', () => {
         });
         expect(result.status).toBe('Idle · Disconnected');
     });
+
+    it('uses refined liveStatus when a running session is connected and falls back when disconnected', () => {
+        const running = buildSessionRowPresentation(
+            session({ state: 'running', isConnected: true }),
+            'Mac mini',
+            { ...labels, liveStatus: 'Possibly stuck · 12m' },
+        );
+        expect(running.status).toBe('Possibly stuck · 12m');
+
+        const offline = buildSessionRowPresentation(
+            session({ state: 'running', isConnected: false }),
+            'Mac mini',
+            { ...labels, liveStatus: 'Possibly stuck · 12m' },
+        );
+        expect(offline.status).toBe('Running · Disconnected');
+    });
 });
 
 describe('session row overflow and disclosure interactions', () => {

@@ -1620,6 +1620,35 @@ export const zhHans: TranslationStructure = {
         unread: '新结果',
     },
 
+    liveActivity: {
+        thinking: '思考中',
+        responding: '回复中',
+        runningCommand: '运行命令',
+        runningTool: '执行工具',
+        possibleStall: '可能卡住',
+        progressJustNow: '刚刚有进展',
+        progressMinutesAgo: ({ count }: { count: number }) => `${count} 分钟前有进展`,
+        progressHoursAgo: ({ count }: { count: number }) => `${count} 小时前有进展`,
+        noProgressCompact: ({ duration }: { duration: string }) => `${duration} 无进展`,
+        durationMinutes: ({ count }: { count: number }) => `${count}m`,
+        durationHours: ({ count }: { count: number }) => `${count}h`,
+        durationHoursMinutes: ({ hours, minutes }: { hours: number; minutes: number }) => `${hours}h ${minutes}m`,
+        interruptCommand: '仅停当前命令',
+        interruptingCommand: '正在停止命令…',
+        interruptConfirmTitle: '仅停止当前命令',
+        interruptConfirmMessage: ({ command }: { command: string }) =>
+            `将仅向以下正在运行的命令发送中断信号（Ctrl+C）：\n\n${command}\n\n保留现有文件修改，原会话会自动继续执行，不影响其他会话。`,
+        interruptConfirmButton: '仅停当前命令',
+        interruptEscalateTitle: '命令未响应中断信号',
+        interruptEscalateMessage: ({ command }: { command: string }) =>
+            `该命令仍在运行：\n\n${command}\n\n是否仅向该命令发送 SIGTERM 强制结束？仍会保留现有修改并让原会话继续。`,
+        interruptEscalateButton: '强制结束该命令',
+        interruptResultAlreadyEnded: '该命令已经自行结束，无需停止。',
+        interruptResultAmbiguous: '共享执行器内检测到多个匹配命令，为保护其他会话已拒绝操作。请检查或改用停止整轮。',
+        interruptResultNotFound: '未找到仍在运行的目标命令子进程，可能已经结束或不在本地命令进程树内。',
+        interruptResultFailed: '停止当前命令失败，请重试或改用停止整轮。',
+    },
+
     time: {
         justNow: '刚刚',
         minutesAgo: ({ count }: { count: number }) => `${count} 分钟前`,

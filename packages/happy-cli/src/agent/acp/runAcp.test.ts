@@ -1496,15 +1496,15 @@ describe('runAcp', () => {
     }
   });
 
-  it('counts changed tool content but ignores stale results and repeated plans while the native prompt is pending', async () => {
+  it('counts changed tool content but ignores stale results and repeated plans while a delegated prompt is pending', async () => {
     let finish!: () => void;
     mocks.backendState.holdPrompt = new Promise(resolve => { finish = resolve; });
-    const run = runDelegationWorker(false);
+    const run = runDelegationWorker(true);
     void run.catch(() => {});
     try {
       await vi.waitFor(() => expect(mocks.mockSession.processorReady).toHaveBeenCalled());
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
-      mocks.getUserMessageHandler()!({ content: { text: 'busy' } });
+      mocks.getUserMessageHandler()!({ localId: 'delegation:task:v1', content: { text: 'busy' }, meta: { delegation: {} } });
       await vi.waitFor(() => expect(mocks.backendState.prompts).toHaveLength(1));
       const plan = { type: 'event', name: 'plan', payload: { entries: [{ content: 'work', status: 'in_progress' }] } };
       emitBackend(plan);
@@ -1531,16 +1531,45 @@ describe('runAcp', () => {
     }
   });
 
-  it('allows sustained output beyond five minutes, then cancels a quiet turn and accepts the next input after ACK', async () => {
+  it('keeps an interactive prompt alive past 5 minutes without auto-aborting so long commands can finish or be interrupted individually', async () => {
     let finish!: () => void;
     mocks.backendState.holdPrompt = new Promise(resolve => { finish = resolve; });
-    mocks.backendState.onCancel = () => mocks.backendState.holdPrompt!;
     const run = runDelegationWorker(false);
     void run.catch(() => {});
     try {
       await vi.waitFor(() => expect(mocks.mockSession.processorReady).toHaveBeenCalled());
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
-      mocks.getUserMessageHandler()!({ content: { text: 'busy' } });
+      mocks.getUserMessageHandler()!({ content: { text: 'busy: run long build' } });
+      await vi.waitFor(() => expect(mocks.backendState.prompts).toHaveLength(1));
+      emitBackend({ type: 'tool-call', toolName: 'run_command', args: { CommandLine: 'pnpm test' }, callId: 'cmd-1' });
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      // Must NOT auto-abort or spam chat messages on an interactive user turn.
+      expect(mocks.backendState.cancelCalls).toEqual([]);
+      expect(mocks.mockSession.sendSessionEvent).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'message' }));
+      expect(endStatuses()).toEqual([]);
+      // Once the stuck command exits (e.g., via targeted SIGINT) and prompt completes, follow-up works normally.
+      finish();
+      await vi.advanceTimersByTimeAsync(0);
+      mocks.getUserMessageHandler()!({ content: { text: 'follow-up' } });
+      await vi.waitFor(() => expect(endStatuses()).toEqual(['completed', 'completed']));
+      expect(mocks.backendState.prompts.map(p => p.prompt)).toEqual(['busy: run long build', 'follow-up']);
+      expect(mocks.backendState.disposeCalls).toBe(0);
+    } finally {
+      finish(); await mocks.getKillHandler()!(); await run.catch(() => {});
+      vi.clearAllTimers(); vi.useRealTimers();
+    }
+  });
+
+  it('allows sustained output beyond five minutes on a delegated prompt, then cancels a quiet turn and accepts the next input after ACK', async () => {
+    let finish!: () => void;
+    mocks.backendState.holdPrompt = new Promise(resolve => { finish = resolve; });
+    mocks.backendState.onCancel = () => mocks.backendState.holdPrompt!;
+    const run = runDelegationWorker(true);
+    void run.catch(() => {});
+    try {
+      await vi.waitFor(() => expect(mocks.mockSession.processorReady).toHaveBeenCalled());
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+      mocks.getUserMessageHandler()!({ localId: 'delegation:task:v1', content: { text: 'busy' }, meta: { delegation: {} } });
       await vi.waitFor(() => expect(mocks.backendState.prompts).toHaveLength(1));
       for (let i = 0; i < 6; i++) {
         await vi.advanceTimersByTimeAsync(60_000);
@@ -1552,7 +1581,7 @@ describe('runAcp', () => {
       expect(mocks.backendState.cancelCalls).toEqual([]);
       await vi.advanceTimersByTimeAsync(1);
       expect(mocks.backendState.cancelCalls).toEqual(['acp-session-1']);
-      mocks.getUserMessageHandler()!({ content: { text: 'follow-up' } });
+      mocks.getUserMessageHandler()!({ localId: 'delegation:task:v2', content: { text: 'follow-up' }, meta: { delegation: {} } });
       await vi.advanceTimersByTimeAsync(1000);
       expect(endStatuses()).toEqual([]);
       expect(mocks.backendState.prompts).toHaveLength(1);

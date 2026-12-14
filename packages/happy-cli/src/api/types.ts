@@ -517,6 +517,32 @@ export type AcpPermissionOption = {
   kind: 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always';
 };
 
+export type LiveActivityPhase =
+  | 'thinking'
+  | 'responding'
+  | 'running_command'
+  | 'running_tool';
+
+export type LiveActivityStallState = 'warning' | 'stalled';
+
+export type LiveActivity = {
+  turnId?: string
+  phase: LiveActivityPhase
+  /** Redacted, single-line summary of the active command or tool target (<= 120 chars). */
+  label?: string
+  toolCallId?: string
+  toolName?: string
+  /** True when the active tool runs a local shell command eligible for targeted SIGINT. */
+  interruptible?: boolean
+  phaseStartedAt: number
+  lastProgressAt: number
+  /** CLI wall-clock timestamp when this snapshot was produced (anchors cross-device clock skew). */
+  reportedAt: number
+  stallState?: LiveActivityStallState
+  /** Number of currently active tools (>1 indicates parallel tool execution). */
+  activeToolCount?: number
+};
+
 export type AgentState = {
   /** Claude execution before its first protocol output; absent on older workers. */
   claudeThinking?: boolean
@@ -528,6 +554,7 @@ export type AgentState = {
     updatedAt: number
     turnId?: string
   }
+  liveActivity?: LiveActivity
   requests?: {
     [id: string]: {
       tool: string,

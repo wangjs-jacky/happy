@@ -6,6 +6,8 @@ export interface SessionRowPresentationLabels {
     unknownLocation: string;
     unknownAgent: string;
     status: Record<SessionRowData['state'], string>;
+    /** Refined live running status (phase / stall duration) when available from CLI liveActivity. */
+    liveStatus?: string;
     relativeTime: (timestamp: number) => string;
 }
 
@@ -69,7 +71,7 @@ export function buildSessionRowPresentation(
         agent: displayAgentFlavor(session.flavor, labels.unknownAgent),
         relativeTime: timestamp ? labels.relativeTime(timestamp) : '',
         status: session.isConnected
-            ? labels.status[session.state]
+            ? (session.state === 'running' && labels.liveStatus ? labels.liveStatus : labels.status[session.state])
             : `${labels.status[session.state]} · ${labels.disconnected}`,
         location: {
             icon: hasMachine ? 'monitor' : 'map-pin',

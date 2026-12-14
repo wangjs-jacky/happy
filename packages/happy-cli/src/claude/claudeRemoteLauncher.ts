@@ -106,6 +106,11 @@ export async function claudeRemoteLauncher(session: Session, onProcessorReady?: 
     // When to abort
     session.client.rpcHandlerManager.registerHandler('abort', doAbort); // When abort clicked
     session.client.rpcHandlerManager.registerHandler('switch', doSwitch); // When switch clicked
+    session.client.registerCommandInterruptProvider?.(() => ({
+        agentPid: process.pid,
+        sharedParent: false,
+        sessionPath: session.path,
+    }));
     // Removed catch-all stdin handler - now handled by RemoteModeDisplay keyboard handlers
 
     // Create permission handler

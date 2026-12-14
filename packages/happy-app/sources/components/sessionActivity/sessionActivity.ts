@@ -17,7 +17,8 @@ export function buildSessionActivity(sessions: Session[], unread: ReadonlySet<st
         const resolved = resolveSessionState(session);
         const connected = transportConnected && resolved.isConnected;
         const unfinished = isDelegationWait(resolved.state) || session.thinking || session.agentState?.turnStatus?.status === 'running' || (session.agentState?.queuedMessages ?? 0) > 0;
-        const category: ActivityCategory | undefined = resolved.state === 'permission_required' || resolved.state === 'delegation_input' || resolved.state === 'failed' ? 'attention'
+        const isStalled = resolved.state === 'running' && connected && session.agentState?.liveActivity?.stallState === 'stalled';
+        const category: ActivityCategory | undefined = resolved.state === 'permission_required' || resolved.state === 'delegation_input' || resolved.state === 'failed' || isStalled ? 'attention'
             : unfinished ? connected ? 'running' : 'unknown'
             : unread.has(session.id) ? 'unread' : undefined;
         if (category) rows.push({ session, category, state: resolved.state, connected });

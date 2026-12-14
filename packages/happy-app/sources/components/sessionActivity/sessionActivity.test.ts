@@ -60,4 +60,26 @@ describe('real session activity', () => {
         expect(matchesActivityScope({ session: bound } as any, { ...scope, taskId: 't1' })).toBe(true);
         expect(matchesActivityScope({ session: session('legacy') } as any, { ...scope, taskId: 't1', directory: '/work/project/task' })).toBe(true);
     });
+    it('elevates a stalled online running session into attention', () => {
+        const stalled = session('stalled-cmd', {
+            thinking: true,
+            agentState: {
+                turnStatus: { status: 'running', updatedAt: 100, turnId: 'turn-1' },
+                liveActivity: {
+                    turnId: 'turn-1',
+                    phase: 'running_command',
+                    label: 'pnpm test',
+                    toolCallId: 'cmd-1',
+                    toolName: 'run_command',
+                    interruptible: true,
+                    phaseStartedAt: 10,
+                    lastProgressAt: 10,
+                    reportedAt: 500_000,
+                    stallState: 'stalled',
+                },
+            },
+        });
+        const rows = buildSessionActivity([stalled], new Set(), true);
+        expect(rows).toMatchObject([{ category: 'attention', state: 'running', connected: true }]);
+    });
 });

@@ -1668,6 +1668,35 @@ export const en = {
         unread: 'new results',
     },
 
+    liveActivity: {
+        thinking: 'Thinking',
+        responding: 'Responding',
+        runningCommand: 'Running command',
+        runningTool: 'Running tool',
+        possibleStall: 'Possibly stuck',
+        progressJustNow: 'Active just now',
+        progressMinutesAgo: ({ count }: { count: number }) => `${count}m since progress`,
+        progressHoursAgo: ({ count }: { count: number }) => `${count}h since progress`,
+        noProgressCompact: ({ duration }: { duration: string }) => `${duration} no progress`,
+        durationMinutes: ({ count }: { count: number }) => `${count}m`,
+        durationHours: ({ count }: { count: number }) => `${count}h`,
+        durationHoursMinutes: ({ hours, minutes }: { hours: number; minutes: number }) => `${hours}h ${minutes}m`,
+        interruptCommand: 'Stop command',
+        interruptingCommand: 'Stopping command…',
+        interruptConfirmTitle: 'Stop current command only',
+        interruptConfirmMessage: ({ command }: { command: string }) =>
+            `Send Ctrl+C (SIGINT) only to this running command:\n\n${command}\n\nExisting edits are kept, the session will continue automatically, and other sessions will not be affected.`,
+        interruptConfirmButton: 'Stop command',
+        interruptEscalateTitle: 'Command did not exit after Ctrl+C',
+        interruptEscalateMessage: ({ command }: { command: string }) =>
+            `This command is still running:\n\n${command}\n\nSend SIGTERM to terminate only this command? Existing edits are kept and the session can continue.`,
+        interruptEscalateButton: 'Terminate command',
+        interruptResultAlreadyEnded: 'That command already finished on its own.',
+        interruptResultAmbiguous: 'Multiple matching commands were found in a shared runner; refused to interrupt to protect other sessions.',
+        interruptResultNotFound: 'No matching local child command process is currently running.',
+        interruptResultFailed: 'Could not stop the current command. Please retry or stop the whole turn.',
+    },
+
     time: {
         justNow: 'just now',
         minutesAgo: ({ count }: { count: number }) => `${count} minute${count !== 1 ? 's' : ''} ago`,

@@ -4,6 +4,37 @@ import { t } from '@/text';
 import { buildResumeCommand, buildResumeCommandBlock, ResumeCommandBlock } from './resumeCommand';
 import { isArchivedLifecycleState } from './sessionLifecycle';
 import { getDelegationWait, isDelegationWait, type DelegationWait } from './sessionDelegation';
+import {
+    liveActivityAnchorKey,
+    resolveLiveActivityDisplay,
+    useLiveActivityTick,
+    type InterruptCommandTarget,
+    type LiveActivityClockAnchor,
+    type LiveActivityStallLevel,
+} from './sessionLiveActivity';
+
+export { useLiveActivityTick };
+
+const liveActivityAnchors = new Map<string, LiveActivityClockAnchor>();
+const MAX_LIVE_ACTIVITY_ANCHORS = 500;
+
+function getOrUpdateLiveActivityAnchor(
+    sessionKey: string,
+    snapshotKey: string,
+    nowLocal: number,
+): LiveActivityClockAnchor {
+    const existing = liveActivityAnchors.get(sessionKey);
+    if (existing && existing.key === snapshotKey) {
+        return existing;
+    }
+    const anchor: LiveActivityClockAnchor = { key: snapshotKey, receivedAtLocal: nowLocal };
+    if (liveActivityAnchors.size >= MAX_LIVE_ACTIVITY_ANCHORS) {
+        const oldestKey = liveActivityAnchors.keys().next().value;
+        if (oldestKey !== undefined) liveActivityAnchors.delete(oldestKey);
+    }
+    liveActivityAnchors.set(sessionKey, anchor);
+    return anchor;
+}
 
 export type SessionState = DelegationWait | 'idle' | 'running' | 'permission_required' | 'failed' | 'completed';
 
@@ -16,6 +47,10 @@ export interface SessionStatus {
     state: SessionState;
     isConnected: boolean;
     statusText: string;
+    /** Detailed single-line status (including active command & progress recency) for the composer status bar. */
+    detailStatusText: string;
+    stallLevel: LiveActivityStallLevel;
+    interruptCommandTarget: InterruptCommandTarget | null;
     shouldShowStatus: boolean;
     statusColor: string;
     statusDotColor: string;
@@ -58,38 +93,79 @@ export function resolveSessionState(session: Pick<Session, 'agentState' | 'prese
 }
 
 /** Task progress and connection state are independent of main-agent availability. */
-export function useSessionStatus(session: Session, isSyncingResults = false): SessionStatus {
+export function useSessionStatus(session: Session, isSyncingResults = false, nowLocal?: number): SessionStatus {
     const { theme } = useUnistyles();
     const resolved = resolveSessionState(session);
     const showResultSyncing = resolved.state === 'completed' && isSyncingResults;
+    const statusColors = theme.colors.status;
+    const warningColor = statusColors?.warning ?? theme.colors.box?.warning?.text ?? theme.colors.permission?.bypass ?? theme.colors.accent;
+    const connectedColor = statusColors?.connected ?? theme.colors.success ?? theme.colors.accent;
+    const disconnectedColor = statusColors?.disconnected ?? theme.colors.textSecondary ?? theme.colors.accent;
+    const errorColor = statusColors?.error ?? theme.colors.textDestructive ?? theme.colors.accent;
+
     const colors: Record<SessionState, string> = {
-        idle: resolved.isConnected ? '#34C759' : '#999999',
+        idle: resolved.isConnected ? connectedColor : disconnectedColor,
         running: theme.colors.accent,
         waiting_review: theme.colors.accent,
         waiting_delegation: theme.colors.accent,
-        delegation_input: theme.colors.permission.bypass,
-        permission_required: '#FF9500',
-        failed: '#FF3B30',
-        completed: '#34C759',
+        delegation_input: theme.colors.permission?.bypass ?? warningColor,
+        permission_required: warningColor,
+        failed: errorColor,
+        completed: connectedColor,
     };
     const offlineText = resolved.isConnected
         ? ''
         : ` · ${t('status.lastSeen', { time: formatLastSeen(session.activeAt, false) })}`;
     const queuedMessages = resolved.isConnected ? (session.agentState?.queuedMessages ?? 0) : 0;
-    const statusColor = showResultSyncing ? theme.colors.accent : colors[resolved.state];
-    const statusLabel = showResultSyncing ? t('status.syncingResults') : getSessionStateLabel(resolved.state);
+
+    const liveActivity = resolved.state === 'running' && resolved.isConnected
+        ? session.agentState?.liveActivity
+        : undefined;
+    const effectiveNow = nowLocal ?? Date.now();
+    const anchor = liveActivity && session.id
+        ? getOrUpdateLiveActivityAnchor(session.id, liveActivityAnchorKey(liveActivity), effectiveNow)
+        : undefined;
+    const liveDisplay = liveActivity
+        ? resolveLiveActivityDisplay(liveActivity, { nowLocal: effectiveNow, anchor })
+        : null;
+
+    const stallLevel: LiveActivityStallLevel = liveDisplay?.stallLevel ?? 'none';
+    const isStallHighlighted = stallLevel !== 'none';
+    const statusColor = showResultSyncing
+        ? theme.colors.accent
+        : isStallHighlighted
+            ? warningColor
+            : colors[resolved.state];
+    const statusLabel = showResultSyncing
+        ? t('status.syncingResults')
+        : liveDisplay
+            ? liveDisplay.compactText
+            : getSessionStateLabel(resolved.state);
     const outcomeAndPresence = resolved.state === 'failed' && resolved.isConnected
         ? `${statusLabel} · ${t('status.online')}` : statusLabel;
 
+    const queuedOverride = queuedMessages > 0 && resolved.state !== 'permission_required';
+    const statusText = queuedOverride
+        ? t('status.queued', { count: queuedMessages })
+        : `${outcomeAndPresence}${offlineText}`;
+    const detailStatusText = queuedOverride
+        ? statusText
+        : liveDisplay
+            ? liveDisplay.detailText
+            : statusText;
+
     return {
         ...resolved,
-        statusText: queuedMessages > 0 && resolved.state !== 'permission_required'
-            ? t('status.queued', { count: queuedMessages })
-            : `${outcomeAndPresence}${offlineText}`,
+        statusText,
+        detailStatusText,
+        stallLevel,
+        interruptCommandTarget: queuedOverride ? null : (liveDisplay?.interruptTarget ?? null),
         shouldShowStatus: true,
         statusColor,
         statusDotColor: statusColor,
-        isPulsing: isDelegationWait(resolved.state) || resolved.state === 'running' || resolved.state === 'permission_required' || showResultSyncing,
+        isPulsing: stallLevel === 'stalled'
+            ? false
+            : isDelegationWait(resolved.state) || resolved.state === 'running' || resolved.state === 'permission_required' || showResultSyncing,
     };
 }
 
