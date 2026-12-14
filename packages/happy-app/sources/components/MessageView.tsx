@@ -1,5 +1,6 @@
 import * as React from "react";
 import { TranscriptReadOnlyContext, TranscriptRestrictedContentContext, TranscriptMessageOptionsContext } from "./TranscriptReadOnlyContext";
+import { StewardOptionRecommendationContext } from "./steward/StewardOptionContext";
 import { ActivityIndicator, Image, View, Text, Pressable, Platform, TextInput } from "react-native";
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { Ionicons } from '@expo/vector-icons';
@@ -467,6 +468,11 @@ function AgentTextBlock(props: {
   const { theme } = useUnistyles();
   const readOnly = React.useContext(TranscriptReadOnlyContext);
   const restrictedContent = React.useContext(TranscriptRestrictedContentContext);
+  const stewardOptionRec = React.useContext(StewardOptionRecommendationContext);
+  const matchedOptionRecommendation = !readOnly && !restrictedContent && !props.optionsInactive
+    && stewardOptionRec?.messageId === props.message.id
+    ? stewardOptionRec.recommendation
+    : null;
   const sideChatMessage = useSideChatMessageContext();
   const [isHovered, setIsHovered] = React.useState(false);
   const [isActionFocused, setIsActionFocused] = React.useState(false);
@@ -478,6 +484,9 @@ function AgentTextBlock(props: {
   const handleOptionPress = React.useCallback(async (option: Option) => {
     if (readOnly || props.optionsInactive || props.optionResponse || !props.sessionId) return;
     await sync.sendMessage(props.sessionId, option.title, { source: 'option' });
+    if (stewardOptionRec?.messageId === props.message.id) {
+      stewardOptionRec.onOptionAnswered?.(option.title);
+    }
     // The durable outbox has accepted the reply. A receipt failure must not
     // expose a retry that would send the same answer twice.
     if (option.responseKey) {
@@ -485,7 +494,7 @@ function AgentTextBlock(props: {
         status: 'answered', answer: option.title, updatedAt: Date.now(),
       }).catch(() => {});
     }
-  }, [props.sessionId, props.optionsInactive, props.optionResponse, readOnly]);
+  }, [props.sessionId, props.optionsInactive, props.optionResponse, readOnly, stewardOptionRec, props.message.id]);
   const optionKey = messageOptionKey(props.message,
     props.sessionId ? sync.getMessageWireId?.(props.sessionId, props.message.id) : null,
     props.sessionId ? sync.getMessageWireBlockKey?.(props.sessionId, props.message.id) : null);
@@ -518,7 +527,7 @@ function AgentTextBlock(props: {
     ? `${replyWireId}${replyBlockKey ? '#' + replyBlockKey : ''}`
     : props.message.localId ?? props.message.id;
   const renderMarkdown = (markdown: string, viewOnly = false) => (
-    <MarkdownView readOnly={restrictedContent || viewOnly} optionKey={optionKey} optionResponses={props.metadata?.messageOptionResponses} optionResponse={props.optionResponse} optionsInactive={viewOnly || props.optionsInactive || readOnly} onOptionDismiss={viewOnly ? undefined : handleOptionDismiss} markdown={markdown} onOptionPress={!viewOnly && !readOnly && props.sessionId ? handleOptionPress : undefined} sessionId={props.sessionId} typography="chatMono" />
+    <MarkdownView readOnly={restrictedContent || viewOnly} optionKey={optionKey} optionResponses={props.metadata?.messageOptionResponses} optionResponse={props.optionResponse} optionRecommendation={viewOnly ? null : matchedOptionRecommendation} optionsInactive={viewOnly || props.optionsInactive || readOnly} onOptionDismiss={viewOnly ? undefined : handleOptionDismiss} markdown={markdown} onOptionPress={!viewOnly && !readOnly && props.sessionId ? handleOptionPress : undefined} sessionId={props.sessionId} typography="chatMono" />
   );
 
   // Hide thinking messages

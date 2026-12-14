@@ -273,6 +273,27 @@ describe('MarkdownView typography scope', () => {
         expect(renderer.root.findAllByType('Pressable')).toHaveLength(0);
     });
 
+    it('highlights only the Steward preference-matched option without auto-selecting or submitting it', () => {
+        const onOptionPress = vi.fn();
+        act(() => {
+            renderer = TestRenderer.create(
+                <MarkdownView
+                    markdown={QUESTION_MARKDOWN}
+                    onOptionPress={onOptionPress}
+                    optionRecommendation={{
+                        optionIndex: 1,
+                        optionText: '自行决定',
+                        basis: 'happy 项目 · 4 次选择',
+                    }}
+                />,
+            );
+        });
+        expect(renderer.root.findAllByProps({ testID: 'question-option-steward-badge-0' })).toHaveLength(0);
+        expect(renderer.root.findAllByProps({ testID: 'question-option-steward-badge-1' })).toHaveLength(1);
+        expect(renderer.root.findAllByProps({ testID: 'question-option-steward-basis-1' })).toHaveLength(1);
+        expect(onOptionPress).not.toHaveBeenCalled();
+    });
+
     it('opens an opted-in read-only document link in the existing workspace and reuses its tab', async () => {
         const controller = new FileWorkspaceController({
             root: '/work',

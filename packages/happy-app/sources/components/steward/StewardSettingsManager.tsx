@@ -1,0 +1,1210 @@
+import * as React from 'react';
+import { ActivityIndicator, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { StyleSheet, useUnistyles } from 'react-native-unistyles';
+import {
+    DEFAULT_STEWARD_CONFIG,
+    type StewardConfig,
+    type StewardConfigPatch,
+    type StewardEffort,
+    type StewardEngine,
+    type StewardMemoryPolarity,
+    type StewardMemoryRule,
+    type StewardMemoryScope,
+    type StewardStateSnapshot,
+    type StewardUsageBucket,
+} from '@slopus/happy-wire';
+import { CodingAgentIcon } from '@/components/codingAgents/CodingAgentIcon';
+import { Item } from '@/components/Item';
+import { ItemGroup } from '@/components/ItemGroup';
+import { ItemList } from '@/components/ItemList';
+import { Switch } from '@/components/Switch';
+import { Typography } from '@/constants/Typography';
+import {
+    deleteStewardMemory,
+    fetchStewardState,
+    findActiveStewardMachineId,
+    toggleStewardMemoryState,
+    updateStewardConfig,
+    upsertStewardMemory,
+} from '@/sync/apiSteward';
+import {
+    applyStewardSnapshot,
+    createDefaultStewardSnapshot,
+    useStewardMachineCache,
+} from '@/sync/stewardStore';
+import { storage } from '@/sync/storage';
+import { t } from '@/text';
+
+const MODEL_PRESETS: Record<StewardEngine, readonly string[]> = {
+    codex: ['gpt-6.3-astra', 'gpt-6-astra', 'gpt-5.4-mini'],
+    claude: ['claude-haiku-4-5', 'claude-sonnet-4-6'],
+};
+
+type StatsRange = 'today' | 'last7d' | 'all';
+
+interface MemoryDraft {
+    id?: string;
+    polarity: StewardMemoryPolarity;
+    scope: StewardMemoryScope;
+    scopeTarget: string;
+    trigger: string;
+    choice: string;
+}
+
+export interface StewardSettingsManagerProps {
+    initialMachineId?: string;
+}
+
+function rangeLabel(range: StatsRange): string {
+    switch (range) {
+        case 'today': return t('steward.range.today');
+        case 'last7d': return t('steward.range.last7d');
+        case 'all': return t('steward.range.all');
+    }
+}
+
+function formatDuration(bucket: StewardUsageBucket): string {
+    if (!bucket.runs) return '0.0s';
+    return `${(bucket.totalDurationMs / bucket.runs / 1000).toFixed(1)}s`;
+}
+
+export const StewardSettingsManager = React.memo(function StewardSettingsManager(props: StewardSettingsManagerProps) {
+    const { theme } = useUnistyles();
+    const machines = storage(s => s.machines);
+    const stewardMachines = React.useMemo(
+        () => Object.values(machines).filter(m => m.active && m.metadata?.steward === 1),
+        [machines],
+    );
+
+    const [selectedMachineId, setSelectedMachineId] = React.useState<string | null>(
+        () => findActiveStewardMachineId(props.initialMachineId),
+    );
+
+    React.useEffect(() => {
+        if (selectedMachineId && machines[selectedMachineId]?.active && machines[selectedMachineId]?.metadata?.steward === 1) {
+            return;
+        }
+        setSelectedMachineId(findActiveStewardMachineId(props.initialMachineId));
+    }, [machines, props.initialMachineId, selectedMachineId]);
+
+    const cache = useStewardMachineCache(selectedMachineId);
+    const snapshot: StewardStateSnapshot = cache?.snapshot ?? createDefaultStewardSnapshot();
+    const config: StewardConfig = snapshot.config ?? DEFAULT_STEWARD_CONFIG;
+
+    const [loading, setLoading] = React.useState(false);
+    const [saving, setSaving] = React.useState(false);
+    const [errorText, setErrorText] = React.useState<string | null>(null);
+    const [statsRange, setStatsRange] = React.useState<StatsRange>('today');
+    const [customModelDraft, setCustomModelDraft] = React.useState(config.model);
+    const [editingMemory, setEditingMemory] = React.useState<MemoryDraft | null>(null);
+
+    React.useEffect(() => {
+        setCustomModelDraft(config.model);
+    }, [config.model]);
+
+    const loadState = React.useCallback(async () => {
+        if (!selectedMachineId) return;
+        setLoading(true);
+        setErrorText(null);
+        try {
+            const fresh = await fetchStewardState(selectedMachineId);
+            applyStewardSnapshot(selectedMachineId, fresh);
+        } catch (error) {
+            setErrorText(error instanceof Error ? error.message : t('common.error'));
+        } finally {
+            setLoading(false);
+        }
+    }, [selectedMachineId]);
+
+    React.useEffect(() => {
+        void loadState();
+    }, [loadState]);
+
+    const patchConfig = React.useCallback(async (patch: StewardConfigPatch) => {
+        if (!selectedMachineId) return;
+        setSaving(true);
+        setErrorText(null);
+        try {
+            const fresh = await updateStewardConfig(selectedMachineId, patch);
+            applyStewardSnapshot(selectedMachineId, fresh);
+        } catch (error) {
+            setErrorText(error instanceof Error ? error.message : t('common.error'));
+        } finally {
+            setSaving(false);
+        }
+    }, [selectedMachineId]);
+
+    const handleEngineChange = (engine: StewardEngine) => {
+        const defaultModel = MODEL_PRESETS[engine][0];
+        void patchConfig({ engine, model: defaultModel });
+    };
+
+    const handleModelSubmit = () => {
+        const trimmed = customModelDraft.trim();
+        if (!trimmed || trimmed === config.model) return;
+        void patchConfig({ model: trimmed });
+    };
+
+    const stepThreshold = (field: 'minTurns' | 'minChars' | 'cooldownTurns', delta: number) => {
+        const limits = {
+            minTurns: [1, 20] as const,
+            minChars: [0, 2000] as const,
+            cooldownTurns: [0, 20] as const,
+        };
+        const [min, max] = limits[field];
+        const nextVal = Math.max(min, Math.min(max, config.thresholds[field] + delta));
+        if (nextVal === config.thresholds[field]) return;
+        void patchConfig({ thresholds: { [field]: nextVal } });
+    };
+
+    const openMemoryEditor = (rule?: StewardMemoryRule) => {
+        if (rule) {
+            setEditingMemory({
+                id: rule.id,
+                polarity: rule.polarity,
+                scope: rule.scope,
+                scopeTarget: rule.scopeTarget ?? '',
+                trigger: rule.trigger,
+                choice: rule.choice,
+            });
+        } else {
+            setEditingMemory({
+                polarity: 'positive',
+                scope: 'project',
+                scopeTarget: '',
+                trigger: '',
+                choice: '',
+            });
+        }
+    };
+
+    const saveMemoryDraft = async () => {
+        if (!selectedMachineId || !editingMemory) return;
+        const trigger = editingMemory.trigger.trim();
+        const choice = editingMemory.choice.trim();
+        if (!trigger || !choice) return;
+        setSaving(true);
+        setErrorText(null);
+        try {
+            const res = await upsertStewardMemory(selectedMachineId, {
+                ...(editingMemory.id ? { id: editingMemory.id } : {}),
+                polarity: editingMemory.polarity,
+                scope: editingMemory.scope,
+                scopeTarget: editingMemory.scope === 'global' ? null : (editingMemory.scopeTarget.trim() || null),
+                trigger,
+                choice,
+            });
+            if (res.state) applyStewardSnapshot(selectedMachineId, res.state);
+            setEditingMemory(null);
+        } catch (error) {
+            setErrorText(error instanceof Error ? error.message : t('common.error'));
+        } finally {
+            setSaving(false);
+        }
+    };
+
+    const handleToggleMemory = async (rule: StewardMemoryRule) => {
+        if (!selectedMachineId) return;
+        const nextState = rule.state === 'active' ? 'revoked' : 'active';
+        setSaving(true);
+        try {
+            const res = await toggleStewardMemoryState(selectedMachineId, rule.id, nextState);
+            if (res.state) applyStewardSnapshot(selectedMachineId, res.state);
+        } catch (error) {
+            setErrorText(error instanceof Error ? error.message : t('common.error'));
+        } finally {
+            setSaving(false);
+        }
+    };
+
+    const handleDeleteMemory = async (id: string) => {
+        if (!selectedMachineId) return;
+        setSaving(true);
+        try {
+            const fresh = await deleteStewardMemory(selectedMachineId, id);
+            if (fresh) applyStewardSnapshot(selectedMachineId, fresh);
+        } catch (error) {
+            setErrorText(error instanceof Error ? error.message : t('common.error'));
+        } finally {
+            setSaving(false);
+        }
+    };
+
+    const activeBucket: StewardUsageBucket = snapshot.stats[statsRange];
+    const silentPct = activeBucket.runs ? Math.round((activeBucket.silent / activeBucket.runs) * 100) : 0;
+    const decidedCount = activeBucket.accepted + activeBucket.dismissed;
+    const adoptPct = decidedCount ? Math.round((activeBucket.accepted / decidedCount) * 100) : 0;
+    const preferenceRules = snapshot.memories.filter(m => m.kind === 'preference');
+    const modelRows = Object.entries(activeBucket.byModel);
+
+    if (!selectedMachineId) {
+        return (
+            <ItemList>
+                <ItemGroup title={t('steward.settingsTitle')}>
+                    <View style={styles.emptyCard} testID="steward-settings-offline">
+                        <Ionicons name="sparkles-outline" size={26} color={theme.colors.textSecondary} />
+                        <Text style={styles.emptyTitle}>{t('steward.offlineTitle')}</Text>
+                        <Text style={styles.emptyDesc}>{t('steward.offlineDesc')}</Text>
+                    </View>
+                </ItemGroup>
+            </ItemList>
+        );
+    }
+
+    return (
+        <ItemList>
+            {stewardMachines.length > 1 && (
+                <ItemGroup title={t('steward.machineGroup')}>
+                    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipRow}>
+                        {stewardMachines.map(machine => {
+                            const selected = machine.id === selectedMachineId;
+                            return (
+                                <Pressable
+                                    key={machine.id}
+                                    testID={`steward-machine-${machine.id}`}
+                                    accessibilityRole="button"
+                                    onPress={() => setSelectedMachineId(machine.id)}
+                                    style={({ pressed }) => [
+                                        styles.choiceChip,
+                                        selected && styles.choiceChipSelected,
+                                        pressed && styles.choiceChipPressed,
+                                    ]}
+                                >
+                                    <Text style={[styles.choiceChipText, selected && styles.choiceChipTextSelected]}>
+                                        {machine.metadata?.host || machine.id}
+                                    </Text>
+                                </Pressable>
+                            );
+                        })}
+                    </ScrollView>
+                </ItemGroup>
+            )}
+
+            {errorText && (
+                <View style={styles.errorBanner} testID="steward-settings-error">
+                    <Text style={styles.errorText}>{errorText}</Text>
+                </View>
+            )}
+
+            {/* 1. Global Switch (Beta, default ON) & Modes */}
+            <ItemGroup title={t('steward.globalSectionTitle')}>
+                <Item
+                    testID="steward-global-switch-row"
+                    title={`${t('steward.title')} (${t('steward.betaBadge')})`}
+                    subtitle={t('steward.globalSwitchSubtitle')}
+                    icon={<Ionicons name="sparkles" size={24} color={theme.colors.accent} />}
+                    showChevron={false}
+                    rightElement={
+                        <Switch
+                            testID="steward-global-switch"
+                            value={config.enabled}
+                            disabled={saving}
+                            onValueChange={value => { void patchConfig({ enabled: value }); }}
+                            accessibilityLabel={t('steward.title')}
+                        />
+                    }
+                />
+                <View style={styles.cardPadding}>
+                    <View style={styles.modeGrid}>
+                        <View style={[styles.modeCard, styles.modeCardActive]} testID="steward-mode-hint">
+                            <View style={styles.modeTop}>
+                                <Text style={styles.modeTitle}>{t('steward.modeHintTitle')}</Text>
+                                <View style={styles.activePill}>
+                                    <Text style={styles.activePillText}>{t('steward.modeActiveTag')}</Text>
+                                </View>
+                            </View>
+                            <Text style={styles.modeDesc}>{t('steward.modeHintDesc')}</Text>
+                        </View>
+                        <View style={[styles.modeCard, styles.modeCardPlanned]} testID="steward-mode-auto">
+                            <View style={styles.modeTop}>
+                                <Text style={styles.modeTitle}>{t('steward.modeAutoTitle')}</Text>
+                                <View style={styles.plannedPill}>
+                                    <Text style={styles.plannedPillText}>{t('steward.modePlannedTag')}</Text>
+                                </View>
+                            </View>
+                            <Text style={styles.modeDesc}>{t('steward.modeAutoDesc')}</Text>
+                        </View>
+                    </View>
+                </View>
+            </ItemGroup>
+
+            {/* 2. Judge Model Config (Default: Codex · gpt-6.3-astra · low) */}
+            <ItemGroup title={t('steward.modelSectionTitle')} footer={t('steward.modelSectionFooter')}>
+                <View style={styles.cardPadding}>
+                    <Text style={styles.fieldLabel}>{t('steward.engineLabel')}</Text>
+                    <View style={styles.chipRow}>
+                        {(['codex', 'claude'] as const).map(engine => {
+                            const selected = config.engine === engine;
+                            return (
+                                <Pressable
+                                    key={engine}
+                                    testID={`steward-engine-${engine}`}
+                                    accessibilityRole="button"
+                                    disabled={saving}
+                                    onPress={() => handleEngineChange(engine)}
+                                    style={({ pressed }) => [
+                                        styles.choiceChip,
+                                        selected && styles.choiceChipSelected,
+                                        pressed && styles.choiceChipPressed,
+                                    ]}
+                                >
+                                    <CodingAgentIcon agent={engine} size={15} />
+                                    <Text style={[styles.choiceChipText, selected && styles.choiceChipTextSelected]}>
+                                        {engine === 'codex' ? 'Codex' : 'Claude Code'}
+                                    </Text>
+                                </Pressable>
+                            );
+                        })}
+                    </View>
+
+                    <Text style={[styles.fieldLabel, styles.fieldSpacer]}>{t('steward.modelLabel')}</Text>
+                    <View style={styles.chipRow}>
+                        {MODEL_PRESETS[config.engine].map(modelId => {
+                            const selected = config.model === modelId;
+                            return (
+                                <Pressable
+                                    key={modelId}
+                                    testID={`steward-model-preset-${modelId}`}
+                                    accessibilityRole="button"
+                                    disabled={saving}
+                                    onPress={() => { void patchConfig({ model: modelId }); }}
+                                    style={({ pressed }) => [
+                                        styles.choiceChip,
+                                        selected && styles.choiceChipSelected,
+                                        pressed && styles.choiceChipPressed,
+                                    ]}
+                                >
+                                    <Text style={[styles.choiceChipText, selected && styles.choiceChipTextSelected]}>
+                                        {modelId}
+                                    </Text>
+                                </Pressable>
+                            );
+                        })}
+                    </View>
+                    <View style={styles.inlineInputRow}>
+                        <TextInput
+                            testID="steward-custom-model-input"
+                            value={customModelDraft}
+                            onChangeText={setCustomModelDraft}
+                            placeholder={t('steward.customModelPlaceholder')}
+                            placeholderTextColor={theme.colors.textSecondary}
+                            style={styles.textInput}
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                            onSubmitEditing={handleModelSubmit}
+                        />
+                        <Pressable
+                            testID="steward-custom-model-apply"
+                            accessibilityRole="button"
+                            disabled={saving || !customModelDraft.trim() || customModelDraft.trim() === config.model}
+                            onPress={handleModelSubmit}
+                            style={({ pressed }) => [
+                                styles.smallActionBtn,
+                                pressed && styles.choiceChipPressed,
+                            ]}
+                        >
+                            <Text style={styles.smallActionBtnText}>{t('common.save')}</Text>
+                        </Pressable>
+                    </View>
+
+                    {config.engine === 'codex' && (
+                        <>
+                            <Text style={[styles.fieldLabel, styles.fieldSpacer]}>{t('steward.effortLabel')}</Text>
+                            <View style={styles.chipRow}>
+                                {(['low', 'medium'] as StewardEffort[]).map(effort => {
+                                    const selected = config.effort === effort;
+                                    return (
+                                        <Pressable
+                                            key={effort}
+                                            testID={`steward-effort-${effort}`}
+                                            accessibilityRole="button"
+                                            disabled={saving}
+                                            onPress={() => { void patchConfig({ effort }); }}
+                                            style={({ pressed }) => [
+                                                styles.choiceChip,
+                                                selected && styles.choiceChipSelected,
+                                                pressed && styles.choiceChipPressed,
+                                            ]}
+                                        >
+                                            <Text style={[styles.choiceChipText, selected && styles.choiceChipTextSelected]}>
+                                                {effort === 'low' ? t('steward.effortLow') : t('steward.effortMedium')}
+                                            </Text>
+                                        </Pressable>
+                                    );
+                                })}
+                            </View>
+                        </>
+                    )}
+                </View>
+            </ItemGroup>
+
+            {/* 3. Trigger Thresholds */}
+            <ItemGroup title={t('steward.thresholdsSectionTitle')}>
+                <View style={styles.thresholdList}>
+                    <View style={styles.thresholdRow}>
+                        <View style={styles.thresholdMeta}>
+                            <Text style={styles.thresholdTitle}>{t('steward.minTurnsTitle')}</Text>
+                            <Text style={styles.thresholdHint}>{t('steward.minTurnsHint')}</Text>
+                        </View>
+                        <View style={styles.stepper}>
+                            <Pressable testID="steward-minTurns-dec" accessibilityRole="button" onPress={() => stepThreshold('minTurns', -1)} style={({ pressed }) => [styles.stepBtn, pressed && styles.choiceChipPressed]}>
+                                <Text style={styles.stepBtnText}>−</Text>
+                            </Pressable>
+                            <Text testID="steward-minTurns-val" style={styles.stepValue}>{config.thresholds.minTurns}</Text>
+                            <Pressable testID="steward-minTurns-inc" accessibilityRole="button" onPress={() => stepThreshold('minTurns', 1)} style={({ pressed }) => [styles.stepBtn, pressed && styles.choiceChipPressed]}>
+                                <Text style={styles.stepBtnText}>+</Text>
+                            </Pressable>
+                        </View>
+                    </View>
+
+                    <View style={[styles.thresholdRow, styles.thresholdDivider]}>
+                        <View style={styles.thresholdMeta}>
+                            <Text style={styles.thresholdTitle}>{t('steward.minCharsTitle')}</Text>
+                            <Text style={styles.thresholdHint}>{t('steward.minCharsHint')}</Text>
+                        </View>
+                        <View style={styles.stepper}>
+                            <Pressable testID="steward-minChars-dec" accessibilityRole="button" onPress={() => stepThreshold('minChars', -20)} style={({ pressed }) => [styles.stepBtn, pressed && styles.choiceChipPressed]}>
+                                <Text style={styles.stepBtnText}>−</Text>
+                            </Pressable>
+                            <Text testID="steward-minChars-val" style={styles.stepValue}>{config.thresholds.minChars}</Text>
+                            <Pressable testID="steward-minChars-inc" accessibilityRole="button" onPress={() => stepThreshold('minChars', 20)} style={({ pressed }) => [styles.stepBtn, pressed && styles.choiceChipPressed]}>
+                                <Text style={styles.stepBtnText}>+</Text>
+                            </Pressable>
+                        </View>
+                    </View>
+
+                    <View style={[styles.thresholdRow, styles.thresholdDivider]}>
+                        <View style={styles.thresholdMeta}>
+                            <Text style={styles.thresholdTitle}>{t('steward.cooldownTitle')}</Text>
+                            <Text style={styles.thresholdHint}>{t('steward.cooldownHint')}</Text>
+                        </View>
+                        <View style={styles.stepper}>
+                            <Pressable testID="steward-cooldown-dec" accessibilityRole="button" onPress={() => stepThreshold('cooldownTurns', -1)} style={({ pressed }) => [styles.stepBtn, pressed && styles.choiceChipPressed]}>
+                                <Text style={styles.stepBtnText}>−</Text>
+                            </Pressable>
+                            <Text testID="steward-cooldown-val" style={styles.stepValue}>{config.thresholds.cooldownTurns}</Text>
+                            <Pressable testID="steward-cooldown-inc" accessibilityRole="button" onPress={() => stepThreshold('cooldownTurns', 1)} style={({ pressed }) => [styles.stepBtn, pressed && styles.choiceChipPressed]}>
+                                <Text style={styles.stepBtnText}>+</Text>
+                            </Pressable>
+                        </View>
+                    </View>
+
+                    <View style={[styles.thresholdRow, styles.thresholdDivider]}>
+                        <View style={styles.thresholdMeta}>
+                            <Text style={styles.thresholdTitle}>{t('steward.allowWithDraftTitle')}</Text>
+                            <Text style={styles.thresholdHint}>{t('steward.allowWithDraftHint')}</Text>
+                        </View>
+                        <Switch
+                            testID="steward-allow-draft-switch"
+                            value={config.thresholds.allowWithDraft}
+                            disabled={saving}
+                            onValueChange={value => { void patchConfig({ thresholds: { allowWithDraft: value } }); }}
+                            accessibilityLabel={t('steward.allowWithDraftTitle')}
+                        />
+                    </View>
+                </View>
+            </ItemGroup>
+
+            {/* 4. Usage & Token Stats */}
+            <ItemGroup title={t('steward.statsSectionTitle')}>
+                <View style={styles.cardPadding}>
+                    <View style={styles.statsHeaderRow}>
+                        <View style={styles.chipRow}>
+                            {(['today', 'last7d', 'all'] as const).map(range => {
+                                const selected = statsRange === range;
+                                return (
+                                    <Pressable
+                                        key={range}
+                                        testID={`steward-stats-range-${range}`}
+                                        accessibilityRole="button"
+                                        onPress={() => setStatsRange(range)}
+                                        style={({ pressed }) => [
+                                            styles.choiceChip,
+                                            selected && styles.choiceChipSelected,
+                                            pressed && styles.choiceChipPressed,
+                                        ]}
+                                    >
+                                        <Text style={[styles.choiceChipText, selected && styles.choiceChipTextSelected]}>
+                                            {rangeLabel(range)}
+                                        </Text>
+                                    </Pressable>
+                                );
+                            })}
+                        </View>
+                        <Pressable
+                            testID="steward-stats-refresh"
+                            accessibilityRole="button"
+                            onPress={() => { void loadState(); }}
+                            style={({ pressed }) => [styles.smallActionBtn, pressed && styles.choiceChipPressed]}
+                        >
+                            {loading
+                                ? <ActivityIndicator size="small" color={theme.colors.textSecondary} />
+                                : <Text style={styles.smallActionBtnText}>{t('steward.refreshStats')}</Text>}
+                        </Pressable>
+                    </View>
+
+                    <View style={styles.kpiGrid} testID="steward-stats-kpis">
+                        <View style={styles.kpiCard}>
+                            <Text style={styles.kpiValue}>{activeBucket.runs}</Text>
+                            <Text style={styles.kpiLabel}>{t('steward.kpiRuns')}</Text>
+                            <Text style={styles.kpiSub}>{t('steward.kpiSuggested', { count: activeBucket.suggested })}</Text>
+                        </View>
+                        <View style={styles.kpiCard}>
+                            <Text style={styles.kpiValue}>{`${silentPct}%`}</Text>
+                            <Text style={styles.kpiLabel}>{t('steward.kpiSilentRate')}</Text>
+                            <Text style={styles.kpiSub}>{t('steward.kpiSilentSub', { count: activeBucket.silent })}</Text>
+                        </View>
+                        <View style={styles.kpiCard}>
+                            <Text style={styles.kpiValue}>{decidedCount ? `${adoptPct}%` : '—'}</Text>
+                            <Text style={styles.kpiLabel}>{t('steward.kpiAdoptRate')}</Text>
+                            <Text style={styles.kpiSub}>{t('steward.kpiAdoptSub', { accepted: activeBucket.accepted, dismissed: activeBucket.dismissed })}</Text>
+                        </View>
+                        <View style={styles.kpiCard}>
+                            <Text style={styles.kpiValue}>{formatDuration(activeBucket)}</Text>
+                            <Text style={styles.kpiLabel}>{t('steward.kpiAvgDuration')}</Text>
+                            <Text style={styles.kpiSub}>{t('steward.kpiCancelled', { count: activeBucket.cancelled })}</Text>
+                        </View>
+                    </View>
+
+                    {modelRows.length === 0 ? (
+                        <Text style={styles.mutedNote}>{t('steward.noUsageYet')}</Text>
+                    ) : (
+                        <View style={styles.modelUsageList} testID="steward-model-usage-list">
+                            {modelRows.map(([modelKey, row]) => (
+                                <View key={modelKey} style={styles.modelUsageRow}>
+                                    <View style={styles.modelUsageHead}>
+                                        <Text style={styles.modelUsageName} numberOfLines={1}>{modelKey}</Text>
+                                        <Text style={styles.modelUsageCount}>{t('steward.runsCount', { count: row.runs })}</Text>
+                                    </View>
+                                    <Text style={styles.modelUsageTokens}>
+                                        {row.reportedRuns > 0
+                                            ? t('steward.tokenBreakdown', {
+                                                input: row.inputTokens.toLocaleString(),
+                                                cached: row.cachedInputTokens.toLocaleString(),
+                                                output: row.outputTokens.toLocaleString(),
+                                            })
+                                            : t('steward.tokensUnreported')}
+                                    </Text>
+                                </View>
+                            ))}
+                        </View>
+                    )}
+                </View>
+            </ItemGroup>
+
+            {/* 5. Decision Memory (confirmation-ops aligned: edit/revoke lives HERE) */}
+            <ItemGroup title={t('steward.memorySectionTitle')}>
+                <View style={styles.cardPadding}>
+                    <View style={styles.calloutBox}>
+                        <Text style={styles.calloutText}>{t('steward.memoryBoundaryCallout')}</Text>
+                    </View>
+
+                    <View style={styles.memoryHeaderRow}>
+                        <Text style={styles.fieldLabel}>{t('steward.preferenceGroupTitle')}</Text>
+                        <Pressable
+                            testID="steward-memory-add-btn"
+                            accessibilityRole="button"
+                            onPress={() => openMemoryEditor()}
+                            style={({ pressed }) => [styles.smallActionBtn, pressed && styles.choiceChipPressed]}
+                        >
+                            <Text style={styles.smallActionBtnText}>{t('steward.addPreference')}</Text>
+                        </Pressable>
+                    </View>
+
+                    {editingMemory && (
+                        <View style={styles.editorBox} testID="steward-memory-editor">
+                            <Text style={styles.editorHeading}>
+                                {editingMemory.id ? t('steward.editPreferenceTitle') : t('steward.newPreferenceTitle')}
+                            </Text>
+                            <View style={styles.chipRow}>
+                                {(['positive', 'negative'] as const).map(polarity => {
+                                    const selected = editingMemory.polarity === polarity;
+                                    return (
+                                        <Pressable
+                                            key={polarity}
+                                            testID={`steward-edit-polarity-${polarity}`}
+                                            accessibilityRole="button"
+                                            onPress={() => setEditingMemory(prev => prev ? { ...prev, polarity } : null)}
+                                            style={({ pressed }) => [
+                                                styles.choiceChip,
+                                                selected && styles.choiceChipSelected,
+                                                pressed && styles.choiceChipPressed,
+                                            ]}
+                                        >
+                                            <Text style={[styles.choiceChipText, selected && styles.choiceChipTextSelected]}>
+                                                {polarity === 'positive' ? t('steward.polarityPositive') : t('steward.polarityNegative')}
+                                            </Text>
+                                        </Pressable>
+                                    );
+                                })}
+                                {(['project', 'global'] as const).map(scope => {
+                                    const selected = editingMemory.scope === scope;
+                                    return (
+                                        <Pressable
+                                            key={scope}
+                                            testID={`steward-edit-scope-${scope}`}
+                                            accessibilityRole="button"
+                                            onPress={() => setEditingMemory(prev => prev ? { ...prev, scope } : null)}
+                                            style={({ pressed }) => [
+                                                styles.choiceChip,
+                                                selected && styles.choiceChipSelected,
+                                                pressed && styles.choiceChipPressed,
+                                            ]}
+                                        >
+                                            <Text style={[styles.choiceChipText, selected && styles.choiceChipTextSelected]}>
+                                                {scope === 'project' ? t('steward.scopeProject') : t('steward.scopeGlobal')}
+                                            </Text>
+                                        </Pressable>
+                                    );
+                                })}
+                            </View>
+                            {editingMemory.scope === 'project' && (
+                                <TextInput
+                                    testID="steward-edit-scope-target"
+                                    value={editingMemory.scopeTarget}
+                                    onChangeText={scopeTarget => setEditingMemory(prev => prev ? { ...prev, scopeTarget } : null)}
+                                    placeholder={t('steward.scopeTargetPlaceholder')}
+                                    placeholderTextColor={theme.colors.textSecondary}
+                                    style={styles.textInput}
+                                />
+                            )}
+                            <TextInput
+                                testID="steward-edit-trigger"
+                                value={editingMemory.trigger}
+                                onChangeText={trigger => setEditingMemory(prev => prev ? { ...prev, trigger } : null)}
+                                placeholder={t('steward.triggerPlaceholder')}
+                                placeholderTextColor={theme.colors.textSecondary}
+                                style={styles.textInput}
+                            />
+                            <TextInput
+                                testID="steward-edit-choice"
+                                value={editingMemory.choice}
+                                onChangeText={choice => setEditingMemory(prev => prev ? { ...prev, choice } : null)}
+                                placeholder={t('steward.choicePlaceholder')}
+                                placeholderTextColor={theme.colors.textSecondary}
+                                style={styles.textInput}
+                            />
+                            <View style={styles.editorActions}>
+                                <Pressable
+                                    testID="steward-edit-cancel"
+                                    accessibilityRole="button"
+                                    onPress={() => setEditingMemory(null)}
+                                    style={({ pressed }) => [styles.smallActionBtn, pressed && styles.choiceChipPressed]}
+                                >
+                                    <Text style={styles.smallActionBtnText}>{t('common.cancel')}</Text>
+                                </Pressable>
+                                <Pressable
+                                    testID="steward-edit-save"
+                                    accessibilityRole="button"
+                                    disabled={saving || !editingMemory.trigger.trim() || !editingMemory.choice.trim()}
+                                    onPress={() => { void saveMemoryDraft(); }}
+                                    style={({ pressed }) => [styles.primaryBtn, pressed && styles.choiceChipPressed]}
+                                >
+                                    <Text style={styles.primaryBtnText}>{t('common.save')}</Text>
+                                </Pressable>
+                            </View>
+                        </View>
+                    )}
+
+                    {preferenceRules.length === 0 ? (
+                        <Text style={styles.mutedNote}>{t('steward.noMemoriesYet')}</Text>
+                    ) : (
+                        <View style={styles.memoryList} testID="steward-memory-list">
+                            {preferenceRules.map(rule => {
+                                const revoked = rule.state === 'revoked';
+                                return (
+                                    <View key={rule.id} style={[styles.memoryCard, revoked && styles.memoryCardRevoked]} testID={`steward-memory-${rule.id}`}>
+                                        <View style={styles.memoryBadges}>
+                                            <Text style={styles.memTag}>
+                                                {rule.polarity === 'negative' ? t('steward.polarityNegative') : t('steward.polarityPositive')}
+                                            </Text>
+                                            <Text style={styles.memTag}>
+                                                {rule.scope === 'global'
+                                                    ? t('steward.scopeGlobal')
+                                                    : rule.scopeTarget || t('steward.scopeProject')}
+                                            </Text>
+                                            <Text style={styles.memTag}>
+                                                {revoked ? t('steward.stateRevoked') : t('steward.stateActive')}
+                                            </Text>
+                                        </View>
+                                        <Text style={styles.memoryTrigger}>{rule.trigger}</Text>
+                                        <Text style={styles.memoryChoice}>{`→ ${rule.choice}`}</Text>
+                                        <View style={styles.memoryFooter}>
+                                            <Text style={styles.memoryEvidence}>
+                                                {t('steward.memoryEvidence', { count: rule.evidenceCount, label: rule.evidenceLabel })}
+                                            </Text>
+                                            <View style={styles.memoryRowActions}>
+                                                <Pressable
+                                                    testID={`steward-memory-edit-${rule.id}`}
+                                                    accessibilityRole="button"
+                                                    onPress={() => openMemoryEditor(rule)}
+                                                    style={({ pressed }) => [styles.smallActionBtn, pressed && styles.choiceChipPressed]}
+                                                >
+                                                    <Text style={styles.smallActionBtnText}>{t('steward.editRule')}</Text>
+                                                </Pressable>
+                                                <Pressable
+                                                    testID={`steward-memory-toggle-${rule.id}`}
+                                                    accessibilityRole="button"
+                                                    onPress={() => { void handleToggleMemory(rule); }}
+                                                    style={({ pressed }) => [styles.smallActionBtn, pressed && styles.choiceChipPressed]}
+                                                >
+                                                    <Text style={styles.smallActionBtnText}>
+                                                        {revoked ? t('steward.restoreRule') : t('steward.revokeRule')}
+                                                    </Text>
+                                                </Pressable>
+                                                <Pressable
+                                                    testID={`steward-memory-delete-${rule.id}`}
+                                                    accessibilityRole="button"
+                                                    onPress={() => { void handleDeleteMemory(rule.id); }}
+                                                    style={({ pressed }) => [styles.smallActionBtn, pressed && styles.choiceChipPressed]}
+                                                >
+                                                    <Ionicons name="trash-outline" size={14} color={theme.colors.textDestructive} />
+                                                </Pressable>
+                                            </View>
+                                        </View>
+                                    </View>
+                                );
+                            })}
+                        </View>
+                    )}
+
+                    <View style={styles.grantReservedBox} testID="steward-action-grants-reserved">
+                        <Text style={styles.fieldLabel}>{t('steward.actionGrantGroupTitle')}</Text>
+                        <Text style={styles.mutedNote}>{t('steward.actionGrantReservedDesc')}</Text>
+                    </View>
+                </View>
+            </ItemGroup>
+        </ItemList>
+    );
+});
+
+const styles = StyleSheet.create(theme => ({
+    cardPadding: {
+        paddingHorizontal: 16,
+        paddingVertical: 12,
+        gap: 10,
+    },
+    emptyCard: {
+        padding: 24,
+        alignItems: 'center',
+        gap: 8,
+    },
+    emptyTitle: {
+        fontSize: 15,
+        color: theme.colors.text,
+        ...Typography.default('semiBold'),
+    },
+    emptyDesc: {
+        fontSize: 13,
+        color: theme.colors.textSecondary,
+        textAlign: 'center',
+        lineHeight: 19,
+        ...Typography.default(),
+    },
+    errorBanner: {
+        marginHorizontal: 16,
+        marginTop: 8,
+        padding: 10,
+        borderRadius: 10,
+        backgroundColor: theme.colors.surfaceHigh,
+        borderWidth: 1,
+        borderColor: theme.colors.textDestructive,
+    },
+    errorText: {
+        fontSize: 12.5,
+        color: theme.colors.textDestructive,
+        ...Typography.default(),
+    },
+    modeGrid: {
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        gap: 10,
+    },
+    modeCard: {
+        flex: 1,
+        minWidth: 220,
+        padding: 12,
+        borderRadius: 11,
+        backgroundColor: theme.colors.surfaceHigh,
+        borderWidth: 1,
+        borderColor: theme.colors.divider,
+        gap: 6,
+    },
+    modeCardActive: {
+        borderColor: theme.colors.accent,
+    },
+    modeCardPlanned: {
+        opacity: 0.72,
+    },
+    modeTop: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 6,
+    },
+    modeTitle: {
+        fontSize: 13,
+        color: theme.colors.text,
+        ...Typography.default('semiBold'),
+    },
+    modeDesc: {
+        fontSize: 12,
+        lineHeight: 17,
+        color: theme.colors.textSecondary,
+        ...Typography.default(),
+    },
+    activePill: {
+        paddingHorizontal: 7,
+        paddingVertical: 2,
+        borderRadius: 999,
+        backgroundColor: theme.colors.surface,
+        borderWidth: 1,
+        borderColor: theme.colors.accent,
+    },
+    activePillText: {
+        fontSize: 10.5,
+        color: theme.colors.accent,
+        ...Typography.default('semiBold'),
+    },
+    plannedPill: {
+        paddingHorizontal: 7,
+        paddingVertical: 2,
+        borderRadius: 999,
+        backgroundColor: theme.colors.surface,
+        borderWidth: 1,
+        borderColor: theme.colors.divider,
+    },
+    plannedPillText: {
+        fontSize: 10.5,
+        color: theme.colors.textSecondary,
+        ...Typography.default('semiBold'),
+    },
+    fieldLabel: {
+        fontSize: 12,
+        color: theme.colors.textSecondary,
+        ...Typography.default('semiBold'),
+    },
+    fieldSpacer: {
+        marginTop: 6,
+    },
+    chipRow: {
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        gap: 8,
+    },
+    choiceChip: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 6,
+        paddingHorizontal: 11,
+        paddingVertical: 6,
+        borderRadius: 9,
+        backgroundColor: theme.colors.surfaceHigh,
+        borderWidth: 1,
+        borderColor: theme.colors.divider,
+    },
+    choiceChipSelected: {
+        backgroundColor: theme.colors.surfaceSelected,
+        borderColor: theme.colors.accent,
+    },
+    choiceChipPressed: {
+        backgroundColor: theme.colors.surfacePressed,
+    },
+    choiceChipText: {
+        fontSize: 12.5,
+        color: theme.colors.textSecondary,
+        ...Typography.default('semiBold'),
+    },
+    choiceChipTextSelected: {
+        color: theme.colors.text,
+    },
+    inlineInputRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+    },
+    textInput: {
+        flex: 1,
+        minHeight: 36,
+        paddingHorizontal: 10,
+        paddingVertical: 7,
+        borderRadius: 9,
+        backgroundColor: theme.colors.surfaceHigh,
+        borderWidth: 1,
+        borderColor: theme.colors.divider,
+        fontSize: 13,
+        color: theme.colors.text,
+        ...Typography.default(),
+    },
+    smallActionBtn: {
+        minHeight: 32,
+        paddingHorizontal: 10,
+        paddingVertical: 6,
+        borderRadius: 8,
+        backgroundColor: theme.colors.surfaceHigh,
+        borderWidth: 1,
+        borderColor: theme.colors.divider,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    smallActionBtnText: {
+        fontSize: 12,
+        color: theme.colors.text,
+        ...Typography.default('semiBold'),
+    },
+    primaryBtn: {
+        minHeight: 32,
+        paddingHorizontal: 12,
+        paddingVertical: 6,
+        borderRadius: 8,
+        backgroundColor: theme.colors.button.primary.background,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    primaryBtnText: {
+        fontSize: 12,
+        color: theme.colors.button.primary.tint,
+        ...Typography.default('semiBold'),
+    },
+    thresholdList: {
+        paddingHorizontal: 16,
+    },
+    thresholdRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 12,
+        paddingVertical: 11,
+    },
+    thresholdDivider: {
+        borderTopWidth: StyleSheet.hairlineWidth,
+        borderTopColor: theme.colors.divider,
+    },
+    thresholdMeta: {
+        flex: 1,
+        minWidth: 0,
+        gap: 2,
+    },
+    thresholdTitle: {
+        fontSize: 13.5,
+        color: theme.colors.text,
+        ...Typography.default('semiBold'),
+    },
+    thresholdHint: {
+        fontSize: 11.5,
+        color: theme.colors.textSecondary,
+        ...Typography.default(),
+    },
+    stepper: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 6,
+        padding: 3,
+        borderRadius: 9,
+        backgroundColor: theme.colors.surfaceHigh,
+        borderWidth: 1,
+        borderColor: theme.colors.divider,
+    },
+    stepBtn: {
+        width: 26,
+        height: 26,
+        borderRadius: 6,
+        backgroundColor: theme.colors.surface,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    stepBtnText: {
+        fontSize: 15,
+        color: theme.colors.text,
+        ...Typography.default('semiBold'),
+    },
+    stepValue: {
+        minWidth: 36,
+        textAlign: 'center',
+        fontSize: 12.5,
+        color: theme.colors.text,
+        ...Typography.default('semiBold'),
+    },
+    statsHeaderRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        flexWrap: 'wrap',
+        gap: 8,
+    },
+    kpiGrid: {
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        gap: 8,
+    },
+    kpiCard: {
+        flex: 1,
+        minWidth: 130,
+        padding: 10,
+        borderRadius: 10,
+        backgroundColor: theme.colors.surfaceHigh,
+        borderWidth: 1,
+        borderColor: theme.colors.divider,
+        gap: 2,
+    },
+    kpiValue: {
+        fontSize: 18,
+        color: theme.colors.text,
+        ...Typography.default('semiBold'),
+    },
+    kpiLabel: {
+        fontSize: 11.5,
+        color: theme.colors.textSecondary,
+        ...Typography.default('semiBold'),
+    },
+    kpiSub: {
+        fontSize: 10.5,
+        color: theme.colors.textSecondary,
+        ...Typography.default(),
+    },
+    modelUsageList: {
+        gap: 8,
+    },
+    modelUsageRow: {
+        padding: 10,
+        borderRadius: 10,
+        backgroundColor: theme.colors.surfaceHigh,
+        borderWidth: 1,
+        borderColor: theme.colors.divider,
+        gap: 4,
+    },
+    modelUsageHead: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 8,
+    },
+    modelUsageName: {
+        flex: 1,
+        fontSize: 12.5,
+        color: theme.colors.text,
+        ...Typography.default('semiBold'),
+    },
+    modelUsageCount: {
+        fontSize: 11.5,
+        color: theme.colors.textSecondary,
+        ...Typography.default(),
+    },
+    modelUsageTokens: {
+        fontSize: 11.5,
+        color: theme.colors.textSecondary,
+        ...Typography.mono(),
+    },
+    calloutBox: {
+        padding: 10,
+        borderRadius: 10,
+        backgroundColor: theme.colors.surfaceHigh,
+        borderWidth: 1,
+        borderColor: theme.colors.divider,
+    },
+    calloutText: {
+        fontSize: 12,
+        lineHeight: 18,
+        color: theme.colors.textSecondary,
+        ...Typography.default(),
+    },
+    memoryHeaderRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 8,
+    },
+    editorBox: {
+        padding: 12,
+        borderRadius: 11,
+        backgroundColor: theme.colors.surfaceHigh,
+        borderWidth: 1,
+        borderColor: theme.colors.accent,
+        gap: 8,
+    },
+    editorHeading: {
+        fontSize: 13,
+        color: theme.colors.text,
+        ...Typography.default('semiBold'),
+    },
+    editorActions: {
+        flexDirection: 'row',
+        justifyContent: 'flex-end',
+        gap: 8,
+        marginTop: 2,
+    },
+    memoryList: {
+        gap: 8,
+    },
+    memoryCard: {
+        padding: 11,
+        borderRadius: 10,
+        backgroundColor: theme.colors.surfaceHigh,
+        borderWidth: 1,
+        borderColor: theme.colors.divider,
+        gap: 4,
+    },
+    memoryCardRevoked: {
+        opacity: 0.56,
+    },
+    memoryBadges: {
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        gap: 6,
+    },
+    memTag: {
+        fontSize: 10.5,
+        color: theme.colors.textSecondary,
+        paddingHorizontal: 7,
+        paddingVertical: 1,
+        borderRadius: 999,
+        backgroundColor: theme.colors.surface,
+        borderWidth: 1,
+        borderColor: theme.colors.divider,
+        ...Typography.default('semiBold'),
+    },
+    memoryTrigger: {
+        fontSize: 12.5,
+        color: theme.colors.text,
+        ...Typography.default('semiBold'),
+    },
+    memoryChoice: {
+        fontSize: 12.5,
+        color: theme.colors.text,
+        ...Typography.default(),
+    },
+    memoryFooter: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        flexWrap: 'wrap',
+        gap: 8,
+        marginTop: 4,
+    },
+    memoryEvidence: {
+        fontSize: 11,
+        color: theme.colors.textSecondary,
+        ...Typography.default(),
+    },
+    memoryRowActions: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 6,
+    },
+    grantReservedBox: {
+        marginTop: 4,
+        padding: 11,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderStyle: 'dashed',
+        borderColor: theme.colors.divider,
+        gap: 4,
+    },
+    mutedNote: {
+        fontSize: 12,
+        lineHeight: 17,
+        color: theme.colors.textSecondary,
+        ...Typography.default(),
+    },
+}));

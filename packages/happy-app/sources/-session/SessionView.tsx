@@ -24,7 +24,11 @@ import { MessageComposer, type MessageComposerHandle } from '@/components/Messag
 import { AnnotationComposer, useMessageAnnotations, prepareAnnotatedMessage, restoreAnnotatedMessage, transferMessageAnnotationsAtomic, getMessageAnnotationsSnapshot } from '@/components/annotations/MessageAnnotations';
 import { getTransferredAnnotations, pinAnnotationDisplayNumbers, recordTransferredAnnotations, rebindTransferredAnnotationsById, removeTransferredAnnotation, resolveMessageAnnotationNumbers } from '@/components/annotations/annotationTransferTracker';
 import { decodePersistedComposerDraft, encodePersistedComposerDraft, type ComposerReference } from '@/sync/composerReferences';
-import { getSideChatMetadata } from '@slopus/happy-wire';
+import { getSideChatMetadata, type StewardTargetAgent } from '@slopus/happy-wire';
+import { StewardContextMenuSection } from '@/components/steward/StewardContextMenuSection';
+import { StewardOptionRecommendationContext } from '@/components/steward/StewardOptionContext';
+import { StewardSuggestionCapsule } from '@/components/steward/StewardSuggestionCapsule';
+import { useSessionSteward } from '@/hooks/useSessionSteward';
 import { BringBackComposer, guardDirtyBringBackEditor, useBringBackSnippets, prepareBringBackMessage, restoreBringBackSnippets } from '@/components/sideChat/BringBackComposer';
 import { MainHeaderSplitControls, MainPaneDragHandle } from '@/components/sideChat/MainHeaderSplitControls';
 import { SideChatParentReturnButton } from '@/components/sideChat/SideChatParentReturnButton';
@@ -2551,6 +2555,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                             desktopMainWidth={desktopMainWidth}
                             desktopMainHeight={desktopMainHeight}
                             tags={sessionTags}
+                            onOpenSideChat={openSideChatPanel}
                         />
                     </DesktopReadingWidthContext.Provider>
                 )}
@@ -3275,6 +3280,7 @@ function SessionViewLoaded({
     tags,
     emptyState,
     projectTaskContext = false,
+    onOpenSideChat,
 }: {
     sessionId: string;
     conversationRootId?: string;
@@ -3294,6 +3300,7 @@ function SessionViewLoaded({
     tags: readonly SidebarTag[];
     emptyState?: SessionViewProps['emptyState'];
     projectTaskContext?: boolean;
+    onOpenSideChat?: () => void;
 }) {
     const { theme } = useUnistyles();
     const fileWorkspace = useFileWorkspace();
@@ -3810,6 +3817,80 @@ function SessionViewLoaded({
         () => getPendingPortableFork(sessionId),
         () => null,
     );
+    const stewardAvailableAgents = React.useMemo<StewardTargetAgent[]>(() => {
+        const fromComposer = agentComposer?.modeSelector?.agentSwitcher?.options
+            ?.filter(opt => ['codex', 'claude', 'antigravity'].includes(opt.key))
+            .map(opt => opt.key as StewardTargetAgent);
+        if (fromComposer && fromComposer.length > 0) return fromComposer;
+        const cli = machineId ? storage.getState().machines[machineId]?.metadata?.cliAvailability : undefined;
+        const out: StewardTargetAgent[] = [];
+        if (cli?.codex) out.push('codex');
+        if (cli?.claude) out.push('claude');
+        if (cli?.antigravity) out.push('antigravity');
+        if (out.length === 0 && session.metadata?.flavor && ['codex', 'claude', 'antigravity'].includes(session.metadata.flavor)) {
+            out.push(session.metadata.flavor as StewardTargetAgent);
+        }
+        return out;
+    }, [agentComposer?.modeSelector?.agentSwitcher?.options, machineId, session.metadata?.flavor]);
+
+    const stewardHasDraft = React.useCallback(() => {
+        return Boolean(composerHandleRef.current?.getSubmission().rawText.trim());
+    }, [composerHandleRef]);
+
+    const handleStewardPrefillPrompt = React.useCallback((text: string, targetAgent?: StewardTargetAgent) => {
+        const composer = composerHandleRef.current;
+        if (composer) {
+            const sub = composer.getSubmission();
+            const nextText = sub.rawText.trim() ? `${sub.rawText}\n\n${text}` : text;
+            composer.setMessage(nextText, { literal: sub.literalDraft, references: sub.references });
+        }
+        if (targetAgent && targetAgent !== session.metadata?.flavor) {
+            agentComposer?.modeSelector?.agentSwitcher?.onSelect?.(targetAgent);
+        }
+    }, [composerHandleRef, session.metadata?.flavor, agentComposer?.modeSelector?.agentSwitcher]);
+
+    const stewardContextPercent = React.useMemo(() => {
+        const size = usageData?.contextSize;
+        if (typeof size !== 'number' || !Number.isFinite(size) || size <= 0) return null;
+        return Math.min(100, Math.round((size / 200_000) * 100));
+    }, [usageData?.contextSize]);
+
+    const steward = useSessionSteward({
+        sessionId,
+        machineId,
+        projectPath: workingDirectory.currentPath ?? session.metadata?.path ?? null,
+        currentAgent: session.metadata?.flavor ?? null,
+        availableAgents: stewardAvailableAgents,
+        messages,
+        isFocused: isFocused && paneActive && !secondaryPane,
+        isLoaded,
+        isDisconnected,
+        isTaskRunning,
+        isTurnCompleted: sessionStatus.state === 'completed' || sessionStatus.state === 'idle',
+        contextUsagePercent: stewardContextPercent,
+        hasDraft: stewardHasDraft,
+        onPrefillPrompt: handleStewardPrefillPrompt,
+        onOpenSideChat: () => { onOpenSideChat?.(); },
+    });
+
+    const stewardNotifySentRef = React.useRef(steward.notifyUserSent);
+    stewardNotifySentRef.current = steward.notifyUserSent;
+
+    const stewardMenuSection = React.useMemo(() => {
+        if (!steward.supported) return null;
+        return (
+            <StewardContextMenuSection
+                config={steward.config}
+                sessionMuted={steward.sessionMuted}
+                checking={steward.checking}
+                recentLogs={steward.recentLogs}
+                onToggleSessionMute={steward.toggleSessionMute}
+                onRateLog={steward.rateLog}
+                onOpenSettings={() => router.push({ pathname: '/settings/steward', params: machineId ? { machineId } : {} } as any)}
+            />
+        );
+    }, [steward.supported, steward.config, steward.sessionMuted, steward.checking, steward.recentLogs, steward.toggleSessionMute, steward.rateLog, router, machineId]);
+
     const hasTranscript = messages.length > 0 || !!session.metadata?.continuationOfSessionId
         || !!pendingPortableFork
         || !!session.metadata?.conversationSwitch || agentComposer?.submissionSending
@@ -3822,8 +3903,12 @@ function SessionViewLoaded({
                     verifiedRouteOwnerEpoch={verifiedRouteOwnerEpoch}
                     isLoaded={isLoaded}
                 >
-                    {hasTranscript && <ChatList session={session} activity={<ConversationAgentStatus sessionId={sessionId} />}
-                        replyAgentRelay={agentComposer?.replyRelay} followLatestRequest={followLatestRequest} desktopMainWidth={desktopMainWidth} />}
+                    {hasTranscript && (
+                        <StewardOptionRecommendationContext.Provider value={steward.optionRecommendationForMessage}>
+                            <ChatList session={session} activity={<ConversationAgentStatus sessionId={sessionId} />}
+                                replyAgentRelay={agentComposer?.replyRelay} followLatestRequest={followLatestRequest} desktopMainWidth={desktopMainWidth} />
+                        </StewardOptionRecommendationContext.Provider>
+                    )}
                 </VerifiedSessionMessageContent>
             </Deferred>
         </>
@@ -3868,6 +3953,14 @@ function SessionViewLoaded({
             placeholder={t('session.inputPlaceholder')}
             sessionId={sessionId}
             associationMenuSection={associations.menuSection}
+            stewardMenuSection={stewardMenuSection}
+            aboveComposer={steward.activeSuggestion ? (
+                <StewardSuggestionCapsule
+                    suggestion={steward.activeSuggestion}
+                    onAccept={steward.acceptSuggestion}
+                    onDismiss={steward.dismissSuggestion}
+                />
+            ) : null}
             onManageDelegationRoles={() => router.push({ pathname: '/settings/delegation-roles', params: machineId ? { machineId } : {} })}
             predictionSource={{
                 turnId: session.agentState?.turnStatus?.turnId ?? '',
@@ -3895,8 +3988,12 @@ function SessionViewLoaded({
             contextContent={<><BringBackComposer sessionId={sideChatRootId} /><AnnotationComposer sessionId={sessionId} /><FileReferencePill /></>}
             onSend={agentComposer?.pendingAgent ? () => {
                 if (guardDirtyBringBackEditor(sideChatRootId)) return;
+                stewardNotifySentRef.current();
                 void agentComposer.submitInChat();
-            } : handleSend}
+            } : () => {
+                stewardNotifySentRef.current();
+                handleSend();
+            }}
             onNewSession={agentComposer?.pendingAgent ? () => {
                 if (guardDirtyBringBackEditor(sideChatRootId)) return;
                 void agentComposer.submitNewSession();
