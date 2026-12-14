@@ -954,7 +954,11 @@ export function placeTabInBalancedRightGrid(
 
         let direction: SplitDirection;
         if (nonMainLeaves.length === 1) {
-            if (canHorizontal && (!canVertical || candidate.width > candidate.height * 1.4)) {
+            // On wide 2x2-capable stages (cap >= 4), split 1 -> 2 horizontally first so the
+            // two tasks sit side-by-side at full height and subsequent 3 -> 4 splits build
+            // top row [1 | 2], bottom row [3 | 4] in natural reading order.
+            // On medium stages (cap === 2), stack 1 -> 2 vertically.
+            if (canHorizontal && (cap >= 4 || !canVertical || candidate.width > candidate.height * 1.4)) {
                 direction = 'horizontal';
             } else {
                 direction = 'vertical';
@@ -970,7 +974,26 @@ export function placeTabInBalancedRightGrid(
             ratio: 0.5,
             createId,
         });
-        return { root: split.root, paneId: split.paneId, didSplit: true };
+        let nextRoot = split.root;
+        // When the right area expands into 2 side-by-side columns and the root split is still
+        // at an untouched default single-column ratio beside Main (0.44..0.54), rebalance to
+        // give the 2-column right grid comfortable per-column width (~360-385px) while keeping
+        // Main readable (~36%).
+        if (
+            direction === 'horizontal'
+            && nextRoot.type === 'split'
+            && nextRoot.direction === 'horizontal'
+            && nextRoot.first.type === 'leaf'
+            && nextRoot.first.tabIds.includes(mainTabId)
+            && nextRoot.ratio >= 0.44
+            && nextRoot.ratio <= 0.54
+        ) {
+            nextRoot = {
+                ...nextRoot,
+                ratio: clampSplitRatio(0.36),
+            };
+        }
+        return { root: nextRoot, paneId: split.paneId, didSplit: true };
     }
 
     return appendToFallback();

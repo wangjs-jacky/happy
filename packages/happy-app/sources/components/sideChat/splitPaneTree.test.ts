@@ -304,7 +304,7 @@ describe('splitPaneTree (Orca full-stage recursive horizontal + vertical splits)
         root = r4.root;
         expect(listLeaves(root)).toHaveLength(5);
 
-        // Verify symmetric 2x2 right-side geometry beside Main
+        // Verify symmetric 2x2 right-side geometry beside Main in reading order (top: 1 | 2, bottom: 3 | 4)
         const wideLayout = computeSplitLayout(root, 1200, 900, { gap: 10 });
         const rightLeaves = wideLayout.leaves.filter(l => !l.pane.tabIds.includes(MAIN_SESSION_TAB_ID));
         expect(rightLeaves).toHaveLength(4);
@@ -312,6 +312,16 @@ describe('splitPaneTree (Orca full-stage recursive horizontal + vertical splits)
         const ys = Array.from(new Set(rightLeaves.map(l => l.y))).sort((a, b) => a - b);
         expect(xs).toHaveLength(2);
         expect(ys).toHaveLength(2);
+        const byPos = [...rightLeaves].sort((a, b) => (a.y - b.y) || (a.x - b.x));
+        expect(byPos.map(l => l.pane.activeTabId)).toEqual([
+            'sc-delegated-1',
+            'sc-delegated-2',
+            'sc-delegated-3',
+            'sc-delegated-4',
+        ]);
+        for (const leaf of rightLeaves) {
+            expect(leaf.width).toBeGreaterThanOrEqual(360);
+        }
 
         // 5th tab appends cleanly into an existing right leaf without exceeding 4 right leaves
         const r5 = placeTabInBalancedRightGrid(root, 'sc-delegated-5', { createId, stageWidth: 1200, stageHeight: 900 });

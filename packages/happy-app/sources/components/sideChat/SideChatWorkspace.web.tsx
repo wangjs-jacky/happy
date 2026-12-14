@@ -1997,6 +1997,7 @@ function SideChatTabPill({
     isActive,
     isHovered,
     canClose,
+    singleTab = false,
     liveTargetInfo,
     subagentMeta,
     tabRef,
@@ -2013,6 +2014,8 @@ function SideChatTabPill({
     isActive: boolean;
     isHovered: boolean;
     canClose: boolean;
+    /** When this pill is the sole tab in its pane, allow it to shrink to fit the tab strip without clipping its badge or close button. */
+    singleTab?: boolean;
     /** Precomputed snapshot cache for O(1) dragover `canDrop` checks (V2R2-P2-4). */
     liveTargetInfo?: LiveTabDropTargetInfo;
     /** Reactive status / version metadata for subagent and delegated-task tabs. */
@@ -2148,7 +2151,7 @@ function SideChatTabPill({
             style={{
                 display: 'inline-flex',
                 alignItems: 'center',
-                maxWidth: isSubagentLike ? 220 : 168,
+                maxWidth: singleTab ? '100%' : (isSubagentLike ? 220 : 168),
                 minWidth: 0,
                 borderRadius: 8,
                 background: dragOver
@@ -2159,7 +2162,7 @@ function SideChatTabPill({
                             ? c.surfacePressed
                             : 'transparent',
                 border: `1px solid ${dragOver ? c.accent : isActive ? c.divider : 'transparent'}`,
-                flexShrink: 0,
+                flexShrink: singleTab ? 1 : 0,
                 transition: 'background-color 110ms ease, border-color 110ms ease',
             }}
         >
@@ -2186,7 +2189,8 @@ function SideChatTabPill({
                     alignItems: 'center',
                     gap: 5,
                     minWidth: 0,
-                    maxWidth: isSubagentLike ? (canClose ? 190 : 214) : (canClose ? 136 : 164),
+                    flex: singleTab ? '1 1 auto' : undefined,
+                    maxWidth: singleTab ? '100%' : (isSubagentLike ? (canClose ? 190 : 214) : (canClose ? 136 : 164)),
                 }}
             >
                 {statusDotColor && (
@@ -2203,7 +2207,7 @@ function SideChatTabPill({
                         }}
                     />
                 )}
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flexShrink: 1 }}>
                     {resolvedDisplayTitle}
                 </span>
                 {subagentMeta?.badge && (
@@ -2238,6 +2242,7 @@ function SideChatTabPill({
                         font: 'inherit',
                         fontSize: 12,
                         lineHeight: 1,
+                        flexShrink: 0,
                     }}
                 >
                     ×
@@ -2590,6 +2595,7 @@ export function SideChatWorkspace({
                                 isActive={isActive}
                                 isHovered={isHovered}
                                 canClose={canClose}
+                                singleTab={tabs.length === 1}
                                 liveTargetInfo={tab.kind === 'sidechat-session' ? liveTabTargetsBySessionId.get(tab.sessionId) : undefined}
                                 subagentMeta={(tab.kind === 'delegated-task' || tab.kind === 'subagent')
                                     ? resolveSubagentTabMeta?.(tab)
@@ -3388,7 +3394,7 @@ export function SideChatSplitStage({
     );
 
     const cardSurface = paneSurfaceColor ?? c.surface;
-    const COMPACT_PANE_HEADER_WIDTH = 260;
+    const COMPACT_PANE_HEADER_WIDTH = 410;
 
     React.useEffect(() => {
         if (!stageVisible) {
@@ -3631,6 +3637,7 @@ export function SideChatSplitStage({
                                             isActive={isTabActive}
                                             isHovered={hoveredTabId === tabId}
                                             canClose={canClose}
+                                            singleTab={pane.tabIds.length === 1}
                                             liveTargetInfo={resolvedTab.kind === 'sidechat-session'
                                                 ? liveTabTargetsBySessionId.get(resolvedTab.sessionId)
                                                 : undefined}
@@ -3659,25 +3666,41 @@ export function SideChatSplitStage({
                             </div>
                             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
                                 {compactHeader ? (
-                                    <button
-                                        ref={el => { moreTriggerRefs.current.set(pane.id, el); }}
-                                        type="button"
-                                        data-testid={`split-pane-more-${pane.id}`}
-                                        data-split-pane-overflow-root="true"
-                                        aria-haspopup="menu"
-                                        aria-expanded={openOverflowPaneId === pane.id}
-                                        aria-label={t('sideChat.moreActions')}
-                                        title={t('sideChat.moreActions')}
-                                        onClick={() => {
-                                            setOpenAddMenuPaneId(null);
-                                            setOpenOverflowPaneId(curr => (curr === pane.id ? null : pane.id));
-                                        }}
-                                        onMouseEnter={() => setHoveredAction(`more:${pane.id}`)}
-                                        onMouseLeave={() => setHoveredAction(curr => (curr === `more:${pane.id}` ? null : curr))}
-                                        style={headerButtonStyle(`more:${pane.id}`, openOverflowPaneId === pane.id)}
-                                    >
-                                        ⋯
-                                    </button>
+                                    <>
+                                        <button
+                                            ref={el => { moreTriggerRefs.current.set(pane.id, el); }}
+                                            type="button"
+                                            data-testid={`split-pane-more-${pane.id}`}
+                                            data-split-pane-overflow-root="true"
+                                            aria-haspopup="menu"
+                                            aria-expanded={openOverflowPaneId === pane.id}
+                                            aria-label={t('sideChat.moreActions')}
+                                            title={t('sideChat.moreActions')}
+                                            onClick={() => {
+                                                setOpenAddMenuPaneId(null);
+                                                setOpenOverflowPaneId(curr => (curr === pane.id ? null : pane.id));
+                                            }}
+                                            onMouseEnter={() => setHoveredAction(`more:${pane.id}`)}
+                                            onMouseLeave={() => setHoveredAction(curr => (curr === `more:${pane.id}` ? null : curr))}
+                                            style={headerButtonStyle(`more:${pane.id}`, openOverflowPaneId === pane.id)}
+                                        >
+                                            ⋯
+                                        </button>
+                                        {showCollapseAll(pane) && (
+                                            <button
+                                                type="button"
+                                                data-testid="sidechat-collapse-split"
+                                                aria-label={t('sideChat.collapseSplit')}
+                                                title={t('sideChat.collapseSplit')}
+                                                onClick={onCollapseSplit}
+                                                onMouseEnter={() => setHoveredAction(`collapse:${pane.id}`)}
+                                                onMouseLeave={() => setHoveredAction(curr => (curr === `collapse:${pane.id}` ? null : curr))}
+                                                style={headerButtonStyle(`collapse:${pane.id}`)}
+                                            >
+                                                <CollapseSplitIcon size={15} />
+                                            </button>
+                                        )}
+                                    </>
                                 ) : (
                                     <>
                                         <button
@@ -4295,7 +4318,7 @@ export function SideChatSplitStage({
                             <button
                                 type="button"
                                 role="menuitem"
-                                data-testid="sidechat-collapse-split"
+                                data-testid={`split-pane-more-collapse-${pane.id}`}
                                 onClick={() => {
                                     setOpenOverflowPaneId(null);
                                     onCollapseSplit();

@@ -7,7 +7,7 @@ import { DelegationRoleInputSchema, type DecisionGateAction, type DelegationRole
 import { Typography } from '@/constants/Typography';
 import { t } from '@/text';
 import { Modal } from '@/modal';
-import { useSession } from '@/sync/storage';
+import { useMachine, useSession } from '@/sync/storage';
 import { isHiddenRetiredSession } from '@/sync/retiredSessions';
 import { listDelegationRoles, saveDelegationRole, deleteDelegationRole, readDelegatedTask, cancelDelegatedTask, resolveDelegatedTaskGate } from '@/sync/apiDelegation';
 import { useRightSwipePanel } from '../RightSwipePanelHost';
@@ -225,6 +225,7 @@ function DelegatedTaskPanel({
     renderLiveChildSession?: (childSessionId: string, options?: { active?: boolean }) => React.ReactNode;
 }) {
     const session = useSession(sessionId);
+    const machineActive = useMachine(session?.metadata?.machineId ?? '')?.active ?? false;
     const inspector = useSubagentInspector();
     const { theme } = useUnistyles();
     const live = (session?.metadata?.delegationV2?.tasks ?? session?.metadata?.delegatedTasks)?.find(item => item.id === taskId && item.parentSessionId === sessionId);
@@ -249,6 +250,14 @@ function DelegatedTaskPanel({
         finally { if (alive.current && generation.current === current) setLoading(false); }
     }, [sessionId, taskId]);
     React.useEffect(() => { alive.current = true; void load(); return () => { alive.current = false; generation.current += 1; }; }, [load]);
+    const prevMachineActiveRef = React.useRef(machineActive);
+    React.useEffect(() => {
+        const wasActive = prevMachineActiveRef.current;
+        prevMachineActiveRef.current = machineActive;
+        if (!wasActive && machineActive && !task && error && !loading) {
+            void load();
+        }
+    }, [machineActive, task, error, loading, load]);
     const summary = task ?? live;
     const currentSummary = live && (!task || live.version > task.version || (live.version === task.version && live.updatedAt >= task.updatedAt)) ? live : task;
     const effectiveMaxVersions = task?.effectiveMaxVersions ?? liveGovernance?.maxVersions;
@@ -328,22 +337,36 @@ function DelegatedTaskPanel({
         {embeddedInPane ? (
             <View style={styles.compactMetaBar} testID="delegation-pane-meta">
                 <Text numberOfLines={1} style={styles.compactMetaText}>{subtitleText}</Text>
-                {currentSummary ? (
-                    <View style={styles.statusPill}>
-                        <Text style={styles.secondary} testID="delegation-task-status">{delegatedStatusLabel(currentSummary.status)}</Text>
-                    </View>
-                ) : null}
+                <View style={styles.compactMetaActions}>
+                    {loading ? <ActivityIndicator size="small" color={theme.colors.textLink} /> : null}
+                    {currentSummary ? (
+                        <View style={styles.compactStatusPill}>
+                            <Text style={styles.compactStatusText} testID="delegation-task-status">{delegatedStatusLabel(currentSummary.status)}</Text>
+                        </View>
+                    ) : null}
+                    <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={t('delegation.refresh')}
+                        disabled={loading}
+                        onPress={() => { void load(); }}
+                        testID="delegation-task-refresh"
+                        style={({ pressed }) => [styles.compactRefreshBtn, pressed && styles.pressed, loading && styles.disabled]}
+                    >
+                        <Ionicons name="refresh-outline" size={13} color={theme.colors.textSecondary} />
+                    </Pressable>
+                </View>
             </View>
         ) : (
             <Header title={summary?.title ?? taskId} subtitle={subtitleText} onBack={onBack} />
         )}
-        <View style={styles.tabs}>
+        <View style={[styles.tabs, embeddedInPane && styles.embeddedTabs]}>
             <PanelTabs
                 activeTab={effectiveTab}
                 tabs={tabs}
                 testIDPrefix="delegation"
                 idPrefix={embeddedInPane ? `delegation-${taskId}` : undefined}
                 touchTarget={Platform.OS !== 'web'}
+                scrollable={embeddedInPane}
                 onTabChange={key => {
                     const value = key as DelegatedTaskViewTab;
                     userPickedTabRef.current = true;
@@ -357,14 +380,16 @@ function DelegatedTaskPanel({
                 {renderLiveChildSession!(liveChildSessionId, { active: paneActive })}
             </View>
         ) : (
-        <ScrollView style={styles.scroll} contentContainerStyle={styles.panelBody}>
-            <View style={styles.toolbar}>
-                <View style={styles.actions}>
-                    {!embeddedInPane && currentSummary ? <View style={styles.statusPill}><Text style={styles.secondary} testID="delegation-task-status">{delegatedStatusLabel(currentSummary.status)}</Text></View> : null}
-                    {versionBadge ? <View style={styles.statusPill}><Text style={styles.secondary} testID="delegation-task-budget">{versionBadge}</Text></View> : null}
+        <ScrollView style={styles.scroll} contentContainerStyle={embeddedInPane ? styles.embeddedPanelBody : styles.panelBody}>
+            {!embeddedInPane ? (
+                <View style={styles.toolbar}>
+                    <View style={styles.actions}>
+                        {currentSummary ? <View style={styles.statusPill}><Text style={styles.secondary} testID="delegation-task-status">{delegatedStatusLabel(currentSummary.status)}</Text></View> : null}
+                        {versionBadge ? <View style={styles.statusPill}><Text style={styles.secondary} testID="delegation-task-budget">{versionBadge}</Text></View> : null}
+                    </View>
+                    <View style={styles.actions}>{loading ? <ActivityIndicator size="small" color={theme.colors.textLink} /> : null}<Button label={t('delegation.refresh')} onPress={() => { void load(); }} disabled={loading} testID="delegation-task-refresh" /></View>
                 </View>
-                <View style={styles.actions}>{loading ? <ActivityIndicator size="small" color={theme.colors.textLink} /> : null}<Button label={t('delegation.refresh')} onPress={() => { void load(); }} disabled={loading} testID="delegation-task-refresh" /></View>
-            </View>
+            ) : null}
             {error ? <Text style={styles.error} accessibilityRole="alert" testID="delegation-task-error">{error}</Text> : null}
             {live && task && (live.updatedAt > task.updatedAt || live.version !== task.version) ? <Text style={styles.caption}>{t('delegation.updateAvailable')}</Text> : null}
             {effectiveTab === 'task' ? <>
@@ -431,10 +456,38 @@ const styles = StyleSheet.create(theme => ({
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'space-between',
-        gap: 8,
-        paddingHorizontal: 12,
-        paddingTop: 8,
+        gap: 6,
+        paddingHorizontal: 10,
+        paddingTop: 5,
         paddingBottom: 2,
+    },
+    compactMetaActions: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 5,
+        flexShrink: 0,
+    },
+    compactStatusPill: {
+        borderRadius: 6,
+        backgroundColor: theme.colors.surfaceHigh,
+        paddingHorizontal: 6,
+        paddingVertical: 2,
+    },
+    compactStatusText: {
+        fontSize: 11,
+        lineHeight: 15,
+        color: theme.colors.textSecondary,
+        ...Typography.default(),
+    },
+    compactRefreshBtn: {
+        width: 24,
+        height: 24,
+        borderRadius: 6,
+        borderWidth: 1,
+        borderColor: theme.colors.divider,
+        alignItems: 'center',
+        justifyContent: 'center',
+        backgroundColor: theme.colors.surface,
     },
     compactMetaText: {
         flex: 1,
@@ -444,11 +497,12 @@ const styles = StyleSheet.create(theme => ({
         color: theme.colors.textSecondary,
         ...Typography.default(),
     },
-    liveSessionHost: { flex: 1, minHeight: 0 },
+    liveSessionHost: { flex: 1, minHeight: 0, overflow: 'hidden' },
     promptToggleRow: { flexDirection: 'row', alignItems: 'center', marginTop: 4 },
     panelHeader: { minHeight: 64, flexDirection: 'row', alignItems: 'center', gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.divider, paddingHorizontal: 8, paddingVertical: 12 },
     back: { width: 40, height: 40, flexShrink: 0, alignItems: 'center', justifyContent: 'center', borderRadius: 8, borderWidth: 1, borderColor: 'transparent' },
     panelBody: { padding: 16, gap: 14, paddingBottom: 28 },
+    embeddedPanelBody: { padding: 11, gap: 10, paddingBottom: 20 },
     heading: { minWidth: 0, fontSize: 14, lineHeight: 21, color: theme.colors.text, ...Typography.default('semiBold') },
     body: { fontSize: 13, lineHeight: 21, color: theme.colors.text, ...Typography.default() },
     secondary: { fontSize: 12, lineHeight: 18, color: theme.colors.textSecondary, ...Typography.default() },
@@ -457,6 +511,7 @@ const styles = StyleSheet.create(theme => ({
     error: { fontSize: 12, lineHeight: 19, color: theme.colors.textDestructive, ...Typography.default() },
     actions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 7 },
     tabs: { flexDirection: 'row', paddingHorizontal: 12, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.divider },
+    embeddedTabs: { paddingHorizontal: 10, paddingVertical: 5 },
     scroll: { flex: 1, minHeight: 0 },
     toolbar: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 },
     statusPill: { borderRadius: 8, backgroundColor: theme.colors.surfaceHigh, paddingHorizontal: 8, paddingVertical: 5 },

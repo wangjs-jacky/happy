@@ -516,6 +516,8 @@ type SessionViewProps = {
     fileOpenRequest?: { path: string; requestId: string };
     embedded?: boolean;
     hideEmbeddedHeader?: boolean;
+    /** Hide composer & inactive resume chrome in read-only embedded live transcript streams (e.g. delegated subagent panes). */
+    hideEmbeddedComposer?: boolean;
     /** Secondary split-pane view: subscribes without taking over the main foreground route. */
     secondaryPane?: boolean;
     /** False when an embedded secondary pane is hidden/collapsed so its portaled popovers close (V2R1-P2-12). */
@@ -1806,6 +1808,24 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         </FileWorkspaceContext.Provider>
     ), []);
 
+    // Delegated-task live child stream is a read-only monitor pane (follow-up guidance routes back
+    // to Main Chat via onCompose), so omit the embedded composer and inactive-resume chrome to avoid
+    // narrow-pane toolbar crowding and maximize live transcript reading height.
+    const renderLiveDelegatedChildSession = React.useCallback((childSessionId: string, options?: { active?: boolean }) => (
+        <FileWorkspaceContext.Provider value={null}>
+            <SessionView
+                key={childSessionId}
+                id={childSessionId}
+                embedded
+                hideEmbeddedHeader
+                hideEmbeddedComposer
+                secondaryPane
+                paneActive={options?.active ?? true}
+                fullWidth
+            />
+        </FileWorkspaceContext.Provider>
+    ), []);
+
     const composeDelegationFromPane = React.useCallback((text: string) => {
         if (delegationSessionRef.current !== sessionId || storage.getState().sessions[sessionId]?.metadata?.capabilities?.delegation !== 1) return;
         const composer = sessionComposerHandleRef.current;
@@ -1883,9 +1903,9 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
             }}
             onBack={options.onCloseTab}
             onCompose={composeDelegationFromPane}
-            renderLiveChildSession={renderEmbeddedSideChat}
+            renderLiveChildSession={renderLiveDelegatedChildSession}
         />
-    ), [composeDelegationFromPane, renderEmbeddedSideChat, sessionId]);
+    ), [composeDelegationFromPane, renderLiveDelegatedChildSession, sessionId]);
 
     const renderSplitSubagentPane = React.useCallback((
         tab: SideChatSubagentTab,
@@ -2415,7 +2435,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
     const effectivePaneActive = props.secondaryPane
         ? Boolean(props.paneActive ?? true) && isFocused
         : isFocused && !mainPaneHiddenBySplit;
-    const effectiveComposerVisible = effectivePaneActive && !mainComposerObscuredByOverlay;
+    const effectiveComposerVisible = effectivePaneActive && !mainComposerObscuredByOverlay && !props.hideEmbeddedComposer;
 
     const resizableReadingFrame = dreamskin && !props.embedded && !props.fullWidth && showChip
         && !showDesktopRightPanel && !fileWorkspaceOpen && !desktopMotionWorkspace && !mainComposerObscuredByOverlay;
@@ -2524,6 +2544,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                             secondaryPane={props.secondaryPane}
                             paneActive={effectivePaneActive}
                             composerVisible={effectiveComposerVisible}
+                            hideEmbeddedComposer={Boolean(props.embedded && props.hideEmbeddedComposer)}
                             routeOwner={routeOwner}
                             verifiedRouteOwnerEpoch={verifiedRouteOwnerEpoch}
                             session={session}
@@ -3242,6 +3263,7 @@ function SessionViewLoaded({
     secondaryPane = false,
     paneActive = true,
     composerVisible = true,
+    hideEmbeddedComposer = false,
     routeOwner,
     verifiedRouteOwnerEpoch,
     session,
@@ -3260,6 +3282,7 @@ function SessionViewLoaded({
     secondaryPane?: boolean;
     paneActive?: boolean;
     composerVisible?: boolean;
+    hideEmbeddedComposer?: boolean;
     routeOwner: SessionRouteOwner | null;
     verifiedRouteOwnerEpoch: number | null;
     session: Session;
@@ -4149,7 +4172,7 @@ function SessionViewLoaded({
             <View style={{ flexBasis: 0, flexGrow: 1, flexShrink: 1, minHeight: 0, paddingBottom: safeArea.bottom + (Platform.OS !== 'web' && isRunningOnMac() ? 8 : 0) }}>
                 <AgentContentView
                     content={content}
-                    input={input}
+                    input={hideEmbeddedComposer ? null : input}
                     placeholder={projectTaskContext && placeholder ? <>{inactiveHint}{placeholder}</> : placeholder}
                     conversationFirst={projectTaskContext}
                     inputAccessory={projectTaskContext && !placeholder ? inactiveHint : undefined}
