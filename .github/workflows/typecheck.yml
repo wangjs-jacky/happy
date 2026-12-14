@@ -55,3 +55,9 @@ jobs:
 
             - name: Verify OTA upload reuse and manifest compatibility
               run: node --test packages/happy-app/scripts/publish-ota.test.mjs
+
+            - name: Verify no new hardcoded hex colors
+              run: node packages/happy-app/scripts/check-no-hex-colors.mjs
+
+            - name: Verify no-hex-colors checker tests
+              run: node --test packages/happy-app/scripts/check-no-hex-colors.test.mjs
