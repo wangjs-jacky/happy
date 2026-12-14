@@ -676,65 +676,108 @@ export class StewardStore {
         });
     }
 
-    async appendJudgment(
+    private applyJudgmentToDraft(
+        draft: PersistedStewardState,
         rawRecord: StewardJudgmentRecord,
         opts?: { recordUsage?: boolean; markEvaluated?: boolean; suggestedTurnSeq?: number },
-    ): Promise<{ record: StewardJudgmentRecord; stats: StewardUsageStats; revision: number }> {
+    ): { record: StewardJudgmentRecord; stats: StewardUsageStats; revision: number } {
         const record = StewardJudgmentRecordSchema.parse({
             ...rawRecord,
             summary: sanitizeSummary(rawRecord.summary, 'Steward judgment'),
         });
-        return this.mutate(draft => {
-            draft.logs.unshift(record);
-            if (draft.logs.length > MAX_PERSISTED_LOGS) {
-                draft.logs = draft.logs.slice(0, MAX_PERSISTED_LOGS);
-            }
+        draft.logs.unshift(record);
+        if (draft.logs.length > MAX_PERSISTED_LOGS) {
+            draft.logs = draft.logs.slice(0, MAX_PERSISTED_LOGS);
+        }
 
-            if (opts?.markEvaluated !== false && record.outcome !== 'cancelled') {
-                const key = turnCacheKey(record.sessionId, record.turnId);
-                if (!draft.evaluatedTurnKeys.includes(key)) {
-                    draft.evaluatedTurnKeys.push(key);
-                    if (draft.evaluatedTurnKeys.length > MAX_EVALUATED_TURN_KEYS) {
-                        draft.evaluatedTurnKeys = draft.evaluatedTurnKeys.slice(-MAX_EVALUATED_TURN_KEYS);
-                    }
+        if (opts?.markEvaluated !== false && record.outcome !== 'cancelled') {
+            const key = turnCacheKey(record.sessionId, record.turnId);
+            if (!draft.evaluatedTurnKeys.includes(key)) {
+                draft.evaluatedTurnKeys.push(key);
+                if (draft.evaluatedTurnKeys.length > MAX_EVALUATED_TURN_KEYS) {
+                    draft.evaluatedTurnKeys = draft.evaluatedTurnKeys.slice(-MAX_EVALUATED_TURN_KEYS);
                 }
             }
+        }
 
-            if (opts?.recordUsage !== false) {
-                const key = dayKey(record.createdAt);
-                const dailyBucket = draft.usage.daily[key] ?? createEmptyStewardUsageBucket();
-                const mKey = modelBucketKey(record.engine, record.model, record.effort);
-                const payload = {
-                    modelKey: mKey,
-                    outcome: record.outcome,
-                    durationMs: record.durationMs,
-                    usage: record.usage,
-                };
-                applyRunToBucket(dailyBucket, payload);
-                applyRunToBucket(draft.usage.all, payload);
-                draft.usage.daily[key] = dailyBucket;
-                this.trimOldDailyBuckets(draft);
+        if (opts?.recordUsage !== false) {
+            const key = dayKey(record.createdAt);
+            const dailyBucket = draft.usage.daily[key] ?? createEmptyStewardUsageBucket();
+            const mKey = modelBucketKey(record.engine, record.model, record.effort);
+            const payload = {
+                modelKey: mKey,
+                outcome: record.outcome,
+                durationMs: record.durationMs,
+                usage: record.usage,
+            };
+            applyRunToBucket(dailyBucket, payload);
+            applyRunToBucket(draft.usage.all, payload);
+            draft.usage.daily[key] = dailyBucket;
+            this.trimOldDailyBuckets(draft);
+        }
+
+        if (typeof opts?.suggestedTurnSeq === 'number' && record.outcome === 'suggested') {
+            const tracker = draft.sessionTurns[record.sessionId] ?? {
+                turnSeq: opts.suggestedTurnSeq,
+                lastSuggestedSeq: null,
+                seenTurnIds: [record.turnId],
+                updatedAt: record.createdAt,
+            };
+            tracker.lastSuggestedSeq = opts.suggestedTurnSeq;
+            tracker.updatedAt = record.createdAt;
+            draft.sessionTurns[record.sessionId] = tracker;
+            trimSessionTrackers(draft.sessionTurns);
+        }
+
+        return {
+            record: structuredClone(record),
+            stats: this.computeUsageStatsFrom(draft, record.createdAt),
+            revision: draft.revision + 1,
+        };
+    }
+
+    async appendJudgment(
+        rawRecord: StewardJudgmentRecord,
+        opts?: { recordUsage?: boolean; markEvaluated?: boolean; suggestedTurnSeq?: number },
+    ): Promise<{ record: StewardJudgmentRecord; stats: StewardUsageStats; revision: number }> {
+        return this.mutate(draft => ({
+            changed: true,
+            result: this.applyJudgmentToDraft(draft, rawRecord, opts),
+        }));
+    }
+
+    /**
+     * Re-verify live config, mute state, and preference memories INSIDE the same exclusive
+     * store mutation that appends the judgment so no queued revoke/mute/disable can interleave
+     * between live verification and disk commit (P2-3).
+     */
+    async commitJudgment(
+        sessionId: string,
+        resolve: (live: {
+            config: StewardConfig;
+            sessionMuted: boolean;
+            memories: StewardMemoryRule[];
+        }) => {
+            record: StewardJudgmentRecord;
+            opts?: { recordUsage?: boolean; markEvaluated?: boolean; suggestedTurnSeq?: number };
+            cancelled?: boolean;
+        } | null,
+    ): Promise<{ record: StewardJudgmentRecord; stats: StewardUsageStats; revision: number; cancelled?: boolean } | null> {
+        return this.mutate(draft => {
+            const decision = resolve({
+                config: structuredClone(draft.config),
+                sessionMuted: draft.mutedSessionIds.includes(sessionId),
+                memories: draft.memories.map(m => structuredClone(m)),
+            });
+            if (!decision) {
+                return { changed: false, result: null };
             }
-
-            if (typeof opts?.suggestedTurnSeq === 'number' && record.outcome === 'suggested') {
-                const tracker = draft.sessionTurns[record.sessionId] ?? {
-                    turnSeq: opts.suggestedTurnSeq,
-                    lastSuggestedSeq: null,
-                    seenTurnIds: [record.turnId],
-                    updatedAt: record.createdAt,
-                };
-                tracker.lastSuggestedSeq = opts.suggestedTurnSeq;
-                tracker.updatedAt = record.createdAt;
-                draft.sessionTurns[record.sessionId] = tracker;
-                trimSessionTrackers(draft.sessionTurns);
-            }
-
+            const committed = this.applyJudgmentToDraft(draft, decision.record, decision.opts);
             return {
                 changed: true,
                 result: {
-                    record: structuredClone(record),
-                    stats: this.computeUsageStatsFrom(draft, record.createdAt),
-                    revision: draft.revision + 1,
+                    ...committed,
+                    ...(decision.cancelled ? { cancelled: true } : {}),
                 },
             };
         });
@@ -744,9 +787,11 @@ export class StewardStore {
         const idx = draft.memories.findIndex(item => item.id === memoryId);
         if (idx === -1) return;
         const target = draft.memories[idx];
+        // Manually edited rules are user-authored and isolated from passive/historical evidence rollback (P2-7).
+        if (MANUAL_EDIT_LABELS.has(target.evidenceLabel)) return;
         target.evidenceCount = Math.max(0, target.evidenceCount - 1);
         // Never delete a revoked rule tombstone so later feedback flips cannot resurrect it (P2-7).
-        if (target.evidenceCount === 0 && target.state !== 'revoked' && !MANUAL_EDIT_LABELS.has(target.evidenceLabel)) {
+        if (target.evidenceCount === 0 && target.state !== 'revoked') {
             draft.memories.splice(idx, 1);
         }
     }
@@ -1014,6 +1059,7 @@ export class StewardStore {
                 if (existing.kind !== 'preference') {
                     throw new StewardStoreError('forbidden', 'Only preference rules can be edited in Phase 1');
                 }
+                const copy = stewardMemoryCopy(input.language);
                 existing.polarity = input.polarity;
                 existing.scope = input.scope;
                 existing.scopeTarget = input.scope === 'global' ? null : (input.scopeTarget ?? existing.scopeTarget ?? null);
@@ -1021,6 +1067,21 @@ export class StewardStore {
                 existing.choice = input.choice.trim().slice(0, 400);
                 existing.note = input.note !== undefined ? (input.note ? input.note.trim().slice(0, 400) : null) : (existing.note ?? null);
                 existing.state = 'active';
+                // Mark as user-authored and detach prior auto-evidence links so old log feedback
+                // can never decrement or delete a manually edited rule (P2-7).
+                existing.evidenceLabel = copy.manualEdit;
+                existing.evidenceCount = Math.max(1, existing.evidenceCount);
+                for (const ref of Object.values(draft.appliedOutcomeByLogId)) {
+                    if (ref.memoryId === existing.id) {
+                        ref.memoryId = null;
+                        ref.polarity = null;
+                    }
+                }
+                for (const ref of Object.values(draft.appliedFeedbackByLogId)) {
+                    if (ref.memoryId === existing.id) {
+                        ref.memoryId = null;
+                    }
+                }
                 existing.updatedAt = nowMs;
                 draft.memories.sort((a, b) => b.updatedAt - a.updatedAt);
                 return { changed: true, result: structuredClone(existing) };

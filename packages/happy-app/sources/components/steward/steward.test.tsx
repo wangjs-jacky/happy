@@ -669,4 +669,173 @@ describe('useSessionSteward (P1-1, P2-2, P2-12)', () => {
         });
         expect(mockApi.recordStewardOutcome).toHaveBeenCalledWith('m-a', 'log-c', 'dismissed', 'zh-Hans');
     });
+
+    it('covers Round 4 regressions: busy refocus baseline, stale r6 display, per-session r6 mute, 13th image-style item, and cold-machine stepper guard', async () => {
+        // R4 P2-5: 12 ordinary options + 13th valid image-style option -> ENTIRE group is skipped!
+        const imageOption = formatImageStyleOption(IMAGE_AGENT_STYLE_PRESETS[0]);
+        const thirteenOptionsMd = `<options>\n${Array.from({ length: 12 }, (_, i) => `<option>普通选项 ${i + 1}</option>`).join('\n')}\n<option>${imageOption}</option>\n</options>`;
+        expect(extractOptionGroupsFromMarkdown(thirteenOptionsMd, 'msg-13')).toEqual([]);
+
+        // R4 P2-2: Session B bumps machine revision to r7 BEFORE Session A's r6 snapshot (sessionMuted=true) lands ->
+        // Session A's sessionMuted MUST be preserved AND machine-wide r7 stays intact AND needsSessionRefresh=true!
+        applyStewardRecordUpdate('m-r4', {
+            id: 'log-b-7',
+            sessionId: 'sess-b',
+            turnId: 't-b-7',
+            createdAt: 700,
+            durationMs: 100,
+            engine: 'codex',
+            model: 'gpt-6.3-astra',
+            effort: 'low',
+            outcome: 'silent',
+            summary: 'B silent',
+            usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 5, reported: true },
+        }, undefined, undefined, 7);
+        const snapApplied = applyStewardSnapshot('m-r4', makeSnapshot({
+            revision: 6,
+            sessionMuted: true,
+            recentLogs: [{
+                id: 'log-a-6',
+                sessionId: 'sess-a',
+                turnId: 't-a-6',
+                createdAt: 600,
+                durationMs: 100,
+                engine: 'codex',
+                model: 'gpt-6.3-astra',
+                effort: 'low',
+                outcome: 'silent',
+                summary: 'A silent',
+                usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 5, reported: true },
+            }],
+        }), 'sess-a');
+        expect(snapApplied).toEqual({ machineApplied: false, sessionApplied: true, needsSessionRefresh: true });
+        expect(getStewardMachineCache('m-r4')?.snapshot.revision).toBe(7);
+        expect(getStewardMachineCache('m-r4')?.sessionMutedById['sess-a']).toBe(true);
+        expect(getStewardMachineCache('m-r4')?.sessionLogsById['sess-a']?.map(l => l.id)).toEqual(['log-a-6']);
+
+        // R4 P1-1 & P2-1: Busy refocus (queuedMessages / permission / lagging thinking on completed B) MUST NOT spend tokens
+        // when busy clears without a new reply; stale r6 advise after r7 snapshot MUST NOT set activeSuggestion!
+        mockApi.fetchStewardState.mockResolvedValue(makeSnapshot({ revision: 7 }));
+        let ctrl!: SessionStewardController;
+        function Harness(props: UseSessionStewardParams) {
+            ctrl = useSessionSteward(props);
+            return null;
+        }
+        const msgOldB: Message = { kind: 'agent-text', id: 'r4-b', localId: null, createdAt: 100, text: '失焦时已完成回复 B' };
+        const msgNewC: Message = { kind: 'agent-text', id: 'r4-c', localId: null, createdAt: 200, text: '真正的新回复 C' };
+        mockApi.wireIds = { 'r4-b': 'w-r4-b', 'r4-c': 'w-r4-c' };
+
+        const propsBase: UseSessionStewardParams = {
+            sessionId: 'sess-r4',
+            machineId: 'm-a',
+            projectPath: '/repo/happy',
+            currentAgent: 'antigravity',
+            availableAgents: ['antigravity', 'codex'],
+            canOpenSideChat: false,
+            messages: [msgOldB],
+            isFocused: true,
+            isLoaded: true,
+            verifiedTailEpoch: 1,
+            isAtLatest: true,
+            hasMoreNewer: false,
+            isDisconnected: false,
+            // Refocused while queuedMessages / lagging thinking makes isTaskRunning=true on already-completed B!
+            isTaskRunning: true,
+            isTurnCompleted: false,
+            turnStatus: { status: 'completed', updatedAt: 1000, turnId: 'turn-b' },
+            hasDraft: () => false,
+            onPrefillPrompt: () => true,
+            onOpenSideChat: () => true,
+        };
+
+        await act(async () => {
+            renderer = TestRenderer.create(<Harness {...propsBase} />);
+        });
+        // Queued message fails before starting a new turn -> busy clears, still same completed B -> ZERO advise calls!
+        await act(async () => {
+            renderer!.update(<Harness {...propsBase} isTaskRunning={false} isTurnCompleted={true} />);
+        });
+        expect(mockApi.adviseSteward).not.toHaveBeenCalled();
+
+        // Stale r6 advise arrives AFTER r7 snapshot is already cached -> MUST NOT display suggestion (R4 P2-1)!
+        mockApi.adviseSteward.mockResolvedValueOnce({
+            revision: 6,
+            record: {
+                id: 'log-stale-6',
+                sessionId: 'sess-r4',
+                turnId: 'w-r4-c:text:0',
+                createdAt: 205,
+                durationMs: 100,
+                engine: 'codex',
+                model: 'gpt-6.3-astra',
+                effort: 'low',
+                outcome: 'suggested',
+                summary: '过期建议',
+                suggestion: {
+                    kind: 'compact',
+                    reason: '过期',
+                    ctaLabel: '压缩',
+                    prefillText: '/compact',
+                    memoryKey: 'suggest-compact',
+                },
+                usage: { inputTokens: 50, cachedInputTokens: 0, outputTokens: 10, reported: true },
+            },
+        });
+        await act(async () => {
+            renderer!.update(<Harness
+                {...propsBase}
+                messages={[msgNewC, msgOldB]}
+                isTaskRunning={false}
+                isTurnCompleted={true}
+                turnStatus={{ status: 'completed', updatedAt: 2000, turnId: 'turn-c' }}
+            />);
+        });
+        expect(mockApi.adviseSteward).toHaveBeenCalledTimes(1);
+        expect(ctrl.activeSuggestion).toBeNull();
+
+        // R4 P2-6: Cold switch to unloaded machine B blocks stepper writes while fetchStewardState(B) is pending!
+        renderer!.unmount();
+        resetStewardStore();
+        mockApi.updateStewardConfig.mockClear();
+        let resolveColdB!: (snap: StewardStateSnapshot) => void;
+        mockApi.fetchStewardState.mockImplementation(async (machineId: string) => {
+            if (machineId === 'm-a') return makeSnapshot({ revision: 1 });
+            return await new Promise<StewardStateSnapshot>(resolve => { resolveColdB = resolve; });
+        });
+        await act(async () => {
+            renderer = TestRenderer.create(<StewardSettingsManager initialMachineId="m-a" />);
+        });
+        // Switch to cold machine m-b (fetchStewardState pending)
+        act(() => {
+            renderer!.root.findByProps({ testID: 'steward-machine-m-b' }).props.onPress();
+        });
+        // Click stepper '+' while m-b has NOT loaded -> MUST be blocked (never send default 2+1=3)!
+        await act(async () => {
+            renderer!.root.findByProps({ testID: 'steward-minTurns-inc' }).props.onPress();
+        });
+        expect(mockApi.updateStewardConfig).not.toHaveBeenCalled();
+
+        // Once m-b loads with real server minTurns=9, clicking '+' writes 10!
+        await act(async () => {
+            resolveColdB(makeSnapshot({
+                revision: 5,
+                config: {
+                    ...makeSnapshot().config,
+                    thresholds: { ...makeSnapshot().config.thresholds, minTurns: 9 },
+                },
+            }));
+            await new Promise(resolve => setTimeout(resolve, 0));
+        });
+        mockApi.updateStewardConfig.mockResolvedValueOnce(makeSnapshot({
+            revision: 6,
+            config: {
+                ...makeSnapshot().config,
+                thresholds: { ...makeSnapshot().config.thresholds, minTurns: 10 },
+            },
+        }));
+        await act(async () => {
+            renderer!.root.findByProps({ testID: 'steward-minTurns-inc' }).props.onPress();
+        });
+        expect(mockApi.updateStewardConfig).toHaveBeenCalledWith('m-b', { thresholds: { minTurns: 10 } });
+    });
 });

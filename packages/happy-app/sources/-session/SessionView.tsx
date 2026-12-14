@@ -3921,6 +3921,7 @@ function SessionViewLoaded({
         isDisconnected,
         isTaskRunning,
         isTurnCompleted: stewardTurnCompleted,
+        turnStatus: session.agentState?.turnStatus ?? null,
         contextUsagePercent: stewardContextPercent,
         hasDraft: stewardHasDraft,
         onPrefillPrompt: handleStewardPrefillPrompt,

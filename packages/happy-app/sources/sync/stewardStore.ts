@@ -14,7 +14,16 @@ export interface StewardMachineCache {
     snapshot: StewardStateSnapshot;
     sessionMutedById: Record<string, boolean>;
     sessionLogsById: Record<string, StewardJudgmentRecord[]>;
+    sessionMuteRevisionById: Record<string, number>;
+    sessionLogsRevisionById: Record<string, number>;
+    hasSnapshot: boolean;
     updatedAt: number;
+}
+
+export interface ApplyStewardSnapshotResult {
+    machineApplied: boolean;
+    sessionApplied: boolean;
+    needsSessionRefresh: boolean;
 }
 
 const emptyStats = (): StewardUsageStats => ({
@@ -61,29 +70,54 @@ export function getStewardMachineCache(machineId?: string | null): StewardMachin
     return cacheByMachine[cacheKey(machineId)] ?? null;
 }
 
-export function applyStewardSnapshot(machineId: string, snapshot: StewardStateSnapshot, sessionId?: string): void {
+export function applyStewardSnapshot(
+    machineId: string,
+    snapshot: StewardStateSnapshot,
+    sessionId?: string,
+): ApplyStewardSnapshotResult {
     const key = cacheKey(machineId);
     const prev = cacheByMachine[key];
-    // Monotonic revision guard: never let an older in-flight snapshot overwrite newer writes (P2-2).
-    if (prev && snapshot.revision < prev.snapshot.revision) {
-        return;
+    // Monotonic revision guard for machine-wide state, while tracking per-session mute & logs
+    // independently so B's r7 update never drops A's r6 sessionMuted and A's r6 snapshot never
+    // wipes A's r7 incremental log update (R4 P2-2).
+    const machineApplied = !prev || snapshot.revision >= prev.snapshot.revision;
+    const prevMuteRev = sessionId ? prev?.sessionMuteRevisionById[sessionId] : undefined;
+    const prevLogsRev = sessionId ? prev?.sessionLogsRevisionById[sessionId] : undefined;
+    const muteApplied = Boolean(sessionId && (prevMuteRev === undefined || snapshot.revision >= prevMuteRev));
+    const logsApplied = Boolean(sessionId && (prevLogsRev === undefined || snapshot.revision >= prevLogsRev));
+    const sessionApplied = muteApplied || logsApplied;
+    const needsSessionRefresh = Boolean(sessionId && prev && snapshot.revision < prev.snapshot.revision);
+
+    if (!machineApplied && !sessionApplied) {
+        return { machineApplied: false, sessionApplied: false, needsSessionRefresh };
     }
+
     const nextMuted = { ...(prev?.sessionMutedById ?? {}) };
     const nextSessionLogs = { ...(prev?.sessionLogsById ?? {}) };
-    if (sessionId) {
+    const nextMuteRev = { ...(prev?.sessionMuteRevisionById ?? {}) };
+    const nextLogsRev = { ...(prev?.sessionLogsRevisionById ?? {}) };
+    if (sessionId && muteApplied) {
         nextMuted[sessionId] = snapshot.sessionMuted;
+        nextMuteRev[sessionId] = snapshot.revision;
+    }
+    if (sessionId && logsApplied) {
         nextSessionLogs[sessionId] = snapshot.recentLogs;
+        nextLogsRev[sessionId] = snapshot.revision;
     }
     cacheByMachine = {
         ...cacheByMachine,
         [key]: {
-            snapshot,
+            snapshot: machineApplied ? snapshot : prev!.snapshot,
             sessionMutedById: nextMuted,
             sessionLogsById: nextSessionLogs,
+            sessionMuteRevisionById: nextMuteRev,
+            sessionLogsRevisionById: nextLogsRev,
+            hasSnapshot: machineApplied ? true : (prev?.hasSnapshot ?? false),
             updatedAt: Date.now(),
         },
     };
     emit();
+    return { machineApplied, sessionApplied, needsSessionRefresh };
 }
 
 export function applyStewardRecordUpdate(
@@ -92,13 +126,13 @@ export function applyStewardRecordUpdate(
     stats?: StewardUsageStats,
     memory?: StewardMemoryRule,
     revision?: number,
-): void {
+): boolean {
     const key = cacheKey(machineId);
     const prev = cacheByMachine[key];
     // Reject stale or already-superseded incremental updates so an older response (e.g. r6)
-    // can never clobber a newer snapshot (e.g. r7) (P2-4).
+    // can never clobber a newer snapshot (e.g. r7) or surface revoked recommendations (P2-1, P2-4).
     if (prev && typeof revision === 'number' && revision <= prev.snapshot.revision) {
-        return;
+        return false;
     }
     const baseSnapshot = prev?.snapshot ?? createDefaultStewardSnapshot();
     const upsertLog = (list: StewardJudgmentRecord[]) => {
@@ -125,6 +159,10 @@ export function applyStewardRecordUpdate(
         ...(stats ? { stats } : {}),
     };
     const prevSessionLogs = prev?.sessionLogsById[record.sessionId] ?? [];
+    const nextLogsRev = { ...(prev?.sessionLogsRevisionById ?? {}) };
+    if (typeof revision === 'number') {
+        nextLogsRev[record.sessionId] = Math.max(nextLogsRev[record.sessionId] ?? 0, revision);
+    }
     cacheByMachine = {
         ...cacheByMachine,
         [key]: {
@@ -134,10 +172,14 @@ export function applyStewardRecordUpdate(
                 ...(prev?.sessionLogsById ?? {}),
                 [record.sessionId]: upsertLog(prevSessionLogs),
             },
+            sessionMuteRevisionById: { ...(prev?.sessionMuteRevisionById ?? {}) },
+            sessionLogsRevisionById: nextLogsRev,
+            hasSnapshot: prev?.hasSnapshot ?? false,
             updatedAt: Date.now(),
         },
     };
     emit();
+    return true;
 }
 
 export function resetStewardStore(): void {

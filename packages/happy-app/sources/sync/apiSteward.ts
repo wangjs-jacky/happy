@@ -39,10 +39,15 @@ export class StewardRpcError extends Error {
     }
 }
 
+/**
+ * Matches ONLY explicit daemon-originated missing-method responses.
+ * Excludes transient relay "RPC method not available" (temporary disconnect or cross-replica
+ * lookup miss in happy-server rpcHandler.ts) so reconnecting recovers automatically (R4 P2-4).
+ */
 export function isStewardUnsupportedError(error: unknown): boolean {
     if (error instanceof StewardUnsupportedError) return true;
     const msg = error instanceof Error ? error.message : String(error ?? '');
-    return /rpc method not available|method not found|handler not found|unknown rpc|not registered|not supported by this daemon/i.test(msg);
+    return /method not found|handler not found|unknown rpc|not registered|not supported by this daemon/i.test(msg);
 }
 
 function safeOwnerKey(): string {

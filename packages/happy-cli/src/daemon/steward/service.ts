@@ -282,69 +282,86 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                 return { success: true, revision: saved.revision, record: saved.record, stats: saved.stats };
             }
 
-            // Re-verify live enable/mute/cancel AND fresh preference memories before committing (P2-4, P2-5, Other P2-2).
-            const liveSnap = await store.getSnapshotData(request.sessionId, now());
-            if (disposed) {
+            // Atomically re-verify live enable/mute/cancel AND fresh preference memories inside the
+            // exact same exclusive store mutation that commits the judgment (P2-3, P2-4, P2-5).
+            const committed = await store.commitJudgment(request.sessionId, live => {
+                if (disposed) {
+                    if (inFlightBySession.get(request.sessionId) === entry) inFlightBySession.delete(request.sessionId);
+                    if (inFlightByRequest.get(request.requestId) === entry) inFlightByRequest.delete(request.requestId);
+                    return null;
+                }
+                // Detach in-flight entry synchronously inside the exclusive mutation BEFORE disk write
+                // so any concurrent cancel RPC truthfully returns cancelled:false once committed (P2-5).
+                if (inFlightBySession.get(request.sessionId) === entry) inFlightBySession.delete(request.sessionId);
+                if (inFlightByRequest.get(request.requestId) === entry) inFlightByRequest.delete(request.requestId);
+
+                if (controller.signal.aborted || !live.config.enabled || live.sessionMuted) {
+                    return {
+                        cancelled: true,
+                        opts: { recordUsage: true, markEvaluated: false },
+                        record: {
+                            id: randomUUID(),
+                            sessionId: request.sessionId,
+                            turnId: request.turnId,
+                            projectPath: request.projectPath ?? null,
+                            language: request.language,
+                            createdAt: now(),
+                            durationMs,
+                            engine: config.engine,
+                            model: run.actualModel || config.model,
+                            effort: config.engine === 'codex' ? config.effort : null,
+                            outcome: 'cancelled',
+                            summary: cancelledSummary,
+                            suggestion: null,
+                            optionRecommendation: null,
+                            feedback: null,
+                            feedbackNote: null,
+                            memoryKey: null,
+                            usage: run.usage,
+                        },
+                    };
+                }
+
+                const liveRelevantPrefs = selectRelevantPreferences(live.memories, request.sessionId, request.projectPath);
+                const parsed = parseStewardJudgeOutput(run.text, request, liveRelevantPrefs, { optionsOnly });
+                return {
+                    opts: {
+                        recordUsage: true,
+                        markEvaluated: true,
+                        suggestedTurnSeq: parsed.outcome === 'suggested' ? turnSeq : undefined,
+                    },
+                    record: {
+                        id: randomUUID(),
+                        sessionId: request.sessionId,
+                        turnId: request.turnId,
+                        projectPath: request.projectPath ?? null,
+                        language: request.language,
+                        createdAt: now(),
+                        durationMs,
+                        engine: config.engine,
+                        model: run.actualModel || config.model,
+                        effort: config.engine === 'codex' ? config.effort : null,
+                        outcome: parsed.outcome,
+                        summary: parsed.summary,
+                        suggestion: parsed.outcome === 'suggested' ? parsed.suggestion : null,
+                        optionRecommendation: parsed.outcome === 'option_recommended' ? parsed.optionRecommendation : null,
+                        feedback: null,
+                        feedbackNote: null,
+                        memoryKey: parsed.memoryKey ?? null,
+                        usage: run.usage,
+                    },
+                };
+            });
+            if (!committed) {
                 return { success: true, record: null, cancelled: true };
             }
-            // Detach in-flight entry synchronously BEFORE persisting so any subsequent cancel RPC
-            // truthfully returns cancelled:false instead of contradicting a committed suggestion (P2-5).
-            if (inFlightBySession.get(request.sessionId) === entry) inFlightBySession.delete(request.sessionId);
-            if (inFlightByRequest.get(request.requestId) === entry) inFlightByRequest.delete(request.requestId);
-
-            if (controller.signal.aborted || !liveSnap.config.enabled || liveSnap.sessionMuted) {
-                const record: StewardJudgmentRecord = {
-                    id: randomUUID(),
-                    sessionId: request.sessionId,
-                    turnId: request.turnId,
-                    projectPath: request.projectPath ?? null,
-                    language: request.language,
-                    createdAt: now(),
-                    durationMs,
-                    engine: config.engine,
-                    model: run.actualModel || config.model,
-                    effort: config.engine === 'codex' ? config.effort : null,
-                    outcome: 'cancelled',
-                    summary: cancelledSummary,
-                    suggestion: null,
-                    optionRecommendation: null,
-                    feedback: null,
-                    feedbackNote: null,
-                    memoryKey: null,
-                    usage: run.usage,
-                };
-                const saved = await store.appendJudgment(record, { recordUsage: true, markEvaluated: false });
-                return { success: true, revision: saved.revision, record: saved.record, stats: saved.stats, cancelled: true };
-            }
-
-            const liveRelevantPrefs = selectRelevantPreferences(liveSnap.memories, request.sessionId, request.projectPath);
-            const parsed = parseStewardJudgeOutput(run.text, request, liveRelevantPrefs, { optionsOnly });
-            const record: StewardJudgmentRecord = {
-                id: randomUUID(),
-                sessionId: request.sessionId,
-                turnId: request.turnId,
-                projectPath: request.projectPath ?? null,
-                language: request.language,
-                createdAt: now(),
-                durationMs,
-                engine: config.engine,
-                model: run.actualModel || config.model,
-                effort: config.engine === 'codex' ? config.effort : null,
-                outcome: parsed.outcome,
-                summary: parsed.summary,
-                suggestion: parsed.outcome === 'suggested' ? parsed.suggestion : null,
-                optionRecommendation: parsed.outcome === 'option_recommended' ? parsed.optionRecommendation : null,
-                feedback: null,
-                feedbackNote: null,
-                memoryKey: parsed.memoryKey ?? null,
-                usage: run.usage,
+            return {
+                success: true,
+                revision: committed.revision,
+                record: committed.record,
+                stats: committed.stats,
+                ...(committed.cancelled ? { cancelled: true } : {}),
             };
-            const saved = await store.appendJudgment(record, {
-                recordUsage: true,
-                markEvaluated: true,
-                suggestedTurnSeq: parsed.outcome === 'suggested' ? turnSeq : undefined,
-            });
-            return { success: true, revision: saved.revision, record: saved.record, stats: saved.stats };
         } finally {
             if (inFlightBySession.get(request.sessionId) === entry) {
                 inFlightBySession.delete(request.sessionId);

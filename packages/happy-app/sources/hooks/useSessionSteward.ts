@@ -5,6 +5,7 @@ import {
     type StewardDigestMessage,
     type StewardFeedback,
     type StewardJudgmentRecord,
+    type StewardMemoryRule,
     type StewardOptionGroup,
     type StewardSuggestion,
     type StewardTargetAgent,
@@ -39,6 +40,12 @@ import { getCurrentLanguage } from '@/text';
 const MAX_DIGEST_MESSAGES = 6;
 const MAX_DIGEST_CHARS = 1200;
 
+export interface StewardTurnStatus {
+    status: 'running' | 'completed' | 'failed' | 'cancelled';
+    updatedAt: number;
+    turnId?: string;
+}
+
 export interface UseSessionStewardParams {
     sessionId: string;
     machineId?: string | null;
@@ -55,6 +62,7 @@ export interface UseSessionStewardParams {
     isDisconnected: boolean;
     isTaskRunning: boolean;
     isTurnCompleted: boolean;
+    turnStatus?: StewardTurnStatus | null;
     contextUsagePercent?: number | null;
     hasDraft: () => boolean;
     onPrefillPrompt: (text: string, targetAgent?: StewardTargetAgent) => boolean;
@@ -84,6 +92,7 @@ export interface ConversationStewardSummary {
     latestAssistantId: string | null;
     latestStableTurnId: string | null;
     latestAssistantText: string;
+    latestAssistantRawText: string;
     latestOptionGroups: StewardOptionGroup[];
     latestOptions: string[];
     turnCount: number;
@@ -103,11 +112,11 @@ export function extractOptionGroupsFromMarkdown(text: string, optionKey: string)
             if (block.type === 'blockquote' && Array.isArray(block.blocks)) {
                 walk(block.blocks, `${keyPrefix}q${index}:`);
             } else if (block.type === 'options' && Array.isArray(block.items)) {
-                const items = block.items.map(item => item.trim()).filter(Boolean).slice(0, 12);
-                // Skip image-style picker blocks: MarkdownView renders them via RenderImageStyleOptionsBlock
-                // (no Steward option badge, submits generated prompt text rather than raw option labels, P2-12).
-                if (items.length > 0 && parseImageStyleOptions(items).length === 0) {
-                    groups.push({ key: `${optionKey}:${keyPrefix}${index}`, items });
+                // Check the FULL unfiltered group against parseImageStyleOptions BEFORE slicing to 12
+                // so a 13th+ image-style item matches MarkdownView's picker detection (R4 P2-5).
+                const rawItems = block.items.map(item => item.trim()).filter(Boolean);
+                if (rawItems.length > 0 && parseImageStyleOptions(rawItems).length === 0) {
+                    groups.push({ key: `${optionKey}:${keyPrefix}${index}`, items: rawItems.slice(0, 12) });
                 }
             }
         }
@@ -161,6 +170,7 @@ export function buildConversationSummary(
             latestAssistantId: null,
             latestStableTurnId: null,
             latestAssistantText: '',
+            latestAssistantRawText: '',
             latestOptionGroups: [],
             latestOptions: [],
             turnCount,
@@ -189,11 +199,52 @@ export function buildConversationSummary(
         latestAssistantId: latest.msg.id,
         latestStableTurnId: identity.stableTurnId,
         latestAssistantText: latest.text,
+        latestAssistantRawText: latest.rawText,
         latestOptionGroups,
         latestOptions,
         turnCount,
         recentMessages,
     };
+}
+
+function isMemoryInScope(rule: StewardMemoryRule, sessionId: string, projectPath?: string | null): boolean {
+    if (rule.kind !== 'preference') return false;
+    if (rule.scope === 'global') return true;
+    if (rule.scope === 'session') return rule.scopeTarget === sessionId;
+    if (rule.scope === 'project') {
+        const target = rule.scopeTarget?.trim().replace(/\/+$/, '');
+        const current = projectPath?.trim().replace(/\/+$/, '');
+        return Boolean(target && current && target === current);
+    }
+    return false;
+}
+
+function isSuppressedByLiveNegatives(
+    memories: readonly StewardMemoryRule[],
+    sessionId: string,
+    projectPath: string | null | undefined,
+    candidateKeys: readonly (string | null | undefined)[],
+    kind?: StewardSuggestion['kind'],
+    targetAgent?: StewardTargetAgent,
+): boolean {
+    const keySet = new Set(
+        candidateKeys
+            .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+            .map(k => k.trim().toLowerCase()),
+    );
+    return memories.some(rule => {
+        if (rule.state !== 'active' || rule.polarity !== 'negative') return false;
+        if (!isMemoryInScope(rule, sessionId, projectPath)) return false;
+        const rKey = rule.key.toLowerCase();
+        if (keySet.has(rKey)) return true;
+        if (kind) {
+            if (rKey === `suggest-${kind}` || rKey.startsWith(`${kind}-`)) {
+                if (kind !== 'handoff') return true;
+                if (!targetAgent || rKey === 'suggest-handoff' || rKey.includes(targetAgent)) return true;
+            }
+        }
+        return false;
+    });
 }
 
 export function useSessionSteward(params: UseSessionStewardParams): SessionStewardController {
@@ -213,6 +264,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         isDisconnected,
         isTaskRunning,
         isTurnCompleted,
+        turnStatus,
         contextUsagePercent,
         hasDraft,
         onPrefillPrompt,
@@ -237,12 +289,23 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
     const [activeRecord, setActiveRecord] = React.useState<{
         stableTurnId: string;
         record: StewardJudgmentRecord;
+        revision: number;
     } | null>(null);
 
-    const baselineRef = React.useRef<{ sessionId: string; epoch: number | null; lastTurnId: string | null }>({
+    const baselineRef = React.useRef<{
+        sessionId: string;
+        epoch: number | null;
+        lastTurnId: string | null;
+        lastAssistantRawText: string;
+        lastCompletedTurnKey: string | null;
+        capturedWhileTurnRunning: boolean;
+    }>({
         sessionId,
         epoch: null,
         lastTurnId: null,
+        lastAssistantRawText: '',
+        lastCompletedTurnKey: null,
+        capturedWhileTurnRunning: false,
     });
     const inFlightRequestIdRef = React.useRef<string | null>(null);
     const hydratedKeyRef = React.useRef<string | null>(null);
@@ -259,18 +322,37 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
     React.useEffect(() => {
         setActiveRecord(null);
         setChecking(false);
-        baselineRef.current = { sessionId, epoch: null, lastTurnId: null };
+        baselineRef.current = {
+            sessionId,
+            epoch: null,
+            lastTurnId: null,
+            lastAssistantRawText: '',
+            lastCompletedTurnKey: null,
+            capturedWhileTurnRunning: false,
+        };
         inFlightRequestIdRef.current = null;
     }, [sessionId]);
 
     const refreshState = React.useCallback(async () => {
         if (!supported || !machineId || !connectionReady) return;
-        try {
-            const snapshot = await fetchStewardState(machineId, sessionId);
-            applyStewardSnapshot(machineId, snapshot, sessionId);
-        } catch {
-            // Keep UI quiet if daemon is temporarily unreachable or downgraded.
-        }
+        const key = `${machineId}:${sessionId}`;
+        const fetchWithCatchup = async (depth: number): Promise<void> => {
+            try {
+                const snapshot = await fetchStewardState(machineId, sessionId);
+                const applied = applyStewardSnapshot(machineId, snapshot, sessionId);
+                // If another session already advanced the machine revision ahead of this snapshot,
+                // run one bounded catch-up read so this session's mute/logs converge (R4 P2-2).
+                if (applied.needsSessionRefresh && depth < 2 && mountedRef.current) {
+                    await fetchWithCatchup(depth + 1);
+                }
+            } catch {
+                // Allow retry on reconnect / refocus after transient relay errors (R4 P2-4).
+                if (hydratedKeyRef.current === key) {
+                    hydratedKeyRef.current = null;
+                }
+            }
+        };
+        await fetchWithCatchup(0);
     }, [supported, machineId, sessionId, connectionReady]);
 
     // Hydrate steward state once per (machineId, sessionId) when connected
@@ -314,29 +396,54 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
     };
 
     const latestStableTurnId = summary.latestStableTurnId;
+    const latestAssistantRawText = summary.latestAssistantRawText;
+    const completedTurnKey = turnStatus?.status === 'completed'
+        ? `${turnStatus.turnId ?? ''}:${turnStatus.updatedAt}`
+        : null;
+    const isExplicitlyRunningTurn = turnStatus?.status === 'running';
 
     // Trigger lightweight background judgment ONLY on genuinely NEW completed replies
-    // within the SAME verified route owner epoch (prevents cached-reopen and refocus backfill spend, P1-1).
+    // within the SAME verified route owner epoch (prevents cached-reopen, refocus backfill,
+    // and busy-refocus false triggers when queued messages/permissions/lagging thinking clear, R4 P1-1).
     React.useEffect(() => {
         if (!isLoaded || verifiedTailEpoch === null || !isAtLatest || hasMoreNewer) return;
 
-        // First observation of each verified route owner epoch captures baseline without spending tokens.
-        // If opened/refocused while a reply is mid-stream, record a sentinel so that reply still advises once it finishes.
+        // First observation of each verified route owner epoch ALWAYS preserves the real baseline
+        // turn identity & text (never discards old B into a sentinel on busy refocus, R4 P1-1).
         if (baselineRef.current.sessionId !== sessionId || baselineRef.current.epoch !== verifiedTailEpoch) {
             baselineRef.current = {
                 sessionId,
                 epoch: verifiedTailEpoch,
-                lastTurnId: isTaskRunning ? '__in_progress__' : latestStableTurnId,
+                lastTurnId: latestStableTurnId,
+                lastAssistantRawText: latestAssistantRawText,
+                lastCompletedTurnKey: completedTurnKey,
+                capturedWhileTurnRunning: isExplicitlyRunningTurn && latestStableTurnId !== null,
             };
             return;
         }
 
         if (!latestStableTurnId) return;
-        if (baselineRef.current.lastTurnId === latestStableTurnId) return;
+        const sameTurnAsBaseline = baselineRef.current.lastTurnId === latestStableTurnId;
+        const streamedDeltaOnCapturedTurn = sameTurnAsBaseline
+            && latestAssistantRawText !== baselineRef.current.lastAssistantRawText;
+        const capturedRunningTurnNowCompleted = sameTurnAsBaseline
+            && baselineRef.current.capturedWhileTurnRunning
+            && completedTurnKey !== null
+            && completedTurnKey !== baselineRef.current.lastCompletedTurnKey;
+        if (sameTurnAsBaseline && !streamedDeltaOnCapturedTurn && !capturedRunningTurnNowCompleted) {
+            return;
+        }
         if (isTaskRunning || !isTurnCompleted) return;
 
         // Advance baseline once this new completed reply is observed so later toggles never replay old history.
-        baselineRef.current.lastTurnId = latestStableTurnId;
+        baselineRef.current = {
+            sessionId,
+            epoch: verifiedTailEpoch,
+            lastTurnId: latestStableTurnId,
+            lastAssistantRawText: latestAssistantRawText,
+            lastCompletedTurnKey: completedTurnKey,
+            capturedWhileTurnRunning: false,
+        };
 
         if (!supported || !machineId || !connectionReady || !isFocused || isDisconnected) return;
         if (!config.enabled || sessionMuted) return;
@@ -370,9 +477,14 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
             inFlightRequestIdRef.current = null;
             setChecking(false);
             if (result.record) {
-                applyStewardRecordUpdate(machineId, result.record, result.stats, undefined, result.revision);
-                if (result.record.outcome === 'suggested' || result.record.outcome === 'option_recommended') {
-                    setActiveRecord({ stableTurnId: targetStableTurnId, record: result.record });
+                const applied = applyStewardRecordUpdate(machineId, result.record, result.stats, undefined, result.revision);
+                // Do not display a stale response superseded by a newer snapshot (e.g. r6 arriving after r7, R4 P2-1).
+                if (applied && (result.record.outcome === 'suggested' || result.record.outcome === 'option_recommended')) {
+                    setActiveRecord({
+                        stableTurnId: targetStableTurnId,
+                        record: result.record,
+                        revision: result.revision ?? 0,
+                    });
                 } else {
                     setActiveRecord(null);
                 }
@@ -404,8 +516,11 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         sessionMuted,
         isTaskRunning,
         isTurnCompleted,
+        completedTurnKey,
+        isExplicitlyRunningTurn,
         sessionId,
         latestStableTurnId,
+        latestAssistantRawText,
     ]);
 
     const notifyUserSent = React.useCallback(() => {
@@ -509,23 +624,57 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         }
     }, [machineId, supported, sessionId]);
 
+    const liveMemories = cache?.snapshot.memories ?? [];
+    const liveSnapshotRevision = cache?.snapshot.revision ?? 0;
+    const hasNewerSnapshotThanActive = Boolean(
+        cache?.hasSnapshot
+        && activeRecord
+        && liveSnapshotRevision > activeRecord.revision,
+    );
+
     const activeSuggestion = React.useMemo(() => {
         if (!supported || !config.enabled || sessionMuted) return null;
         if (!activeRecord?.record.suggestion) return null;
         if (activeRecord.stableTurnId !== summary.latestStableTurnId) return null;
+        if (hasNewerSnapshotThanActive && isSuppressedByLiveNegatives(
+            liveMemories,
+            sessionId,
+            projectPath,
+            [activeRecord.record.memoryKey, activeRecord.record.suggestion.memoryKey],
+            activeRecord.record.suggestion.kind,
+            activeRecord.record.suggestion.targetAgent,
+        )) {
+            return null;
+        }
         return activeRecord.record.suggestion;
-    }, [supported, config.enabled, sessionMuted, activeRecord, summary.latestStableTurnId]);
+    }, [supported, config.enabled, sessionMuted, activeRecord, summary.latestStableTurnId, hasNewerSnapshotThanActive, liveMemories, sessionId, projectPath]);
 
     const optionRecommendationForMessage = React.useMemo<ActiveStewardOptionRecommendation | null>(() => {
         if (!supported || !config.enabled || sessionMuted) return null;
         if (!activeRecord?.record.optionRecommendation) return null;
         if (activeRecord.stableTurnId !== summary.latestStableTurnId) return null;
+        const rec = activeRecord.record.optionRecommendation;
+        if (hasNewerSnapshotThanActive) {
+            if (isSuppressedByLiveNegatives(liveMemories, sessionId, projectPath, [activeRecord.record.memoryKey, rec.memoryKey])) {
+                return null;
+            }
+            const scopedPositives = liveMemories.filter(rule => rule.polarity === 'positive' && isMemoryInScope(rule, sessionId, projectPath));
+            const activePositives = scopedPositives.filter(rule => rule.state === 'active');
+            if (activePositives.length === 0) return null;
+            const recKey = (rec.memoryKey || activeRecord.record.memoryKey || '').trim().toLowerCase();
+            if (recKey) {
+                const matchingPositives = scopedPositives.filter(rule => rule.key.trim().toLowerCase() === recKey);
+                if (matchingPositives.length > 0 && !matchingPositives.some(rule => rule.state === 'active')) {
+                    return null;
+                }
+            }
+        }
         return {
             stableTurnId: activeRecord.stableTurnId,
-            recommendation: activeRecord.record.optionRecommendation,
+            recommendation: rec,
             onOptionAnswered: notifyOptionAnswered,
         };
-    }, [supported, config.enabled, sessionMuted, activeRecord, summary.latestStableTurnId, notifyOptionAnswered]);
+    }, [supported, config.enabled, sessionMuted, activeRecord, summary.latestStableTurnId, notifyOptionAnswered, hasNewerSnapshotThanActive, liveMemories, sessionId, projectPath]);
 
     return {
         supported,

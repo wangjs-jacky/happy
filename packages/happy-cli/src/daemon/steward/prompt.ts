@@ -136,8 +136,13 @@ export function buildStewardJudgePrompt(
         allowedKinds.push('compact');
     }
 
+    const personaName = locale === 'zh-Hans'
+        ? 'Paws Steward (大总管)'
+        : locale === 'zh-Hant'
+            ? 'Paws Steward (大總管)'
+            : 'Paws Steward';
     const systemPrompt = [
-        'You are Paws Steward (大总管), a silent, lightweight post-turn collaboration advisor.',
+        `You are ${personaName}, a silent, lightweight post-turn collaboration advisor.`,
         'You have NO tools, NO file access, and NO authority to execute actions. Return ONLY a single valid JSON object (no markdown fences, no commentary).',
         'Default to {"decision":"silent","summary":"..."} for ~80% of normal Q&A, casual follow-ups, clarifications, or whenever you are not confident.',
         'Use plain, concise human language in ' + promptLanguageName(locale) + '; NEVER use backend jargon.',

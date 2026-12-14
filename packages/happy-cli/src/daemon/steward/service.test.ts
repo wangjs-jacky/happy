@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StewardJudgeError, type StewardJudgeExecutor } from './judgeRunner';
+import { buildStewardJudgePrompt } from './prompt';
 import { createStewardService } from './service';
 
 const createdDirs: string[] = [];
@@ -787,5 +788,164 @@ describe('createStewardService', () => {
         expect(overflowPos.success).toBe(false);
         if (!overflowPos.success) expect(overflowPos.errorCode).toBe('memory-limit-reached');
         svc2.dispose();
+    });
+
+    it('isolates manually edited rules from historical log feedback rollback and localizes system prompt persona (R4 P2-7, P2-8)', async () => {
+        // P2-8: Zero Simplified Chinese in zh-Hant and en system prompts.
+        const baseReq = {
+            action: 'advise' as const,
+            requestId: 'req-loc',
+            sessionId: 'sess-loc',
+            turnId: 't-loc',
+            currentAgent: 'antigravity',
+            availableAgents: ['codex' as const],
+            canOpenSideChat: false,
+            turnCount: 3,
+            lastAssistantChars: 200,
+            recentMessages: [{ role: 'assistant' as const, text: 'Draft ready' }],
+        };
+        const emptyPrefs = { positives: [], negatives: [], all: [] };
+        const enPrompt = buildStewardJudgePrompt({ ...baseReq, language: 'en' }, emptyPrefs);
+        expect(enPrompt.systemPrompt).not.toMatch(/[\u4e00-\u9fff]/);
+        expect(enPrompt.systemPrompt).toContain('Paws Steward');
+        const hantPrompt = buildStewardJudgePrompt({ ...baseReq, language: 'zh-Hant' }, emptyPrefs);
+        expect(hantPrompt.systemPrompt).toContain('大總管');
+        expect(hantPrompt.systemPrompt).not.toContain('大总管');
+
+        // P2-7: Auto rule -> manual edit -> downvote original log MUST NOT decrement or delete the manual rule.
+        const dir = await makeTempDir();
+        const svc = createStewardService({
+            baseDir: dir,
+            executor: async () => ({
+                text: JSON.stringify({
+                    decision: 'suggest',
+                    kind: 'compact',
+                    reason: 'Context heavy',
+                    ctaLabel: 'Compact',
+                    prefillText: '/compact',
+                    memoryKey: 'suggest-compact',
+                    summary: 'Suggest compact',
+                }),
+                usage: { inputTokens: 100, cachedInputTokens: 0, outputTokens: 20, reported: true },
+            }),
+        });
+        const adv = await svc.handle({
+            ...baseReq,
+            language: 'en',
+        });
+        if (!adv.success || !adv.record) throw new Error('expected advise record');
+        const accepted = await svc.handle({
+            action: 'record_outcome',
+            logId: adv.record.id,
+            outcome: 'accepted',
+            language: 'en',
+        });
+        if (!accepted.success || !accepted.memory) throw new Error('expected auto memory');
+        expect(accepted.memory.evidenceCount).toBe(1);
+
+        // User manually edits the auto-created rule in Settings.
+        const edited = await svc.handle({
+            action: 'upsert_memory',
+            id: accepted.memory.id,
+            polarity: 'positive',
+            scope: 'global',
+            trigger: 'After long debugging session',
+            choice: 'Always suggest compact',
+            language: 'en',
+        });
+        expect(edited.success).toBe(true);
+        if (!edited.success || !edited.memory) throw new Error('expected edited memory');
+        expect(edited.memory.evidenceLabel).toBe('Manual edit');
+
+        // Later, user thumbs-down the original log -> must NOT delete or decrement the manually edited rule!
+        await svc.handle({
+            action: 'record_feedback',
+            logId: adv.record.id,
+            feedback: 'down',
+            language: 'en',
+        });
+        const afterState = await svc.handle({ action: 'get_state', sessionId: 'sess-loc' });
+        expect(afterState.success).toBe(true);
+        if (afterState.success && afterState.state) {
+            const survived = afterState.state.memories.find(m => m.id === accepted.memory!.id);
+            expect(survived).toBeDefined();
+            expect(survived?.choice).toBe('Always suggest compact');
+            expect(survived?.evidenceLabel).toBe('Manual edit');
+            expect(survived?.evidenceCount).toBeGreaterThanOrEqual(1);
+        }
+        svc.dispose();
+    });
+
+    it('re-validates live memories atomically inside commitJudgment even when revoke is queued ahead of commit (R4 P2-3)', async () => {
+        const dir = await makeTempDir();
+        let releaseJudge!: () => void;
+        const judgeStarted = new Promise<void>(resolve => {
+            releaseJudge = resolve;
+        });
+        let resolveJudge!: (text: string) => void;
+        const svc = createStewardService({
+            baseDir: dir,
+            executor: async () => {
+                releaseJudge();
+                const text = await new Promise<string>(resolve => {
+                    resolveJudge = resolve;
+                });
+                return {
+                    text,
+                    usage: { inputTokens: 120, cachedInputTokens: 0, outputTokens: 20, reported: true },
+                };
+            },
+        });
+
+        const posRule = await svc.handle({
+            action: 'upsert_memory',
+            key: 'opt-r4-atomic',
+            polarity: 'positive',
+            scope: 'global',
+            trigger: 'Option pick',
+            choice: 'Pick Alpha',
+            language: 'en',
+        });
+        if (!posRule.success || !posRule.memory) throw new Error('expected rule');
+
+        const advisePromise = svc.handle({
+            action: 'advise',
+            requestId: 'req-r4-atomic',
+            sessionId: 'sess-r4-atomic',
+            turnId: 't-r4-atomic',
+            currentAgent: 'antigravity',
+            availableAgents: ['codex'],
+            canOpenSideChat: false,
+            language: 'en',
+            turnCount: 3,
+            lastAssistantChars: 200,
+            recentMessages: [{ role: 'assistant', text: 'Choose one' }],
+            optionGroups: [{ key: 'msg-1:0', items: ['Pick Alpha', 'Pick Beta'] }],
+        });
+        await judgeStarted;
+
+        // Enqueue revoke AND resolve judge simultaneously so revoke executes in store queue right before commitJudgment!
+        const revokePromise = svc.handle({
+            action: 'toggle_memory_state',
+            id: posRule.memory.id,
+            state: 'revoked',
+        });
+        resolveJudge(JSON.stringify({
+            decision: 'recommend_option',
+            optionGroupKey: 'msg-1:0',
+            optionIndex: 0,
+            basis: 'Matches preference',
+            memoryKey: 'opt-r4-atomic',
+            matchedPreferenceId: posRule.memory.id,
+            summary: 'Recommend Alpha',
+        }));
+
+        const [, advRes] = await Promise.all([revokePromise, advisePromise]);
+        expect(advRes.success).toBe(true);
+        if (advRes.success) {
+            expect(advRes.record?.outcome).toBe('silent');
+            expect(advRes.record?.optionRecommendation).toBeNull();
+        }
+        svc.dispose();
     });
 });

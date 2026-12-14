@@ -67,4 +67,13 @@ describe('apiSteward capability epoch downgrade (P2-13)', () => {
         };
         expect(isMachineStewardSupported('m-1')).toBe(true);
     });
+
+    it('does NOT permanently downgrade on transient relay "RPC method not available" (R4 P2-4)', async () => {
+        expect(isMachineStewardSupported('m-1')).toBe(true);
+        mockState.machineRPC.mockRejectedValueOnce(new Error('RPC method not available'));
+
+        await expect(fetchStewardState('m-1')).rejects.toThrow('RPC method not available');
+        // Machine must stay eligible so reconnect / cross-replica recovery immediately works!
+        expect(isMachineStewardSupported('m-1')).toBe(true);
+    });
 });
