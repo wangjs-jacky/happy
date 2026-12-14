@@ -470,6 +470,7 @@ export type Metadata = {
   machineId?: string,
   claudeSessionId?: string, // Claude Code session ID
   claudeModelConnectionKey?: string,
+  acpSessionId?: string,
   codexThreadId?: string, // Codex app-server thread ID
   codexAccountProfileId?: string,
   codexAccountCredentialVersion?: number,
@@ -499,6 +500,16 @@ export type Metadata = {
   // Lifecycle state management
   lifecycleState?: 'running' | 'archiveRequested' | 'archived' | string,
   lifecycleStateSince?: number,
+  /** Cooperative executor sleep; does not archive the conversation. */
+  workerLifecycle?: {
+    state: 'hibernating' | 'hibernated';
+    token: string;
+    pid: number;
+    since: number;
+    reason: 'idle-timeout' | 'idle-limit' | 'orphan-guard';
+    resumeAfterSeq: number;
+    processIdentity?: { startedAt: string; commandDigest: string };
+  },
   archivedBy?: string,
   archiveReason?: string,
   flavor?: string

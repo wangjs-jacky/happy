@@ -147,10 +147,46 @@ async function copyNativeHistory(source: string, destination: string, threadId?:
     return found;
   } finally { index?.close(); }
 }
-export async function retainCodexAccountHistory(root: string, profileId: string, home: string): Promise<void> {
+/** Retirement can remove the source Home. Check bytes under the same profile
+ * lock, including files that the incremental copier considered unchanged.
+ * Skip missing top-level session trees only. Fail closed on unreadable data. */
+async function verifyArchivedRollouts(source: string, target: string, optional = false): Promise<void> {
+  const info = await lstat(source).catch((error: NodeJS.ErrnoException) => {
+    if (optional && error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (!info) return;
+  if (!info.isDirectory() || !(await lstat(target)).isDirectory()) throw new Error('Invalid Codex archive directory');
+  for (const entry of await readdir(source, { withFileTypes: true })) {
+    const from = join(source, entry.name), to = join(target, entry.name);
+    if (entry.isDirectory()) { await verifyArchivedRollouts(from, to); continue; }
+    if (entry.isSymbolicLink()) throw new Error('Linked Codex history cannot be verified');
+    if (!/^rollout-.+\.jsonl$/.test(entry.name)) continue;
+    const src = await open(from, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const before = await src.stat({ bigint: true });
+      const archived = await lstat(to, { bigint: true });
+      if (!before.isFile() || !archived.isFile() || !before.size || archived.size !== before.size
+        || (before.ino === archived.ino && before.dev === archived.dev)
+        || !await sameRolloutPrefix(src, to, Number(before.size))) throw new Error('Codex history copy verification failed');
+      const after = await lstat(from, { bigint: true });
+      const retained = await lstat(to, { bigint: true });
+      if (after.ino !== before.ino || after.dev !== before.dev || after.ctimeNs !== before.ctimeNs
+        || retained.ino !== archived.ino || retained.dev !== archived.dev || retained.ctimeNs !== archived.ctimeNs)
+        throw new Error('Codex history changed during verification');
+    } finally { await src.close(); }
+  }
+}
+export async function retainCodexAccountHistory(root: string, profileId: string, home: string, verifyBeforeRemoval = false): Promise<void> {
   await copyLock.inLock(async () => {
     await privateDirectory(root); const target = profilePath(root, profileId); await privateDirectory(target);
-    await withCodexHistoryCacheLock(target, () => copyNativeHistory(home, target));
+    await withCodexHistoryCacheLock(target, async () => {
+      await copyNativeHistory(home, target);
+      if (verifyBeforeRemoval) {
+        if (!(await lstat(home)).isDirectory()) throw new Error('Invalid Codex recovery Home');
+        for (const tree of ['sessions', 'archived_sessions']) await verifyArchivedRollouts(join(home, tree), join(target, tree), true);
+      }
+    });
   });
 }
 export async function restoreCodexAccountHistory(root: string, profileId: string, home: string): Promise<void> {

@@ -72,7 +72,7 @@ function promoteBuild(stagingDist, liveDist, requiredOutputs) {
     }
 }
 
-function runAtomicBuild({ packageDir, requiredOutputs, runTypecheck, runBundler }) {
+function runAtomicBuild({ packageDir, requiredOutputs, runTypecheck, runBundler, packDestination }) {
     const liveDist = join(packageDir, 'dist');
     const lockPath = join(packageDir, '.paws-build.lock');
     const lockFd = openSync(lockPath, 'wx');
@@ -84,7 +84,11 @@ function runAtomicBuild({ packageDir, requiredOutputs, runTypecheck, runBundler 
         const stagingDist = join(stagingRoot, 'dist');
         runTypecheck();
         runBundler(stagingDist);
-        promoteBuild(stagingDist, liveDist, requiredOutputs);
+        if (packDestination) {
+            require('./pack-release.cjs').packRelease(packageDir, stagingDist, requiredOutputs, packDestination);
+        } else {
+            promoteBuild(stagingDist, liveDist, requiredOutputs);
+        }
     } finally {
         closeSync(lockFd);
         rmSync(lockPath, { force: true });
@@ -132,8 +136,12 @@ function main() {
     const packageJson = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
     const requiredOutputs = collectDistOutputs(packageJson);
 
+    const [option, destination, ...extra] = process.argv.slice(2);
+    if (option !== undefined && (option !== '--pack-destination' || !destination || extra.length))
+        throw new Error('Usage: build-atomic.cjs [--pack-destination EMPTY_DIRECTORY]');
     runAtomicBuild({
         packageDir,
+        packDestination: destination && resolve(destination),
         requiredOutputs,
         runTypecheck: () => {
             const sdkDir = dirname(require.resolve('@wangjs-jacky/paws-agent/package.json'));

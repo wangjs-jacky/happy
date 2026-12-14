@@ -81,6 +81,10 @@ import { artifactAccountScope } from '@/modules/artifacts/runtime';
 import { buildResumeLaunch } from '@/resume/handleResumeCommand';
 import { retiredAgentMessage } from '@/utils/retiredAgent';
 import { isUnusedCodexSession } from './emptyCodexSession';
+import { HibernatedSessionWake, readHibernatedWorkerMarker } from './hibernatedSessionWake';
+import { WorkerLifecycleManager } from './workerLifecycleManager';
+import { isWorkerLifetimeAlive } from './workerLifecycleSocket';
+import { WorkerExitWaiter } from './workerExitWaiter';
 import { stopDetachedCodexWorker } from './stopDetachedCodexWorker';
 import { encodeBase64, decodeBase64, decrypt, encrypt } from '@/api/encryption';
 import { CODEX_ACCOUNT_UNSET_ENV, withCodexAccountLaunch, type CodexAccountLaunch } from './codexAccountLaunch';
@@ -313,9 +317,12 @@ export async function startDaemon(): Promise<void> {
     // Setup state - key by PID
     const pidToTrackedSession = new Map<number, TrackedSession>();
     const codexLaunches = new Map<number, CodexAccountLaunch>();
+    const pendingWorkerCheckpoints = new Map<number, { sessionId: string; token: string; receiveSeq: number }>();
     // Exited children leave the live map immediately, but their asynchronous
     // final credential sync/history retention/home removal still blocks exit.
     const codexFinalizers = new Set<Promise<void>>();
+    const codexFinalizersByPid = new Map<number, Promise<void>>();
+    const idleWorkerExits = new WorkerExitWaiter();
     const drainCodexFinalizers = async () => {
       while (codexFinalizers.size) await Promise.allSettled([...codexFinalizers]);
     };
@@ -353,6 +360,8 @@ export async function startDaemon(): Promise<void> {
 
     // Helper functions
     const getCurrentChildren = () => Array.from(pidToTrackedSession.values());
+    let wakeBroker: HibernatedSessionWake | undefined;
+    let workerLifecycleManager: WorkerLifecycleManager | undefined;
 
     // Handle webhook from happy session reporting itself
     const onHappySessionWebhook = (
@@ -416,6 +425,8 @@ export async function startDaemon(): Promise<void> {
         return false;
       }
 
+      if (pendingWorkerCheckpoints.get(pid)?.sessionId === sessionId) pendingWorkerCheckpoints.delete(pid);
+
       // Direct authenticated startup-failure notification (works identically for both regular and tmux workers,
       // eliminating the 60s tmux heartbeat / 90s webhook timeout wait on startup failure).
       if (applied.isDaemonSpawned && scheduledRuntime?.startupError) {
@@ -448,7 +459,10 @@ export async function startDaemon(): Promise<void> {
             agentStateVersion: encryption.agentStateVersion,
             metadata: sessionMetadata,
             savedAt: Date.now(),
-          });
+          }, { strict: !!sessionMetadata.workerLifecycle });
+          // This local ACK is the retirement handoff. It also covers a marker
+          // event lost while the broker's websocket was reconnecting.
+          wakeBroker?.track(sessionId, encryption, sessionMetadata);
         }
 
         if (applied.isDaemonSpawned) {
@@ -464,6 +478,7 @@ export async function startDaemon(): Promise<void> {
           logger.debug(`[DAEMON RUN] Registered externally-started session ${sessionId}`);
         }
         conversationSubmissions?.recover();
+        void workerLifecycleManager?.discover().catch(() => {});
       });
       return true;
     };
@@ -1012,6 +1027,10 @@ export async function startDaemon(): Promise<void> {
       };
 
       pidToTrackedSession.set(happyProcess.pid, trackedSession);
+      if (env.HAPPY_RECONNECT_SESSION_ID && env.HAPPY_RECONNECT_WORKER_TOKEN) pendingWorkerCheckpoints.set(happyProcess.pid, {
+        sessionId: env.HAPPY_RECONNECT_SESSION_ID, token: env.HAPPY_RECONNECT_WORKER_TOKEN,
+        receiveSeq: Number(env.HAPPY_RECONNECT_RECEIVE_SEQ),
+      });
       if (codexLaunch) {
         codexLaunch.trackProcess(happyProcess.pid);
         codexLaunches.set(happyProcess.pid, codexLaunch);
@@ -1105,9 +1124,13 @@ export async function startDaemon(): Promise<void> {
       }
     };
 
-    const resumeSessionUnlocked = async (happySessionId: string, options?: { model?: string; permissionMode?: string; effort?: string | null; codexSessionGrant?: string; scheduledPermissionMode?: string; preventLiveRestart?: boolean; expectedFailedTurn?: { turnId?: string; updatedAt: number }; expectedWorkerPid?: number }): Promise<SpawnSessionResult> => {
+    const resumeSessionUnlocked = async (happySessionId: string, options?: { model?: string; permissionMode?: string; effort?: string | null; codexSessionGrant?: string; scheduledPermissionMode?: string; preventLiveRestart?: boolean; expectedFailedTurn?: { turnId?: string; updatedAt: number }; expectedWorkerPid?: number; expectedWorkerLifecycleToken?: string }): Promise<SpawnSessionResult> => {
       try {
+        if (properCleanupStarted) return { type: 'error', errorMessage: 'Daemon is shutting down' };
         const tracked = findTrackedSessionById(happySessionId);
+        const previousPid = tracked?.happySessionMetadataFromLocalWebhook?.hostPid ?? tracked?.pid;
+        if (previousPid) await codexFinalizersByPid.get(previousPid);
+        if (properCleanupStarted) return { type: 'error', errorMessage: 'Daemon is shutting down' };
         if (!tracked) {
           // Fallback for "imported" mirror sessions: sessions pushed directly to the
           // relay by push-to-happy.mjs are not tracked in this daemon's memory. We
@@ -1150,11 +1173,37 @@ export async function startDaemon(): Promise<void> {
         // before resume so Codex history replay starts with the persisted sync
         // cursor instead of racing a later websocket update-session event.
         let metadata = tracked.happySessionMetadataFromLocalWebhook;
+        const retainedSleep = readHibernatedWorkerMarker(metadata, machineId);
         const serverSnapshot = await fetchServerSessionSnapshot(
           happySessionId,
           tracked.encryption.encryptionKey,
           tracked.encryption.encryptionVariant,
+          !!options?.expectedWorkerLifecycleToken || !!options?.expectedWorkerPid || !!retainedSleep,
         );
+        if (tracked.happySessionId !== happySessionId) return { type: 'error', errorMessage: 'Worker ownership changed during recovery' };
+        const currentSleep = serverSnapshot && readHibernatedWorkerMarker(serverSnapshot.metadata, machineId);
+        // Existing clients resume an offline account-bound executor before
+        // posting input and know only its old PID. Adopt the durable sleep
+        // checkpoint here, including its frozen cursor and lifetime fence.
+        if (currentSleep && !options?.expectedWorkerLifecycleToken
+            && (!options?.expectedWorkerPid || options.expectedWorkerPid === currentSleep.pid)) {
+          options = { ...options, expectedWorkerPid: undefined, expectedWorkerLifecycleToken: currentSleep.token };
+        }
+        if (options?.expectedWorkerLifecycleToken && (!serverSnapshot
+            || serverSnapshot.metadata.workerLifecycle?.token !== options.expectedWorkerLifecycleToken
+            || !readHibernatedWorkerMarker(serverSnapshot.metadata, machineId))) {
+          return serverSnapshot ? { type: 'success', sessionId: happySessionId }
+            : { type: 'error', errorMessage: 'Cannot verify the idle checkpoint' };
+        }
+        if (options?.expectedWorkerLifecycleToken && currentSleep) {
+          if (await isWorkerLifetimeAlive(currentSleep.pid, currentSleep.processIdentity)
+              && !await idleWorkerExits.wait(currentSleep.pid, () => isWorkerLifetimeAlive(currentSleep.pid, currentSleep.processIdentity))) {
+            return { type: 'error', errorMessage: 'Idle worker is still stopping' };
+          }
+          if (pidToTrackedSession.get(currentSleep.pid) === tracked && tracked.happySessionId === happySessionId) onChildExited(currentSleep.pid);
+          await codexFinalizersByPid.get(currentSleep.pid);
+        }
+        if (tracked.happySessionId !== happySessionId) return { type: 'error', errorMessage: 'Worker ownership changed during recovery' };
         const serverRetired = retiredAgentMessage(serverSnapshot?.metadata.flavor);
         if (serverRetired) return { type: 'error', errorMessage: serverRetired };
         if (options?.expectedWorkerPid && serverSnapshot
@@ -1197,7 +1246,7 @@ export async function startDaemon(): Promise<void> {
         // session therefore has an ID but nothing native to resume. Prove it
         // unused from the relay, never from a missing local file or stale cache.
         let restartUnusedCodexThread = false;
-        if (serverSnapshot?.active === false && metadata.flavor === 'codex'
+        if (!options?.expectedWorkerLifecycleToken && serverSnapshot?.active === false && metadata.flavor === 'codex'
             && serverSnapshot.seq <= 150
             && !Array.from(pidToTrackedSession.values()).includes(tracked)) {
           try {
@@ -1234,7 +1283,9 @@ export async function startDaemon(): Promise<void> {
 
         await fs.access(launch.cwd);
 
-        const agent = metadata?.flavor === 'codex' || metadata?.codexThreadId ? 'codex' : 'claude';
+        if (metadata.flavor === 'antigravity' && !options?.expectedWorkerLifecycleToken)
+          return { type: 'error', errorMessage: 'Antigravity requires a verified idle checkpoint.' };
+        const agent = metadata.flavor === 'antigravity' ? 'antigravity' : metadata?.flavor === 'codex' || metadata?.codexThreadId ? 'codex' : 'claude';
         const isMagpie = agent === 'codex' && !metadata.codexAccountProfileId && metadata.codexMagpieConnection === true;
         if (isMagpie) {
           const catalog = await readMagpieModelCatalog(launch.cwd).catch(() => null);
@@ -1245,14 +1296,25 @@ export async function startDaemon(): Promise<void> {
         }
         let recoverySuperseded = false;
         const resumed = await withCodexAccountLaunch({ agent, codexSessionGrant: isMagpie ? undefined : options?.codexSessionGrant }, api, machineId, async (codexLaunch) => {
-        if (options?.expectedFailedTurn || options?.expectedWorkerPid) {
-          const latest = await fetchServerSessionSnapshot(happySessionId, tracked.encryption!.encryptionKey, tracked.encryption!.encryptionVariant);
+        if (options?.expectedFailedTurn || options?.expectedWorkerPid || options?.expectedWorkerLifecycleToken) {
+          const latest = await fetchServerSessionSnapshot(happySessionId, tracked.encryption!.encryptionKey, tracked.encryption!.encryptionVariant, !!options.expectedWorkerLifecycleToken);
           if (!latest) return { type: 'error', errorMessage: 'Cannot verify the failed turn before stopping its worker.' };
           const turn = latest.agentState?.turnStatus;
-          if (options?.expectedFailedTurn
+          if (options?.expectedWorkerLifecycleToken && (latest.metadata.workerLifecycle?.token !== options.expectedWorkerLifecycleToken
+              || latest.metadata.path !== metadata.path || latest.metadata.flavor !== metadata.flavor
+              || latest.metadata.acpSessionId !== metadata.acpSessionId || latest.metadata.codexThreadId !== metadata.codexThreadId
+              || latest.metadata.codexAccountProfileId !== metadata.codexAccountProfileId
+              || latest.metadata.workerLifecycle.resumeAfterSeq !== metadata.workerLifecycle?.resumeAfterSeq
+              || !readHibernatedWorkerMarker(latest.metadata, machineId))) {
+            recoverySuperseded = true;
+            return { type: 'error', errorMessage: 'Idle wake was superseded by a newer worker' };
+          }
+          if (options?.expectedWorkerLifecycleToken && await isWorkerLifetimeAlive(latest.metadata.workerLifecycle!.pid,
+              latest.metadata.workerLifecycle!.processIdentity)) return { type: 'error', errorMessage: 'Idle worker is still stopping' };
+          if (!options?.expectedWorkerLifecycleToken && (options?.expectedFailedTurn
             ? turn?.status === 'running' || (latest.active && (turn?.status !== 'failed' || failedTurnKey(turn) !== failedTurnKey(options.expectedFailedTurn)))
             : latest.metadata.hostPid !== options.expectedWorkerPid || turn?.status === 'running'
-              || (latest.active && latest.metadata.capabilities?.codexCredentialRecovery === true)) {
+              || (latest.active && latest.metadata.capabilities?.codexCredentialRecovery === true))) {
             recoverySuperseded = true;
             // 返回错误使未使用的新凭证目录被清理，不把它关联到正在工作的原会话。
             return { type: 'error', errorMessage: 'Recovery was superseded by a newer turn.' };
@@ -1272,6 +1334,7 @@ export async function startDaemon(): Promise<void> {
           }
         }
         if (liveEntry) {
+          if (options?.expectedWorkerLifecycleToken) return { type: 'error', errorMessage: 'Idle worker ownership has not finished exiting' };
           const [, liveSession] = liveEntry;
           if (!liveSession.childProcess) {
             return { type: 'error', errorMessage: 'This live session was not started by the Paws daemon, so it cannot be safely restarted remotely.' };
@@ -1285,7 +1348,7 @@ export async function startDaemon(): Promise<void> {
             return { type: 'error', errorMessage: 'The failed session did not stop cleanly, so Paws did not start a replacement.' };
           }
         }
-        if (!liveEntry && agent === 'codex' && !options?.scheduledPermissionMode && !options?.preventLiveRestart) {
+        if (!liveEntry && agent === 'codex' && !options?.scheduledPermissionMode && !options?.preventLiveRestart && !options?.expectedWorkerLifecycleToken) {
           await stopDetachedCodexWorker({ pid: metadata.hostPid, sessionId: happySessionId, machineId,
             profileId: metadata.codexAccountProfileId, homesRoot: join(configuration.happyHomeDir, 'codex-session-homes') });
         }
@@ -1301,7 +1364,12 @@ export async function startDaemon(): Promise<void> {
             HAPPY_RECONNECT_METADATA_VERSION: String(tracked.encryption!.metadataVersion),
             HAPPY_RECONNECT_AGENT_STATE_VERSION: String(tracked.encryption!.agentStateVersion),
             HAPPY_RECONNECT_METADATA_JSON: JSON.stringify(metadata),
+            ...(metadata.workerLifecycle ? {
+              HAPPY_RECONNECT_RECEIVE_SEQ: String(metadata.workerLifecycle.resumeAfterSeq),
+              HAPPY_RECONNECT_WORKER_TOKEN: metadata.workerLifecycle.token,
+            } : {}),
         };
+        if (properCleanupStarted) return { type: 'error', errorMessage: 'Daemon is shutting down' };
         return spawnTrackedHappyProcess({
           agent,
           args: launch.args,
@@ -1329,7 +1397,7 @@ export async function startDaemon(): Promise<void> {
       }
     };
 
-    const resumeSession = (happySessionId: string, options?: { model?: string; permissionMode?: string; effort?: string | null; codexSessionGrant?: string; scheduledPermissionMode?: string; preventLiveRestart?: boolean; expectedFailedTurn?: { turnId?: string; updatedAt: number }; expectedWorkerPid?: number }): Promise<SpawnSessionResult> => {
+    const resumeSession = (happySessionId: string, options?: { model?: string; permissionMode?: string; effort?: string | null; codexSessionGrant?: string; scheduledPermissionMode?: string; preventLiveRestart?: boolean; expectedFailedTurn?: { turnId?: string; updatedAt: number }; expectedWorkerPid?: number; expectedWorkerLifecycleToken?: string }): Promise<SpawnSessionResult> => {
       const existing = resumeSessionInFlight.get(happySessionId);
       if (existing) return existing;
       const pending = resumeSessionUnlocked(happySessionId, options);
@@ -1398,19 +1466,22 @@ export async function startDaemon(): Promise<void> {
 
     // Handle child process exit — preserve session data for resume
     const onChildExited = (pid: number) => {
+      pendingWorkerCheckpoints.delete(pid);
       const codexLaunch = codexLaunches.get(pid);
       codexLaunches.delete(pid);
       if (codexLaunch) {
         const finalizer = codexLaunch.finish()
           .catch(() => logger.debug('[DAEMON RUN] Codex account home cleanup incomplete', { errorCode: 'codex-home-cleanup-failed' }))
-          .finally(() => { codexFinalizers.delete(finalizer); });
+          .finally(() => { codexFinalizers.delete(finalizer); codexFinalizersByPid.delete(pid); });
         codexFinalizers.add(finalizer);
+        codexFinalizersByPid.set(pid, finalizer);
       }
       const session = pidToTrackedSession.get(pid);
       if (session) {
         session.scheduledRuntime = undefined;
         session.expectedAttestationToken = undefined;
       }
+      idleWorkerExits.exited(pid);
       if (session?.happySessionId && session.encryption) {
         sessionIdToFinishedSession.set(session.happySessionId, session);
         logger.debug(`[DAEMON RUN] Process PID ${pid} exited, preserved session ${session.happySessionId} for resume`);
@@ -1423,6 +1494,7 @@ export async function startDaemon(): Promise<void> {
       }
       if (session?.happySessionId) {
         sessionMailboxRuntime?.sessionExited(session.happySessionId);
+        wakeBroker?.workerExited(session.happySessionId, pid);
         void delegationRuntime?.workerExited(session.happySessionId)
           .then(() => delegationBatchRuntime?.onWorkerExited(session.happySessionId!))
           .catch(() => logger.debug('[DELEGATION] Worker exit receipt could not be reconciled'));
@@ -1513,6 +1585,32 @@ export async function startDaemon(): Promise<void> {
         };
       })(),
       getChildren: getCurrentChildren,
+      workerWakeReady: () => wakeBroker?.ready() === true,
+      workerResourceRetire: request => workerLifecycleManager?.retireOrphan(request) ?? Promise.resolve(false),
+      onWorkerCheckpoint: (sessionId, metadata, encryption) => {
+        if (!metadata || typeof metadata !== 'object') return false;
+        const pid = metadata.hostPid;
+        const expected = pid && pendingWorkerCheckpoints.get(pid);
+        const child = pid && pidToTrackedSession.get(pid);
+        const retained = findTrackedSessionById(sessionId);
+        const marker = readHibernatedWorkerMarker(metadata, machineId);
+        if (!expected || !child || !retained?.encryption || !marker || expected.sessionId !== sessionId || expected.token !== marker.token
+            || !Number.isSafeInteger(expected.receiveSeq) || marker.resumeAfterSeq !== expected.receiveSeq || encryption.seq !== expected.receiveSeq
+            || encryption.encryptionVariant !== retained.encryption.encryptionVariant
+            || !Buffer.from(encryption.encryptionKey).equals(Buffer.from(retained.encryption.encryptionKey))
+            || metadata.flavor !== retained.happySessionMetadataFromLocalWebhook?.flavor
+            || metadata.acpSessionId !== retained.happySessionMetadataFromLocalWebhook?.acpSessionId
+            || metadata.codexThreadId !== retained.happySessionMetadataFromLocalWebhook?.codexThreadId) return false;
+        // Preserve recovery ownership and the child's exit receipt, but NEVER
+        // resolve its startup awaiter: native readiness has not been achieved.
+        persistSession(sessionId, { encryptionKey: encodeBase64(encryption.encryptionKey), encryptionVariant: encryption.encryptionVariant,
+          seq: encryption.seq, metadataVersion: encryption.metadataVersion, agentStateVersion: encryption.agentStateVersion, metadata, savedAt: Date.now() }, { strict: true });
+        child.happySessionId = sessionId;
+        child.happySessionMetadataFromLocalWebhook = metadata;
+        child.encryption = encryption;
+        wakeBroker?.track(sessionId, encryption, metadata);
+        return true;
+      },
       stopSession,
       spawnSession,
       requestShutdown: () => requestShutdown('happy-cli'),
@@ -1567,6 +1665,67 @@ export async function startDaemon(): Promise<void> {
     void apiMachine.prewarmAntigravityModelCatalog().catch(error => {
       logger.debug('[DAEMON RUN] Antigravity catalog prewarm unavailable:', error);
     });
+    wakeBroker = new HibernatedSessionWake({ serverUrl: configuration.serverUrl, token: credentials.token, machineId,
+      waitForExitMs: 90_000,
+      onReady: () => { void workerLifecycleManager?.wakeAvailable().catch(() => {}); },
+      resume: async (sessionId, marker) => {
+        if (properCleanupStarted || !wakeBroker?.ready()) return { type: 'error', errorMessage: 'Wake listener is unavailable' };
+        const retained = findTrackedSessionById(sessionId);
+        if (!retained?.encryption) return { type: 'error', errorMessage: 'Idle worker recovery key is unavailable' };
+        const latest = await fetchServerSessionSnapshot(sessionId, retained.encryption.encryptionKey, retained.encryption.encryptionVariant, true);
+        const current = latest && readHibernatedWorkerMarker(latest.metadata, machineId);
+        if (latest) wakeBroker?.track(sessionId, { ...retained.encryption, metadataVersion: latest.metadataVersion }, latest.metadata);
+        if (!current || current.token !== marker.token || current.pid !== marker.pid) return { type: 'error', errorMessage: 'Idle worker was superseded' };
+        // A socket closure is not exit evidence. Never terminate a still-live
+        // worker to satisfy a late wake; normal child exit/heartbeat owns that.
+        if (await isWorkerLifetimeAlive(marker.pid, marker.processIdentity)) return { type: 'error', errorMessage: 'Idle worker is still stopping' };
+        if (pidToTrackedSession.get(marker.pid) === retained && retained.happySessionId === sessionId) onChildExited(marker.pid);
+        // The last login rotation and rollout retention belong to this exact
+        // exited worker. A new source-account grant must follow that handoff.
+        await codexFinalizersByPid.get(marker.pid);
+        const grant = latest!.metadata.codexAccountProfileId
+          ? (await api.createCodexSessionGrant({ machineId, sourceSessionId: sessionId })).grant : undefined;
+        if (properCleanupStarted || !wakeBroker?.ready()) return { type: 'error', errorMessage: 'Wake listener is unavailable' };
+        return resumeSession(sessionId, { codexSessionGrant: grant, expectedWorkerLifecycleToken: marker.token });
+      },
+    });
+    for (const [id, saved] of sessionIdToFinishedSession) {
+      if (saved.encryption && saved.happySessionMetadataFromLocalWebhook) wakeBroker.track(id, saved.encryption, saved.happySessionMetadataFromLocalWebhook);
+    }
+    wakeBroker.start();
+    const configuredIdleLimit = Number(process.env.HAPPY_WORKER_IDLE_LIMIT ?? 10);
+    workerLifecycleManager = new WorkerLifecycleManager({ happyHome: configuration.happyHomeDir,
+      idleLimit: Number.isSafeInteger(configuredIdleLimit) && configuredIdleLimit >= 0 ? configuredIdleLimit : 10,
+      wakeReady: () => wakeBroker?.ready() === true,
+      owns: record => {
+        const saved = findTrackedSessionById(record.sessionId);
+        return !!saved?.encryption && saved.happySessionMetadataFromLocalWebhook?.hostPid === record.pid
+          && saved.happySessionMetadataFromLocalWebhook?.machineId === machineId
+          && !saved.happySessionMetadataFromLocalWebhook?.application && !saved.happySessionMetadataFromLocalWebhook?.delegatedTask;
+      },
+      observed: snapshot => {
+        const saved = findTrackedSessionById(snapshot.sessionId);
+        if (!saved?.encryption || saved.happySessionMetadataFromLocalWebhook?.hostPid !== snapshot.pid) return;
+        if (!pidToTrackedSession.has(snapshot.pid)) {
+          pidToTrackedSession.set(snapshot.pid, { ...saved, pid: snapshot.pid, startedBy: 'adopted-worker' });
+          sessionIdToFinishedSession.delete(snapshot.sessionId);
+          logger.debug('[DAEMON RUN] Adopted verified worker lifecycle', { pid: snapshot.pid, sessionId: snapshot.sessionId });
+        }
+      },
+      disconnected: record => {
+        // Adopted workers are not our ChildProcess objects. Check once after
+        // closure; existing daemon liveness reconciliation handles slower exits.
+        const expectedWorker = pidToTrackedSession.get(record.pid);
+        const deadline = setTimeout(() => {
+          void isWorkerLifetimeAlive(record.pid, record).then(alive => {
+            if (!alive && expectedWorker?.happySessionId === record.sessionId
+                && pidToTrackedSession.get(record.pid) === expectedWorker) onChildExited(record.pid);
+          }).catch(() => {});
+        }, 100);
+        deadline.unref();
+      },
+    });
+    await workerLifecycleManager.start().catch(error => logger.debug('[DAEMON RUN] Worker lifecycle discovery unavailable', error));
     function forwardMotionProjectActivity(request: MotionProjectActivity) { return apiMachine.invokeMotionProjectActivity(request); }
     function forwardMotionProjectContext(request: MotionProjectLocalRequest) { return apiMachine.invokeMotionProjectContext(request); }
     function forwardProjectCanvas(request: ProjectCanvasLocalRequest) {
@@ -2651,6 +2810,9 @@ export async function startDaemon(): Promise<void> {
         await nativeHooks.dispose();
         await conversationSubmissions?.dispose();
         delegationBatchRuntime?.dispose();
+        workerLifecycleManager?.dispose();
+        idleWorkerExits.dispose();
+        wakeBroker?.dispose();
         delegationRuntime?.dispose();
         sessionMailboxRuntime?.dispose();
         childIdleSleep.dispose();
@@ -2764,6 +2926,9 @@ export async function startDaemon(): Promise<void> {
       await nativeHooks.dispose();
       await conversationSubmissions?.dispose();
       delegationBatchRuntime?.dispose();
+      workerLifecycleManager?.dispose();
+      idleWorkerExits.dispose();
+      wakeBroker?.dispose();
       delegationRuntime?.dispose();
       sessionMailboxRuntime?.dispose();
       childIdleSleep.dispose();

@@ -1,3 +1,4 @@
+import { takeAcpWake, acknowledgeWake, preserveAcpWake, watchAcpIdle } from './idleSession';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -986,7 +987,11 @@ export async function runAcp(opts: {
     }
   }
   if (opts.agentName === 'antigravity') metadata.capabilities = { ...metadata.capabilities, acpPermissionPolicy: true };
-  const response = await api.getOrCreateSession({ tag: sessionTag, metadata, state });
+  const wake = takeAcpWake(metadata, state);
+  let wakePending = !!wake;
+  let sleeping = false;
+  let idle: Awaited<ReturnType<typeof watchAcpIdle>> | undefined;
+  const response = wake ?? await api.getOrCreateSession({ tag: sessionTag, metadata, state });
   if (response) {
     logAcp('muted', `Happy Session ID: ${response.id}`);
   }
@@ -1024,6 +1029,10 @@ export async function runAcp(opts: {
     },
   });
   session = initialSession;
+  if (wake) {
+    session.beginWorkerHibernation();
+    session.skipExistingMessages(wake.seq);
+  }
 
   const reportSessionStarted = async (receipt?: SelectionReceipt) => {
     if (!response) return;
@@ -1041,7 +1050,7 @@ export async function runAcp(opts: {
       logger.debug('[acp] Failed to report session to daemon:', error);
     }
   };
-  if (!delegatedLaunch && !independent) await reportSessionStarted();
+  if (!wake && !delegatedLaunch && !independent) await reportSessionStarted();
 
   const sessionManager = new AcpSessionManager();
   invalidateRoleReceipts = () => sessionManager.invalidateRoleSaveObservations();
@@ -1594,6 +1603,7 @@ export async function runAcp(opts: {
       ...(opts.agentName === 'antigravity' || independent ? { effort: message.meta?.effort ?? null } : {}),
       ...(claimedImages.length ? { imageBatchId: randomUUID() } : {}) };
     pendingInputCount += 1;
+    idle?.refresh();
     void processUserMessage(async () => {
       try {
         const results = await Promise.all(claimedImages);
@@ -1905,8 +1915,13 @@ export async function runAcp(opts: {
 
   try {
     try {
-      const started = await backend.startSession();
+      const started = wake ? await backend.startSession(undefined, wake.metadata.acpSessionId) : await backend.startSession();
       acpSessionId = started.sessionId;
+      if (wake) {
+        if (backend.nativeSessionId !== wake.metadata.acpSessionId) throw new Error('Native conversation changed during resume');
+        await acknowledgeWake(session, wake.metadata);
+        wakePending = false;
+      }
       updateBackendReady();
       if (independent) await reportSessionStarted(await prepareIndependent());
     } catch (error) {
@@ -1927,7 +1942,17 @@ export async function runAcp(opts: {
       }
     }
 
+    let completedTurn = !!wake;
+    if (response && opts.agentName === 'antigravity' && opts.startedBy === 'daemon' && !delegatedLaunch
+        && !metadata.crossAgentRequestId && !metadata.parentSessionId && !independent
+        && process.env.HAPPY_LINKED_CHILD_SESSION !== '1' && backend.supportsNativeResume && backend.nativeSessionId && process.platform !== 'win32') {
+      idle = await watchAcpIdle(session, backend.nativeSessionId, () => completedTurn && !shouldExit && !thinking && !backend.hasPendingNativeActivity()
+        && !activeRoot && !pendingInputCount && !pendingImages.length && !messageQueue.size(),
+        () => { sleeping = true; shouldExit = true; messageQueue.close(); })
+        .catch(() => { logger.debug('[acp] Idle monitoring unavailable, keeping worker'); return undefined; });
+    }
     while (!shouldExit) {
+      idle?.refresh();
       const waitSignal = abortController.signal;
       const batch = await messageQueue.waitForMessagesAndGetAsString(waitSignal);
       if (!batch) {
@@ -1947,6 +1972,7 @@ export async function runAcp(opts: {
       logAcp('incoming', `Incoming prompt: ${formatUnknownForConsole(batch.message, ACP_EVENT_PREVIEW_CHARS)}`);
       const root: AcpRootTurn = { localIds: batch.localIds ?? [], cancelled: false, promptStarted: false };
       activeRoot = root;
+      idle?.refresh();
       const startedEnvelopes = sessionManager.startTurn(batch.localIds);
       root.turnId = startedEnvelopes.find(envelope => envelope.ev.t === 'turn-start')?.turn;
       sendEnvelopes(startedEnvelopes);
@@ -1999,6 +2025,7 @@ export async function runAcp(opts: {
           delegationPrompt.markPromptSent();
         }
         if (root.cancellation) await watchdog.wait(root.cancellation.catch(() => {}));
+        completedTurn = !root.cancelled;
         sendEnvelopes(sessionManager.endTurn(root.cancelled ? (root.stalled ? 'failed' : 'cancelled') : 'completed'));
         session.sendSessionEvent({ type: 'ready' });
         if (verbose) {
@@ -2036,6 +2063,7 @@ export async function runAcp(opts: {
     archivedBinder?.unbind();
     pendingImages = [];
     clearInterval(keepAliveInterval);
+    await idle?.dispose().catch(() => logger.debug('[acp] Idle endpoint cleanup incomplete'));
     reconnectionHandle?.cancel();
 
     try {
@@ -2045,6 +2073,16 @@ export async function runAcp(opts: {
     }
 
     backend.offMessage?.(onBackendMessage);
+    if (sleeping || wakePending) {
+      if (wakePending && wake) {
+        await preserveAcpWake(session, wake.metadata).catch(() => logger.debug('[acp] Wake checkpoint unavailable'));
+      }
+      await backend.dispose().catch(() => {});
+      await Promise.resolve(happyServer.stop()).catch(() => {});
+      await session.close();
+      if (sleeping) return;
+      throw new Error('Failed to resume original Antigravity conversation');
+    }
     if (delegationRetiring) {
       const succeeded = await finishDelegationRetirement([
         { name: 'backend', run: () => backend.dispose() },

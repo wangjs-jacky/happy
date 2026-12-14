@@ -540,8 +540,12 @@ async function withRetry<T>(
 export class AcpBackend implements AgentBackend {
   private listeners: AgentMessageHandler[] = [];
   private process: ChildProcess | null = null;
+  supportsNativeResume = false;
   private connection: ClientSideConnection | null = null;
   private acpSessionId: string | null = null;
+
+  /** startSession returns a process-local handle. Only this native ID identifies a ledger. */
+  get nativeSessionId(): string | null { return this.acpSessionId; }
   private disposed = false;
   private acceptsImages = false;
   /** Track active tool calls to prevent duplicate events */
@@ -602,7 +606,7 @@ export class AcpBackend implements AgentBackend {
     }
   }
 
-  async startSession(initialPrompt?: string): Promise<StartSessionResult> {
+  async startSession(initialPrompt?: string, resumeId?: string): Promise<StartSessionResult> {
     if (this.disposed) {
       throw new Error('Backend has been disposed');
     }
@@ -945,6 +949,8 @@ export class AcpBackend implements AgentBackend {
           shouldRetry: (error) => !isNonRetryableStartupError(error),
         }
       );
+      this.supportsNativeResume = !!initializeResponse.agentCapabilities?.sessionCapabilities?.resume;
+      if (resumeId && !this.supportsNativeResume) throw new Error('Agent does not support native session resume');
       this.acceptsImages = initializeResponse.agentCapabilities?.promptCapabilities?.image === true;
       logger.debug(`[AcpBackend] Initialize completed`);
       if (this.options.verbose) {
@@ -978,7 +984,15 @@ export class AcpBackend implements AgentBackend {
           try {
             const result = await Promise.race([
               startupFailurePromise,
-              this.connection!.newSession(newSessionRequest).then((res) => {
+              (resumeId
+                ? this.connection!.unstable_resumeSession({ ...newSessionRequest, sessionId: resumeId })
+                    .then(settings => {
+                      if (settings && 'sessionId' in settings && settings.sessionId !== resumeId) {
+                        throw new Error('Agent returned a different conversation');
+                      }
+                      return { ...settings, sessionId: resumeId };
+                    })
+                : this.connection!.newSession(newSessionRequest)).then((res) => {
                 if (timeoutHandle) {
                   clearTimeout(timeoutHandle);
                   timeoutHandle = null;
@@ -999,8 +1013,8 @@ export class AcpBackend implements AgentBackend {
           }
         },
         {
-          operationName: 'NewSession',
-          maxAttempts: this.options.startupAttempts ?? RETRY_CONFIG.maxAttempts,
+          operationName: resumeId ? 'ResumeSession' : 'NewSession',
+          maxAttempts: resumeId ? 1 : this.options.startupAttempts ?? RETRY_CONFIG.maxAttempts,
           baseDelayMs: RETRY_CONFIG.baseDelayMs,
           maxDelayMs: RETRY_CONFIG.maxDelayMs,
           shouldRetry: (error) => !isNonRetryableStartupError(error),
@@ -1298,6 +1312,10 @@ export class AcpBackend implements AgentBackend {
   private waitingForResponse = false;
   /** Native prompt completion is the cancellation acknowledgement, not session/cancel's write. */
   private activePrompt: Promise<unknown> | null = null;
+
+  hasPendingNativeActivity(): boolean {
+    return !!this.activePrompt || !!this.activeToolCalls.size || !!this.pendingPermissions.size || this.disposed;
+  }
 
   async sendPrompt(sessionId: SessionId, prompt: string, images: readonly ImageAttachment[] = []): Promise<void> {
     // Check if prompt contains change_title instruction (via optional callback)

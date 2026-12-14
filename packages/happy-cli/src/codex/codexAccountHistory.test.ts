@@ -301,3 +301,17 @@ it('rejects importing an original thread as a cross-account fork', async () => {
   await expect(copyCodexSourceThread(cache, 'original-session', 'original', target, 'a', true)).rejects.toThrow('unavailable');
   await expect(stat(join(target, 'sessions', 'rollout-original.jsonl'))).rejects.toThrow();
 });
+
+it('requires a separate verified rollout before retiring a Home and preserves unverified source files', async () => {
+  const home = await temp(), root = await temp();
+  const dir = join(home, 'sessions');
+  await mkdir(dir);
+  const file = join(dir, 'rollout-thread.jsonl');
+  await writeFile(file, 'native-history');
+  await retainCodexAccountHistory(root, 'one', home, true);
+  const archived = join(root, createHash('sha256').update('one').digest('hex'), 'sessions', 'rollout-thread.jsonl');
+  expect(await readFile(archived, 'utf8')).toBe('native-history');
+  await writeFile(join(dir, 'rollout-incomplete.jsonl'), '');
+  await expect(retainCodexAccountHistory(root, 'one', home, true)).rejects.toThrow(/verification/);
+  expect(await readFile(file, 'utf8')).toBe('native-history');
+});
