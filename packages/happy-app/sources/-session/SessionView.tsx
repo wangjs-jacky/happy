@@ -1308,6 +1308,13 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         subagentInspector,
     ]);
 
+    const canOpenStewardSideChat = orcaSplitStageCanOwnStage;
+    const openStewardSideChat = React.useCallback((): boolean => {
+        if (!canOpenStewardSideChat) return false;
+        openOneClickSidebar('horizontal', false);
+        return true;
+    }, [canOpenStewardSideChat, openOneClickSidebar]);
+
     const pendingSideChatOpenIntent = useSideChatNavigationIntentStore(state => state.pendingOpenIntent);
     const conversationIdsRef = React.useRef(props.conversationSessionIds);
     conversationIdsRef.current = props.conversationSessionIds;
@@ -2556,8 +2563,8 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
                             desktopMainWidth={desktopMainWidth}
                             desktopMainHeight={desktopMainHeight}
                             tags={sessionTags}
-                            canOpenSideChat={canShowSideChatPanel}
-                            onOpenSideChat={openSideChatPanel}
+                            canOpenSideChat={canOpenStewardSideChat}
+                            onOpenSideChat={openStewardSideChat}
                         />
                     </DesktopReadingWidthContext.Provider>
                 )}
@@ -3829,7 +3836,8 @@ function SessionViewLoaded({
                 set.add(switcher.id as StewardTargetAgent);
             }
             for (const opt of switcher.options) {
-                if (['codex', 'claude', 'antigravity'].includes(opt.key)) {
+                if (['codex', 'claude', 'antigravity'].includes(opt.key)
+                    && (opt.key === switcher.id || !agentComposer?.canSelectHandoffAgent || agentComposer.canSelectHandoffAgent(opt.key))) {
                     set.add(opt.key as StewardTargetAgent);
                 }
             }
@@ -3840,11 +3848,20 @@ function SessionViewLoaded({
             out.push(session.metadata.flavor as StewardTargetAgent);
         }
         return out;
-    }, [agentComposer?.modeSelector?.agentSwitcher, session.metadata?.flavor]);
+    }, [agentComposer, session.metadata?.flavor]);
 
+    // Check text, references, selected images, annotations, bring-back snippets, and file refs (P2-14).
     const stewardHasDraft = React.useCallback(() => {
-        return Boolean(composerHandleRef.current?.getSubmission().rawText.trim());
-    }, [composerHandleRef]);
+        const sub = composerHandleRef.current?.getSubmission();
+        return Boolean(
+            sub?.rawText.trim()
+            || (sub?.references.length ?? 0) > 0
+            || selectedImagesRef.current.length > 0
+            || annotations.length > 0
+            || bringBackSnippets.length > 0
+            || fileWorkspace?.reference,
+        );
+    }, [composerHandleRef, annotations.length, bringBackSnippets.length, fileWorkspace?.reference]);
 
     const handleStewardPrefillPrompt = React.useCallback((text: string, targetAgent?: StewardTargetAgent): boolean => {
         const composer = composerHandleRef.current;
@@ -3852,7 +3869,10 @@ function SessionViewLoaded({
         const switcher = agentComposer?.modeSelector?.agentSwitcher;
         const activeAgent = switcher?.id ?? session.metadata?.flavor;
         if (targetAgent && targetAgent !== activeAgent) {
-            if (!switcher || !switcher.options.some(opt => opt.key === targetAgent)) {
+            const selectable = agentComposer?.canSelectHandoffAgent
+                ? agentComposer.canSelectHandoffAgent(targetAgent)
+                : Boolean(switcher?.options.some(opt => opt.key === targetAgent));
+            if (!switcher || !selectable) {
                 return false;
             }
             switcher.onSelect(targetAgent);
@@ -3861,7 +3881,7 @@ function SessionViewLoaded({
         const nextText = sub.rawText.trim() ? `${sub.rawText}\n\n${text}` : text;
         composer.setMessage(nextText, { literal: sub.literalDraft, references: sub.references });
         return true;
-    }, [composerHandleRef, session.metadata?.flavor, agentComposer?.modeSelector?.agentSwitcher]);
+    }, [composerHandleRef, session.metadata?.flavor, agentComposer]);
 
     const stewardContextPercent = React.useMemo(() => {
         const size = usageData?.contextSize;
@@ -3874,6 +3894,17 @@ function SessionViewLoaded({
         return Boolean(onOpenSideChat());
     }, [canOpenSideChat, onOpenSideChat]);
 
+    const rawTurnStatus = session.agentState?.turnStatus?.status;
+    // Exclude cancelled/aborted/failed/running turns, result-sync gaps, and queued/staged/outbox replies (P2-1).
+    const stewardTurnCompleted = !isSyncingResults
+        && !newerError
+        && !(session.agentState?.queuedMessages ?? 0)
+        && !stagedSnapshot.messages.some(message => message.sessionId === sessionId)
+        && !stagedSnapshot.barriers[sessionId]
+        && !sync.hasPendingOutboxMessagesForSession(sessionId)
+        && (rawTurnStatus === 'completed'
+            || (rawTurnStatus === undefined && sessionStatus.state === 'idle'));
+
     const steward = useSessionSteward({
         sessionId,
         machineId,
@@ -3884,11 +3915,12 @@ function SessionViewLoaded({
         messages,
         isFocused: isFocused && paneActive && !secondaryPane,
         isLoaded,
+        isTailVerified: verifiedRouteOwnerEpoch !== null && !isSyncingResults && !newerError,
         isAtLatest,
         hasMoreNewer,
         isDisconnected,
         isTaskRunning,
-        isTurnCompleted: sessionStatus.state === 'completed' || sessionStatus.state === 'idle',
+        isTurnCompleted: stewardTurnCompleted,
         contextUsagePercent: stewardContextPercent,
         hasDraft: stewardHasDraft,
         onPrefillPrompt: handleStewardPrefillPrompt,

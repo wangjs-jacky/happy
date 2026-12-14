@@ -33,6 +33,7 @@ import {
 import {
     applyStewardSnapshot,
     createDefaultStewardSnapshot,
+    getStewardMachineCache,
     useStewardMachineCache,
 } from '@/sync/stewardStore';
 import { storage } from '@/sync/storage';
@@ -106,6 +107,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     const loadSeqRef = React.useRef(0);
     const writeQueueRef = React.useRef<Promise<void>>(Promise.resolve());
     const pendingWritesRef = React.useRef(0);
+    const pendingByMachineRef = React.useRef<Record<string, number>>({});
     const selectedMachineIdRef = React.useRef<string | null>(selectedMachineId);
     selectedMachineIdRef.current = selectedMachineId;
     const latestConfigRef = React.useRef<{ machineId: string | null; config: StewardConfig }>({
@@ -124,7 +126,7 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
     }, [selectedMachineId]);
 
     React.useEffect(() => {
-        if (pendingWritesRef.current === 0) {
+        if (!selectedMachineId || (pendingByMachineRef.current[selectedMachineId] ?? 0) === 0) {
             latestConfigRef.current = {
                 machineId: selectedMachineId,
                 config: { ...config, thresholds: { ...config.thresholds } },
@@ -132,9 +134,10 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
         }
     }, [selectedMachineId, cache?.snapshot.revision, config]);
 
+    // Always reset custom model draft when switching machines even if both share the same model name (P2-15).
     React.useEffect(() => {
         setCustomModelDraft(config.model);
-    }, [config.model]);
+    }, [selectedMachineId, config.model]);
 
     const loadState = React.useCallback(async () => {
         if (!selectedMachineId) return;
@@ -160,11 +163,12 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
         void loadState();
     }, [loadState]);
 
-    // Serialize config writes per machine so rapid stepper/switch clicks never lose increments (P2-2).
+    // Serialize config writes per machine so rapid stepper/switch clicks never lose increments (P2-2, P2-3).
     const patchConfig = React.useCallback((patch: StewardConfigPatch) => {
         if (!selectedMachineId) return Promise.resolve();
         const targetMachineId = selectedMachineId;
         pendingWritesRef.current += 1;
+        pendingByMachineRef.current[targetMachineId] = (pendingByMachineRef.current[targetMachineId] ?? 0) + 1;
         setSaving(true);
         setErrorText(null);
 
@@ -172,17 +176,30 @@ export const StewardSettingsManager = React.memo(function StewardSettingsManager
             try {
                 const fresh = await updateStewardConfig(targetMachineId, patch);
                 applyStewardSnapshot(targetMachineId, fresh);
-                if (latestConfigRef.current.machineId === targetMachineId) {
+                // Only sync optimistic ref from server once this is the final queued write for this machine (P2-3).
+                if ((pendingByMachineRef.current[targetMachineId] ?? 0) <= 1
+                    && latestConfigRef.current.machineId === targetMachineId) {
                     latestConfigRef.current.config = {
                         ...fresh.config,
                         thresholds: { ...fresh.config.thresholds },
                     };
                 }
             } catch (error) {
+                if ((pendingByMachineRef.current[targetMachineId] ?? 0) <= 1
+                    && latestConfigRef.current.machineId === targetMachineId) {
+                    const confirmed = getStewardMachineCache(targetMachineId)?.snapshot.config;
+                    if (confirmed) {
+                        latestConfigRef.current.config = {
+                            ...confirmed,
+                            thresholds: { ...confirmed.thresholds },
+                        };
+                    }
+                }
                 if (selectedMachineIdRef.current === targetMachineId) {
                     setErrorText(error instanceof Error ? error.message : t('common.error'));
                 }
             } finally {
+                pendingByMachineRef.current[targetMachineId] = Math.max(0, (pendingByMachineRef.current[targetMachineId] ?? 1) - 1);
                 pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
                 if (pendingWritesRef.current === 0) {
                     setSaving(false);

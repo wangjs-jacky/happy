@@ -41,20 +41,28 @@ describe('apiSteward capability epoch downgrade (P2-13)', () => {
         };
     });
 
-    it('degrades steward support for the current daemon epoch on unknown-method RPC and recovers on newer daemon epoch', async () => {
+    it('degrades on decrypted { error: "Method not found" }, ignores heartbeat version ticks, and recovers on daemon restart', async () => {
         expect(isMachineStewardSupported('m-1')).toBe(true);
-        mockState.machineRPC.mockRejectedValueOnce(new Error('RPC method not available'));
+        // RpcHandlerManager returns decrypted `{ error: 'Method not found' }` as a resolved object!
+        mockState.machineRPC.mockResolvedValueOnce({ error: 'Method not found' });
 
         await expect(fetchStewardState('m-1')).rejects.toBeInstanceOf(StewardUnsupportedError);
-        // Downgraded for this daemon epoch
         expect(isMachineStewardSupported('m-1')).toBe(false);
 
-        // Once a newer daemon reconnects with a bumped daemonStateVersion / pid, capability is re-evaluated cleanly
+        // Ordinary daemonStateVersion / metadataVersion heartbeat ticks MUST NOT unblock the downgraded daemon!
+        mockState.machines['m-1'] = {
+            ...mockState.machines['m-1'],
+            metadataVersion: 4,
+            daemonStateVersion: 6,
+        };
+        expect(isMachineStewardSupported('m-1')).toBe(false);
+
+        // Once a newer daemon process starts (new pid/startedAt/happyCliVersion), capability recovers cleanly!
         mockState.machines['m-1'] = {
             ...mockState.machines['m-1'],
             metadata: { steward: 1, happyCliVersion: '1.3.20' },
             daemonState: { pid: 2002, startedAt: 2000 },
-            daemonStateVersion: 6,
+            daemonStateVersion: 7,
         };
         expect(isMachineStewardSupported('m-1')).toBe(true);
     });

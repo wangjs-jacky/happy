@@ -466,11 +466,11 @@ describe('createStewardService', () => {
         expect(abortedRes.success && abortedRes.stats?.today.byModel['Codex · gpt-6.3-astra (low)']?.cachedReportedRuns).toBe(0);
         service.dispose();
 
-        // P2-7 + P2-10: Judge error with huge host-path error message -> sanitized, counted in errors (not silent!)
+        // P2-7 + P2-10 + P2-8: Arbitrary exception with path/token -> allowlisted safe error code, counted in errors (not silent!)
         const failingService = createStewardService({
             baseDir: dir,
             executor: async () => {
-                throw new Error(`/Users/secret/path/${'x'.repeat(500)}`);
+                throw new Error(`token=secret_abc123 /Users/secret/path/${'x'.repeat(500)}`);
             },
         });
         await failingService.handle({ action: 'update_config', patch: { enabled: true } });
@@ -488,7 +488,10 @@ describe('createStewardService', () => {
         });
         expect(errRes.success && errRes.record?.outcome).toBe('error');
         expect(errRes.success && errRes.record!.summary.length).toBeLessThanOrEqual(240);
-        expect(errRes.success && errRes.record!.summary.includes('/Users/secret')).toBe(false);
+        expect(errRes.success && errRes.record!.summary.includes('secret_abc123')).toBe(false);
+        expect(errRes.success && errRes.record!.summary.includes('Users')).toBe(false);
+        expect(errRes.success && errRes.record!.summary.includes('steward-judge-failed')).toBe(true);
+        expect(errRes.success && typeof errRes.revision).toBe('number');
         expect(errRes.success && errRes.stats?.today.errors).toBe(1);
         expect(errRes.success && errRes.stats?.today.silent).toBe(0);
         failingService.dispose();
@@ -503,5 +506,105 @@ describe('createStewardService', () => {
         const snap = await reloaded.handle({ action: 'get_state' });
         expect(snap.success && (snap.state?.recentLogs.length ?? 0)).toBeGreaterThanOrEqual(2);
         reloaded.dispose();
+    });
+
+    it('fails closed on corrupt steward-state.json without overwriting disk, preserves negatives past 120 rules, and keeps revoked/feedback invariants', async () => {
+        // P1-3: Corrupt JSON on disk MUST NOT fall back to enabled=true or overwrite the file!
+        const corruptDir = await makeTempDir();
+        const corruptPath = join(corruptDir, 'steward-state.json');
+        await writeFile(corruptPath, '{corrupt json', 'utf8');
+        const execCorrupt = vi.fn<StewardJudgeExecutor>();
+        const corruptService = createStewardService({ baseDir: corruptDir, executor: execCorrupt });
+
+        const corruptAdvise = await corruptService.handle({
+            action: 'advise',
+            requestId: 'req-c1',
+            sessionId: 'sess-c',
+            turnId: 't-1',
+            currentAgent: 'antigravity',
+            availableAgents: ['codex'],
+            canOpenSideChat: false,
+            turnCount: 5,
+            lastAssistantChars: 200,
+            recentMessages: [{ role: 'assistant', text: 'content' }],
+        });
+        expect(corruptAdvise.success).toBe(false);
+        if (!corruptAdvise.success) expect(corruptAdvise.errorCode).toBe('storage-corrupt');
+        expect(execCorrupt).not.toHaveBeenCalled();
+        expect(await readFile(corruptPath, 'utf8')).toBe('{corrupt json');
+        corruptService.dispose();
+
+        // P2-6 & P2-7: Negatives survive >120 positives; explicit feedback prevents conflicting outcome;
+        // revoking then flipping feedback does NOT delete/resurrect the revoked rule!
+        const dir = await makeTempDir();
+        const executor = vi.fn<StewardJudgeExecutor>(async () => ({
+            text: JSON.stringify({
+                decision: 'suggest',
+                kind: 'compact',
+                reason: '压缩',
+                ctaLabel: '压缩',
+                prefillText: '/compact',
+            }),
+            usage: { inputTokens: 100, cachedInputTokens: 0, outputTokens: 10, reported: true },
+        }));
+        const service = createStewardService({ baseDir: dir, executor });
+
+        const adv = await service.handle({
+            action: 'advise',
+            requestId: 'req-m1',
+            sessionId: 'sess-m',
+            turnId: 't-1',
+            currentAgent: 'antigravity',
+            availableAgents: ['codex'],
+            canOpenSideChat: false,
+            turnCount: 3,
+            lastAssistantChars: 200,
+            recentMessages: [{ role: 'assistant', text: 'long message' }],
+        });
+        if (!adv.success || !adv.record) throw new Error('expected record');
+        expect(typeof adv.revision).toBe('number');
+
+        // Explicit thumbs-down FIRST, then record_outcome('accepted') -> must NOT create positive memory!
+        const fbDown = await service.handle({ action: 'record_feedback', logId: adv.record.id, feedback: 'down' });
+        if (!fbDown.success || !fbDown.memory) throw new Error('expected negative memory');
+        const negId = fbDown.memory.id;
+
+        const outAcc = await service.handle({ action: 'record_outcome', logId: adv.record.id, outcome: 'accepted' });
+        expect(outAcc.success).toBe(true);
+        if (outAcc.success) {
+            expect(outAcc.memory).toBeUndefined();
+            expect(typeof outAcc.revision).toBe('number');
+        }
+
+        // Revoke negative rule, flip log to 👍, then flip back to 👎 -> rule MUST remain revoked (never deleted & recreated active)!
+        await service.handle({ action: 'toggle_memory_state', id: negId, state: 'revoked' });
+        await service.handle({ action: 'record_feedback', logId: adv.record.id, feedback: 'up' });
+        const backToDown = await service.handle({ action: 'record_feedback', logId: adv.record.id, feedback: 'down' });
+        expect(backToDown.success).toBe(true);
+        if (backToDown.success) {
+            const negRules = backToDown.state?.memories.filter(m => m.key === 'suggest-compact' && m.polarity === 'negative') ?? [];
+            expect(negRules).toHaveLength(1);
+            expect(negRules[0].state).toBe('revoked');
+        }
+
+        // P2-6: Add 125 positive memories -> existing negative rule MUST still be preserved!
+        await service.handle({ action: 'toggle_memory_state', id: negId, state: 'active' });
+        for (let i = 0; i < 125; i++) {
+            await service.handle({
+                action: 'upsert_memory',
+                key: `pos-flood-${i}`,
+                polarity: 'positive',
+                scope: 'global',
+                trigger: `t-${i}`,
+                choice: `c-${i}`,
+            });
+        }
+        const finalState = await service.handle({ action: 'get_state' });
+        expect(finalState.success).toBe(true);
+        if (finalState.success) {
+            expect(finalState.state?.memories.some(m => m.id === negId)).toBe(true);
+            expect(finalState.state?.memories.length).toBeLessThanOrEqual(120);
+        }
+        service.dispose();
     });
 });

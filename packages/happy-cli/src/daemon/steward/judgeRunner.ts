@@ -1,8 +1,8 @@
-import { spawn } from 'node:child_process';
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { spawn as crossSpawn } from 'cross-spawn';
 import type { StewardEffort, StewardEngine, StewardTokenUsage } from '@slopus/happy-wire';
 import { installedClaudeExecutable } from '@/claude/installedClaude';
 import { buildClaudeProcessEnv } from '@/claude/sdk/claudeProcessEnv';
@@ -52,6 +52,20 @@ const MAX_OUTPUT_BYTES = 64 * 1024;
 
 export function emptyUsage(): StewardTokenUsage {
     return { inputTokens: null, cachedInputTokens: null, outputTokens: null, reported: false };
+}
+
+/**
+ * Merge partial usage updates field-by-field so a later summary event omitting
+ * one dimension never overwrites a previously observed non-null count (P2-10).
+ */
+export function mergeTokenUsage(prev: StewardTokenUsage, next: StewardTokenUsage | null): StewardTokenUsage {
+    if (!next) return prev;
+    return {
+        inputTokens: next.inputTokens ?? prev.inputTokens,
+        cachedInputTokens: next.cachedInputTokens ?? prev.cachedInputTokens,
+        outputTokens: next.outputTokens ?? prev.outputTokens,
+        reported: prev.reported || next.reported,
+    };
 }
 
 function finiteInt(value: unknown): number | null {
@@ -174,13 +188,15 @@ function buildCodexEnv(sourceEnv: NodeJS.ProcessEnv, isolatedCodexHome: string, 
     env.HOME = workDir;
     env.TMPDIR = workDir;
     env.CODEX_HOME = isolatedCodexHome;
-    // Dedicated Codex proxy always overrides generic HTTP(S)_PROXY (P2-8).
+    // Dedicated Codex proxy overrides ALL generic proxy variables including ALL_PROXY (P2-8, P2-9).
     const codexProxy = sourceEnv.HAPPY_CODEX_PROXY_URL?.trim() || sourceEnv.CODEX_PROXY_URL?.trim();
     if (codexProxy) {
         env.HTTP_PROXY = codexProxy;
         env.HTTPS_PROXY = codexProxy;
         env.http_proxy = codexProxy;
         env.https_proxy = codexProxy;
+        env.ALL_PROXY = codexProxy;
+        env.all_proxy = codexProxy;
     }
     return env;
 }
@@ -213,16 +229,18 @@ function buildClaudeEnv(sourceEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 
 function resolveClaudeBinaryPath(binaries?: StewardJudgeBinaryConfig, sourceEnv: NodeJS.ProcessEnv = process.env): string {
     if (binaries?.claudeBinary) return binaries.claudeBinary;
+    // Always route explicit env overrides through installedClaudeExecutable so uninstalled
+    // placeholders and npm/platform shims are properly resolved (P2-9).
     const explicit = sourceEnv.HAPPY_CLAUDE_PATH?.trim() || sourceEnv.CLAUDE_CODE_PATH?.trim();
-    if (explicit) return explicit;
-    if (!binaries?.env) {
-        try {
-            return installedClaudeExecutable();
-        } catch {
-            // Fall through to PATH lookup.
-        }
+    const lookupEnv: NodeJS.ProcessEnv = {
+        ...sourceEnv,
+        ...(explicit ? { HAPPY_CLAUDE_PATH: explicit } : {}),
+    };
+    try {
+        return installedClaudeExecutable(lookupEnv);
+    } catch {
+        throw new StewardJudgeError('claude-unavailable');
     }
-    return 'claude';
 }
 
 async function runCodexJudge(
@@ -237,7 +255,7 @@ async function runCodexJudge(
     const cwd = binaries?.cwd ?? workspace.emptyCwd;
     const args = buildCodexArgs(input.model, input.effort);
 
-    let child: ReturnType<typeof spawn> | null = null;
+    let child: ReturnType<typeof crossSpawn> | null = null;
     let lines: ReturnType<typeof createInterface> | null = null;
     let usage: StewardTokenUsage = emptyUsage();
     let timeout: NodeJS.Timeout | null = null;
@@ -245,7 +263,7 @@ async function runCodexJudge(
 
     try {
         if (input.signal.aborted) throw new StewardJudgeError('cancelled');
-        child = spawn(binary, args, {
+        child = crossSpawn(binary, args, {
             cwd,
             env: buildCodexEnv(sourceEnv, workspace.codexHome, cwd),
             stdio: ['pipe', 'pipe', 'pipe'],
@@ -325,8 +343,7 @@ async function runCodexJudge(
                 return;
             }
             if (event.method === 'thread/tokenUsage/updated') {
-                const parsed = extractCodexTokenUsage(event.params?.tokenUsage ?? event.params);
-                if (parsed) usage = parsed;
+                usage = mergeTokenUsage(usage, extractCodexTokenUsage(event.params?.tokenUsage ?? event.params));
                 return;
             }
             if (event.method === 'item/started') {
@@ -344,8 +361,7 @@ async function runCodexJudge(
                 return;
             }
             if (event.method === 'turn/completed') {
-                const maybeUsage = extractCodexTokenUsage(event.params?.turn?.usage ?? event.params?.usage);
-                if (maybeUsage) usage = maybeUsage;
+                usage = mergeTokenUsage(usage, extractCodexTokenUsage(event.params?.turn?.usage ?? event.params?.usage));
                 if (event.params?.turn?.status !== 'completed' || !text.trim()) {
                     fail('codex-turn-failed');
                 } else if (!turnCompleted) {
@@ -384,14 +400,11 @@ async function runCodexJudge(
             baseInstructions: input.systemPrompt,
             developerInstructions: 'Return strictly valid JSON only. No tools, files, or network calls.',
         });
-        // Verify zero-tool read-only boundary actually held (P1-3).
-        if (started?.sandbox) {
-            const sandboxType = typeof started.sandbox === 'string' ? started.sandbox : started.sandbox.type;
-            if (sandboxType !== 'readOnly' && sandboxType !== 'read-only') {
-                throw new StewardJudgeError('permission-denied', usage);
-            }
-        }
-        if (started?.approvalPolicy && started.approvalPolicy !== 'never') {
+        // Require positive proof that zero-tool read-only & never-approve boundary actually held (P1-2).
+        const sandboxType = typeof started?.sandbox === 'string'
+            ? started.sandbox
+            : started?.sandbox?.type;
+        if ((sandboxType !== 'readOnly' && sandboxType !== 'read-only') || started?.approvalPolicy !== 'never') {
             throw new StewardJudgeError('permission-denied', usage);
         }
         const threadId = started?.thread?.id;
@@ -466,8 +479,13 @@ async function runClaudeJudge(
         '--system-prompt', input.systemPrompt,
     ];
 
-    const child = spawn(binary, args, { cwd, env: buildClaudeEnv(sourceEnv), stdio: ['pipe', 'pipe', 'pipe'] });
-    const lines = createInterface({ input: child.stdout });
+    const isJsEntrypoint = /\.(c|m)?js$/i.test(binary);
+    const child = crossSpawn(
+        isJsEntrypoint ? process.execPath : binary,
+        isJsEntrypoint ? [binary, ...args] : args,
+        { cwd, env: buildClaudeEnv(sourceEnv), stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    const lines = createInterface({ input: child.stdout! });
 
     let text = '';
     let usage: StewardTokenUsage = emptyUsage();
@@ -491,8 +509,8 @@ async function runClaudeJudge(
     };
 
     child.on('error', () => fail('claude-unavailable'));
-    child.stdin.on('error', () => fail('claude-unavailable'));
-    child.stderr.resume();
+    child.stdin?.on('error', () => fail('claude-unavailable'));
+    child.stderr?.resume();
 
     lines.on('line', line => {
         if (settled) return;
@@ -507,13 +525,13 @@ async function runClaudeJudge(
             return;
         }
         if (event.type === 'system' && event.subtype === 'init') {
-            // Verify zero-tool / zero-MCP / dontAsk surface (P1-3).
-            if ((Array.isArray(event.tools) && event.tools.length > 0)
-                || (Array.isArray(event.mcp_servers) && event.mcp_servers.length > 0)) {
+            // Require positive proof of empty tools, empty MCP servers, and dontAsk mode (P1-2).
+            if (!Array.isArray(event.tools) || event.tools.length > 0
+                || !Array.isArray(event.mcp_servers) || event.mcp_servers.length > 0) {
                 fail('tool-surface-not-empty');
                 return;
             }
-            if (event.permissionMode && event.permissionMode !== 'dontAsk') {
+            if (event.permissionMode !== 'dontAsk') {
                 fail('permission-denied');
                 return;
             }
@@ -525,6 +543,13 @@ async function runClaudeJudge(
             if (event.event?.content_block?.type === 'tool_use') {
                 fail('tool-request-denied');
                 return;
+            }
+            // Capture streaming usage from message_start / message_delta so aborted runs retain observed tokens (P2-10).
+            if (event.event?.message?.usage) {
+                usage = mergeTokenUsage(usage, extractClaudeTokenUsage(event.event.message.usage));
+            }
+            if (event.event?.usage) {
+                usage = mergeTokenUsage(usage, extractClaudeTokenUsage(event.event.usage));
             }
             if (event.event?.delta?.type === 'text_delta' && typeof event.event.delta.text === 'string') {
                 text += event.event.delta.text;
@@ -545,13 +570,11 @@ async function runClaudeJudge(
             const full = parts.filter((p: any) => p?.type === 'text').map((p: any) => p.text).join('');
             if (full) text = full;
             if (typeof event.message?.model === 'string') actualModel = event.message.model;
-            const maybeUsage = extractClaudeTokenUsage(event.message?.usage);
-            if (maybeUsage) usage = maybeUsage;
+            usage = mergeTokenUsage(usage, extractClaudeTokenUsage(event.message?.usage));
             return;
         }
         if (event.type === 'result') {
-            const maybeUsage = extractClaudeTokenUsage(event.usage);
-            if (maybeUsage) usage = maybeUsage;
+            usage = mergeTokenUsage(usage, extractClaudeTokenUsage(event.usage));
             if (!initVerified) {
                 fail('tool-surface-unverified');
                 return;
@@ -587,7 +610,7 @@ async function runClaudeJudge(
         if (input.signal.aborted) {
             onAbort();
         } else if (!settled) {
-            child.stdin.end(`${JSON.stringify({
+            child.stdin?.end(`${JSON.stringify({
                 type: 'user',
                 message: {
                     role: 'user',

@@ -469,8 +469,12 @@ function AgentTextBlock(props: {
   const readOnly = React.useContext(TranscriptReadOnlyContext);
   const restrictedContent = React.useContext(TranscriptRestrictedContentContext);
   const stewardOptionRec = React.useContext(StewardOptionRecommendationContext);
+  const replyWireId = props.sessionId ? sync.getMessageWireId?.(props.sessionId, props.message.id) : null;
+  const replyBlockKey = props.sessionId ? sync.getMessageWireBlockKey?.(props.sessionId, props.message.id) : null;
+  const optionKey = messageOptionKey(props.message, replyWireId, replyBlockKey);
+  const messageStableTurnId = replyWireId ? `${replyWireId}:${replyBlockKey ?? 'text:0'}` : optionKey;
   const matchedOptionRecommendation = !readOnly && !restrictedContent && !props.optionsInactive
-    && stewardOptionRec?.messageId === props.message.id
+    && stewardOptionRec?.stableTurnId === messageStableTurnId
     ? stewardOptionRec.recommendation
     : null;
   const sideChatMessage = useSideChatMessageContext();
@@ -484,8 +488,12 @@ function AgentTextBlock(props: {
   const handleOptionPress = React.useCallback(async (option: Option) => {
     if (readOnly || props.optionsInactive || props.optionResponse || !props.sessionId) return;
     await sync.sendMessage(props.sessionId, option.title, { source: 'option' });
-    if (stewardOptionRec?.messageId === props.message.id) {
-      stewardOptionRec.onOptionAnswered?.({ answer: option.title, responseKey: option.responseKey });
+    if (stewardOptionRec?.stableTurnId === messageStableTurnId) {
+      stewardOptionRec.onOptionAnswered?.({
+        answer: option.title,
+        responseKey: option.responseKey,
+        optionIndex: option.optionIndex,
+      });
     }
     // The durable outbox has accepted the reply. A receipt failure must not
     // expose a retry that would send the same answer twice.
@@ -494,10 +502,7 @@ function AgentTextBlock(props: {
         status: 'answered', answer: option.title, updatedAt: Date.now(),
       }).catch(() => {});
     }
-  }, [props.sessionId, props.optionsInactive, props.optionResponse, readOnly, stewardOptionRec, props.message.id]);
-  const optionKey = messageOptionKey(props.message,
-    props.sessionId ? sync.getMessageWireId?.(props.sessionId, props.message.id) : null,
-    props.sessionId ? sync.getMessageWireBlockKey?.(props.sessionId, props.message.id) : null);
+  }, [props.sessionId, props.optionsInactive, props.optionResponse, readOnly, stewardOptionRec, messageStableTurnId]);
   const handleOptionDismiss = React.useCallback(async (key: string) => {
     if (readOnly || props.optionsInactive || !props.sessionId) throw new Error('Read-only transcript');
     await sync.recordMessageOptionResponse(props.sessionId, key, { status: 'dismissed', updatedAt: Date.now() });
@@ -521,8 +526,6 @@ function AgentTextBlock(props: {
   }, []);
 
   const structuredSummary = React.useMemo(() => parseStructuredSummary(props.message.text), [props.message.text]);
-  const replyWireId = props.sessionId ? sync.getMessageWireId?.(props.sessionId, props.message.id) : null;
-  const replyBlockKey = props.sessionId ? sync.getMessageWireBlockKey?.(props.sessionId, props.message.id) : null;
   const replyReferenceId = replyWireId
     ? `${replyWireId}${replyBlockKey ? '#' + replyBlockKey : ''}`
     : props.message.localId ?? props.message.id;

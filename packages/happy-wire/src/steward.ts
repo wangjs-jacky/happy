@@ -323,6 +323,7 @@ export type StewardStateSnapshot = z.infer<typeof StewardStateSnapshotSchema>;
 export const StewardRpcResponseSchema = z.discriminatedUnion('success', [
     z.object({
         success: z.literal(true),
+        revision: z.number().int().nonnegative().optional(),
         state: StewardStateSnapshotSchema.optional(),
         record: StewardJudgmentRecordSchema.nullable().optional(),
         memory: StewardMemoryRuleSchema.optional(),

@@ -266,18 +266,25 @@ function parseRecordSafely<T>(raw: unknown, schema: z.ZodType<T>): Record<string
 }
 
 function parsePersistedState(raw: unknown): PersistedStewardState {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new StewardStoreError('storage-corrupt', 'Steward state root must be an object');
+    }
     const base = createDefaultState();
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
     const obj = raw as Record<string, unknown>;
 
     if (typeof obj.revision === 'number' && Number.isInteger(obj.revision) && obj.revision >= 0) {
         base.revision = obj.revision;
     }
 
-    const parsedConfig = StewardConfigSchema.safeParse(obj.config);
-    if (parsedConfig.success) base.config = parsedConfig.data;
+    if (obj.config !== undefined) {
+        const parsedConfig = StewardConfigSchema.safeParse(obj.config);
+        if (!parsedConfig.success) {
+            throw new StewardStoreError('storage-corrupt', 'Steward config is corrupted');
+        }
+        base.config = parsedConfig.data;
+    }
 
-    base.memories = parseItemsSafely(obj.memories, StewardMemoryRuleSchema).slice(0, MAX_PERSISTED_MEMORIES);
+    base.memories = trimMemoriesPreservingNegatives(parseItemsSafely(obj.memories, StewardMemoryRuleSchema));
     base.logs = parseItemsSafely(obj.logs, StewardJudgmentRecordSchema, repairLegacyLogItem).slice(0, MAX_PERSISTED_LOGS);
 
     if (Array.isArray(obj.mutedSessionIds)) {
@@ -297,13 +304,43 @@ function parsePersistedState(raw: unknown): PersistedStewardState {
     return base;
 }
 
-async function readJsonRaw(filePath: string): Promise<unknown | null> {
+type ReadJsonResult =
+    | { status: 'missing' }
+    | { status: 'ok'; data: unknown };
+
+/**
+ * Distinguish genuinely missing files (ENOENT) from unreadable or corrupt files
+ * so EIO/EACCES/bad JSON never silently resets enabled=true or overwrites state (P1-3).
+ */
+async function readJsonFileChecked(filePath: string): Promise<ReadJsonResult> {
+    let text: string;
     try {
-        const text = await readFile(filePath, 'utf8');
-        return JSON.parse(text);
-    } catch {
-        return null;
+        text = await readFile(filePath, 'utf8');
+    } catch (error: any) {
+        if (error && typeof error === 'object' && error.code === 'ENOENT') {
+            return { status: 'missing' };
+        }
+        throw new StewardStoreError('storage-unreadable', 'Unable to read steward state file');
     }
+    try {
+        return { status: 'ok', data: JSON.parse(text) };
+    } catch {
+        throw new StewardStoreError('storage-corrupt', 'Steward state file is corrupted');
+    }
+}
+
+/**
+ * Keep negative suppression rules prioritized so accumulating positive rules
+ * can never evict older negative preferences beyond MAX_PERSISTED_MEMORIES (P2-6).
+ */
+function trimMemoriesPreservingNegatives(memories: StewardMemoryRule[]): StewardMemoryRule[] {
+    if (memories.length <= MAX_PERSISTED_MEMORIES) return memories;
+    const negatives = memories.filter(item => item.polarity === 'negative');
+    const positives = memories.filter(item => item.polarity !== 'negative');
+    const keptNegatives = negatives.slice(0, MAX_PERSISTED_MEMORIES);
+    const remainingSlots = Math.max(0, MAX_PERSISTED_MEMORIES - keptNegatives.length);
+    const keptPositives = positives.slice(0, remainingSlots);
+    return [...keptNegatives, ...keptPositives].sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 function trimMapByCount<T>(record: Record<string, T>, maxEntries: number): void {
@@ -357,35 +394,42 @@ export class StewardStore {
 
     private async ensureLoaded(): Promise<void> {
         if (this.loaded) return;
-        const single = await readJsonRaw(this.statePath);
-        if (single !== null) {
-            this.state = parsePersistedState(single);
+        const single = await readJsonFileChecked(this.statePath);
+        if (single.status === 'ok') {
+            this.state = parsePersistedState(single.data);
             this.loaded = true;
             return;
         }
         // Seamless one-time read fallback if legacy split files exist on disk.
         const [legacyConfig, legacyMemories, legacyLogs, legacySessions, legacyUsage] = await Promise.all([
-            readJsonRaw(join(this.dir, 'config.json')),
-            readJsonRaw(join(this.dir, 'memories.json')),
-            readJsonRaw(join(this.dir, 'logs.json')),
-            readJsonRaw(join(this.dir, 'sessions.json')),
-            readJsonRaw(join(this.dir, 'usage.json')),
+            readJsonFileChecked(join(this.dir, 'config.json')),
+            readJsonFileChecked(join(this.dir, 'memories.json')),
+            readJsonFileChecked(join(this.dir, 'logs.json')),
+            readJsonFileChecked(join(this.dir, 'sessions.json')),
+            readJsonFileChecked(join(this.dir, 'usage.json')),
         ]);
         const migrated = createDefaultState();
-        if (legacyConfig) {
-            const parsed = StewardConfigSchema.safeParse(legacyConfig);
-            if (parsed.success) migrated.config = parsed.data;
+        if (legacyConfig.status === 'ok') {
+            const parsed = StewardConfigSchema.safeParse(legacyConfig.data);
+            if (!parsed.success) {
+                throw new StewardStoreError('storage-corrupt', 'Legacy steward config is corrupted');
+            }
+            migrated.config = parsed.data;
         }
-        migrated.memories = parseItemsSafely(legacyMemories, StewardMemoryRuleSchema).slice(0, MAX_PERSISTED_MEMORIES);
-        migrated.logs = parseItemsSafely(legacyLogs, StewardJudgmentRecordSchema, repairLegacyLogItem).slice(0, MAX_PERSISTED_LOGS);
-        if (legacySessions && typeof legacySessions === 'object' && !Array.isArray(legacySessions)) {
-            const ls = legacySessions as Record<string, unknown>;
+        if (legacyMemories.status === 'ok') {
+            migrated.memories = trimMemoriesPreservingNegatives(parseItemsSafely(legacyMemories.data, StewardMemoryRuleSchema));
+        }
+        if (legacyLogs.status === 'ok') {
+            migrated.logs = parseItemsSafely(legacyLogs.data, StewardJudgmentRecordSchema, repairLegacyLogItem).slice(0, MAX_PERSISTED_LOGS);
+        }
+        if (legacySessions.status === 'ok' && legacySessions.data && typeof legacySessions.data === 'object' && !Array.isArray(legacySessions.data)) {
+            const ls = legacySessions.data as Record<string, unknown>;
             if (Array.isArray(ls.mutedSessionIds)) {
                 migrated.mutedSessionIds = ls.mutedSessionIds.filter((x): x is string => typeof x === 'string').slice(-MAX_MUTED_SESSIONS);
             }
         }
-        if (legacyUsage) {
-            const parsed = UsageStoreSchema.safeParse(legacyUsage);
+        if (legacyUsage.status === 'ok') {
+            const parsed = UsageStoreSchema.safeParse(legacyUsage.data);
             if (parsed.success) migrated.usage = parsed.data;
         }
         this.state = migrated;
@@ -575,7 +619,7 @@ export class StewardStore {
     async appendJudgment(
         rawRecord: StewardJudgmentRecord,
         opts?: { recordUsage?: boolean; markEvaluated?: boolean; suggestedTurnSeq?: number },
-    ): Promise<{ record: StewardJudgmentRecord; stats: StewardUsageStats }> {
+    ): Promise<{ record: StewardJudgmentRecord; stats: StewardUsageStats; revision: number }> {
         const record = StewardJudgmentRecordSchema.parse({
             ...rawRecord,
             summary: sanitizeSummary(rawRecord.summary, 'Steward judgment'),
@@ -630,6 +674,7 @@ export class StewardStore {
                 result: {
                     record: structuredClone(record),
                     stats: this.computeUsageStatsFrom(draft, record.createdAt),
+                    revision: draft.revision + 1,
                 },
             };
         });
@@ -640,7 +685,8 @@ export class StewardStore {
         if (idx === -1) return;
         const target = draft.memories[idx];
         target.evidenceCount = Math.max(0, target.evidenceCount - 1);
-        if (target.evidenceCount === 0 && target.evidenceLabel !== '手动编辑') {
+        // Never delete a revoked rule tombstone so later feedback flips cannot resurrect it (P2-7).
+        if (target.evidenceCount === 0 && target.state !== 'revoked' && target.evidenceLabel !== '手动编辑') {
             draft.memories.splice(idx, 1);
         }
     }
@@ -700,9 +746,7 @@ export class StewardStore {
             updatedAt: input.nowMs,
         });
         draft.memories.unshift(rule);
-        if (draft.memories.length > MAX_PERSISTED_MEMORIES) {
-            draft.memories = draft.memories.slice(0, MAX_PERSISTED_MEMORIES);
-        }
+        draft.memories = trimMemoriesPreservingNegatives(draft.memories);
         return structuredClone(rule);
     }
 
@@ -710,13 +754,13 @@ export class StewardStore {
         logId: string,
         outcome: 'accepted' | 'dismissed',
         nowMs = Date.now(),
-    ): Promise<{ record: StewardJudgmentRecord | null; stats: StewardUsageStats; memory?: StewardMemoryRule }> {
-        return this.mutate<{ record: StewardJudgmentRecord | null; stats: StewardUsageStats; memory?: StewardMemoryRule }>(draft => {
+    ): Promise<{ record: StewardJudgmentRecord | null; stats: StewardUsageStats; memory?: StewardMemoryRule; revision: number }> {
+        return this.mutate<{ record: StewardJudgmentRecord | null; stats: StewardUsageStats; memory?: StewardMemoryRule; revision: number }>(draft => {
             const record = draft.logs.find(item => item.id === logId);
             if (!record) {
                 return {
                     changed: false,
-                    result: { record: null, stats: this.computeUsageStatsFrom(draft, nowMs) },
+                    result: { record: null, stats: this.computeUsageStatsFrom(draft, nowMs), revision: draft.revision },
                 };
             }
             const alreadyDecided = record.outcome === 'accepted' || record.outcome === 'dismissed' || Boolean(draft.appliedOutcomeByLogId[logId]);
@@ -726,6 +770,7 @@ export class StewardStore {
                     result: {
                         record: structuredClone(record),
                         stats: this.computeUsageStatsFrom(draft, nowMs),
+                        revision: draft.revision,
                     },
                 };
             }
@@ -745,7 +790,9 @@ export class StewardStore {
             let memory: StewardMemoryRule | undefined;
             const memoryKey = record.memoryKey || record.suggestion?.memoryKey || record.optionRecommendation?.memoryKey;
             const polarity: StewardMemoryPolarity = outcome === 'accepted' ? 'positive' : 'negative';
-            if (memoryKey) {
+            // Explicit thumbs feedback already recorded for this log takes precedence over passive outcome (P2-7).
+            const hasExplicitFeedback = Boolean(draft.appliedFeedbackByLogId[logId]);
+            if (memoryKey && !hasExplicitFeedback) {
                 const trigger = record.suggestion?.reason
                     || record.optionRecommendation?.basis
                     || record.summary;
@@ -776,6 +823,7 @@ export class StewardStore {
                 result: {
                     record: structuredClone(record),
                     stats: this.computeUsageStatsFrom(draft, nowMs),
+                    revision: draft.revision + 1,
                     ...(memory ? { memory } : {}),
                 },
             };
@@ -925,9 +973,7 @@ export class StewardStore {
                 updatedAt: nowMs,
             });
             draft.memories.unshift(rule);
-            if (draft.memories.length > MAX_PERSISTED_MEMORIES) {
-                draft.memories = draft.memories.slice(0, MAX_PERSISTED_MEMORIES);
-            }
+            draft.memories = trimMemoriesPreservingNegatives(draft.memories);
             return { changed: true, result: structuredClone(rule) };
         });
     }

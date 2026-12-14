@@ -42,15 +42,34 @@ interface InFlightAdvise {
     controller: AbortController;
 }
 
+const SAFE_JUDGE_ERROR_CODES = new Set([
+    'codex-unavailable',
+    'codex-disconnected',
+    'codex-rpc-error',
+    'codex-thread-failed',
+    'codex-turn-failed',
+    'codex-failed',
+    'claude-unavailable',
+    'claude-disconnected',
+    'claude-error',
+    'claude-turn-failed',
+    'empty-reply',
+    'timeout',
+    'output-limit',
+    'tool-request-denied',
+    'tool-surface-not-empty',
+    'tool-surface-unverified',
+    'permission-denied',
+    'cancelled',
+]);
+
+/**
+ * Closed allowlist of safe judge error codes so raw exception strings, host
+ * paths, or token fragments can never leak into persisted summaries (P2-8).
+ */
 function safeJudgeErrorCode(error: unknown): string {
-    if (error instanceof StewardJudgeError && /^[a-z0-9._-]{1,64}$/i.test(error.code)) {
+    if (error instanceof StewardJudgeError && SAFE_JUDGE_ERROR_CODES.has(error.code)) {
         return error.code;
-    }
-    if (error instanceof Error) {
-        const cleaned = error.message.trim().replace(/[^a-z0-9._ -]/gi, '').slice(0, 64).trim();
-        if (cleaned && !cleaned.includes('/') && !cleaned.includes('\\')) {
-            return cleaned;
-        }
     }
     return 'steward-judge-failed';
 }
@@ -197,6 +216,8 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                     || (judgeError instanceof Error && (judgeError.message === 'cancelled' || judgeError.name === 'AbortError'));
 
                 if (isCancelled) {
+                    if (inFlightBySession.get(request.sessionId) === entry) inFlightBySession.delete(request.sessionId);
+                    if (inFlightByRequest.get(request.requestId) === entry) inFlightByRequest.delete(request.requestId);
                     const record: StewardJudgmentRecord = {
                         id: randomUUID(),
                         sessionId: request.sessionId,
@@ -217,9 +238,11 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                         usage: observedUsage,
                     };
                     const saved = await store.appendJudgment(record, { recordUsage: true, markEvaluated: false });
-                    return { success: true, record: saved.record, stats: saved.stats, cancelled: true };
+                    return { success: true, revision: saved.revision, record: saved.record, stats: saved.stats, cancelled: true };
                 }
 
+                if (inFlightBySession.get(request.sessionId) === entry) inFlightBySession.delete(request.sessionId);
+                if (inFlightByRequest.get(request.requestId) === entry) inFlightByRequest.delete(request.requestId);
                 const code = safeJudgeErrorCode(judgeError);
                 const record: StewardJudgmentRecord = {
                     id: randomUUID(),
@@ -244,10 +267,10 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                     usage: observedUsage,
                 };
                 const saved = await store.appendJudgment(record, { recordUsage: true, markEvaluated: true });
-                return { success: true, record: saved.record, stats: saved.stats };
+                return { success: true, revision: saved.revision, record: saved.record, stats: saved.stats };
             }
 
-            // Re-verify live enable/mute/cancel state before emitting any suggestion (P2-4).
+            // Re-verify live enable/mute/cancel state before passing the commit point (P2-4, P2-5).
             const [liveConfig, liveMuted] = await Promise.all([
                 store.getConfig(),
                 store.isSessionMuted(request.sessionId),
@@ -255,6 +278,11 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
             if (disposed) {
                 return { success: true, record: null, cancelled: true };
             }
+            // Detach in-flight entry synchronously BEFORE persisting so any subsequent cancel RPC
+            // truthfully returns cancelled:false instead of contradicting a committed suggestion (P2-5).
+            if (inFlightBySession.get(request.sessionId) === entry) inFlightBySession.delete(request.sessionId);
+            if (inFlightByRequest.get(request.requestId) === entry) inFlightByRequest.delete(request.requestId);
+
             if (controller.signal.aborted || !liveConfig.enabled || liveMuted) {
                 const record: StewardJudgmentRecord = {
                     id: randomUUID(),
@@ -276,7 +304,7 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                     usage: run.usage,
                 };
                 const saved = await store.appendJudgment(record, { recordUsage: true, markEvaluated: false });
-                return { success: true, record: saved.record, stats: saved.stats, cancelled: true };
+                return { success: true, revision: saved.revision, record: saved.record, stats: saved.stats, cancelled: true };
             }
 
             const parsed = parseStewardJudgeOutput(run.text, request, relevantPrefs, { optionsOnly });
@@ -304,7 +332,7 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                 markEvaluated: true,
                 suggestedTurnSeq: parsed.outcome === 'suggested' ? turnSeq : undefined,
             });
-            return { success: true, record: saved.record, stats: saved.stats };
+            return { success: true, revision: saved.revision, record: saved.record, stats: saved.stats };
         } finally {
             if (inFlightBySession.get(request.sessionId) === entry) {
                 inFlightBySession.delete(request.sessionId);
@@ -354,6 +382,7 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                         const result = await store.recordOutcome(request.logId, request.outcome, now());
                         return {
                             success: true,
+                            revision: result.revision,
                             record: result.record,
                             stats: result.stats,
                             ...(result.memory ? { memory: result.memory } : {}),

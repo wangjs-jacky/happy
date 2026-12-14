@@ -59,11 +59,13 @@ rl.on('line', line => {
       hasAuth,
       emptyCwd: cwdFiles.length === 0,
       proxy: process.env.HTTPS_PROXY,
+      allProxy: process.env.ALL_PROXY,
     });
     console.log(JSON.stringify({ id: m.id, result: {} }));
     console.log(JSON.stringify({ method: 'thread/tokenUsage/updated', params: { tokenUsage: { last: { inputTokens: 1450, cachedInputTokens: 520, outputTokens: 61 } } } }));
     console.log(JSON.stringify({ method: 'item/agentMessage/delta', params: { delta: summary } }));
-    console.log(JSON.stringify({ method: 'turn/completed', params: { turn: { status: 'completed' } } }));
+    // Emit partial turn/completed usage omitting cachedInputTokens -> must NOT wipe 520 (P2-10)!
+    console.log(JSON.stringify({ method: 'turn/completed', params: { turn: { status: 'completed', usage: { inputTokens: 1450, outputTokens: 61 } } } }));
   }
 });
 `);
@@ -74,6 +76,7 @@ rl.on('line', line => {
                 PATH: process.env.PATH,
                 HTTP_PROXY: 'http://generic-proxy:8080',
                 HTTPS_PROXY: 'http://generic-proxy:8080',
+                ALL_PROXY: 'socks5://generic-all:1080',
                 HAPPY_CODEX_PROXY_URL: 'http://codex-dedicated:9090',
             },
         });
@@ -91,6 +94,7 @@ rl.on('line', line => {
             hasAuth: true,
             emptyCwd: true,
             proxy: 'http://codex-dedicated:9090',
+            allProxy: 'http://codex-dedicated:9090',
         });
         expect(result.actualModel).toBe('gpt-6.3-astra');
         expect(result.usage).toEqual({
@@ -113,6 +117,25 @@ rl.on('line', line => {
 `);
         const runner1 = createStewardJudgeRunner({ codexBinary: fakeUnsafeSandbox, codexHome: tmpdir() });
         await expect(runner1({
+            engine: 'codex',
+            model: 'gpt-6.3-astra',
+            effort: 'low',
+            systemPrompt: 'sys',
+            userPrompt: '{}',
+            signal: new AbortController().signal,
+        })).rejects.toThrow('permission-denied');
+
+        const fakeMissingProof = await makeFakeBinary(`
+const rl = require('node:readline').createInterface({ input: process.stdin });
+rl.on('line', line => {
+  const m = JSON.parse(line);
+  if (m.id == null) return;
+  if (m.method === 'initialize') console.log(JSON.stringify({ id: m.id, result: {} }));
+  if (m.method === 'thread/start') console.log(JSON.stringify({ id: m.id, result: { thread: { id: 't-1' } } }));
+});
+`);
+        const runnerMissing = createStewardJudgeRunner({ codexBinary: fakeMissingProof, codexHome: tmpdir() });
+        await expect(runnerMissing({
             engine: 'codex',
             model: 'gpt-6.3-astra',
             effort: 'low',
@@ -152,7 +175,7 @@ rl.on('line', line => {
   const m = JSON.parse(line);
   if (m.id == null) return;
   if (m.method === 'initialize') console.log(JSON.stringify({ id: m.id, result: {} }));
-  if (m.method === 'thread/start') console.log(JSON.stringify({ id: m.id, result: { thread: { id: 't-1' } } }));
+  if (m.method === 'thread/start') console.log(JSON.stringify({ id: m.id, result: { thread: { id: 't-1' }, sandbox: { type: 'readOnly' }, approvalPolicy: 'never' } }));
   if (m.method === 'turn/start') {
     // Emit completion WITHOUT sending turn/start RPC ACK, then exit immediately!
     console.log(JSON.stringify({ method: 'item/agentMessage/delta', params: { delta: '{"decision":"silent","summary":"fast"}' } }));
@@ -183,7 +206,7 @@ rl.on('line', line => {
   const m = JSON.parse(line);
   if (m.id == null) return;
   if (m.method === 'initialize') console.log(JSON.stringify({ id: m.id, result: {} }));
-  if (m.method === 'thread/start') console.log(JSON.stringify({ id: m.id, result: { thread: { id: 't-1' } } }));
+  if (m.method === 'thread/start') console.log(JSON.stringify({ id: m.id, result: { thread: { id: 't-1' }, sandbox: { type: 'readOnly' }, approvalPolicy: 'never' } }));
   if (m.method === 'turn/start') {
     console.log(JSON.stringify({ id: m.id, result: {} }));
     console.log(JSON.stringify({ method: 'thread/tokenUsage/updated', params: { tokenUsage: { last: { inputTokens: 777, outputTokens: 15 } } } }));
@@ -270,5 +293,49 @@ rl.on('line', () => {
             userPrompt: '{}',
             signal: new AbortController().signal,
         })).rejects.toThrow('tool-surface-not-empty');
+
+        // P1-2: Claude init missing permissionMode or tools/mcp_servers MUST reject fail-closed
+        const fakeMissingInitFields = await makeFakeBinary(`
+const rl = require('node:readline').createInterface({ input: process.stdin });
+rl.on('line', () => {
+  console.log(JSON.stringify({ type: 'system', subtype: 'init', model: 'claude-haiku-4-5' }));
+  console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: '{"decision":"silent"}' }));
+  process.exit(0);
+});
+`);
+        const missingRunner = createStewardJudgeRunner({ claudeBinary: fakeMissingInitFields });
+        await expect(missingRunner({
+            engine: 'claude',
+            model: 'claude-haiku-4-5',
+            effort: 'low',
+            systemPrompt: 'sys',
+            userPrompt: '{}',
+            signal: new AbortController().signal,
+        })).rejects.toThrow('tool-surface-not-empty');
+
+        // P2-9 + P2-10: JS Claude entrypoint spawns via node and merges stream_event usage with partial result usage
+        const jsDir = await makeTempDir('paws-steward-js-claude-');
+        const jsEntry = join(jsDir, 'cli.js');
+        await writeFile(jsEntry, `
+const rl = require('node:readline').createInterface({ input: process.stdin });
+rl.on('line', () => {
+  console.log(JSON.stringify({ type: 'system', subtype: 'init', model: 'claude-haiku-4-5', permissionMode: 'dontAsk', tools: [], mcp_servers: [] }));
+  console.log(JSON.stringify({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 610, cache_read_input_tokens: 180 } } } }));
+  console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '{"decision":"silent","summary":"js"}' } } }));
+  console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: { output_tokens: 22 } }));
+  process.exit(0);
+});
+`, 'utf8');
+        const jsRunner = createStewardJudgeRunner({ claudeBinary: jsEntry });
+        const jsRes = await jsRunner({
+            engine: 'claude',
+            model: 'claude-haiku-4-5',
+            effort: 'low',
+            systemPrompt: 'sys',
+            userPrompt: '{}',
+            signal: new AbortController().signal,
+        });
+        expect(jsRes.text).toBe('{"decision":"silent","summary":"js"}');
+        expect(jsRes.usage).toEqual({ inputTokens: 610, cachedInputTokens: 180, outputTokens: 22, reported: true });
     });
 });

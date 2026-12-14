@@ -91,6 +91,7 @@ export function applyStewardRecordUpdate(
     record: StewardJudgmentRecord,
     stats?: StewardUsageStats,
     memory?: StewardMemoryRule,
+    revision?: number,
 ): void {
     const key = cacheKey(machineId);
     const prev = cacheByMachine[key];
@@ -107,8 +108,13 @@ export function applyStewardRecordUpdate(
     const nextMemories = memory
         ? [memory, ...baseSnapshot.memories.filter(item => item.id !== memory.id)]
         : baseSnapshot.memories;
+    // Advance cached revision so an older in-flight get_state snapshot cannot clobber live updates (P2-4).
+    const nextRevision = typeof revision === 'number'
+        ? Math.max(baseSnapshot.revision, revision)
+        : baseSnapshot.revision;
     const nextSnapshot: StewardStateSnapshot = {
         ...baseSnapshot,
+        revision: nextRevision,
         recentLogs: upsertLog(baseSnapshot.recentLogs),
         memories: nextMemories,
         ...(stats ? { stats } : {}),

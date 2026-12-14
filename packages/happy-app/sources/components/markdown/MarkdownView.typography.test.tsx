@@ -332,6 +332,22 @@ describe('MarkdownView typography scope', () => {
         expect(renderer.root.findAllByProps({ testID: 'question-option-steward-badge-1' })).toHaveLength(1);
     });
 
+    it('includes optionIndex alongside responseKey when submitting a selected option (P2-12)', async () => {
+        const onOptionPress = vi.fn();
+        act(() => {
+            renderer = TestRenderer.create(
+                <MarkdownView markdown={QUESTION_MARKDOWN} optionKey="wire" onOptionPress={onOptionPress} />,
+            );
+        });
+        act(() => { renderer.root.findByProps({ testID: 'question-option-1' }).props.onPress(); });
+        await act(async () => { await renderer.root.findByProps({ testID: 'question-send' }).props.onPress(); });
+        expect(onOptionPress).toHaveBeenCalledWith({
+            title: '我选择',
+            responseKey: 'wire:1',
+            optionIndex: 1,
+        });
+    });
+
     it('opens an opted-in read-only document link in the existing workspace and reuses its tab', async () => {
         const controller = new FileWorkspaceController({
             root: '/work',

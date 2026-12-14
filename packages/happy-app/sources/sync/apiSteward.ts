@@ -63,12 +63,12 @@ function machineDaemonEpoch(machine: Machine): string {
     const daemonState = machine.daemonState && typeof machine.daemonState === 'object'
         ? (machine.daemonState as Record<string, unknown>)
         : null;
+    // Bind strictly to daemon process identity / CLI version (never noisy heartbeat versions) (P2-13).
     return JSON.stringify([
-        machine.metadataVersion,
-        machine.daemonStateVersion,
         daemonState?.pid ?? null,
         daemonState?.startedAt ?? null,
         machine.metadata?.happyCliVersion ?? null,
+        machine.metadata?.steward ?? null,
     ]);
 }
 
@@ -151,6 +151,16 @@ export async function stewardRpc(machineId: string, request: StewardRpcRequest):
         throw error;
     }
     if (owner() !== account) throw new Error('Account changed');
+    // RpcHandlerManager returns encrypted `{ error: 'Method not found' }` as a resolved object
+    // rather than throwing at the socket layer; detect and downgrade here too (P2-13).
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)
+        && !('success' in raw)
+        && typeof (raw as { error?: unknown }).error === 'string'
+        && isStewardUnsupportedError((raw as { error: string }).error)) {
+        unsupportedEpochByMachine.set(`${account}::${machineId}`, epoch);
+        emitCapabilityChange();
+        throw new StewardUnsupportedError();
+    }
     const parsed = StewardRpcResponseSchema.safeParse(raw);
     if (!parsed.success) throw new Error('Invalid steward response');
     if (!parsed.data.success) {
@@ -180,9 +190,9 @@ export async function setStewardSessionMute(machineId: string, sessionId: string
 export async function adviseSteward(
     machineId: string,
     payload: Omit<StewardAdviseRequest, 'action'>,
-): Promise<{ record: StewardJudgmentRecord | null; stats?: StewardUsageStats; cancelled?: boolean }> {
+): Promise<{ record: StewardJudgmentRecord | null; stats?: StewardUsageStats; cancelled?: boolean; revision?: number }> {
     const res = await stewardRpc(machineId, { action: 'advise', ...payload });
-    return { record: res.record ?? null, stats: res.stats, cancelled: res.cancelled };
+    return { record: res.record ?? null, stats: res.stats, cancelled: res.cancelled, revision: res.revision };
 }
 
 export async function cancelStewardAdvise(
@@ -197,9 +207,9 @@ export async function recordStewardOutcome(
     machineId: string,
     logId: string,
     outcome: 'accepted' | 'dismissed',
-): Promise<{ record: StewardJudgmentRecord | null; stats?: StewardUsageStats; memory?: StewardMemoryRule }> {
+): Promise<{ record: StewardJudgmentRecord | null; stats?: StewardUsageStats; memory?: StewardMemoryRule; revision?: number }> {
     const res = await stewardRpc(machineId, { action: 'record_outcome', logId, outcome });
-    return { record: res.record ?? null, stats: res.stats, memory: res.memory };
+    return { record: res.record ?? null, stats: res.stats, memory: res.memory, revision: res.revision };
 }
 
 export async function recordStewardFeedback(

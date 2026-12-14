@@ -48,6 +48,7 @@ export interface UseSessionStewardParams {
     messages: Message[];
     isFocused: boolean;
     isLoaded: boolean;
+    isTailVerified: boolean;
     isAtLatest: boolean;
     hasMoreNewer: boolean;
     isDisconnected: boolean;
@@ -203,6 +204,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         messages,
         isFocused,
         isLoaded,
+        isTailVerified,
         isAtLatest,
         hasMoreNewer,
         isDisconnected,
@@ -228,8 +230,9 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
     const recentLogs = cache?.sessionLogsById[sessionId] ?? cache?.snapshot.recentLogs.filter(l => l.sessionId === sessionId) ?? [];
 
     const [checking, setChecking] = React.useState(false);
+    // Key active suggestion/recommendation by stableTurnId so message reprojection never drops it (P2-2).
     const [activeRecord, setActiveRecord] = React.useState<{
-        messageId: string;
+        stableTurnId: string;
         record: StewardJudgmentRecord;
     } | null>(null);
 
@@ -309,11 +312,12 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
 
     const latestStableTurnId = summary.latestStableTurnId;
 
-    // Trigger lightweight background judgment ONLY on genuinely NEW completed replies at the live tail (P1-2, P2-1).
+    // Trigger lightweight background judgment ONLY on genuinely NEW completed replies
+    // AFTER initial server tail verification finishes (prevents cached-reopen double spend, P1-1).
     React.useEffect(() => {
-        if (!isLoaded || !isAtLatest || hasMoreNewer) return;
+        if (!isLoaded || !isTailVerified || !isAtLatest || hasMoreNewer) return;
 
-        // First observation of the loaded live tail captures baseline without spending tokens (reopen/reload/switch).
+        // First observation of the verified live tail captures baseline without spending tokens (reopen/reload/switch).
         // If opened while a reply is mid-stream, record a sentinel so that reply still advises once it finishes.
         if (baselineRef.current.sessionId !== sessionId || !baselineRef.current.captured) {
             baselineRef.current = {
@@ -335,17 +339,17 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         if (!config.enabled || sessionMuted) return;
 
         const currentInput = volatileInputRef.current;
-        const targetMessageId = currentInput.summary.latestAssistantId;
-        if (!targetMessageId || !currentInput.summary.recentMessages.length) return;
+        if (!currentInput.summary.latestStableTurnId || !currentInput.summary.recentMessages.length) return;
 
         const requestId = `stw-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         inFlightRequestIdRef.current = requestId;
         setChecking(true);
 
+        const targetStableTurnId = latestStableTurnId;
         void adviseSteward(machineId, {
             requestId,
             sessionId,
-            turnId: latestStableTurnId,
+            turnId: targetStableTurnId,
             currentAgent: currentInput.currentAgent || 'antigravity',
             availableAgents: currentInput.availableAgents,
             canOpenSideChat: currentInput.canOpenSideChat,
@@ -363,9 +367,9 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
             inFlightRequestIdRef.current = null;
             setChecking(false);
             if (result.record) {
-                applyStewardRecordUpdate(machineId, result.record, result.stats);
+                applyStewardRecordUpdate(machineId, result.record, result.stats, undefined, result.revision);
                 if (result.record.outcome === 'suggested' || result.record.outcome === 'option_recommended') {
-                    setActiveRecord({ messageId: targetMessageId, record: result.record });
+                    setActiveRecord({ stableTurnId: targetStableTurnId, record: result.record });
                 } else {
                     setActiveRecord(null);
                 }
@@ -389,6 +393,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         connectionReady,
         isFocused,
         isLoaded,
+        isTailVerified,
         isAtLatest,
         hasMoreNewer,
         isDisconnected,
@@ -432,7 +437,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
 
         void recordStewardOutcome(machineId, logId, 'accepted')
             .then(res => {
-                if (res.record) applyStewardRecordUpdate(machineId, res.record, res.stats, res.memory);
+                if (res.record) applyStewardRecordUpdate(machineId, res.record, res.stats, res.memory, res.revision);
             })
             .catch(() => undefined);
     }, [activeRecord, machineId, supported, onOpenSideChat, onPrefillPrompt]);
@@ -443,7 +448,7 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         if (!current || !machineId || !supported) return;
         void recordStewardOutcome(machineId, current.record.id, 'dismissed')
             .then(res => {
-                if (res.record) applyStewardRecordUpdate(machineId, res.record, res.stats, res.memory);
+                if (res.record) applyStewardRecordUpdate(machineId, res.record, res.stats, res.memory, res.revision);
             })
             .catch(() => undefined);
     }, [activeRecord, machineId, supported]);
@@ -452,16 +457,19 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
         const current = activeRecord;
         const rec = current?.record.optionRecommendation;
         if (!current || !rec) return;
-        // Ignore answers belonging to a different `<options>` group in the same message (P2-12).
-        if (rec.optionGroupKey && payload.responseKey && rec.optionGroupKey !== payload.responseKey) {
+        // Require exact responseKey match when optionGroupKey is set so another card (or missing key) never misattributes (P2-12).
+        if (rec.optionGroupKey && payload.responseKey !== rec.optionGroupKey) {
             return;
         }
-        const matched = rec.optionText.trim() === payload.answer.trim();
+        // When a specific option index was chosen, require BOTH index and text match so duplicate-label siblings never mis-accept (P2-12).
+        const matched = payload.optionIndex !== undefined
+            ? (payload.optionIndex === rec.optionIndex && rec.optionText.trim() === payload.answer.trim())
+            : rec.optionText.trim() === payload.answer.trim();
         setActiveRecord(null);
         if (!machineId || !supported) return;
         void recordStewardOutcome(machineId, current.record.id, matched ? 'accepted' : 'dismissed')
             .then(res => {
-                if (res.record) applyStewardRecordUpdate(machineId, res.record, res.stats, res.memory);
+                if (res.record) applyStewardRecordUpdate(machineId, res.record, res.stats, res.memory, res.revision);
             })
             .catch(() => undefined);
     }, [activeRecord, machineId, supported]);
@@ -498,20 +506,20 @@ export function useSessionSteward(params: UseSessionStewardParams): SessionStewa
     const activeSuggestion = React.useMemo(() => {
         if (!supported || !config.enabled || sessionMuted) return null;
         if (!activeRecord?.record.suggestion) return null;
-        if (activeRecord.messageId !== summary.latestAssistantId) return null;
+        if (activeRecord.stableTurnId !== summary.latestStableTurnId) return null;
         return activeRecord.record.suggestion;
-    }, [supported, config.enabled, sessionMuted, activeRecord, summary.latestAssistantId]);
+    }, [supported, config.enabled, sessionMuted, activeRecord, summary.latestStableTurnId]);
 
     const optionRecommendationForMessage = React.useMemo<ActiveStewardOptionRecommendation | null>(() => {
         if (!supported || !config.enabled || sessionMuted) return null;
         if (!activeRecord?.record.optionRecommendation) return null;
-        if (activeRecord.messageId !== summary.latestAssistantId) return null;
+        if (activeRecord.stableTurnId !== summary.latestStableTurnId) return null;
         return {
-            messageId: activeRecord.messageId,
+            stableTurnId: activeRecord.stableTurnId,
             recommendation: activeRecord.record.optionRecommendation,
             onOptionAnswered: notifyOptionAnswered,
         };
-    }, [supported, config.enabled, sessionMuted, activeRecord, summary.latestAssistantId, notifyOptionAnswered]);
+    }, [supported, config.enabled, sessionMuted, activeRecord, summary.latestStableTurnId, notifyOptionAnswered]);
 
     return {
         supported,

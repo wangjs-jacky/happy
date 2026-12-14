@@ -45,6 +45,7 @@ import type { StewardOptionRecommendation } from '@slopus/happy-wire';
 export type Option = {
     title: string;
     responseKey?: string;
+    optionIndex?: number;
 };
 
 export type MarkdownViewVariant = 'default' | 'foldedPrompt';
@@ -473,6 +474,7 @@ function RenderOptionsBlock(props: {
                 last={props.last}
                 onOptionPress={props.onOptionPress}
                 variant={props.variant}
+                responseKey={props.responseKey}
             />
         );
     }
@@ -513,7 +515,14 @@ function RenderQuestionOptions(props: {
         sendingRef.current = true;
         setSending(true);
         try {
-            await props.onOptionPress({ title: answer, ...(props.responseKey ? { responseKey: props.responseKey } : {}) });
+            const selectedIndex = customText.trim() ? undefined : (selected ?? undefined);
+            await props.onOptionPress({
+                title: answer,
+                ...(props.responseKey ? {
+                    responseKey: props.responseKey,
+                    ...(selectedIndex !== undefined ? { optionIndex: selectedIndex } : {}),
+                } : {}),
+            });
             setSubmitted({ status: 'answered', answer, updatedAt: Date.now() });
         } catch {
             // Keep the draft and selection available for retry.
@@ -660,6 +669,7 @@ function RenderImageStyleOptionsBlock(props: {
     last: boolean;
     onOptionPress: (option: Option) => void | Promise<void>;
     variant: MarkdownViewVariant;
+    responseKey?: string;
 }) {
     const typography = useMarkdownTypography();
     const [selectedIds, setSelectedIds] = React.useState<string[]>([]);
@@ -686,7 +696,10 @@ function RenderImageStyleOptionsBlock(props: {
 
     const submit = React.useCallback(() => {
         if (selectedStyles.length === 0) return;
-        void Promise.resolve(props.onOptionPress({ title: buildImageStyleContinuationPrompt(selectedStyles, { variantsPerStyle: drawCount }) }))
+        void Promise.resolve(props.onOptionPress({
+            title: buildImageStyleContinuationPrompt(selectedStyles, { variantsPerStyle: drawCount }),
+            ...(props.responseKey ? { responseKey: props.responseKey } : {}),
+        }))
             .catch(() => Modal.alert(t('common.error'), t('common.retry')));
     }, [drawCount, props, selectedStyles]);
 

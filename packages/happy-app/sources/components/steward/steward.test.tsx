@@ -21,6 +21,12 @@ const mockApi = vi.hoisted(() => ({
     isMachineStewardSupported: vi.fn((_machineId?: string | null) => true),
     findActiveStewardMachineId: vi.fn((preferred?: string | null) => preferred ?? 'm-a'),
     useStewardCapabilityVersion: vi.fn(() => 0),
+    adviseSteward: vi.fn(),
+    cancelStewardAdvise: vi.fn(async (..._args: any[]) => true),
+    recordStewardFeedback: vi.fn(),
+    recordStewardOutcome: vi.fn(),
+    setStewardSessionMute: vi.fn(),
+    wireIds: {} as Record<string, string>,
 }));
 
 const mockStorageState = vi.hoisted(() => ({
@@ -104,8 +110,8 @@ vi.mock('@/sync/storage', () => ({
 }));
 vi.mock('@/sync/sync', () => ({
     sync: {
-        getMessageWireId: () => null,
-        getMessageWireBlockKey: () => null,
+        getMessageWireId: (_sessionId: string, renderedId: string) => mockApi.wireIds[renderedId] ?? null,
+        getMessageWireBlockKey: () => 'text:0',
     },
 }));
 vi.mock('@/sync/apiSteward', () => ({
@@ -117,17 +123,23 @@ vi.mock('@/sync/apiSteward', () => ({
     isMachineStewardSupported: (machineId?: string | null) => mockApi.isMachineStewardSupported(machineId),
     findActiveStewardMachineId: (preferred?: string | null) => mockApi.findActiveStewardMachineId(preferred),
     useStewardCapabilityVersion: () => mockApi.useStewardCapabilityVersion(),
-    adviseSteward: vi.fn(),
-    cancelStewardAdvise: vi.fn(),
-    recordStewardFeedback: vi.fn(),
-    recordStewardOutcome: vi.fn(),
-    setStewardSessionMute: vi.fn(),
+    adviseSteward: (...args: any[]) => mockApi.adviseSteward(...args),
+    cancelStewardAdvise: (...args: any[]) => mockApi.cancelStewardAdvise(...args),
+    recordStewardFeedback: (...args: any[]) => mockApi.recordStewardFeedback(...args),
+    recordStewardOutcome: (...args: any[]) => mockApi.recordStewardOutcome(...args),
+    setStewardSessionMute: (...args: any[]) => mockApi.setStewardSessionMute(...args),
 }));
 
 import { StewardSuggestionCapsule } from './StewardSuggestionCapsule';
 import { StewardContextMenuSection } from './StewardContextMenuSection';
 import { StewardSettingsManager } from './StewardSettingsManager';
-import { buildConversationSummary, extractOptionGroupsFromMarkdown } from '@/hooks/useSessionSteward';
+import {
+    buildConversationSummary,
+    extractOptionGroupsFromMarkdown,
+    useSessionSteward,
+    type SessionStewardController,
+    type UseSessionStewardParams,
+} from '@/hooks/useSessionSteward';
 import {
     applyStewardRecordUpdate,
     applyStewardSnapshot,
@@ -158,6 +170,7 @@ beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     resetStewardStore();
     vi.clearAllMocks();
+    mockApi.wireIds = {};
 });
 
 afterEach(() => {
@@ -386,13 +399,19 @@ describe('stewardStore (P2-2)', () => {
             outcome: 'silent',
             summary: 'ok',
             usage: { inputTokens: 900, cachedInputTokens: 200, outputTokens: 25, reported: true },
-        });
+        }, undefined, undefined, 7);
+        expect(getStewardMachineCache('m-1')?.snapshot.revision).toBe(7);
+        expect(getStewardMachineCache('m-1')?.sessionLogsById['sess-a']).toHaveLength(1);
+
+        // P2-4: Stale get_state snapshot (revision 6 < 7) must NOT wipe live record update!
+        applyStewardSnapshot('m-1', makeSnapshot({ revision: 6, recentLogs: [] }), 'sess-a');
+        expect(getStewardMachineCache('m-1')?.snapshot.revision).toBe(7);
         expect(getStewardMachineCache('m-1')?.sessionLogsById['sess-a']).toHaveLength(1);
     });
 });
 
-describe('StewardSettingsManager (P1-4, P2-2, P2-10)', () => {
-    it('closes machine-A preference editor when switching to machine B and serializes rapid stepper clicks without dropping increments', async () => {
+describe('StewardSettingsManager (P1-4, P2-2, P2-3, P2-10, P2-15)', () => {
+    it('closes editor & resets dirty customModelDraft on machine switch and preserves monotonic stepper increments while writes resolve', async () => {
         const ruleA = {
             id: 'rule-a-1',
             key: 'k-a',
@@ -436,17 +455,20 @@ describe('StewardSettingsManager (P1-4, P2-2, P2-10)', () => {
 
         mockApi.fetchStewardState.mockImplementation(async (machineId: string) => (machineId === 'm-a' ? snapA : snapB));
         let rev = 2;
-        mockApi.updateStewardConfig.mockImplementation(async (_machineId: string, patch: any) => {
-            rev += 1;
-            return makeSnapshot({
-                revision: rev,
-                memories: [ruleA],
-                config: {
-                    ...DEFAULT_STEWARD_CONFIG,
-                    thresholds: { ...DEFAULT_STEWARD_CONFIG.thresholds, ...(patch.thresholds ?? {}) },
-                },
+        const deferredWrites: Array<() => void> = [];
+        mockApi.updateStewardConfig.mockImplementation((_machineId: string, patch: any) => new Promise(resolve => {
+            deferredWrites.push(() => {
+                rev += 1;
+                resolve(makeSnapshot({
+                    revision: rev,
+                    memories: [ruleA],
+                    config: {
+                        ...DEFAULT_STEWARD_CONFIG,
+                        thresholds: { ...DEFAULT_STEWARD_CONFIG.thresholds, ...(patch.thresholds ?? {}) },
+                    },
+                }));
             });
-        });
+        }));
 
         await act(async () => {
             renderer = TestRenderer.create(<StewardSettingsManager initialMachineId="m-a" />);
@@ -460,16 +482,36 @@ describe('StewardSettingsManager (P1-4, P2-2, P2-10)', () => {
         expect(tokenTexts[0]).toContain('"cached":"—"');
         expect(tokenTexts[0]).toContain('"output":"—"');
 
-        // P2-2: Two rapid stepper clicks on minTurns (2 -> 3 -> 4) must both queue with consecutive values!
+        // P2-3: Click + twice (2->3->4), resolve write #1 while write #2 is still queued, then click + again -> MUST send 5!
         await act(async () => {
             renderer!.root.findByProps({ testID: 'steward-minTurns-inc' }).props.onPress();
             renderer!.root.findByProps({ testID: 'steward-minTurns-inc' }).props.onPress();
+            await new Promise(resolve => setTimeout(resolve, 0));
+        });
+        expect(deferredWrites).toHaveLength(1);
+        await act(async () => {
+            deferredWrites.shift()?.();
+            await new Promise(resolve => setTimeout(resolve, 0));
+        });
+        expect(deferredWrites).toHaveLength(1);
+        await act(async () => {
+            renderer!.root.findByProps({ testID: 'steward-minTurns-inc' }).props.onPress();
+            await new Promise(resolve => setTimeout(resolve, 0));
+        });
+        await act(async () => {
+            while (deferredWrites.length > 0) {
+                deferredWrites.shift()?.();
+                await new Promise(resolve => setTimeout(resolve, 0));
+            }
         });
         expect(mockApi.updateStewardConfig).toHaveBeenNthCalledWith(1, 'm-a', { thresholds: { minTurns: 3 } });
         expect(mockApi.updateStewardConfig).toHaveBeenNthCalledWith(2, 'm-a', { thresholds: { minTurns: 4 } });
+        expect(mockApi.updateStewardConfig).toHaveBeenNthCalledWith(3, 'm-a', { thresholds: { minTurns: 5 } });
 
-        // P1-4: Open editor for Machine A's rule, then switch to Machine B -> editor MUST close immediately!
+        // P1-4 & P2-15: Edit rule A AND dirty customModelDraft on Machine A, then switch to Machine B (same model) ->
+        // BOTH editor closes AND customModelDraft resets back to Machine B's model!
         act(() => {
+            renderer!.root.findByProps({ testID: 'steward-custom-model-input' }).props.onChangeText('custom-only-on-a');
             renderer!.root.findByProps({ testID: 'steward-memory-edit-rule-a-1' }).props.onPress();
         });
         expect(renderer!.root.findAllByProps({ testID: 'steward-memory-editor' }).length).toBeGreaterThan(0);
@@ -478,5 +520,113 @@ describe('StewardSettingsManager (P1-4, P2-2, P2-10)', () => {
             renderer!.root.findByProps({ testID: 'steward-machine-m-b' }).props.onPress();
         });
         expect(renderer!.root.findAllByProps({ testID: 'steward-memory-editor' })).toHaveLength(0);
+        expect(renderer!.root.findByProps({ testID: 'steward-custom-model-input' }).props.value).toBe('gpt-6.3-astra');
+    });
+});
+
+describe('useSessionSteward (P1-1, P2-2, P2-12)', () => {
+    it('waits for verified tail before capturing baseline, survives message reprojection, and validates option responseKey + optionIndex', async () => {
+        mockApi.fetchStewardState.mockResolvedValue(makeSnapshot({ revision: 1 }));
+        mockApi.recordStewardOutcome.mockResolvedValue({ record: null, revision: 3 });
+
+        let latestController!: SessionStewardController;
+        function Harness(props: UseSessionStewardParams) {
+            latestController = useSessionSteward(props);
+            return null;
+        }
+
+        const msgA: Message = { kind: 'agent-text', id: 'local-a', localId: null, createdAt: 100, text: '缓存旧回复 A' };
+        const msgB: Message = { kind: 'agent-text', id: 'local-b', localId: null, createdAt: 200, text: '服务端已有回复 B' };
+        const msgC1: Message = {
+            kind: 'agent-text',
+            id: 'local-c-1',
+            localId: null,
+            createdAt: 300,
+            text: '最新回复 C\n\n<options>\n<option>同意</option>\n<option>同意</option>\n</options>',
+        };
+        const msgCReprojected: Message = { ...msgC1, id: 'local-c-reprojected' };
+        mockApi.wireIds = {
+            'local-a': 'wire-a',
+            'local-b': 'wire-b',
+            'local-c-1': 'wire-c',
+            'local-c-reprojected': 'wire-c',
+        };
+
+        const baseProps: UseSessionStewardParams = {
+            sessionId: 'sess-live',
+            machineId: 'm-a',
+            projectPath: '/repo/happy',
+            currentAgent: 'antigravity',
+            availableAgents: ['antigravity', 'codex'],
+            canOpenSideChat: false,
+            messages: [msgA],
+            isFocused: true,
+            isLoaded: true,
+            isTailVerified: false,
+            isAtLatest: true,
+            hasMoreNewer: false,
+            isDisconnected: false,
+            isTaskRunning: false,
+            isTurnCompleted: true,
+            hasDraft: () => false,
+            onPrefillPrompt: () => true,
+            onOpenSideChat: () => true,
+        };
+
+        // P1-1: Cached reopen shows msgA with isTailVerified=false, then server sync delivers existing msgB with isTailVerified=true -> ZERO advise calls!
+        await act(async () => {
+            renderer = TestRenderer.create(<Harness {...baseProps} />);
+        });
+        await act(async () => {
+            renderer!.update(<Harness {...baseProps} messages={[msgB, msgA]} isTailVerified={true} />);
+        });
+        expect(mockApi.adviseSteward).not.toHaveBeenCalled();
+
+        // Genuinely new live reply C arrives -> advise fires ONCE
+        const expectedGroupKey = `${JSON.stringify(['wire-c', 'text:0'])}:1`;
+        mockApi.adviseSteward.mockResolvedValueOnce({
+            revision: 2,
+            record: {
+                id: 'log-c',
+                sessionId: 'sess-live',
+                turnId: 'wire-c:text:0',
+                createdAt: 305,
+                durationMs: 200,
+                engine: 'codex',
+                model: 'gpt-6.3-astra',
+                effort: 'low',
+                outcome: 'option_recommended',
+                summary: '推荐第 2 个同意',
+                optionRecommendation: {
+                    optionGroupKey: expectedGroupKey,
+                    optionIndex: 1,
+                    optionText: '同意',
+                    basis: '偏好第 2 项',
+                },
+                usage: { inputTokens: 100, cachedInputTokens: 0, outputTokens: 10, reported: true },
+            },
+        });
+        await act(async () => {
+            renderer!.update(<Harness {...baseProps} messages={[msgC1, msgB, msgA]} isTailVerified={true} />);
+        });
+        expect(mockApi.adviseSteward).toHaveBeenCalledTimes(1);
+        expect(latestController.optionRecommendationForMessage?.stableTurnId).toBe('wire-c:text:0');
+
+        // P2-2: Message reprojection replaces random local msg.id ('local-c-1' -> 'local-c-reprojected') while wireId stays 'wire-c' -> recommendation SURVIVES!
+        await act(async () => {
+            renderer!.update(<Harness {...baseProps} messages={[msgCReprojected, msgB, msgA]} isTailVerified={true} />);
+        });
+        expect(latestController.optionRecommendationForMessage?.stableTurnId).toBe('wire-c:text:0');
+
+        // P2-12: Missing responseKey is ignored (does not falsely dismiss/accept); duplicate-label wrong optionIndex (0 !== 1) records 'dismissed'!
+        await act(async () => {
+            latestController.notifyOptionAnswered({ answer: '同意' });
+        });
+        expect(mockApi.recordStewardOutcome).not.toHaveBeenCalled();
+
+        await act(async () => {
+            latestController.notifyOptionAnswered({ answer: '同意', responseKey: expectedGroupKey, optionIndex: 0 });
+        });
+        expect(mockApi.recordStewardOutcome).toHaveBeenCalledWith('m-a', 'log-c', 'dismissed');
     });
 });
