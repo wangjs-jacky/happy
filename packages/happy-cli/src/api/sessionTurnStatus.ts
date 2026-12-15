@@ -45,6 +45,11 @@ export function applyPersistedTurnStatus(
     }
   }
 
+  if (next.status !== 'running') {
+    const { liveActivity: _liveActivity, ...rest } = state;
+    return { ...rest, turnStatus: next };
+  }
+
   return { ...state, turnStatus: next };
 }
 
@@ -81,10 +86,10 @@ export function recordDelegationHandoffs(
 
 /** A newly started CLI is authoritative that an inherited running flag is stale. */
 export function clearStaleRunningTurnStatus(state: AgentState): AgentState {
-  if (state.turnStatus?.status !== 'running') {
+  if (state.turnStatus?.status !== 'running' && !state.liveActivity) {
     return state;
   }
-  const { turnStatus: _turnStatus, ...rest } = state;
+  const { turnStatus: _turnStatus, liveActivity: _liveActivity, ...rest } = state;
   return rest;
 }
 

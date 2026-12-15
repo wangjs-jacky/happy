@@ -23,7 +23,7 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { basename, join } from 'node:path'
 import { io, Socket } from 'socket.io-client'
-import { AgentState, ClientToServerEvents, FileEventMessage, FileEventMessageSchema, Metadata, ServerToClientEvents, Session, Update, UserMessage, UserMessageSchema, Usage } from './types'
+import { AgentState, ClientToServerEvents, FileEventMessage, FileEventMessageSchema, type LiveActivity, type LiveActivityPhase, Metadata, ServerToClientEvents, Session, Update, UserMessage, UserMessageSchema, Usage } from './types'
 import { decodeBase64, decryptBlob, encryptBlob, decrypt, encodeBase64, encrypt } from './encryption';
 import { requestAttachmentUpload, uploadEncryptedBlob, uploadMediaFile } from './attachmentUpload';
 import { openAttachmentDownload } from './attachmentDownload';
@@ -51,6 +51,12 @@ import type { PendingAttachment } from '@/utils/MessageQueue2';
 import axios from 'axios';
 import { resolveMediaArtifact } from './mediaArtifact';
 import { applyPersistedTurnStatus, clearStaleRunningTurnStatus, recordDelegationHandoffs } from './sessionTurnStatus';
+import { SessionLiveActivityTracker } from './sessionLiveActivity';
+import {
+    interruptActiveCommand,
+    type CommandInterruptContext,
+    type InterruptCommandResponse,
+} from '@/utils/interruptActiveCommand';
 import { compactAgentState } from './agentStateBudget';
 import type { WorkerSessionStartupLifecycle } from './sessionStartupTrace';
 import { publishPreviewWorkspace } from '@/previews/previewApi';
@@ -226,6 +232,8 @@ export class ApiSessionClient extends EventEmitter {
     });
     private readonly sendSync: InvalidateSync;
     private readonly receiveSync: InvalidateSync;
+    private readonly liveActivityTracker: SessionLiveActivityTracker;
+    private commandInterruptProvider: (() => CommandInterruptContext | null) | null = null;
 
     constructor(token: string, session: Session, startupLifecycle?: WorkerSessionStartupLifecycle, artifactIdentity?: Uint8Array) {
         super()
@@ -253,6 +261,9 @@ export class ApiSessionClient extends EventEmitter {
         });
         this.sendSync = new InvalidateSync(() => this.flushOutbox());
         this.receiveSync = new InvalidateSync(() => this.fetchMessages());
+        this.liveActivityTracker = new SessionLiveActivityTracker({
+            onPublish: (activity) => this.publishLiveActivity(activity),
+        });
 
         // Initialize RPC handler manager
         this.rpcHandlerManager = new RpcHandlerManager({
@@ -260,6 +271,9 @@ export class ApiSessionClient extends EventEmitter {
             encryptionKey: this.encryptionKey,
             encryptionVariant: this.encryptionVariant,
             logger: (msg, data) => logger.debug(msg, data)
+        });
+        this.rpcHandlerManager.registerHandler('interrupt-command', async (input: unknown): Promise<InterruptCommandResponse> => {
+            return this.handleInterruptCommandRpc(input);
         });
         this.portableContextStore = new PortableContextStore({
             directory: join(configuration.happyHomeDir, PORTABLE_CONTEXT_DIRECTORY_NAME), sessionId: this.sessionId,
@@ -1122,10 +1136,96 @@ export class ApiSessionClient extends EventEmitter {
 
     /** Best-effort encrypted preview; never enqueue or replay across disconnects. */
     sendSessionTextDelta(event: SessionTextDelta): void {
+        if (SessionTextDeltaSchema.safeParse(event).success) {
+            this.liveActivityTracker.observeTextDelta(event);
+        }
         if (!this.socket.connected || !SessionTextDeltaSchema.safeParse(event).success) return;
         const ciphertext = encodeBase64(encrypt(this.encryptionKey, this.encryptionVariant, event));
         if (ciphertext.length > SESSION_STREAM_MAX_CIPHERTEXT_LENGTH) return;
         this.socket.volatile.emit('session-stream', { sid: this.sessionId, content: { t: 'encrypted', c: ciphertext } });
+    }
+
+    registerCommandInterruptProvider(provider: (() => CommandInterruptContext | null) | null): void {
+        this.commandInterruptProvider = provider;
+    }
+
+    noteLiveActivityProgress(opts?: { phase?: LiveActivityPhase; toolCallId?: string }): void {
+        this.liveActivityTracker.noteProgress(opts);
+    }
+
+    pauseLiveActivityStallTimers(): () => void {
+        return this.liveActivityTracker.pauseStallTimers();
+    }
+
+    private publishLiveActivity(activity: LiveActivity): void {
+        if (this.isClosing) return;
+        void this.updateAgentState(currentState => {
+            if (currentState.turnStatus?.status !== 'running') {
+                return currentState;
+            }
+            if (activity.turnId && currentState.turnStatus?.turnId && currentState.turnStatus.turnId !== activity.turnId) {
+                return currentState;
+            }
+            return { ...currentState, liveActivity: activity };
+        });
+    }
+
+    private async handleInterruptCommandRpc(input: unknown): Promise<InterruptCommandResponse> {
+        const parsed = z.object({
+            turnId: z.string().min(1).max(256).optional(),
+            toolCallId: z.string().min(1).max(256).optional(),
+            signal: z.enum(['SIGINT', 'SIGTERM']).optional(),
+        }).safeParse(input ?? {});
+        if (!parsed.success) {
+            return {
+                ok: false,
+                code: 'not_interruptible',
+                message: 'Invalid interrupt-command request parameters.',
+            };
+        }
+        const request = parsed.data;
+        if (!this.liveActivityTracker.isActive) {
+            return {
+                ok: false,
+                code: 'no_active_turn',
+                message: 'No active turn is running in this session.',
+            };
+        }
+        if (request.turnId && this.liveActivityTracker.currentTurnId && request.turnId !== this.liveActivityTracker.currentTurnId) {
+            return {
+                ok: false,
+                code: 'turn_changed',
+                message: 'The active turn has changed since this action was triggered.',
+            };
+        }
+        if (request.toolCallId && !this.liveActivityTracker.hasActiveTool(request.toolCallId)) {
+            return {
+                ok: false,
+                code: 'tool_changed',
+                message: 'The targeted command has already finished or changed.',
+            };
+        }
+        const target = this.liveActivityTracker.getActiveInterruptibleCommand(request.toolCallId);
+        if (!target) {
+            return {
+                ok: false,
+                code: 'not_interruptible',
+                message: 'No interruptible local shell command is currently running.',
+            };
+        }
+        const context = this.commandInterruptProvider?.() ?? null;
+        if (!context) {
+            return {
+                ok: false,
+                code: 'no_agent_process',
+                message: 'This session runner does not expose a local command process tree.',
+            };
+        }
+        return interruptActiveCommand(
+            { ...context, sessionPath: context.sessionPath ?? this.metadata?.path },
+            target,
+            request.signal ?? 'SIGINT',
+        );
     }
 
     sendCodexMessage(body: any) {
@@ -1170,7 +1270,8 @@ export class ApiSessionClient extends EventEmitter {
                 this.activeRootLocalIds = envelope.ev.localIds ?? [];
                 for (const localId of envelope.ev.localIds ?? []) this.pendingUserInputIds.delete(localId);
                 this.hasObservedRootTurnLifecycle = true;
-                this.persistTurnStatus('running', envelope.time, envelope.turn);
+                const initialActivity = this.liveActivityTracker.startTurn(envelope.turn);
+                this.persistTurnStatus('running', envelope.time, envelope.turn, undefined, initialActivity);
             } else if (envelope.ev.t === 'turn-end') {
                 const inputs = this.activeRootTurnId === envelope.turn ? this.activeRootLocalIds : undefined;
                 if (this.activeRootTurnId === envelope.turn) {
@@ -1178,7 +1279,10 @@ export class ApiSessionClient extends EventEmitter {
                     this.activeRootLocalIds = [];
                 }
                 this.hasObservedRootTurnLifecycle = true;
+                this.liveActivityTracker.endTurn(envelope.turn);
                 this.persistTurnStatus(envelope.ev.status, envelope.time, envelope.turn, inputs);
+            } else {
+                this.liveActivityTracker.observeEnvelope(envelope);
             }
         }
     }
@@ -1342,12 +1446,16 @@ export class ApiSessionClient extends EventEmitter {
         updatedAt: number,
         turnId?: string,
         rootInputs?: readonly string[],
+        initialActivity?: LiveActivity,
     ): Promise<void> {
         const tasks = this.metadata?.delegationV2?.tasks ?? this.metadata?.delegatedTasks;
         return this.updateAgentState(currentState => {
-            const next = applyPersistedTurnStatus(currentState, {
+            let next = applyPersistedTurnStatus(currentState, {
                 status, updatedAt, ...(turnId ? { turnId } : {}),
             });
+            if (next !== currentState && status === 'running' && initialActivity) {
+                next = { ...next, liveActivity: initialActivity };
+            }
             if (next === currentState || !rootInputs || !tasks) return next;
             const start = currentState.turnStatus;
             return recordDelegationHandoffs(next, this.sessionId, tasks,
@@ -1778,8 +1886,10 @@ export class ApiSessionClient extends EventEmitter {
                     const observed = this.agentState ?? updated;
                     if (this.metadata?.motionProjectLinks?.length) this.motionActivityEnabled = true;
                     if (this.motionActivityEnabled) this.motionActivity.report(motionActivityIsBusy(observed));
-                    this.scheduledRunTracker.waitingForInput(Object.keys(this.agentState?.requests ?? {}).length > 0, this.agentState?.turnStatus?.turnId);
-                    this.delegationReporter?.waitingForInput(Object.keys(this.agentState?.requests ?? {}).length > 0, this.activeRootTurnId);
+                    const waitingForPermissions = Object.keys(this.agentState?.requests ?? {}).length > 0;
+                    this.liveActivityTracker.setWaitingForPermissions(waitingForPermissions);
+                    this.scheduledRunTracker.waitingForInput(waitingForPermissions, this.agentState?.turnStatus?.turnId);
+                    this.delegationReporter?.waitingForInput(waitingForPermissions, this.activeRootTurnId);
                 } else if (answer.result === 'version-mismatch') {
                     if (answer.version > this.agentStateVersion) {
                         this.agentStateVersion = answer.version;
@@ -1850,6 +1960,7 @@ export class ApiSessionClient extends EventEmitter {
         // Closing the socket emits disconnect too. Make closure terminal before
         // asynchronous cleanup so neither that event nor a queued retry reopens it.
         this.isClosing = true;
+        this.liveActivityTracker.dispose();
         this.stopSmartReconnect();
         this.portableContextEnabled = false;
         await this.portableContextStore.dispose();

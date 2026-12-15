@@ -232,4 +232,12 @@ describe('DreamSkin desktop theme', () => {
         expect(desktopSkinBackgroundPosition('firefly')).toBe('8% 50%');
         expect(desktopSkinBackgroundPosition('dreamskin')).toBe('50% 50%');
     });
+
+    it.each(['caramelLight', 'caramelDark', 'ginghamLight', 'ginghamDark', 'sakuraDark'] as const)(
+        'provides WCAG-readable semantic status.warning contrast in %s', (name) => {
+            const { colors } = appThemes[name];
+            expect(colors.status.warning).toBeTruthy();
+            expect(contrastRatio(colors.status.warning, colors.surface)).toBeGreaterThanOrEqual(4.5);
+        },
+    );
 });

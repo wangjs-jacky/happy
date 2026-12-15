@@ -27,6 +27,7 @@ function plural({ count, one, few, many }: { count: number; one: string; few: st
  * Must match the exact structure of the English translations
  */
 export const ru: TranslationStructure = {
+    liveActivity: projectGoalsBase.liveActivity,
     motionWorkbench: {
         ...projectGoalsBase.motionWorkbench,
         title: "Видеоредактор",

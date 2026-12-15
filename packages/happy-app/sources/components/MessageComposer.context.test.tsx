@@ -518,4 +518,56 @@ describe('MessageComposer unified context entry', () => {
         expect(String(onPersistedDraftChange.mock.calls.at(-1)?.[0])).toContain('\u0000paws-literal-draft-v1:');
     });
 
+    it('renders single-line live status in place and exposes the interrupt-command button only when provided', () => {
+        const onInterrupt = vi.fn();
+        act(() => {
+            renderer = TestRenderer.create(
+                <MessageComposer
+                    mode="session"
+                    initialValue=""
+                    placeholder="Message"
+                    onSend={vi.fn()}
+                    connectionStatus={{
+                        text: '运行命令: pnpm test · 刚刚有进展',
+                        color: '#C77D3E',
+                        dotColor: '#C77D3E',
+                        isPulsing: true,
+                    }}
+                />,
+            );
+        });
+        const statusNode = renderer.root.findByProps({ testID: 'composer-connection-status-text' });
+        expect(statusNode.props.children).toBe('运行命令: pnpm test · 刚刚有进展');
+        expect(statusNode.props.numberOfLines).toBe(1);
+        expect(renderer.root.findAllByProps({ testID: 'composer-interrupt-command-button' })).toHaveLength(0);
+
+        act(() => {
+            renderer.update(
+                <MessageComposer
+                    mode="session"
+                    initialValue=""
+                    placeholder="Message"
+                    onSend={vi.fn()}
+                    connectionStatus={{
+                        text: '可能卡住: pnpm test · 12m 无进展',
+                        color: '#B45309',
+                        dotColor: '#B45309',
+                        isPulsing: false,
+                        action: {
+                            label: '仅停当前命令',
+                            onPress: onInterrupt,
+                            testID: 'composer-interrupt-command-button',
+                        },
+                    }}
+                />,
+            );
+        });
+        const btn = renderer.root.findByProps({ testID: 'composer-interrupt-command-button' });
+        expect(btn.props.accessibilityRole).toBe('button');
+        act(() => {
+            btn.props.onPress();
+        });
+        expect(onInterrupt).toHaveBeenCalledTimes(1);
+    });
+
 });

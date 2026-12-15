@@ -89,7 +89,7 @@ import { useComposerPrediction, type ComposerPredictionSource } from '@/hooks/us
 import { useImagePicker } from '@/hooks/useImagePicker';
 import { useGlobalKeyboard } from '@/hooks/useGlobalKeyboard';
 import { gitStatusSync } from '@/sync/gitStatusSync';
-import { sessionAbort, sessionRefreshModels } from '@/sync/ops';
+import { sessionAbort, sessionInterruptCommand, sessionRefreshModels } from '@/sync/ops';
 import { imageViewer } from '@/sync/imageViewer';
 import { Modal } from '@/modal';
 import { storage, useIsDataReady, useLocalSetting, useLocalSettingMutable, useMachine, useSessionMessages, useSessionUsage, useSetting, useSettingUpdater, useSocketStatus } from '@/sync/storage';
@@ -132,6 +132,7 @@ import { prefetchPierreDiff } from '@/components/diff/PierreDiffView';
 import { GitFileStatus } from '@/sync/gitStatusFiles';
 import { useOverlayNav } from '@/-session/sessionOverlayNav';
 import { formatPathRelativeToHome, getResumeCommandBlock, getSessionName, useSessionStatus } from '@/utils/sessionUtils';
+import { useLiveActivityTick } from '@/utils/sessionLiveActivity';
 import { useSessionQuickActions } from '@/hooks/useSessionQuickActions';
 import { useSessionTaskPermission } from '@/hooks/useSessionTaskPermission';
 import { useSessionWorkingDirectory } from '@/hooks/useSessionWorkingDirectory';
@@ -220,7 +221,11 @@ function SessionHeaderTitle({
     const choosingTagRef = React.useRef(false);
     const { renameSessionToTitle, renamingSession } = useSessionQuickActions(session);
     const isSyncingResults = useSessionResultSyncing(session.id);
-    const sessionStatus = useSessionStatus(session, isSyncingResults);
+    const hasRunningLiveActivity = session.presence === 'online'
+        && Boolean(session.agentState?.liveActivity)
+        && (session.thinking === true || session.agentState?.turnStatus?.status === 'running');
+    const headerLiveNow = useLiveActivityTick(hasRunningLiveActivity);
+    const sessionStatus = useSessionStatus(session, isSyncingResults, headerLiveNow);
 
     React.useEffect(() => {
         if (!editingRef.current) {
@@ -3349,7 +3354,11 @@ function SessionViewLoaded({
     const shouldShowCliWarning = isCliOutdated && !isAcknowledged;
 
     const isSyncingResults = useSessionResultSyncing(session.id, true);
-    const sessionStatus = useSessionStatus(session, isSyncingResults);
+    const hasRunningLiveActivity = session.presence === 'online'
+        && Boolean(session.agentState?.liveActivity)
+        && (session.thinking === true || session.agentState?.turnStatus?.status === 'running');
+    const liveActivityNow = useLiveActivityTick(hasRunningLiveActivity);
+    const sessionStatus = useSessionStatus(session, isSyncingResults, liveActivityNow);
     const sessionUsage = useSessionUsage(sessionId);
     const alwaysShowContextSize = useSetting('alwaysShowContextSize');
     const agentDefaultOverrides = useSetting('agentDefaultOverrides');
@@ -3759,6 +3768,69 @@ function SessionViewLoaded({
         return sessionAbort(sessionId);
     }, [sessionId]);
 
+    const [interruptingCommand, setInterruptingCommand] = React.useState(false);
+    const interruptTarget = sessionStatus.interruptCommandTarget ?? null;
+
+    const handleInterruptCommand = React.useCallback(async () => {
+        if (!interruptTarget || interruptingCommand) return;
+        const confirmed = await Modal.confirm(
+            t('liveActivity.interruptConfirmTitle'),
+            t('liveActivity.interruptConfirmMessage', { command: interruptTarget.label }),
+            {
+                confirmText: t('liveActivity.interruptConfirmButton'),
+                cancelText: t('common.cancel'),
+                destructive: false,
+            },
+        );
+        if (!confirmed) return;
+
+        setInterruptingCommand(true);
+        try {
+            const result = await sessionInterruptCommand(sessionId, {
+                turnId: interruptTarget.turnId,
+                toolCallId: interruptTarget.toolCallId,
+                signal: 'SIGINT',
+            });
+            if (result.ok) {
+                if (!result.exited) {
+                    const escalate = await Modal.confirm(
+                        t('liveActivity.interruptEscalateTitle'),
+                        t('liveActivity.interruptEscalateMessage', { command: result.commandPreview || interruptTarget.label }),
+                        {
+                            confirmText: t('liveActivity.interruptEscalateButton'),
+                            cancelText: t('common.cancel'),
+                            destructive: true,
+                        },
+                    );
+                    if (escalate) {
+                        const escalated = await sessionInterruptCommand(sessionId, {
+                            turnId: interruptTarget.turnId,
+                            toolCallId: interruptTarget.toolCallId,
+                            signal: 'SIGTERM',
+                        });
+                        if (!escalated.ok && escalated.code !== 'tool_changed' && escalated.code !== 'turn_changed' && escalated.code !== 'no_active_turn') {
+                            Modal.alert(t('common.error'), escalated.message || t('liveActivity.interruptResultFailed'));
+                        }
+                    }
+                }
+                return;
+            }
+            if (result.code === 'tool_changed' || result.code === 'turn_changed' || result.code === 'no_active_turn') {
+                Modal.alert(t('liveActivity.interruptConfirmTitle'), t('liveActivity.interruptResultAlreadyEnded'));
+            } else if (result.code === 'ambiguous_process') {
+                Modal.alert(t('common.error'), t('liveActivity.interruptResultAmbiguous'));
+            } else if (result.code === 'no_matching_process' || result.code === 'no_agent_process' || result.code === 'not_interruptible') {
+                Modal.alert(t('common.error'), t('liveActivity.interruptResultNotFound'));
+            } else {
+                Modal.alert(t('common.error'), result.message || t('liveActivity.interruptResultFailed'));
+            }
+        } catch (error) {
+            Modal.alert(t('common.error'), error instanceof Error ? error.message : t('liveActivity.interruptResultFailed'));
+        } finally {
+            setInterruptingCommand(false);
+        }
+    }, [interruptTarget, interruptingCommand, sessionId]);
+
     const handleAutocompleteSuggestions = React.useCallback((query: string) => (
         getSuggestions(sessionId, query, { flavor: session.metadata?.flavor ?? null })
     ), [sessionId, session.metadata?.flavor]);
@@ -3769,11 +3841,29 @@ function SessionViewLoaded({
     );
 
     const connectionStatus = React.useMemo(() => ({
-        text: sessionStatus.statusText,
+        text: sessionStatus.detailStatusText ?? sessionStatus.statusText,
         color: sessionStatus.statusColor,
         dotColor: sessionStatus.statusDotColor,
         isPulsing: sessionStatus.isPulsing,
-    }), [sessionStatus.statusText, sessionStatus.statusColor, sessionStatus.statusDotColor, sessionStatus.isPulsing]);
+        ...(interruptTarget ? {
+            action: {
+                label: interruptingCommand ? t('liveActivity.interruptingCommand') : t('liveActivity.interruptCommand'),
+                onPress: () => { void handleInterruptCommand(); },
+                disabled: interruptingCommand,
+                testID: 'composer-interrupt-command-button',
+                accessibilityLabel: `${t('liveActivity.interruptCommand')}: ${interruptTarget.label}`,
+            },
+        } : {}),
+    }), [
+        handleInterruptCommand,
+        interruptTarget,
+        interruptingCommand,
+        sessionStatus.detailStatusText,
+        sessionStatus.isPulsing,
+        sessionStatus.statusColor,
+        sessionStatus.statusDotColor,
+        sessionStatus.statusText,
+    ]);
 
     const usageData = React.useMemo(() => {
         const source = sessionUsage ?? session.latestUsage;

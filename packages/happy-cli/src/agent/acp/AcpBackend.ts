@@ -541,6 +541,11 @@ export class AcpBackend implements AgentBackend {
   private listeners: AgentMessageHandler[] = [];
   private process: ChildProcess | null = null;
   private connection: ClientSideConnection | null = null;
+
+  /** PID of the spawned ACP agent subprocess, if currently running. */
+  get childPid(): number | undefined {
+    return this.process?.pid;
+  }
   private acpSessionId: string | null = null;
   private disposed = false;
   private acceptsImages = false;

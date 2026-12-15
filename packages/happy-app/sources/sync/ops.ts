@@ -969,6 +969,51 @@ export async function sessionAbort(sessionId: string): Promise<void> {
     });
 }
 
+export type SessionInterruptCommandRequest = {
+    turnId?: string;
+    toolCallId?: string;
+    signal?: 'SIGINT' | 'SIGTERM';
+};
+
+export type SessionInterruptCommandResponse =
+    | {
+        ok: true;
+        signal: 'SIGINT' | 'SIGTERM';
+        targetPid: number;
+        terminatedPids: number[];
+        commandPreview: string;
+        exited: boolean;
+    }
+    | {
+        ok: false;
+        code:
+            | 'no_active_turn'
+            | 'turn_changed'
+            | 'tool_changed'
+            | 'not_interruptible'
+            | 'no_agent_process'
+            | 'no_matching_process'
+            | 'ambiguous_process'
+            | 'unsupported_platform'
+            | 'signal_failed';
+        message: string;
+    };
+
+/**
+ * Interrupt only the currently active local shell command inside a running session,
+ * preserving workspace edits and letting the agent continue the turn.
+ */
+export async function sessionInterruptCommand(
+    sessionId: string,
+    params: SessionInterruptCommandRequest = {},
+): Promise<SessionInterruptCommandResponse> {
+    return apiSocket.sessionRPC<SessionInterruptCommandResponse, SessionInterruptCommandRequest>(
+        sessionId,
+        'interrupt-command',
+        params,
+    );
+}
+
 /** Append guidance to the active Codex turn, retaining its turn identity. */
 export async function sessionSteer(sessionId: string, request: {
     text: string; expectedTurnId: string; clientMessageId: string;

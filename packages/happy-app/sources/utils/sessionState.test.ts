@@ -263,3 +263,60 @@ describe('delegated work and main-agent availability', () => {
             delegationHandoffs: [{ taskId: 'r', version: 2, received: true }] }) }).state).toBe('completed');
     });
 });
+
+describe('useSessionStatus liveActivity and stall handling', () => {
+    it('surfaces detailed liveActivity, switches to warning color, stops pulsing on stalled, and exposes interrupt target', () => {
+        const t0 = 10_000_000;
+        const stalledSession = {
+            id: 'live-stalled-1',
+            activeAt: t0,
+            presence: 'online',
+            thinking: true,
+            agentState: AgentStateSchema.parse({
+                turnStatus: { status: 'running', updatedAt: t0, turnId: 'turn-live' },
+                liveActivity: {
+                    turnId: 'turn-live',
+                    phase: 'running_command',
+                    label: 'pnpm test',
+                    toolCallId: 'call-cmd',
+                    toolName: 'run_command',
+                    interruptible: true,
+                    phaseStartedAt: t0,
+                    lastProgressAt: t0,
+                    reportedAt: t0 + 10 * 60_000,
+                    stallState: 'stalled',
+                },
+            }),
+        } as Parameters<typeof useSessionStatus>[0];
+
+        const status = useSessionStatus(stalledSession, false, t0 + 10 * 60_000);
+        expect(status.state).toBe('running');
+        expect(status.stallLevel).toBe('stalled');
+        expect(status.isPulsing).toBe(false);
+        expect(status.statusColor).toBe('orange');
+        expect(status.detailStatusText).toContain('pnpm test');
+        expect(status.interruptCommandTarget).toEqual({
+            turnId: 'turn-live',
+            toolCallId: 'call-cmd',
+            label: 'pnpm test',
+        });
+    });
+
+    it('keeps legacy sessions without liveActivity showing the generic running label without interrupt target', () => {
+        const legacySession = {
+            id: 'legacy-running-1',
+            activeAt: 1,
+            presence: 'online',
+            thinking: true,
+            agentState: { turnStatus: { status: 'running', updatedAt: 1 } },
+        } as Parameters<typeof useSessionStatus>[0];
+
+        const status = useSessionStatus(legacySession);
+        expect(status.state).toBe('running');
+        expect(status.statusText).toBe('status.running');
+        expect(status.detailStatusText).toBe('status.running');
+        expect(status.stallLevel).toBe('none');
+        expect(status.interruptCommandTarget).toBeNull();
+        expect(status.isPulsing).toBe(true);
+    });
+});

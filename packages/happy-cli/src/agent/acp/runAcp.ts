@@ -1003,6 +1003,7 @@ export async function runAcp(opts: {
   let bindInputHandlers: (() => void) | undefined;
   let bindPermissionModeHandler: (() => void) | undefined;
   let bindDelegationHandlers: (() => void) | undefined;
+  let bindCommandInterruptProvider: (() => void) | undefined;
   let unbindPermissionMetadata: (() => void) | undefined;
   let archivedBinder: ReturnType<typeof createSessionArchivedBinder> | undefined;
   const { session: initialSession, reconnectionHandle } = setupOfflineReconnection({
@@ -1020,6 +1021,7 @@ export async function runAcp(opts: {
       }
       bindPermissionModeHandler?.();
       bindDelegationHandlers?.();
+      bindCommandInterruptProvider?.();
       archivedBinder?.bind();
     },
   });
@@ -1165,7 +1167,12 @@ export async function runAcp(opts: {
     if (opts.agentName !== 'antigravity' || delegatedLaunch || session.getMetadata?.()?.delegatedTask
       || shouldExit || !root?.watchdog || root.cancelled
       || !root.turnId || session.getCurrentRootTurnId?.() !== root.turnId) return () => {};
-    return root.watchdog.pause();
+    const resumeWatchdog = root.watchdog.pause();
+    const resumeLiveActivity = session.pauseLiveActivityStallTimers?.();
+    return () => {
+      resumeWatchdog();
+      resumeLiveActivity?.();
+    };
   };
 
   const stopRunnerFromBackendStatus = (status: 'error' | 'stopped', detail?: string) => {
@@ -1528,7 +1535,22 @@ export async function runAcp(opts: {
 
     const envelopes = sessionManager.mapMessage(msg);
     // The mapper already filters repeated plan snapshots.
-    if (msg.type !== 'event' || msg.name !== 'plan' || envelopes.length) activeRoot?.watchdog?.observe(msg);
+    if (msg.type !== 'event' || msg.name !== 'plan' || envelopes.length) {
+      activeRoot?.watchdog?.observe(msg);
+      if (msg.type === 'event' && msg.name === 'tool_progress') {
+        const toolCallId = (msg.payload as { toolCallId?: unknown } | null)?.toolCallId;
+        if (typeof toolCallId === 'string' && toolCallId) {
+          session.noteLiveActivityProgress?.({ toolCallId });
+        }
+      } else if (msg.type === 'event' && msg.name === 'thinking') {
+        const text = typeof msg.payload === 'string' ? msg.payload : (msg.payload as { text?: unknown } | null)?.text;
+        if (typeof text === 'string' && text) {
+          session.noteLiveActivityProgress?.({ phase: 'thinking' });
+        }
+      } else if (msg.type === 'event' && msg.name === 'plan' && envelopes.length > 0) {
+        session.noteLiveActivityProgress?.();
+      }
+    }
     sendEnvelopes(envelopes);
   };
 
@@ -1671,6 +1693,14 @@ export async function runAcp(opts: {
   }
 
   session.rpcHandlerManager.registerHandler('abort', handleAbort);
+  bindCommandInterruptProvider = () => {
+    session.registerCommandInterruptProvider?.(() => ({
+      agentPid: backend.childPid,
+      sharedParent: false,
+      sessionPath: session.getMetadata()?.path ?? metadata.path,
+    }));
+  };
+  bindCommandInterruptProvider();
   bindPermissionModeHandler = () => {
     unbindPermissionMetadata?.();
     if (opts.agentName !== 'antigravity') return;
@@ -1957,10 +1987,23 @@ export async function runAcp(opts: {
         activeRoot = null;
         continue;
       }
+      const isDelegatedSession = Boolean(delegatedLaunch || session.getMetadata?.()?.delegatedTask);
       const watchdog = createTurnWatchdog(tool => {
+        if (!isDelegatedSession && root.promptStarted) {
+          // Interactive sessions surface stall warnings through structured
+          // `agentState.liveActivity` rather than spamming chat transcripts.
+          return;
+        }
         const subject = tool ? `${agentDisplayName} (${tool})` : agentDisplayName;
         session.sendSessionEvent({ type: 'message', message: `${subject} 已有 2 分钟没有新进展。可检查执行设备上的权限弹窗，或点击停止。连续 5 分钟无进展将自动停止。` });
       }, () => {
+        if (!isDelegatedSession && root.promptStarted) {
+          // Never auto-abort an interactive user turn on inactivity: a long
+          // build/test or a single stuck watch command can be inspected or
+          // interrupted individually via `interrupt-command` without losing the turn.
+          logger.debug(`[${opts.agentName}] Interactive turn inactive past 5m; keeping turn alive for liveActivity stall UI / targeted command interrupt`);
+          return;
+        }
         root.stalled = true;
         session.sendSessionEvent({ type: 'message', message: `${agentDisplayName} 连续 5 分钟没有新进展，正在停止本轮任务。` });
         void handleAbort().catch(error => watchdog.interrupt(error));

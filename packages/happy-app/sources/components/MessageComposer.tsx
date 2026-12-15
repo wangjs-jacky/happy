@@ -101,6 +101,14 @@ interface MessageComposerProps {
         color: string;
         dotColor: string;
         isPulsing?: boolean;
+        /** Conditional inline action rendered on the right of the existing status row (e.g. stop stuck command). */
+        action?: {
+            label: string;
+            onPress: () => void;
+            disabled?: boolean;
+            testID?: string;
+            accessibilityLabel?: string;
+        };
         cliStatus?: {
             claude: boolean | null;
             codex: boolean | null;
@@ -376,6 +384,8 @@ type StatusRowProps = {
 
 const AgentInputStatusRow = React.memo(function AgentInputStatusRow(p: StatusRowProps) {
     const { theme } = useUnistyles();
+    const [actionHovered, setActionHovered] = React.useState(false);
+    const [actionFocused, setActionFocused] = React.useState(false);
     if (!p.connectionStatus && !p.contextWarning) {
         return null;
     }
@@ -387,21 +397,28 @@ const AgentInputStatusRow = React.memo(function AgentInputStatusRow(p: StatusRow
             paddingHorizontal: 16,
             paddingBottom: 4,
             minHeight: 20,
+            gap: 8,
         }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, gap: 11 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, minWidth: 0, gap: 11 }}>
                 {p.connectionStatus && (
                     <>
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 1, minWidth: 0 }}>
                             <StatusDot
                                 color={p.connectionStatus.dotColor}
                                 isPulsing={p.connectionStatus.isPulsing}
                                 size={6}
                             />
-                            <Text style={{
-                                fontSize: 11,
-                                color: p.connectionStatus.color,
-                                ...Typography.default()
-                            }}>
+                            <Text
+                                numberOfLines={1}
+                                ellipsizeMode="tail"
+                                testID="composer-connection-status-text"
+                                style={{
+                                    fontSize: 11,
+                                    color: p.connectionStatus.color,
+                                    flexShrink: 1,
+                                    ...Typography.default()
+                                }}
+                            >
                                 {p.connectionStatus.text}
                             </Text>
                         </View>
@@ -480,16 +497,63 @@ const AgentInputStatusRow = React.memo(function AgentInputStatusRow(p: StatusRow
                     </>
                 )}
                 {p.contextWarning && (
-                    <Text style={{
-                        fontSize: 11,
-                        color: p.contextWarning.color,
-                        marginLeft: p.connectionStatus ? 8 : 0,
-                        ...Typography.default()
-                    }}>
+                    <Text
+                        numberOfLines={1}
+                        style={{
+                            fontSize: 11,
+                            color: p.contextWarning.color,
+                            marginLeft: p.connectionStatus ? 8 : 0,
+                            flexShrink: 0,
+                            ...Typography.default()
+                        }}
+                    >
                         {p.connectionStatus ? '• ' : ''}{p.contextWarning.text}
                     </Text>
                 )}
             </View>
+            {p.connectionStatus?.action && (
+                <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={p.connectionStatus.action.accessibilityLabel ?? p.connectionStatus.action.label}
+                    accessibilityState={{ disabled: Boolean(p.connectionStatus.action.disabled) }}
+                    disabled={Boolean(p.connectionStatus.action.disabled)}
+                    focusable={!p.connectionStatus.action.disabled}
+                    hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                    onBlur={() => setActionFocused(false)}
+                    onFocus={() => setActionFocused(true)}
+                    onHoverIn={() => setActionHovered(true)}
+                    onHoverOut={() => setActionHovered(false)}
+                    onPress={p.connectionStatus.action.onPress}
+                    testID={p.connectionStatus.action.testID ?? 'composer-status-action'}
+                    style={({ pressed }) => ({
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        paddingHorizontal: 8,
+                        paddingVertical: 2,
+                        borderRadius: 999,
+                        borderWidth: 1,
+                        borderColor: actionFocused
+                            ? theme.colors.textLink
+                            : (theme.colors.box?.warning?.border ?? theme.colors.status?.warning ?? theme.colors.divider),
+                        backgroundColor: (pressed || actionHovered)
+                            ? theme.colors.surfacePressed
+                            : (theme.colors.box?.warning?.background ?? theme.colors.surface),
+                        opacity: p.connectionStatus?.action?.disabled ? 0.55 : 1,
+                        flexShrink: 0,
+                    })}
+                >
+                    <Text
+                        numberOfLines={1}
+                        style={{
+                            fontSize: 11,
+                            color: theme.colors.status?.warning ?? theme.colors.box?.warning?.text ?? theme.colors.text,
+                            ...Typography.default('semiBold'),
+                        }}
+                    >
+                        {p.connectionStatus.action.label}
+                    </Text>
+                </Pressable>
+            )}
         </View>
     );
 });

@@ -143,10 +143,18 @@ export interface SessionRowData {
     completedTodosCount: number;
     totalTodosCount: number;
     hasUnread: boolean;
+    liveActivityPhase?: NonNullable<Session['agentState']>['liveActivity'] extends infer L ? L extends { phase: infer P } ? P : never : never;
+    liveActivityLabel?: string;
+    liveActivityLastProgressAt?: number;
+    liveActivityReportedAt?: number;
+    liveActivityStallState?: 'warning' | 'stalled';
 }
 
 export function buildSessionRowData(session: ConversationSessionProjection, unreadSessionIds?: Set<string>): SessionRowData {
     const resolved = resolveSessionState(session);
+    const liveActivity = resolved.state === 'running' && resolved.isConnected
+        ? session.agentState?.liveActivity
+        : undefined;
 
     return {
         id: session.id,
@@ -175,6 +183,13 @@ export function buildSessionRowData(session: ConversationSessionProjection, unre
         completedTodosCount: session.todos?.filter(todo => todo.status === 'completed').length ?? 0,
         totalTodosCount: session.todos?.length ?? 0,
         hasUnread: (session.conversationSessionIds ?? [session.id]).some(id => unreadSessionIds?.has(id) === true),
+        ...(liveActivity ? {
+            liveActivityPhase: liveActivity.phase,
+            ...(liveActivity.label ? { liveActivityLabel: liveActivity.label } : {}),
+            liveActivityLastProgressAt: liveActivity.lastProgressAt,
+            liveActivityReportedAt: liveActivity.reportedAt,
+            ...(liveActivity.stallState ? { liveActivityStallState: liveActivity.stallState } : {}),
+        } : {}),
     };
 }
 

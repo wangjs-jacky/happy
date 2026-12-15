@@ -31,22 +31,43 @@ import { ProjectSectionHeader } from './ProjectSectionHeader';
 import { partitionSessionsByPinnedOrder, sortSessionsForList } from '@/utils/sessionPinning';
 import { isSidebarGroupExpanded, setSidebarGroupExpanded } from '@/utils/sidebarGroupExpansion';
 
-const STATUS_CONFIG = {
-    idle: { color: '#6B7280', dotColor: '#9CA3AF', isPulsing: false },
-    running: { color: '#007AFF', dotColor: '#007AFF', isPulsing: true },
-    permission_required: { color: '#FF9500', dotColor: '#FF9500', isPulsing: true },
-    failed: { color: '#FF3B30', dotColor: '#FF3B30', isPulsing: false },
-    completed: { color: '#34C759', dotColor: '#34C759', isPulsing: false },
-};
+function statusConfig(
+    state: SessionState,
+    colors: ReturnType<typeof useUnistyles>['theme']['colors'],
+    stallState?: 'warning' | 'stalled',
+) {
+    const warningColor = colors.status?.warning ?? colors.box?.warning?.text ?? colors.permission?.bypass ?? colors.accent;
+    const connectedColor = colors.status?.connected ?? colors.success ?? colors.accent;
+    const errorColor = colors.status?.error ?? colors.textDestructive ?? colors.accent;
+    const idleColor = colors.textSecondary ?? colors.status?.disconnected ?? colors.accent;
+    const idleDotColor = colors.status?.disconnected ?? idleColor;
 
-function statusConfig(state: SessionState, colors: ReturnType<typeof useUnistyles>['theme']['colors']) {
+    if (state === 'running' && stallState) {
+        return {
+            color: warningColor,
+            dotColor: warningColor,
+            isPulsing: stallState !== 'stalled',
+        };
+    }
     if (state === 'waiting_review' || state === 'waiting_delegation') {
         return { color: colors.accent, dotColor: colors.accent, isPulsing: true };
     }
     if (state === 'delegation_input') {
-        return { color: colors.permission.bypass, dotColor: colors.permission.bypass, isPulsing: true };
+        const bypassColor = colors.permission?.bypass ?? warningColor;
+        return { color: bypassColor, dotColor: bypassColor, isPulsing: true };
     }
-    return STATUS_CONFIG[state];
+    switch (state) {
+        case 'idle':
+            return { color: idleColor, dotColor: idleDotColor, isPulsing: false };
+        case 'running':
+            return { color: colors.textLink ?? colors.accent, dotColor: colors.textLink ?? colors.accent, isPulsing: true };
+        case 'permission_required':
+            return { color: warningColor, dotColor: warningColor, isPulsing: true };
+        case 'failed':
+            return { color: errorColor, dotColor: errorColor, isPulsing: false };
+        case 'completed':
+            return { color: connectedColor, dotColor: connectedColor, isPulsing: false };
+    }
 }
 
 function isPrioritySession(session: SessionRowData) {
@@ -237,7 +258,7 @@ export function useActiveSessionListItems({
                 const activitySession = selectedSession ?? projectGroup.sessions.find((candidate) => (
                     isPrioritySession(candidate) || candidate.hasUnread
                 ));
-                const config = activitySession && statusConfig(activitySession.state, theme.colors);
+                const config = activitySession && statusConfig(activitySession.state, theme.colors, activitySession.liveActivityStallState);
                 const activity = activitySession && config ? {
                     color: activitySession.hasUnread && activitySession.state === 'idle'
                         ? theme.colors.accent : config.dotColor,
@@ -446,7 +467,7 @@ export const CompactSessionRow = React.memo(({ nested = false, onOrganize, sessi
     }, [selected]);
     const disclosure = useSessionRowDisclosure(session.name);
     const presentation = useSessionRowPresentation(session);
-    const baseStatus = statusConfig(session.state, theme.colors);
+    const baseStatus = statusConfig(session.state, theme.colors, session.liveActivityStallState);
     const status = session.hasUnread
         ? { ...baseStatus, dotColor: theme.colors.accent, isPulsing: false }
         : baseStatus;
@@ -577,7 +598,7 @@ export const CompactSessionRow = React.memo(({ nested = false, onOrganize, sessi
         >
             <View style={[styles.sessionContentColumn, showLocation && styles.sessionContentByTime]}>
                 <Pressable
-                    accessibilityLabel={`${session.name}, ${reminder ? reminder + ', ' : ''}${getSessionStateLabel(session.state)}${session.isConnected ? '' : `, ${t('status.disconnected')}`}`}
+                    accessibilityLabel={`${session.name}, ${reminder ? reminder + ', ' : ''}${presentation.status}`}
                     accessibilityRole="button"
                     accessibilityState={{ selected: !!selected }}
                     aria-current={selected ? 'page' : undefined}

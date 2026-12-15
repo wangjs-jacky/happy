@@ -656,7 +656,10 @@ export async function runCodex(opts: {
                 permissionHandler.updateSession(newSession);
             }
             rebindMcpAppRpcHandlersOnSessionSwap(mcpAppRpcHandlers, newSession);
-            if (client) newSession.rpcHandlerManager.registerHandler<CodexSteerRequest, CodexSteerResponse>('steer', steerHandler);
+            if (client) {
+                newSession.rpcHandlerManager.registerHandler<CodexSteerRequest, CodexSteerResponse>('steer', steerHandler);
+                newSession.registerCommandInterruptProvider?.(() => client.commandInterruptContext);
+            }
             if (asyncQuestionHandler) newSession.rpcHandlerManager.registerHandler('codex-async-question', asyncQuestionHandler);
             if (refreshModelsHandler) newSession.rpcHandlerManager.registerHandler('refreshModels', refreshModelsHandler);
             if (delegationPreparation) newSession.rpcHandlerManager.registerHandler('delegation-prepare', delegationPreparation.prepare);
@@ -1182,6 +1185,7 @@ export async function runCodex(opts: {
 
     // Register abort handler
     session.rpcHandlerManager.registerHandler('abort', async () => handleAbort());
+    session.registerCommandInterruptProvider?.(() => client.commandInterruptContext);
     delegationAbortHandler = createCodexDelegationAbortHandler({
         binding: () => session.getMetadata()?.delegatedTask,
         removeQueued: localId => messageQueue.removeByLocalId(localId),

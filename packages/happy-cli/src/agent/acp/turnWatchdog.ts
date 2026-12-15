@@ -1,12 +1,23 @@
 import type { AgentMessage } from '@/agent/core';
 import { createPausableDeadline } from './pausableDeadline';
 
-const WARNING_MS = 2 * 60_000;
-const INACTIVITY_MS = 5 * 60_000;
+const DEFAULT_WARNING_MS = 2 * 60_000;
+const DEFAULT_INACTIVITY_MS = 5 * 60_000;
 const CANCEL_GRACE_MS = 15_000;
 
+export type TurnWatchdogOptions = {
+  warningMs?: number;
+  inactivityMs?: number;
+};
+
 /** A native prompt can stay pending after tools or the text stream report idle. */
-export function createTurnWatchdog(onWarning: (tool?: string) => void, onStall: () => void) {
+export function createTurnWatchdog(
+  onWarning: (tool?: string) => void,
+  onStall: () => void,
+  options?: TurnWatchdogOptions,
+) {
+  const warningMs = options?.warningMs ?? DEFAULT_WARNING_MS;
+  const inactivityMs = options?.inactivityMs ?? DEFAULT_INACTIVITY_MS;
   const tools = new Map<string, string>();
   let rejectWait!: (error: Error) => void;
   const interrupted = new Promise<never>((_, reject) => { rejectWait = reject; });
@@ -16,8 +27,8 @@ export function createTurnWatchdog(onWarning: (tool?: string) => void, onStall: 
     rejectWait(error);
   }
   let grace: ReturnType<typeof setTimeout> | undefined;
-  const warning = createPausableDeadline(WARNING_MS, () => onWarning(tools.values().next().value));
-  const stall = createPausableDeadline(INACTIVITY_MS, onStall);
+  const warning = createPausableDeadline(warningMs, () => onWarning(tools.values().next().value));
+  const stall = createPausableDeadline(inactivityMs, onStall);
 
   function pause() {
     const resumeWarning = warning.pause();

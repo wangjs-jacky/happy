@@ -18,6 +18,34 @@ function plural({ count, singular, plural }: { count: number; singular: string; 
 }
 
 export const zhHant: TranslationStructure = {
+    liveActivity: {
+        thinking: '思考中',
+        responding: '回覆中',
+        runningCommand: '執行命令',
+        runningTool: '執行工具',
+        possibleStall: '可能卡住',
+        progressJustNow: '剛剛有進展',
+        progressMinutesAgo: ({ count }: { count: number }) => `${count} 分鐘前有進展`,
+        progressHoursAgo: ({ count }: { count: number }) => `${count} 小時前有進展`,
+        noProgressCompact: ({ duration }: { duration: string }) => `${duration} 無進展`,
+        durationMinutes: ({ count }: { count: number }) => `${count}m`,
+        durationHours: ({ count }: { count: number }) => `${count}h`,
+        durationHoursMinutes: ({ hours, minutes }: { hours: number; minutes: number }) => `${hours}h ${minutes}m`,
+        interruptCommand: '僅停目前命令',
+        interruptingCommand: '正在停止命令…',
+        interruptConfirmTitle: '僅停止目前命令',
+        interruptConfirmMessage: ({ command }: { command: string }) =>
+            `將僅向以下執行中的命令發送中斷訊號（Ctrl+C）：\n\n${command}\n\n保留現有檔案修改，原工作階段會自動繼續執行，不影響其他工作階段。`,
+        interruptConfirmButton: '僅停目前命令',
+        interruptEscalateTitle: '命令未回應中斷訊號',
+        interruptEscalateMessage: ({ command }: { command: string }) =>
+            `該命令仍在執行：\n\n${command}\n\n是否僅向該命令發送 SIGTERM 強制結束？仍會保留現有修改並讓原工作階段繼續。`,
+        interruptEscalateButton: '強制結束該命令',
+        interruptResultAlreadyEnded: '該命令已經自行結束，無需停止。',
+        interruptResultAmbiguous: '共享執行器內偵測到多個符合的命令，為保護其他工作階段已拒絕操作。請檢查或改用停止整輪。',
+        interruptResultNotFound: '未找到仍在執行的目標命令子行程，可能已結束或不在本機命令行程樹內。',
+        interruptResultFailed: '停止目前命令失敗，請重試或改用停止整輪。',
+    },
     motionWorkbench: {
         ...projectGoalsBase.motionWorkbench,
         library: "剪輯",

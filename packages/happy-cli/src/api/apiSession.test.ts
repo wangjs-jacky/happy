@@ -2570,4 +2570,61 @@ describe('ApiSessionClient v3 messages API migration', () => {
 
         await client.close();
     });
+
+    it('publishes liveActivity on turn-start/tool-call-start, enforces interrupt-command turn/tool guards, and clears liveActivity on turn-end', async () => {
+        const client = new ApiSessionClient('fake-token', session);
+        mockAxiosPost.mockResolvedValue({ data: { messages: [] } });
+        let version = 0;
+        const savedStates: AgentState[] = [];
+        mockSocket.emitWithAck.mockImplementation(async (event: string, payload: any) => {
+            if (event !== 'update-state') return { result: 'error' };
+            version += 1;
+            const decoded = decrypt(session.encryptionKey, session.encryptionVariant, decodeBase64(payload.agentState)) as AgentState;
+            savedStates.push(decoded);
+            return { result: 'success', version, agentState: payload.agentState };
+        });
+
+        // 1. Start turn -> piggybacks initial thinking liveActivity on the turn-start update-state call.
+        client.sendSessionProtocolMessage({
+            id: 'live-start', time: 1000, role: 'agent', turn: 'turn-live-1', ev: { t: 'turn-start' },
+        });
+        await waitForCheck(() => expect(savedStates).toHaveLength(1));
+        expect(savedStates[0].liveActivity).toMatchObject({
+            turnId: 'turn-live-1',
+            phase: 'thinking',
+        });
+
+        // 2. Active shell command -> populates interruptible liveActivity after debounce.
+        client.sendSessionProtocolMessage({
+            id: 'live-cmd', time: 1010, role: 'agent', turn: 'turn-live-1',
+            ev: { t: 'tool-call-start', call: 'cmd-1', name: 'run_command', title: 'run_command', description: '', args: { CommandLine: 'pnpm test' } },
+        });
+        await waitForCheck(() => expect(savedStates.at(-1)?.liveActivity?.phase).toBe('running_command'));
+        expect(savedStates.at(-1)?.liveActivity).toMatchObject({
+            turnId: 'turn-live-1',
+            phase: 'running_command',
+            label: 'pnpm test',
+            toolCallId: 'cmd-1',
+            interruptible: true,
+        });
+
+        // 3. Stale turnId / toolCallId / missing provider guards on interrupt-command RPC.
+        const handler = (client.rpcHandlerManager.registerHandler as any).mock.calls.find(
+            ([name]: [string]) => name === 'interrupt-command',
+        )?.[1] as (input: unknown) => Promise<any>;
+        expect(handler).toBeTypeOf('function');
+        expect(await handler({ turnId: 'wrong-turn', toolCallId: 'cmd-1' })).toMatchObject({ ok: false, code: 'turn_changed' });
+        expect(await handler({ turnId: 'turn-live-1', toolCallId: 'wrong-tool' })).toMatchObject({ ok: false, code: 'tool_changed' });
+        expect(await handler({ turnId: 'turn-live-1', toolCallId: 'cmd-1' })).toMatchObject({ ok: false, code: 'no_agent_process' });
+
+        // 4. End turn -> clears liveActivity cleanly.
+        client.sendSessionProtocolMessage({
+            id: 'live-end', time: 2000, role: 'agent', turn: 'turn-live-1', ev: { t: 'turn-end', status: 'completed' },
+        });
+        await waitForCheck(() => expect(savedStates.at(-1)?.turnStatus?.status).toBe('completed'));
+        expect(savedStates.at(-1)?.liveActivity).toBeUndefined();
+        expect(await handler({ turnId: 'turn-live-1', toolCallId: 'cmd-1' })).toMatchObject({ ok: false, code: 'no_active_turn' });
+
+        await client.close();
+    });
 });

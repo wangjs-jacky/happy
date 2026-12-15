@@ -166,6 +166,32 @@ const AcpPermissionOptionSchema = z.object({
     kind: z.enum(['allow_once', 'allow_always', 'reject_once', 'reject_always']),
 });
 
+export const LiveActivityPhaseSchema = z.enum([
+    'thinking',
+    'responding',
+    'running_command',
+    'running_tool',
+]);
+export type LiveActivityPhase = z.infer<typeof LiveActivityPhaseSchema>;
+
+export const LiveActivityStallStateSchema = z.enum(['warning', 'stalled']);
+export type LiveActivityStallState = z.infer<typeof LiveActivityStallStateSchema>;
+
+export const LiveActivitySchema = z.object({
+    turnId: z.string().optional(),
+    phase: LiveActivityPhaseSchema,
+    label: z.string().optional(),
+    toolCallId: z.string().optional(),
+    toolName: z.string().optional(),
+    interruptible: z.boolean().optional(),
+    phaseStartedAt: z.number(),
+    lastProgressAt: z.number(),
+    reportedAt: z.number(),
+    stallState: LiveActivityStallStateSchema.optional(),
+    activeToolCount: z.number().int().positive().optional(),
+});
+export type LiveActivity = z.infer<typeof LiveActivitySchema>;
+
 export const AgentStateSchema = z.object({
     claudeThinking: z.boolean().optional(),
     controlledByUser: z.boolean().nullish(),
@@ -178,6 +204,7 @@ export const AgentStateSchema = z.object({
         updatedAt: z.number(),
         turnId: z.string().optional(),
     }).optional(),
+    liveActivity: LiveActivitySchema.optional(),
     requests: z.record(z.string(), z.object({
         tool: z.string(),
         arguments: z.any(),

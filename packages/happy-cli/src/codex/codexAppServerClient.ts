@@ -730,6 +730,22 @@ export class CodexAppServerClient {
     /** Native transport process identity, used to keep an orphaned writer excluded after worker death. */
     get artifactWriterPid(): number | undefined { return this.connection.type === 'spawn' ? this.process?.pid : undefined; }
 
+    /** Command-interruption targeting context (dedicated subprocess vs shared app-server socket). */
+    get commandInterruptContext(): { agentPid?: number; sharedSocketPath?: string; sharedParent: boolean; sessionPath?: string } {
+        if (this.connection.type === 'spawn') {
+            return {
+                agentPid: this.process?.pid,
+                sharedParent: false,
+                sessionPath: this.workingDirectory,
+            };
+        }
+        return {
+            sharedSocketPath: this.connection.socketPath,
+            sharedParent: true,
+            sessionPath: this.workingDirectory,
+        };
+    }
+
     private emitRawTurnCompletion(
         turnId: string | null,
         status: string | null,

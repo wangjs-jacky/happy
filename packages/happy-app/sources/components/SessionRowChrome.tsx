@@ -11,6 +11,7 @@ import { SessionActionsAnchor, SessionActionsPopover } from '@/components/Sessio
 import { SessionRowData, useMachine, useSession } from '@/sync/storage';
 import { t } from '@/text';
 import { formatLastSeen } from '@/utils/sessionUtils';
+import { resolveLiveActivityDisplay, useLiveActivityTick } from '@/utils/sessionLiveActivity';
 import {
     buildSessionRowPresentation,
     isSessionTitleOverflowing,
@@ -144,24 +145,40 @@ export function useSessionRowDisclosure(title: string) {
 export function useSessionRowPresentation(session: SessionRowData): SessionRowPresentation {
     const machine = useMachine(session.machineId ?? '');
     const machineName = machine?.metadata?.displayName || machine?.metadata?.host || null;
+    const hasLiveActivity = session.state === 'running' && session.isConnected && Boolean(session.liveActivityPhase);
+    const liveNow = useLiveActivityTick(hasLiveActivity, 30_000);
 
-    return React.useMemo(() => buildSessionRowPresentation(session, machineName, {
-        disconnected: t('status.disconnected'),
-        remoteLocation: (name) => t('sessionInfo.sessionRowRemoteLocation', { name }),
-        unknownLocation: t('sessionInfo.sessionRowUnknownLocation'),
-        unknownAgent: t('sessionInfo.sessionRowUnknownAgent'),
-        status: {
-            idle: t('status.idle'),
-            running: t('status.running'),
-            waiting_review: t('status.waitingReview'),
-            waiting_delegation: t('status.waitingDelegation'),
-            delegation_input: t('status.delegationInput'),
-            permission_required: t('status.permissionRequired'),
-            failed: t('status.failed'),
-            completed: t('status.completed'),
-        },
-        relativeTime: (timestamp) => formatLastSeen(timestamp, false),
-    }), [machineName, session]);
+    return React.useMemo(() => {
+        const liveDisplay = hasLiveActivity && session.liveActivityPhase
+            ? resolveLiveActivityDisplay({
+                phase: session.liveActivityPhase,
+                ...(session.liveActivityLabel ? { label: session.liveActivityLabel } : {}),
+                phaseStartedAt: session.liveActivityLastProgressAt ?? liveNow,
+                lastProgressAt: session.liveActivityLastProgressAt ?? liveNow,
+                reportedAt: session.liveActivityReportedAt ?? liveNow,
+                ...(session.liveActivityStallState ? { stallState: session.liveActivityStallState } : {}),
+            }, { nowLocal: liveNow })
+            : null;
+
+        return buildSessionRowPresentation(session, machineName, {
+            disconnected: t('status.disconnected'),
+            remoteLocation: (name) => t('sessionInfo.sessionRowRemoteLocation', { name }),
+            unknownLocation: t('sessionInfo.sessionRowUnknownLocation'),
+            unknownAgent: t('sessionInfo.sessionRowUnknownAgent'),
+            status: {
+                idle: t('status.idle'),
+                running: t('status.running'),
+                waiting_review: t('status.waitingReview'),
+                waiting_delegation: t('status.waitingDelegation'),
+                delegation_input: t('status.delegationInput'),
+                permission_required: t('status.permissionRequired'),
+                failed: t('status.failed'),
+                completed: t('status.completed'),
+            },
+            ...(liveDisplay ? { liveStatus: liveDisplay.compactText } : {}),
+            relativeTime: (timestamp) => formatLastSeen(timestamp, false),
+        });
+    }, [hasLiveActivity, liveNow, machineName, session]);
 }
 
 export const SessionRowLocation = React.memo(function SessionRowLocation({
