@@ -6640,8 +6640,13 @@ class Sync {
 
         // Process activity updates through smart debounce accumulator
         if (updateData.type === 'activity') {
-            // console.log('adding activity update ' + updateData.id);
-            this.activityAccumulator.addUpdate(updateData);
+            const { currentViewingSessionId, sessions } = storage.getState();
+            const viewedWorker = currentViewingSessionId
+                ? sessions[currentViewingSessionId]?.metadata?.conversationActiveSessionId
+                : undefined;
+            const background = Platform.OS !== 'web' && updateData.id !== currentViewingSessionId
+                && updateData.id !== viewedWorker;
+            this.activityAccumulator.addUpdate(updateData, background);
         }
 
         // Handle machine activity updates
@@ -6748,8 +6753,8 @@ class Sync {
                 && merged.createdAt === existing.createdAt
                 && merged.metadataVersion === existing.metadataVersion
                 && merged.agentStateVersion === existing.agentStateVersion
-                && JSON.stringify(merged.metadata) === JSON.stringify(existing.metadata)
-                && JSON.stringify(merged.agentState) === JSON.stringify(existing.agentState)
+                && (merged.metadata === existing.metadata || JSON.stringify(merged.metadata) === JSON.stringify(existing.metadata))
+                && (merged.agentState === existing.agentState || JSON.stringify(merged.agentState) === JSON.stringify(existing.agentState))
             ))) return [];
             return [merged];
         });
