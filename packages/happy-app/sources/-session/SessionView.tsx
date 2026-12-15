@@ -4026,7 +4026,11 @@ function SessionViewLoaded({
             sessionId={sessionId}
             associationMenuSection={associations.menuSection}
             stewardMenuSection={stewardMenuSection}
-            aboveComposer={steward.activeSuggestion ? (
+            aboveComposer={steward.activeSuggestion && (!steward.activeSuggestion.assignment || (
+                session.metadata?.capabilities?.delegation === 1 && session.metadata.capabilities.delegationRoutes === 1
+                && composerMachine?.metadata?.delegationGovernance === 1 && !session.metadata.delegatedTask
+                && !session.metadata.application && !session.metadata.sandbox?.enabled
+            )) ? (
                 <SessionStewardSuggestion
                     key={steward.activeSuggestionLogId}
                     sessionId={sessionId}

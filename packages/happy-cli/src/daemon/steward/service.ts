@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
-    STEWARD_PROTOCOL_VERSION,
+    STEWARD_PROTOCOL_VERSION, stewardBlocked, stewardRoute, StewardRouteSchema,
+    type DelegationRequest,
     type StewardAdviseRequest,
     type StewardJudgmentRecord,
     type StewardRpcRequest,
@@ -79,6 +80,22 @@ function safeJudgeErrorCode(error: unknown): string {
         return error.code;
     }
     return 'steward-judge-failed';
+}
+
+// A human can change a model once in the dialog, but cannot reuse a stale
+// suggestion, move it to another session, or bypass a newly disabled rule.
+export function isCurrentAssignment(state: StewardStateSnapshot, request: Extract<DelegationRequest, { action: 'start' }>) {
+    if (!request.steward || !request.route || !state.config.enabled || state.sessionMuted) return false;
+    const { project, work, connection } = request.steward;
+    const log = state.recentLogs.find(entry => entry.sessionId === request.parentSessionId);
+    const proposal = log?.suggestion?.assignment;
+    if (!log || log.id !== request.requestId || log.outcome !== 'suggested' || log.projectPath !== project
+        || !proposal || proposal.work !== work || !request.attachParentHistory) return false;
+    const current = stewardRoute(state.config.routing, project, work);
+    const selected = StewardRouteSchema.safeParse({ connection, model: request.route.model, effort: request.route.effort });
+    return !!current && current.model === proposal.route.model && current.connection === proposal.route.connection
+        && current.effort === proposal.route.effort && !stewardBlocked(state.config.routing, current)
+        && selected.success && !stewardBlocked(state.config.routing, selected.data);
 }
 
 export function createStewardService(options: CreateStewardServiceOptions): StewardService {

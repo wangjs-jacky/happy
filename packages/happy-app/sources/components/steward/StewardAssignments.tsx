@@ -51,7 +51,7 @@ function AssignmentList({ machineId, directory, routing, enabled, saving, patch 
 
 export function StewardAssignments(props: Props) {
     const [expanded, setExpanded] = React.useState(false);
-    return <ItemGroup title={t('steward.assignments')}>
+    return <ItemGroup>
         <Item title={t('steward.assignments')} subtitle={t('steward.assignmentHint')}
             testID="steward-assignments" onPress={() => setExpanded(v => !v)} />
         {expanded && <AssignmentList {...props} />}

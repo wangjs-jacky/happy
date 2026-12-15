@@ -28,20 +28,26 @@ function useRouteCatalog(machineId: string, directory: string | null, route: Ste
     const sessions = useAllSessions();
     const profileId = route.connection !== 'codex' ? null : accounts.loading || accounts.error ? undefined
         : accounts.bindings.find(b => b.machineId === machineId)?.profileId ?? null;
-    const native = useStewardModelOptions({
-        ...DEFAULT_STEWARD_CONFIG, engine: stewardAgent(route.connection), model: route.model,
-    }, machineId, directory, route.connection !== 'magpie' && profileId === null);
-    const magpie = useMagpieModelCatalog(machineId, directory, route.connection === 'magpie');
+    // An unbound Codex worker uses the machine's local provider. Resolve it
+    // before showing a preset, never send a Magpie model to a managed login.
+    const checkLocal = route.connection === 'magpie' || (route.connection === 'codex' && profileId === null);
+    const magpie = useMagpieModelCatalog(machineId, directory, checkLocal);
     const [loading, setLoading] = React.useState(false);
     const [attempt, retry] = React.useReducer(n => n + 1, 0);
     React.useEffect(() => {
-        if (route.connection !== 'magpie') return;
+        if (!checkLocal) return;
         let live = true;
         setLoading(true);
         void magpie.refresh().catch(() => undefined).finally(() => { if (live) setLoading(false); });
         return () => { live = false; };
-    }, [route.connection, magpie.refresh, attempt]);
-    if (route.connection === 'magpie') return { models: magpie.catalog?.models, loading, refresh: retry, profileId };
+    }, [checkLocal, magpie.refresh, attempt]);
+    const native = useStewardModelOptions({
+        ...DEFAULT_STEWARD_CONFIG, engine: stewardAgent(route.connection), model: route.model,
+    }, machineId, directory, route.connection === 'antigravity'
+        || (route.connection === 'codex' && profileId === null && magpie.resolved && !magpie.catalog));
+    if (checkLocal && (route.connection === 'magpie' || !magpie.resolved || magpie.catalog)) {
+        return { models: magpie.catalog?.models, loading, refresh: retry, profileId, localMagpie: !!magpie.catalog };
+    }
     if (route.connection === 'codex' && profileId !== null) {
         // Never fill a bound account's picker from another account or a Magpie session.
         const models = profileId ? getLatestSessionModelMetadata({
@@ -65,18 +71,24 @@ export function StewardRouteDialog(props: RouteDialogProps & { onClose: () => vo
     const { width, height } = useWindowDimensions();
     const { theme } = useUnistyles();
     const { machineId, directory, work, project, dispatch, patch, onDismiss, onClose } = props;
-    const [route, setRoute] = React.useState(props.route);
+    const [manualChoice, setRoute] = React.useState<StewardRoute>();
+    const choice = manualChoice ?? props.route;
     const [prompt, setPrompt] = React.useState(dispatch?.prompt ?? '');
     const [expanded, expand] = React.useState(false);
     const [pending, setPending] = React.useState(false);
     const [error, setError] = React.useState('');
     const busy = React.useRef(false);
-    const { models, profileId, loading, refresh } = useRouteCatalog(machineId, directory, route);
+    const { models, profileId, loading, refresh, localMagpie } = useRouteCatalog(machineId, directory, choice);
     const routing = useStewardMachineCache(machineId)?.snapshot.config.routing;
+    const preset = !routing?.rules.some(r => r.work === work && (r.project === project || r.project === null));
+    const needsMagpie = localMagpie && choice.connection === 'codex';
+    // Only built-in presets follow the local provider. An explicit saved
+    // connection stays unavailable until the user selects a new one.
+    const route = needsMagpie && preset && !manualChoice ? { ...choice, connection: 'magpie' as const } : choice;
     const model = models?.find(m => m.code === route.model);
     const excluded = stewardBlocked(routing, route);
     const efforts = model?.supportedEffortLevels?.filter(level => level !== 'default') ?? [];
-    const valid = !loading && !excluded && profileId !== undefined && efforts.includes(route.effort)
+    const valid = !loading && !(needsMagpie && route.connection === 'codex') && !excluded && profileId !== undefined && efforts.includes(route.effort)
         && StewardRouteSchema.safeParse(route).success;
     React.useEffect(() => () => onDismiss(), [onDismiss]);
 
@@ -116,9 +128,14 @@ export function StewardRouteDialog(props: RouteDialogProps & { onClose: () => vo
                     placeholderTextColor={theme.colors.textSecondary} />
             </>}
             <View style={styles.row}>{StewardConnectionSchema.options.map(connection =>
-                <Choice key={connection} label={connections[connection]} selected={connection === route.connection} disabled={pending}
+                <Choice key={connection} label={connections[connection]} selected={connection === route.connection}
+                    disabled={pending || (connection === 'codex' && !!needsMagpie)}
                     onPress={() => {
                         if (connection === route.connection) return;
+                        if (connection === 'magpie' && needsMagpie) {
+                            setRoute({ ...choice, connection });
+                            return;
+                        }
                         setRoute({ connection, model: '', effort: '' });
                         expand(true);
                     }} />)}</View>

@@ -18,7 +18,7 @@ const mockNavigation = vi.hoisted(() => ({
     confirm: vi.fn(),
 }));
 vi.mock('@react-navigation/native', () => import('@react-navigation/core'));
-vi.mock('@/modal', () => ({ Modal: { confirm: mockNavigation.confirm } }));
+vi.mock('@/modal', () => ({ Modal: { confirm: mockNavigation.confirm, show: vi.fn(), hide: vi.fn() } }));
 vi.mock('expo-router', () => ({ useRouter: () => ({ push: mockNavigation.push }) }));
 vi.mock('@/utils/responsive', () => ({ useIsTablet: () => mockNavigation.desktop }));
 
@@ -122,9 +122,9 @@ vi.mock('@expo/vector-icons', () => ({ Ionicons: (props: any) => React.createEle
 vi.mock('@/components/codingAgents/CodingAgentIcon', () => ({ CodingAgentIcon: (props: any) => React.createElement('CodingAgentIcon', props) }));
 vi.mock('@/components/Switch', () => ({ Switch: (props: any) => React.createElement('Switch', props) }));
 vi.mock('@/hooks/useCodexAccounts', () => ({ useCodexAccounts: () => ({ bindings: [] }) }));
-vi.mock('@/hooks/useMagpieModelCatalog', () => ({ useMagpieModelCatalog: () => ({ catalog: null }) }));
+const localCatalog = vi.hoisted(() => ({ catalog: null as any, refresh: vi.fn(async () => undefined), resolved: true }));
+vi.mock('@/hooks/useMagpieModelCatalog', () => ({ useMagpieModelCatalog: () => localCatalog }));
 vi.mock('@/sync/apiDelegation', () => ({ dispatchStewardAssignment: vi.fn() }));
-vi.mock('@/modal', () => ({ Modal: { show: vi.fn(), hide: vi.fn() } }));
 vi.mock('@/components/Item', () => ({ Item: (props: any) => React.createElement('Item', props, props.rightElement) }));
 vi.mock('@/components/ItemGroup', () => ({ ItemGroup: (props: any) => React.createElement('ItemGroup', props, props.children) }));
 vi.mock('@/components/ItemList', () => ({ ItemList: (props: any) => React.createElement('ItemList', props, props.children) }));
@@ -1726,4 +1726,21 @@ describe('Steward model assignments', () => {
         expect(onClose).toHaveBeenCalledOnce();
         expect(onAccept).toHaveBeenCalledWith('proposal');
     });
+});
+
+it('resolves an unbound local Codex preset to the actual Magpie catalog before confirmation', async () => {
+    localCatalog.catalog = { models: [{ code: 'gpt-6.3-astra', value: 'Astra', supportedEffortLevels: ['max'] }] };
+    const patch = vi.fn(async () => true);
+    try {
+        await act(async () => { renderer = TestRenderer.create(<StewardRouteDialog onClose={vi.fn()} onDismiss={vi.fn()}
+            machineId="m-a" directory="/home/test" project={null} patch={patch} work="review"
+            route={{ connection: 'codex', model: 'gpt-6.3-astra', effort: 'max' }} />); });
+        const button = renderer!.root.findByProps({ testID: 'steward-route-confirm' });
+        expect(button.props.disabled).toBe(false);
+        await act(async () => { button.props.onPress(); });
+        expect(patch).toHaveBeenCalledWith({ routingChange: { action: 'set', work: 'review', project: null,
+            route: { connection: 'magpie', model: 'gpt-6.3-astra', effort: 'max' } } });
+    } finally {
+        localCatalog.catalog = null;
+    }
 });

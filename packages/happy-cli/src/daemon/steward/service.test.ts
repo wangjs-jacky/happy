@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StewardJudgeError, type StewardJudgeExecutor } from './judgeRunner';
 import { buildStewardJudgePrompt, parseStewardJudgeOutput } from './prompt';
-import { createStewardService } from './service';
+import { isCurrentAssignment, createStewardService } from './service';
 
 const createdDirs: string[] = [];
 
@@ -1213,10 +1213,22 @@ describe('confirmed model assignments', () => {
         const res = await restored.handle(base);
         if (!res.success || !res.record) throw new Error('Expected assignment');
         expect(res.record.suggestion?.assignment?.route).toEqual(route);
+        const active = await restored.handle({ action: 'get_state', sessionId: base.sessionId });
+        if (!active.success || !active.state) throw new Error('Expected current proposal');
+        const start = {
+            action: 'start' as const, parentSessionId: base.sessionId, requestId: res.record.id,
+            steward: { work: 'review' as const, connection: 'codex' as const, project: base.projectPath, profileId: null },
+            route: { agent: 'codex' as const, model: 'gpt-6.3-astra', effort: 'high' }, prompt: 'Review', attachParentHistory: true,
+        };
+        expect(isCurrentAssignment(active.state, start)).toBe(true);
+        expect(isCurrentAssignment(active.state, { ...start, parentSessionId: 'other' })).toBe(false);
+        expect(isCurrentAssignment(active.state, { ...start, route: { ...start.route, model: 'deepseek/DeepSeek-V4.1-Flash' } })).toBe(false);
+        expect(isCurrentAssignment({ ...active.state, config: { ...active.state.config, routing: undefined } }, start)).toBe(false);
         await restored.handle({ action: 'record_outcome', logId: res.record.id, outcome: 'accepted' });
         const state = await restored.handle({ action: 'get_state', sessionId: base.sessionId });
         if (!state.success) throw new Error('Expected snapshot');
         expect(state.state?.modelRouting).toBe(true);
+        expect(isCurrentAssignment(state.state!, start)).toBe(false);
         expect(state.state?.memories).toEqual([]);
         const other = await restored.handle({ ...base, projectPath: '/repo/two', sessionId: 'two', requestId: 'route-2' });
         expect(other.success && other.record?.suggestion?.assignment?.route.model).toBe('gpt-6.3-astra');
