@@ -94,6 +94,7 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
         return {
             protocolVersion: STEWARD_PROTOCOL_VERSION,
             dynamicModels: true,
+            modelRouting: true,
             revision: snap.revision,
             config: snap.config,
             sessionMuted: snap.sessionMuted,
@@ -193,7 +194,7 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
             // When a turn only bypassed normal gates because of <options>, forbid general capsule suggestions (P2-16).
             const optionsOnly = !normalEligible && eligibleForOptionRec;
             const startedAt = now();
-            const prompt = buildStewardJudgePrompt(request, relevantPrefs, { optionsOnly });
+            const prompt = buildStewardJudgePrompt(request, relevantPrefs, { optionsOnly, routing: config.routing });
 
             let run: StewardJudgeRunResult | null = null;
             let judgeError: unknown = null;
@@ -333,7 +334,7 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                 }
 
                 const liveRelevantPrefs = selectRelevantPreferences(live.memories, request.sessionId, request.projectPath);
-                const parsed = parseStewardJudgeOutput(run.text, request, liveRelevantPrefs, { optionsOnly });
+                const parsed = parseStewardJudgeOutput(run.text, request, liveRelevantPrefs, { optionsOnly, routing: live.config.routing });
                 return {
                     opts: {
                         recordUsage: true,
@@ -398,7 +399,7 @@ export function createStewardService(options: CreateStewardServiceOptions): Stew
                         }
                     }
                     case 'update_config': {
-                        if (request.patch.enabled === false) {
+                        if (request.patch.enabled === false || request.patch.routingChange) {
                             cancelAll();
                         }
                         const updated = await store.updateConfig(request.patch);

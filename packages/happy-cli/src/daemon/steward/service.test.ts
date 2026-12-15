@@ -1169,3 +1169,57 @@ it('saves AGY picks per machine and keeps actual AGY usage separate from Claude'
     expect(changed.success && changed.state?.config).toMatchObject({ engine: 'claude', model: 'default', effort: 'default' });
     service.dispose();
 });
+
+describe('confirmed model assignments', () => {
+    const prefs = { positives: [], negatives: [], all: [] };
+    const base = {
+        action: 'advise' as const, requestId: 'route-1', sessionId: 'one', turnId: 'turn-3',
+        currentAgent: 'codex', availableAgents: ['codex' as const, 'antigravity' as const],
+        projectPath: '/repo/one', turnCount: 3, lastAssistantChars: 320, canOpenSideChat: false,
+        modelRouting: true as const, recentMessages: [
+            { role: 'user' as const, text: '请独立审查这个方案' },
+            { role: 'assistant' as const, text: '这是当前方案。' },
+        ],
+    };
+    const decision = {
+        decision: 'suggest', kind: 'handoff', work: 'review', stage: 'review_requested', evidence: '独立审查',
+        reason: '需要检查兼容性', ctaLabel: '审查', prefillText: '检查兼容性，不改代码', summary: '独立审查',
+    };
+    it.each(['OK，但是记忆层呢？', '再想想，可以实现吗', '请先设计两种方案', '先别审查', '不需要审查'])('suppresses premature proposals for %s', text => {
+        const raw = JSON.stringify({ ...decision, evidence: text, stage: text.includes('审查') ? 'review_requested' : 'confirmed' });
+        expect(parseStewardJudgeOutput(raw, { ...base, recentMessages: [{ role: 'user', text }] }, prefs).outcome).toBe('silent');
+    });
+    it('requires live evidence, ignores the composer model and permits a fresh same-engine review', () => {
+        const raw = JSON.stringify({ ...decision, targetAgent: 'antigravity' });
+        const request = { ...base, preferredModels: { codex: 'deepseek/DeepSeek-V4.1-Flash' } };
+        expect(buildStewardJudgePrompt(request, prefs).userPrompt).not.toContain('DeepSeek');
+        const parsed = parseStewardJudgeOutput(raw, request, prefs);
+        if (parsed.outcome !== 'suggested') throw new Error('Expected proposal');
+        expect(parsed.suggestion).toMatchObject({
+            targetAgent: 'codex', assignment: { work: 'review', route: { connection: 'codex', model: 'gpt-6.3-astra', effort: 'max' } },
+        });
+        expect(parseStewardJudgeOutput(raw, { ...request, hasDraft: true }, prefs).outcome).toBe('silent');
+        expect(parseStewardJudgeOutput(raw, { ...request, recentMessages: [...base.recentMessages, { role: 'user', text: '谢谢' }] }, prefs).outcome).toBe('silent');
+    });
+    it('persists scoped settings and does not infer preference from accepting an assignment', async () => {
+        const dir = await makeTempDir();
+        const executor = vi.fn<StewardJudgeExecutor>(async () => ({ text: JSON.stringify(decision),
+            usage: { inputTokens: 112, cachedInputTokens: 0, outputTokens: 48, reported: true } }));
+        const service = createStewardService({ baseDir: dir, executor });
+        const route = { connection: 'antigravity' as const, model: 'gemini-4-neon', effort: 'high' };
+        await service.handle({ action: 'update_config', patch: { routingChange: { action: 'set', work: 'review', project: base.projectPath, route } } });
+        service.dispose();
+        const restored = createStewardService({ baseDir: dir, executor });
+        const res = await restored.handle(base);
+        if (!res.success || !res.record) throw new Error('Expected assignment');
+        expect(res.record.suggestion?.assignment?.route).toEqual(route);
+        await restored.handle({ action: 'record_outcome', logId: res.record.id, outcome: 'accepted' });
+        const state = await restored.handle({ action: 'get_state', sessionId: base.sessionId });
+        if (!state.success) throw new Error('Expected snapshot');
+        expect(state.state?.modelRouting).toBe(true);
+        expect(state.state?.memories).toEqual([]);
+        const other = await restored.handle({ ...base, projectPath: '/repo/two', sessionId: 'two', requestId: 'route-2' });
+        expect(other.success && other.record?.suggestion?.assignment?.route.model).toBe('gpt-6.3-astra');
+        restored.dispose();
+    });
+});

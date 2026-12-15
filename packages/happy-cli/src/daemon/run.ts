@@ -43,6 +43,7 @@ import { cleanupDaemonState, isDaemonRunningCurrentlyInstalledHappyVersion, stop
 import { SELECTION_ENV, type SelectionReceipt } from './independentSelection';
 import { createIndependentSessionLauncher, independentTaskMessage } from './independentSessions';
 import { createProjectGoalRuntime } from './projectGoalRuntime';
+import { stewardRoute, stewardBlocked } from '@slopus/happy-wire';
 import { createStewardService, type StewardService } from './steward/service';
 import { createMotionSessionResolver } from './motionSessionAuthority';
 import { projectConversationIndexScope } from './projectConversationIndex';
@@ -2465,7 +2466,23 @@ export async function startDaemon(): Promise<void> {
       tailscaleDirect,
       resolveMotionSession: motionSessionResolver,
       getMotionSessionAuthority: motionSessionResolver.currentAuthority,
-      delegation: request => delegationRuntime!.handle(request, undefined, { authority: 'human-app' }),
+      delegation: async request => {
+        if (request.action === 'start' && request.steward) {
+          const { project, work, connection } = request.steward;
+          const result = await stewardService!.handle({ action: 'get_state', sessionId: request.parentSessionId });
+          const state = result.success && result.state;
+          const log = state && state.recentLogs.find(entry => entry.id === request.requestId);
+          const proposal = log && log.suggestion?.assignment;
+          const fresh = state && stewardRoute(state.config.routing, project, work);
+          if (!state || !state.config.enabled || state.sessionMuted || !log || log.outcome !== 'suggested'
+              || log.projectPath !== project || !proposal || proposal.work !== work || !fresh
+              || JSON.stringify(proposal.route) !== JSON.stringify(fresh) || !request.route?.model
+              || stewardBlocked(state.config.routing, { connection, model: request.route.model })) {
+            return { success: false, error: 'The model assignment is unavailable or has changed. Refresh and try again.' };
+          }
+        }
+        return delegationRuntime!.handle(request, undefined, { authority: 'human-app' });
+      },
       delegationBatch: request => delegationBatchRuntime!.handle(request),
       delegationRoles: request => delegationRuntime!.handleRoles(request),
       steward: request => stewardService!.handle(request),
