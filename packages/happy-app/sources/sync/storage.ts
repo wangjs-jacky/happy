@@ -77,6 +77,9 @@ interface SessionMessages {
     // the chat list. Defaults to false until the initial fetch resolves —
     // the UI must not show a stale paginate-up spinner before that.
     hasMoreOlder: boolean;
+    // A native page containing only grouped/hidden tools can advance without
+    // changing the visible messages or firing another content-size event.
+    olderBeforeSeq?: number | null;
     // True while a backward (older-history) page is in flight. Used by the
     // chat list to render a loading footer at the top of the inverted list
     // and to suppress duplicate triggers from FlatList onEndReached.
@@ -231,7 +234,7 @@ interface StorageState {
     applyReady: () => void;
     applyMessages: (sessionId: string, messages: NormalizedMessage[], latestAppliedSeq?: number) => { changed: string[], hasReadyEvent: boolean };
     applyMessagesLoaded: (sessionId: string) => void;
-    applyOlderMessagesPagination: (sessionId: string, info: { hasMore: boolean }) => void;
+    applyOlderMessagesPagination: (sessionId: string, info: { hasMore: boolean; beforeSeq?: number | null }) => void;
     applyOlderMessagesLoading: (sessionId: string, isLoading: boolean) => void;
     applySettings: (settings: Settings, version: number) => void;
     applySettingsLocal: (settings: Partial<Settings>) => void;
@@ -927,7 +930,7 @@ export const storage = create<StorageState>()((set, get) => {
 
             return result;
         }),
-        applyOlderMessagesPagination: (sessionId: string, info: { hasMore: boolean }) => set((state) => {
+        applyOlderMessagesPagination: (sessionId: string, info: { hasMore: boolean; beforeSeq?: number | null }) => set((state) => {
             const existing = state.sessionMessages[sessionId];
             if (!existing) {
                 // Pagination metadata is only meaningful once the session has
@@ -943,7 +946,8 @@ export const storage = create<StorageState>()((set, get) => {
                     ...state.sessionMessages,
                     [sessionId]: {
                         ...existing,
-                        hasMoreOlder: info.hasMore
+                        hasMoreOlder: info.hasMore,
+                        olderBeforeSeq: info.beforeSeq ?? null,
                     } satisfies SessionMessages
                 }
             };
@@ -1644,6 +1648,7 @@ export function useSessionMessages(sessionId: string): {
     messages: Message[],
     isLoaded: boolean,
     hasMoreOlder: boolean,
+    olderBeforeSeq?: number | null,
     isLoadingOlder: boolean,
     hasMoreNewer: boolean,
     isLoadingNewer: boolean,
@@ -1658,6 +1663,7 @@ export function useSessionMessages(sessionId: string): {
             messages: session?.messages ?? emptyArray,
             isLoaded: session?.isLoaded ?? false,
             hasMoreOlder: session?.hasMoreOlder ?? false,
+            olderBeforeSeq: session?.olderBeforeSeq ?? null,
             isLoadingOlder: session?.isLoadingOlder ?? false,
             hasMoreNewer: session?.hasMoreNewer ?? false,
             isLoadingNewer: session?.isLoadingNewer ?? false,
