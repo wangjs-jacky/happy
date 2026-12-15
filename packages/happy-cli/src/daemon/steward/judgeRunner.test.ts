@@ -1,8 +1,8 @@
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { StewardJudgeError, createStewardJudgeRunner } from './judgeRunner';
+import { StewardJudgeError, createStewardJudgeRunner, linkAgyLoginKeychain } from './judgeRunner';
 
 const dirs: string[] = [];
 
@@ -355,6 +355,26 @@ rl.on('line', () => {
 });
 
 describe('AGY single-turn judge', () => {
+    it.skipIf(process.platform === 'win32')('preserves only the standard native login keychain and never copies or removes it', async () => {
+        const home = await makeTempDir();
+        const root = await makeTempDir();
+        const relative = 'Library/Keychains/login.keychain-db';
+        const source = join(home, relative);
+        const target = join(root, relative);
+        await mkdir(join(home, 'Library/Keychains'), { recursive: true });
+        await writeFile(source, 'fixture');
+        await linkAgyLoginKeychain(root, home, join(home, 'other.keychain-db'));
+        await expect(readlink(target)).rejects.toMatchObject({ code: 'ENOENT' });
+        await linkAgyLoginKeychain(root, home, source);
+        expect(await readlink(target)).toBe(source);
+        await rm(root, { recursive: true, force: true });
+        expect(await readFile(source, 'utf8')).toBe('fixture');
+        await rm(source);
+        await symlink(join(home, 'other.keychain-db'), source);
+        await linkAgyLoginKeychain(root, home, source);
+        await expect(readlink(target)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
     async function fixture(hasFileLogin = true) {
         const home = await makeTempDir();
         const data = join(home, '.gemini', 'antigravity-cli');

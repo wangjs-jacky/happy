@@ -1,4 +1,4 @@
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -692,6 +692,19 @@ const AGY_SETTINGS = JSON.stringify({
     permissions: { deny: ['command(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'mcp(*)', 'search_web(*)'] },
 });
 
+// macOS resolves the default keychain relative to HOME. Preserve access through
+// Security.framework only for the user's standard login keychain. Never copy
+// keychain data, change the default, export a secret or link the whole Library.
+export async function linkAgyLoginKeychain(root: string, home: string, nativeDefault: string) {
+    const relative = 'Library/Keychains/login.keychain-db';
+    const login = join(home, relative);
+    if (nativeDefault !== login) return;
+    const info = await lstat(login);
+    if (!info.isFile() || info.uid !== process.getuid?.()) return;
+    await mkdir(join(root, 'Library', 'Keychains'), { recursive: true, mode: 0o700 });
+    await symlink(login, join(root, relative));
+}
+
 // AGY headless stores local conversations even for print. Run in a disposable
 // profile, with only the existing native login and a custom tool-free agent.
 async function runAgyJudge(input: StewardJudgeRunInput, binaries?: StewardJudgeBinaryConfig): Promise<StewardJudgeRunResult> {
@@ -747,7 +760,14 @@ async function runAgyJudge(input: StewardJudgeRunInput, binaries?: StewardJudgeB
         } catch (error) {
             // Native keychain logins don't necessarily have a file fallback.
             if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+            if (process.platform === 'darwin' && home === homedir()) {
+                const native = await execute('/usr/bin/security', ['default-keychain', '-d', 'user'], {
+                    ...options, env: { HOME: home },
+                }).catch(() => null);
+                if (native) await linkAgyLoginKeychain(root, home, native.stdout.trim().replace(/^"|"$/g, ''));
+            }
         }
+        if (signal.aborted) throw new StewardJudgeError('cancelled');
         const child = crossSpawn(binary, [
             '--agent', AGY_JUDGE, '--settings', AGY_SETTINGS, '--disable-slash-commands',
             '--input-format', 'stream-json', '--output-format', 'stream-json',
