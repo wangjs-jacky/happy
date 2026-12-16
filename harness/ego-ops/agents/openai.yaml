@@ -1,0 +1,4 @@
+interface:
+  display_name: "Ego 浏览器经验库"
+  short_description: "管理 Ego 浏览器操作经验与安全知识沉淀"
+  default_prompt: "使用 $ego-ops 先渐进读取站点经验，再观察、行动、验证，并在真实成功后自动沉淀脱敏且可校验的 operation 知识。"
