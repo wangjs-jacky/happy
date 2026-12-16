@@ -61,23 +61,24 @@ diff --git a/src/views/Drawer.native.tsx b/src/views/Drawer.native.tsx
  import { DrawerProgressContext } from '../utils/DrawerProgressContext';
  import { getDrawerWidthNative } from '../utils/getDrawerWidth';
 @@ -177,2 +177,6 @@
-+  // Keep the spring for swipes and for closing over a mounting screen.
-+  // A menu tap has no momentum. Settle the title earlier instead of
-+  // translating it by fractions of a pixel for hundreds of milliseconds.
-+  const openingStiffness = Platform.OS === 'android' && drawerType === 'slide' ? 7500 : 1000;
++  // Keep drag velocity and the original spring for gestures. For a route
++  // change, allow time for the next screen to paint before uncovering it.
++  // Clamp the first crossing instead of sliding text the last pixel slowly.
++  const androidSlide = Platform.OS === 'android' && drawerType === 'slide';
    const toggleDrawer = React.useCallback(
      (open: boolean, velocity?: number) => {
 @@ -191,5 +195,5 @@
          {
            velocity,
 -          stiffness: 1000,
-+          stiffness: open && velocity === undefined ? openingStiffness : 1000,
-           damping: 500,
+-          damping: 500,
++          stiffness: androidSlide && velocity === undefined ? (open ? 7500 : 420) : 1000,
++          damping: androidSlide && velocity === undefined && !open ? 43 : 500,
            mass: 3,
 @@ -210,4 +214,5 @@
      [
        getDrawerTranslationX,
-+      openingStiffness,
++      androidSlide,
        onAnimationEnd,
        onAnimationStart,
 @@ -425,3 +430,4 @@
@@ -104,24 +105,25 @@ diff --git a/lib/module/views/Drawer.native.js b/lib/module/views/Drawer.native.
 @@ -125,4 +125,8 @@
      onTransitionEnd?.(!open);
    });
-+  // Keep the spring for swipes and for closing over a mounting screen.
-+  // A menu tap has no momentum. Settle the title earlier instead of
-+  // translating it by fractions of a pixel for hundreds of milliseconds.
-+  const openingStiffness = Platform.OS === 'android' && drawerType === 'slide' ? 7500 : 1000;
++  // Keep drag velocity and the original spring for gestures. For a route
++  // change, allow time for the next screen to paint before uncovering it.
++  // Clamp the first crossing instead of sliding text the last pixel slowly.
++  const androidSlide = Platform.OS === 'android' && drawerType === 'slide';
    const toggleDrawer = React.useCallback((open, velocity) => {
      'worklet';
 @@ -136,5 +140,5 @@
      translationX.value = withSpring(translateX, {
        velocity,
 -      stiffness: 1000,
-+      stiffness: open && velocity === undefined ? openingStiffness : 1000,
-       damping: 500,
+-      damping: 500,
++      stiffness: androidSlide && velocity === undefined ? (open ? 7500 : 420) : 1000,
++      damping: androidSlide && velocity === undefined && !open ? 43 : 500,
        mass: 3,
 @@ -149,5 +153,5 @@
        runOnJS(onClose)();
      }
 -  }, [getDrawerTranslationX, onAnimationEnd, onAnimationStart, onClose, onOpen, touchStartX, touchX, translationX]);
-+  }, [getDrawerTranslationX, openingStiffness, onAnimationEnd, onAnimationStart, onClose, onOpen, touchStartX, touchX, translationX]);
++  }, [getDrawerTranslationX, androidSlide, onAnimationEnd, onAnimationStart, onClose, onOpen, touchStartX, touchX, translationX]);
    React.useEffect(() => toggleDrawer(open), [open, toggleDrawer]);
    const startX = useSharedValue(0);
 @@ -255,5 +259,7 @@
