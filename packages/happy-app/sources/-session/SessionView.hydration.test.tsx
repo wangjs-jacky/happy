@@ -698,6 +698,7 @@ describe('SessionView deep-link hydration', () => {
     it('recovers the focused cached native route once, and only clears the error after open succeeds', async () => {
         mocks.os = 'android';
         mocks.messagesLoaded = true;
+        mocks.messages = [{ id: 'cached-message' }];
         mocks.session = {
             id: 'offline', seq: 3, active: false, activeAt: 10, createdAt: 1, updatedAt: 10,
             metadata: { path: '/test', host: 'test' }, metadataVersion: 1,
@@ -707,6 +708,9 @@ describe('SessionView deep-link hydration', () => {
         mocks.openSession.mockRejectedValue(new TypeError('offline'));
         let renderer: any;
         await act(async () => { renderer = TestRenderer.create(<SessionView id="offline" />); });
+        // The first Android commit includes the cached transcript, even
+        // before timers run and before the network can verify the page.
+        const transcript = renderer.root.findByType('ChatList');
         await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
         const content = renderer.root.findByType('AgentContentView');
         expect(renderer.root.findByProps({ testID: 'session-retry-cached' })).toBeTruthy();
@@ -721,6 +725,7 @@ describe('SessionView deep-link hydration', () => {
         expect(renderer.root.findAllByProps({ testID: 'session-retrying-cached' })).toHaveLength(0);
         expect(renderer.root.findAllByProps({ testID: 'session-retry-cached' })).toHaveLength(0);
         expect(renderer.root.findByType('AgentContentView')).toBe(content);
+        expect(renderer.root.findByType('ChatList')).toBe(transcript);
         await act(async () => { mocks.socketStatus = 'disconnected'; notify(); mocks.socketStatus = 'connected'; notify(); });
         expect(mocks.openSession).toHaveBeenCalledTimes(5);
         act(() => renderer.unmount());

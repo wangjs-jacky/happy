@@ -10,7 +10,6 @@ import { isTaskPermissionModeSelectable } from '@/utils/taskPermissionModes';
 import { createScheduledTasksController } from './scheduledTasks';
 import { resolveComposerReferences, resolveExplicitComposerReferences, parseComposerDraft, composerReferenceDisplay, buildComposerReferenceExcerpt, type ComposerReference } from './composerReferences';
 import { getUserMessageDisplayText } from '@/components/messageDisplayText';
-import { saveSessionWarmMessageTime } from './sessionWarmCache';
 import { getConversationMessageTime } from './sessionConversationTime';
 import { getUserMessageTime } from './sessionUserActivity';
 import { updateEncryptedSessionMetadata } from './sessionMetadata';
@@ -180,6 +179,8 @@ import {
     removeSessionFromWarmCache,
     removeSessionsFromWarmCache,
     saveSessionWarmLatestPage,
+    saveSessionWarmMessageTimes,
+    type SessionMessageTimes,
     saveSessionWarmSnapshots,
     touchSessionWarmLatestPage,
     clearSessionWarmCache,
@@ -5038,24 +5039,36 @@ class Sync {
         }
     }
 
-    /** Only durable wire rows/ACKs advance recency; local projections and heartbeats do not. */
-    private observeSessionMessageTime = (sessionId: string, messages: readonly { createdAt: number }[]) => {
+    /** Commit sequence, turn state and both ordering clocks together. The
+     * caller persists the returned clocks with the page when it has one. */
+    private observeSessionActivity = (
+        sessionId: string,
+        conversationAt: number | null,
+        userAt: number | null,
+        event?: Pick<Session, 'updatedAt' | 'seq'> & Partial<Pick<Session, 'thinking' | 'thinkingAt'>>,
+    ): SessionMessageTimes => {
         const session = storage.getState().sessions[sessionId];
-        if (!session) return;
-        const lastMessageAt = messages.reduce((latest, message) => mergeLastMessageAt(latest, message.createdAt), session.lastMessageAt);
-        if (lastMessageAt !== session.lastMessageAt) this.applySessions([{ ...session, lastMessageAt }]);
-        if (typeof lastMessageAt === 'number' && this.sessionWarmCacheAccountKey) {
-            saveSessionWarmMessageTime(this.sessionWarmCacheAccountKey, sessionId, lastMessageAt);
+        if (!session) return {};
+        const times: SessionMessageTimes = {};
+        if (conversationAt !== null) {
+            times.lastMessageAt = Math.max(session.lastMessageAt ?? 0, conversationAt);
+        } else if (!event && typeof session.lastMessageAt === 'number') {
+            // A page of only service messages may follow a newer live row.
+            times.lastMessageAt = session.lastMessageAt;
         }
-    };
-
-    private observeSessionUserTime = (sessionId: string, at: number) => {
-        const session = storage.getState().sessions[sessionId];
-        if (!session || !Number.isFinite(at) || at <= 0) return;
-        const latest = Math.max(session.lastUserMessageAt ?? 0, session.metadata?.lastUserMessageAt ?? 0, at);
-        if (latest !== session.lastUserMessageAt) this.applySessions([{ ...session, lastUserMessageAt: latest }]);
-        if (this.sessionWarmCacheAccountKey) saveSessionWarmMessageTime(this.sessionWarmCacheAccountKey, sessionId, latest, 'lastUserMessageAt');
-        this.persistSessionUserTime(sessionId);
+        if (userAt !== null && Number.isFinite(userAt) && userAt > 0) {
+            times.lastUserMessageAt = Math.max(session.lastUserMessageAt ?? 0, session.metadata?.lastUserMessageAt ?? 0, userAt);
+        }
+        if (event || (times.lastMessageAt !== undefined && times.lastMessageAt !== session.lastMessageAt)
+            || (times.lastUserMessageAt !== undefined && times.lastUserMessageAt !== session.lastUserMessageAt)) {
+            this.applySessions([{ ...session, ...event, ...times }]);
+        }
+        // applySessions persists changed sessions. A duplicate marker can
+        // still retry a previously failed metadata write without a list commit.
+        if (times.lastUserMessageAt !== undefined && storage.getState().sessions[sessionId] === session) {
+            this.persistSessionUserTime(sessionId);
+        }
+        return times;
     };
 
     private persistSessionUserTime = (sessionId: string): void => {
@@ -5337,18 +5350,20 @@ class Sync {
                 if (!owner.isCurrent() || this.pendingOutbox.get(sessionId) !== pending) return;
             }
             if (Array.isArray(data.messages)) {
-                this.observeSessionMessageTime(sessionId, data.messages);
                 const submitted = new Map(batch.map(message => [message.localId, message.userSentAt]));
+                let conversationAt = 0;
+                let userAt = 0;
                 for (const message of data.messages) {
-                    const at = message.localId ? submitted.get(message.localId) : undefined;
-                    if (at) this.observeSessionUserTime(sessionId, at);
+                    conversationAt = Math.max(conversationAt, message.createdAt);
+                    if (message.localId) userAt = Math.max(userAt, submitted.get(message.localId) ?? 0);
                 }
+                const times = this.observeSessionActivity(sessionId, conversationAt || null, userAt || null);
                 if (this.sessionWarmCacheAccountKey) {
                     const contents = new Map(batch.map(message => [message.localId, message.content]));
                     appendSessionWarmMessages(this.sessionWarmCacheAccountKey, sessionId, data.messages.flatMap(message => {
                         const content = message.localId ? contents.get(message.localId) : undefined;
                         return content ? [{ ...message, content: { t: 'encrypted' as const, c: content } }] : [];
-                    }));
+                    }), times);
                 }
             }
             const delivery = this.continuationDeliveries.get(sessionId);
@@ -5557,6 +5572,8 @@ class Sync {
             throw new Error(`Failed to decrypt complete latest message page for ${sessionId}`);
         }
 
+        let conversationAt = 0;
+        let userAt = 0;
         const normalizedMessages: NormalizedMessage[] = [];
         const normalizedWireIds = new Map<NormalizedMessage, string>();
         for (const decrypted of decryptedMessages) {
@@ -5567,14 +5584,14 @@ class Sync {
                 decrypted.createdAt,
                 decrypted.content,
             );
+            conversationAt = Math.max(conversationAt, getConversationMessageTime(decrypted, normalized) ?? 0);
+            userAt = Math.max(userAt, getUserMessageTime(decrypted, normalized) ?? 0);
             if (normalized) {
                 normalizedMessages.push(normalized);
                 normalizedWireIds.set(normalized, decrypted.id);
             }
         }
-        this.observeSessionMessageTime(sessionId, decryptedMessages.map(message => ({ createdAt: getConversationMessageTime(message) ?? 0 })).filter(message => message.createdAt > 0));
-        const latestUserTime = decryptedMessages.reduce((latest, message) => Math.max(latest, getUserMessageTime(message) ?? 0), 0);
-        if (latestUserTime) this.observeSessionUserTime(sessionId, latestUserTime);
+        const times = this.observeSessionActivity(sessionId, conversationAt || null, userAt || null);
         this.retireObservedLocalMessages(sessionId, normalizedMessages);
         if (source === 'network') {
             this.observeDeliveredContinuationMessages(sessionId, decryptedMessages);
@@ -5608,8 +5625,11 @@ class Sync {
         }
         // Reading a startup page must not rewrite the entire encrypted cache
         // or reorder its three most recently viewed conversations.
+        if (warmAccount && source === 'warm-cache') {
+            saveSessionWarmMessageTimes(warmAccount, sessionId, times);
+        }
         if (warmAccount && source === 'network') {
-            saveSessionWarmLatestPage(warmAccount, sessionId, data);
+            saveSessionWarmLatestPage(warmAccount, sessionId, data, times);
             // Startup warm pages can combine non-adjacent realtime records;
             // only a server page certifies the interval between its messages.
             if (Platform.OS !== 'web') {
@@ -5755,18 +5775,20 @@ class Sync {
         if (!fullyDecrypted) {
             throw new Error(`Failed to decrypt complete message page for ${sessionId}`);
         }
+        let conversationAt = 0;
+        let userAt = 0;
         const normalizedMessages: NormalizedMessage[] = [];
         for (let i = 0; i < decryptedMessages.length; i++) {
             const decrypted = decryptedMessages[i];
             if (!decrypted) continue;
             const normalized = normalizeRawMessage(decrypted.id, decrypted.localId, decrypted.createdAt, decrypted.content);
+            conversationAt = Math.max(conversationAt, getConversationMessageTime(decrypted, normalized) ?? 0);
+            userAt = Math.max(userAt, getUserMessageTime(decrypted, normalized) ?? 0);
             if (normalized) {
                 normalizedMessages.push(normalized);
             }
         }
-        this.observeSessionMessageTime(sessionId, decryptedMessages.map(message => ({ createdAt: getConversationMessageTime(message) ?? 0 })).filter(message => message.createdAt > 0));
-        const latestUserTime = decryptedMessages.reduce((latest, message) => Math.max(latest, getUserMessageTime(message) ?? 0), 0);
-        if (latestUserTime) this.observeSessionUserTime(sessionId, latestUserTime);
+        const times = this.observeSessionActivity(sessionId, conversationAt || null, userAt || null);
         this.retireObservedLocalMessages(sessionId, normalizedMessages);
         this.observeDeliveredContinuationMessages(sessionId, decryptedMessages);
         // Older pages may belong to a disconnected island below an ACK. Only
@@ -5775,7 +5797,7 @@ class Sync {
             advancesLatestProjection ? Math.max(...messages.map(message => message.seq)) : undefined);
         this.recordFetchedMessageRange(sessionId, messages);
         if (warmAccount) {
-            appendSessionWarmMessages(warmAccount, sessionId, messages);
+            appendSessionWarmMessages(warmAccount, sessionId, messages, times);
         }
         return {
             current: true,
@@ -6152,22 +6174,18 @@ class Sync {
                     if (isTaskComplete || isTaskStarted) {
                         console.log(`🔄 [Sync] Updating thinking state: isTaskComplete=${isTaskComplete}, isTaskStarted=${isTaskStarted}`);
                     }
-                    // Update session
-                    const conversationAt = getConversationMessageTime(decrypted);
-                    if (conversationAt !== null) this.observeSessionMessageTime(updateData.body.sid, [{ createdAt: conversationAt }]);
-                    const userAt = getUserMessageTime(decrypted);
-                    if (userAt) this.observeSessionUserTime(updateData.body.sid, userAt);
                     const session = storage.getState().sessions[updateData.body.sid];
                     if (session) {
-                        this.applySessions([{
-                            ...session,
-                            updatedAt: updateData.createdAt,
-                            lastMessageAt: mergeLastMessageAt(session.lastMessageAt, getConversationMessageTime(decrypted) ?? undefined),
-                            seq: Math.max(session.seq, updateData.body.message.seq),
-                            // Update thinking state based on task lifecycle events
-                            ...(!isSubagentEvent && lifecycleAt >= session.thinkingAt && (isTaskComplete || isTaskStarted)
-                                ? { thinking: isTaskStarted, thinkingAt: lifecycleAt } : {})
-                        }])
+                        const times = this.observeSessionActivity(session.id,
+                            getConversationMessageTime(decrypted, lastMessage),
+                            getUserMessageTime(decrypted, lastMessage), {
+                                updatedAt: updateData.createdAt,
+                                seq: Math.max(session.seq, updateData.body.message.seq),
+                                ...(!isSubagentEvent && lifecycleAt >= session.thinkingAt && (isTaskComplete || isTaskStarted)
+                                    ? { thinking: isTaskStarted, thinkingAt: lifecycleAt } : {}),
+                            });
+                        // A gap or a history reader may not accept the ciphertext below.
+                        if (this.sessionWarmCacheAccountKey) saveSessionWarmMessageTimes(this.sessionWarmCacheAccountKey, session.id, times);
                     }
 
                     // A saved-role ACK belongs to the bound configuration

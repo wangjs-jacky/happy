@@ -4020,7 +4020,10 @@ function SessionViewLoaded({
         || (agentComposer?.sending && agentComposer.sendingAction === 'in-chat');
     let content = (
         <>
-            <Deferred>
+            {/* On Android an extra timer can expose the empty screen between
+                drawer dismissal and the next transcript commit. Only mount
+                eagerly when this route already has decrypted rows. */}
+            <Deferred enabled={Platform.OS === 'android' && isLoaded && messages.length > 0}>
                 <VerifiedSessionMessageContent
                     routeOwner={routeOwner}
                     verifiedRouteOwnerEpoch={verifiedRouteOwnerEpoch}

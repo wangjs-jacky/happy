@@ -3093,6 +3093,28 @@ describe('message visibility synchronization', () => {
         expect(stages).toEqual(['web.messages.latest_started', 'web.session.snapshot_started']);
     });
 
+    it('normalizes each native page row just once for rendering and both activity clocks', async () => {
+        Platform.OS = 'android';
+        const id = 'native-page-clocks';
+        const encryption = installSession(id);
+        const lease = syncForTest.sessionMessageLoadGate.enter(id);
+        const normalize = vi.spyOn(rawMessageNormalization, 'normalizeRawMessage');
+        try {
+            const page = Array.from({ length: 100 }, (_, i) => apiMessage(i + 1));
+            await syncForTest.applyLatestMessagePage(id, { messages: page, hasMore: false },
+                syncForTest.sessionMessageLoadGate.begin(lease));
+            expect(normalize).toHaveBeenCalledTimes(100);
+            expect(mocks.state.sessions[id].lastMessageAt).toBe(1000);
+            normalize.mockClear();
+            await syncForTest.applyFetchedMessages(id, encryption, [apiMessage(101), apiMessage(102)],
+                syncForTest.sessionMessageLoadGate.begin(lease), true);
+            expect(normalize).toHaveBeenCalledTimes(2);
+            expect(mocks.state.sessions[id].lastMessageAt).toBe(1020);
+        } finally {
+            normalize.mockRestore();
+        }
+    });
+
     it('reuses downloaded older pages after all session memory is released', async () => {
         Platform.OS = 'android';
         const { storage, page } = await seedDisconnectedMessageRanges();
