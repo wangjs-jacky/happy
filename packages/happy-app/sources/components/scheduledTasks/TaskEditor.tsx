@@ -13,10 +13,12 @@ import { Modal } from '@/modal';
 import { t } from '@/text';
 import { sync } from '@/sync/sync';
 import { useAllMachines, useAllSessions } from '@/sync/storage';
-import type { Session } from '@/sync/storageTypes';
+import type { Metadata, Session } from '@/sync/storageTypes';
 import { isMachineOnline } from '@/utils/machineUtils';
 import { getSessionName } from '@/utils/sessionUtils';
 import { useCodexAccounts } from '@/hooks/useCodexAccounts';
+import { useCodexModelCatalog } from '@/hooks/useCodexModelCatalog';
+import { useClaudeModelCatalog } from '@/hooks/useClaudeModelCatalog';
 import { getLatestSessionModelMetadata } from '@/utils/newSessionModelMetadata';
 import { getSuggestedModelModes, getEffortLevelsForModel } from '@/components/modelModeOptions';
 import type { ConfigureWebhookResult, DecryptedScheduledTask } from '@/sync/scheduledTasks';
@@ -253,22 +255,71 @@ export const TaskEditor = React.memo(function TaskEditor({
     }, [machines, task, draft.machineId, draft.directory, selectedMachine]);
 
     const currentProfile = accounts.bindings.find(binding => binding.machineId === draft.machineId)?.profileId ?? undefined;
-    const modelMetadata = getLatestSessionModelMetadata({
+    const pinnedCodexProfile = task?.config && !draft.resetBinding ? task.config.codexAccountProfileId : currentProfile;
+    const catalogDirectory = /^(\/|[A-Za-z]:[\\/]|\\\\)/.test(draft.directory.trim())
+        ? draft.directory.trim()
+        : (selectedMachine?.metadata?.homeDir || null);
+    const machineOnline = Boolean(selectedMachine && isMachineOnline(selectedMachine));
+    const liveCodexCatalogEnabled = draft.agent === 'codex'
+        && machineOnline
+        && selectedMachine?.metadata?.codexModelCatalog === 1
+        && Boolean(catalogDirectory);
+    const liveClaudeCatalogEnabled = draft.agent === 'claude'
+        && machineOnline
+        && Boolean(catalogDirectory);
+    const codexCatalog = useCodexModelCatalog({
+        machineId: draft.machineId || null,
+        directory: catalogDirectory,
+        accountScopeKey: pinnedCodexProfile ?? null,
+        expectedCodexAccountProfileId: task?.config && !draft.resetBinding ? (task.config.codexAccountProfileId ?? null) : undefined,
+        enabled: liveCodexCatalogEnabled,
+    });
+    const claudeCatalog = useClaudeModelCatalog({
+        machineId: draft.machineId || null,
+        directory: catalogDirectory,
+        enabled: liveClaudeCatalogEnabled,
+    });
+    const fallbackModelMetadata = getLatestSessionModelMetadata({
         sessions,
         selectedMachineId: draft.machineId,
         agent: draft.agent === 'claude' ? 'claude' : 'codex',
-        codexAccountProfileId: draft.agent === 'codex' ? (currentProfile ?? null) : null,
+        codexAccountProfileId: draft.agent === 'codex' ? (pinnedCodexProfile ?? null) : null,
     });
-    const models = [{ key: '', name: t('scheduledTasks.defaultModel') }, ...(draft.agent === 'codex' && modelMetadata?.models?.length
-        ? getSuggestedModelModes('codex', modelMetadata, t)
+    const liveModels = draft.agent === 'codex' ? codexCatalog.catalog?.models : claudeCatalog.catalog?.models;
+    const liveObservedAt = draft.agent === 'codex' ? codexCatalog.catalog?.observedAt : claudeCatalog.catalog?.observedAt;
+    const modelMetadata: Metadata | null = liveModels?.length
+        ? {
+            host: selectedMachine?.metadata?.host ?? '',
+            path: catalogDirectory ?? '',
+            flavor: draft.agent,
+            models: liveModels,
+            modelsUpdatedAt: liveObservedAt,
+        }
+        : fallbackModelMetadata;
+    const suggestedModels = draft.agent === 'codex'
+        ? (modelMetadata?.models?.length ? getSuggestedModelModes('codex', modelMetadata, t) : [])
+        : getSuggestedModelModes('claude', modelMetadata, t);
+    const models = [
+        { key: '', name: t('scheduledTasks.defaultModel') },
+        ...suggestedModels
             .filter(model => model.key !== 'default')
-            .map(model => ({ key: model.key, name: model.name }))
-        : [])];
-    const efforts = [{ key: '', name: t('scheduledTasks.defaultModel') }, ...(draft.agent === 'codex'
-        ? getEffortLevelsForModel('codex', draft.model, modelMetadata)
+            .map(model => ({ key: model.key, name: model.name })),
+    ];
+    const effortModelKey = draft.model || (draft.agent === 'claude' ? 'default' : '');
+    const efforts = [
+        { key: '', name: t('scheduledTasks.defaultModel') },
+        ...getEffortLevelsForModel(draft.agent, effortModelKey, modelMetadata)
             .filter(option => ['low', 'medium', 'high', 'xhigh', 'max'].includes(option.key))
-            .map(option => ({ key: option.key, name: option.name }))
-        : [])];
+            .map(option => ({ key: option.key, name: option.name })),
+    ];
+    const liveCatalogEnabled = liveCodexCatalogEnabled || liveClaudeCatalogEnabled;
+    const modelCatalogLoading = draft.agent === 'codex' ? codexCatalog.loading : claudeCatalog.loading;
+    const modelCatalogError = draft.agent === 'codex' ? codexCatalog.error : claudeCatalog.error;
+    const refreshModelCatalog = () => {
+        if (busyRef.current || modelCatalogLoading) return;
+        const refresh = draft.agent === 'codex' ? codexCatalog.refresh : claudeCatalog.refresh;
+        void refresh().catch(() => {});
+    };
 
     const machineSessions = React.useMemo(() => {
         if (!draft.machineId) return [];
@@ -707,19 +758,39 @@ export const TaskEditor = React.memo(function TaskEditor({
                             testID="scheduled-task-engine"
                         />
                     </View>
-                    {draft.agent === 'codex' && (
-                        <View style={styles.fieldColumn}>
-                            <Choice
-                                title={t('scheduledTasks.model')}
-                                value={draft.model}
-                                options={models}
-                                disabled={busy}
-                                onChange={key => setDraft(current => current.model === key ? current : { ...current, model: key, effort: '' })}
-                                testID="scheduled-task-model"
-                            />
-                        </View>
-                    )}
+                    <View style={styles.fieldColumn}>
+                        <Choice
+                            title={t('scheduledTasks.model')}
+                            value={draft.model}
+                            options={models}
+                            disabled={busy}
+                            onChange={key => setDraft(current => current.model === key ? current : { ...current, model: key, effort: '' })}
+                            testID="scheduled-task-model"
+                        />
+                    </View>
                 </View>
+                {liveCatalogEnabled && (
+                    <View style={styles.modelCatalogRow} testID="scheduled-task-model-catalog-bar">
+                        <Text style={styles.modelCatalogStatus} numberOfLines={2}>
+                            {modelCatalogLoading
+                                ? t('scheduledTasks.loadingModels')
+                                : modelCatalogError
+                                    ? t('scheduledTasks.modelsUnavailable')
+                                    : ''}
+                        </Text>
+                        <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={t('scheduledTasks.refreshModels')}
+                            disabled={busy || modelCatalogLoading}
+                            onPress={refreshModelCatalog}
+                            style={({ pressed }) => [styles.smallButton, pressed && styles.pressed, (busy || modelCatalogLoading) && styles.disabled]}
+                            testID="scheduled-task-refresh-models"
+                        >
+                            <Ionicons name="refresh-outline" size={14} color={theme.colors.text} />
+                            <Text style={styles.smallButtonLabel}>{t('scheduledTasks.refreshModels')}</Text>
+                        </Pressable>
+                    </View>
+                )}
                 <Choice
                     title={t('scheduledTasks.permissions')}
                     value={draft.permissionMode}
@@ -795,7 +866,7 @@ export const TaskEditor = React.memo(function TaskEditor({
             {advanced && <View style={styles.advancedContent}>
                 <Field label={t('scheduledTasks.directory')} value={draft.directory} onChange={v => update('directory', v)} disabled={busy} testID="scheduled-task-directory" />
                 <Field label={t('scheduledTasks.timezone')} value={draft.timezone} onChange={v => update('timezone', v)} disabled={busy} testID="scheduled-task-timezone" />
-                {draft.agent === 'codex' && <Choice title={t('scheduledTasks.effort')} value={draft.effort} options={efforts} disabled={busy} onChange={key => update('effort', key)} testID="scheduled-task-effort" />}
+                <Choice title={t('scheduledTasks.effort')} value={draft.effort} options={efforts} disabled={busy} onChange={key => update('effort', key)} testID="scheduled-task-effort" />
                 <Choice title={t('scheduledTasks.notification')} value={draft.notificationPolicy} options={[{ key: 'all', name: t('scheduledTasks.notifyAll') }, { key: 'important', name: t('scheduledTasks.notifyImportant') }, { key: 'none', name: t('scheduledTasks.notifyNone') }]}
                     disabled={busy} onChange={key => update('notificationPolicy', key as ScheduleDraft['notificationPolicy'])} testID="scheduled-task-notifications" />
                 {task && !bindingChanged && (
@@ -817,6 +888,8 @@ const styles = StyleSheet.create(theme => ({
     field: { gap: 7 }, label: { color: theme.colors.text, fontSize: 14 }, input: { color: theme.colors.text, backgroundColor: theme.colors.input.background, borderColor: theme.colors.divider, borderWidth: 1, borderRadius: 10, padding: 12, fontSize: 15, minHeight: 44 },
     instruction: { minHeight: 100, textAlignVertical: 'top' }, hint: { color: theme.colors.textSecondary, fontSize: 13, lineHeight: 20, paddingHorizontal: 8 },
     fieldRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 }, fieldColumn: { flex: 1, flexBasis: 220, minWidth: 0 },
+    modelCatalogRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingHorizontal: 2 },
+    modelCatalogStatus: { flex: 1, minWidth: 0, color: theme.colors.textSecondary, fontSize: 12, lineHeight: 18 },
     section: { gap: 10, paddingTop: 8 }, sectionTitle: { color: theme.colors.textSecondary, fontSize: 13, ...Typography.default('semiBold') },
     webhookBox: { gap: 10, padding: 12, borderRadius: 12, borderWidth: 1, borderColor: theme.colors.divider, backgroundColor: theme.colors.surfaceHigh ?? theme.colors.surface },
     webhookSubFields: { gap: 10 },
