@@ -278,8 +278,11 @@ test('[SYSTEM-HEALTH-01] 默认浅色与 ginghamDark 主题下的系统健康监
         const popover = page.getByTestId('sidebar-system-health-popover');
         await expect(popover).toBeVisible();
         await expect(page.getByTestId('system-health-alerts-banner')).toBeVisible();
+        await expect(page.getByTestId('system-health-machine-switcher')).toBeVisible();
+        await expect(page.getByTestId(`system-health-machine-pill-${fixtures.macMiniId}`)).toBeVisible();
+        await expect(page.getByTestId(`system-health-machine-pill-${fixtures.macAirId}`)).toBeVisible();
         await expect(page.getByTestId(`system-health-machine-${fixtures.macMiniId}`)).toBeVisible();
-        await expect(page.getByTestId(`system-health-machine-${fixtures.macAirId}`)).toBeVisible();
+        await expect(page.getByTestId(`system-health-machine-${fixtures.macAirId}`)).toHaveCount(0);
         await expect(page.getByTestId('system-health-close-button')).toBeFocused();
 
         // Trigger real encrypted machine-health-inspect RPC on Mac mini
@@ -287,14 +290,14 @@ test('[SYSTEM-HEALTH-01] 默认浅色与 ginghamDark 主题下的系统健康监
         await expect(popover.getByText(/发现 6 个未追踪残留 Worker/)).toBeVisible({ timeout: 15_000 });
         await expect(popover.getByText(/#18421/)).toBeVisible();
 
-        // Capture Shot 1: Default Light popover (Alerts + Machines + Inspected breakdown)
+        // Capture Shot 1: Default Light popover (Alerts + Machine switcher + Mac mini card)
         await page.screenshot({ path: evidencePath(testInfo, '01-default-light-popover.png') });
 
-        // Switch to Runtime (Server & Page) tab and capture Shot 2
-        await page.getByTestId('system-health-tab-runtime').click();
-        await expect(page.getByTestId('system-health-server-card')).toBeVisible();
-        await expect(page.getByTestId('system-health-client-card')).toBeVisible();
-        await page.screenshot({ path: evidencePath(testInfo, '02-default-light-runtime.png') });
+        // Switch manually to MacBook Air -> swaps single focused machine card cleanly
+        await page.getByTestId(`system-health-machine-pill-${fixtures.macAirId}`).click();
+        await expect(page.getByTestId(`system-health-machine-${fixtures.macAirId}`)).toBeVisible();
+        await expect(page.getByTestId(`system-health-machine-${fixtures.macMiniId}`)).toHaveCount(0);
+        await page.screenshot({ path: evidencePath(testInfo, '02-default-light-switched-machine.png') });
 
         // Escape dismisses popover and restores focus to sidebar trigger
         await page.keyboard.press('Escape');
@@ -315,11 +318,19 @@ test('[SYSTEM-HEALTH-01] 默认浅色与 ginghamDark 主题下的系统健康监
 
         await healthButton.click();
         await expect(popover).toBeVisible();
+        await expect(page.getByTestId('system-health-machine-switcher')).toBeVisible();
         await page.getByTestId(`system-health-inspect-${fixtures.macMiniId}`).click();
         await expect(popover.getByText(/发现 6 个未追踪残留 Worker/)).toBeVisible({ timeout: 15_000 });
 
-        // Capture Shot 3: Gingham Dark popover
+        // Capture Shot 3: Gingham Dark popover with machine switcher
         await page.screenshot({ path: evidencePath(testInfo, '03-gingham-dark-popover.png') });
+
+        // Switch to MacBook Air in ginghamDark and back to Mac mini before handoff
+        await page.getByTestId(`system-health-machine-pill-${fixtures.macAirId}`).click();
+        await expect(page.getByTestId(`system-health-machine-${fixtures.macAirId}`)).toBeVisible();
+        await expect(page.getByTestId(`system-health-machine-${fixtures.macMiniId}`)).toHaveCount(0);
+        await page.getByTestId(`system-health-machine-pill-${fixtures.macMiniId}`).click();
+        await expect(page.getByTestId(`system-health-machine-${fixtures.macMiniId}`)).toBeVisible();
 
         // 3. Click "详情" handoff -> closes popover & opens /machine/[id] with MachineHealthSection
         await page.getByTestId(`system-health-open-machine-${fixtures.macMiniId}`).click();

@@ -125,6 +125,53 @@ function makeController(overrides: Partial<SystemHealthController> = {}): System
                     providerProcessCount: 40,
                 },
                 level: 'warning',
+                alerts: [
+                    {
+                        code: 'machine-swap-high',
+                        level: 'warning',
+                        scope: 'machine',
+                        targetId: 'mac-mini',
+                        targetName: 'Mac mini',
+                        value: 6.5 * GIB,
+                    },
+                ],
+            },
+            {
+                machine: {
+                    id: 'mac-air',
+                    seq: 2,
+                    createdAt: 2,
+                    updatedAt: 2,
+                    active: true,
+                    activeAt: Date.now(),
+                    metadata: { host: 'MacBook-Air', displayName: 'MacBook Air', platform: 'darwin', happyCliVersion: '1.3.20', happyHomeDir: '/Users/jacky/.happy', homeDir: '/Users/jacky' },
+                    metadataVersion: 1,
+                    daemonState: null,
+                    daemonStateVersion: 1,
+                },
+                name: 'MacBook Air',
+                online: true,
+                health: {
+                    sampledAt: 1_760_000_000_000,
+                    platform: 'darwin',
+                    cpuCount: 8,
+                    loadAvg1m: 1.2,
+                    loadAvg5m: 1.0,
+                    memTotalBytes: 16 * GIB,
+                    memAvailableBytes: 8 * GIB,
+                    swapTotalBytes: 4 * GIB,
+                    swapUsedBytes: 0.2 * GIB,
+                    diskTotalBytes: 512 * GIB,
+                    diskAvailableBytes: 200 * GIB,
+                    daemonRssBytes: 0.2 * GIB,
+                    daemonHeapUsedBytes: 0.08 * GIB,
+                    daemonUptimeSec: 900,
+                    eventLoopLagMs: 5,
+                    trackedSessions: 3,
+                    workerProcessCount: 4,
+                    providerProcessCount: 3,
+                },
+                level: 'healthy',
                 alerts: [],
             },
         ],
@@ -191,6 +238,20 @@ describe('SystemHealthPanel (ginghamDark theme)', () => {
         expect(textOutput).toContain('/v3/sessions/:id/messages');
         expect(textOutput).toContain('#9999 codex-worker [Untracked]');
         expect(textOutput).toContain('4 untracked workers detected');
+
+        // Manual machine switcher shows both pills and renders only the selected machine card
+        expect(tree.root.findAllByProps({ testID: 'system-health-machine-switcher' })).toHaveLength(1);
+        expect(tree.root.findAllByProps({ testID: 'system-health-machine-mac-mini' })).toHaveLength(1);
+        expect(tree.root.findAllByProps({ testID: 'system-health-machine-mac-air' })).toHaveLength(0);
+
+        const macAirPill = tree.root.findByProps({ testID: 'system-health-machine-pill-mac-air' });
+        act(() => { macAirPill.props.onPress(); });
+        expect(tree.root.findAllByProps({ testID: 'system-health-machine-mac-mini' })).toHaveLength(0);
+        expect(tree.root.findAllByProps({ testID: 'system-health-machine-mac-air' })).toHaveLength(1);
+
+        const macMiniPill = tree.root.findByProps({ testID: 'system-health-machine-pill-mac-mini' });
+        act(() => { macMiniPill.props.onPress(); });
+        expect(tree.root.findAllByProps({ testID: 'system-health-machine-mac-mini' })).toHaveLength(1);
 
         // Trigger manual refresh
         const refreshBtn = tree.root.findByProps({ testID: 'system-health-refresh-button' });

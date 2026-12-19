@@ -354,9 +354,19 @@ export const SystemHealthPanel = React.memo(function SystemHealthPanel({
 }: SystemHealthPanelProps) {
     const { theme } = useUnistyles();
     const [tab, setTab] = React.useState<SystemHealthTab>('overview');
+    const [selectedMachineId, setSelectedMachineId] = React.useState<string | null>(null);
     const overallColor = getHealthLevelColor(controller.overallLevel, theme.colors);
     const server = controller.serverHealth;
     const client = controller.clientPerf;
+
+    const activeMachineRow = React.useMemo(() => {
+        if (controller.machineRows.length === 0) return null;
+        if (selectedMachineId) {
+            const matched = controller.machineRows.find((row) => row.machine.id === selectedMachineId);
+            if (matched) return matched;
+        }
+        return controller.machineRows[0];
+    }, [controller.machineRows, selectedMachineId]);
 
     const showMachines = tab === 'overview' || tab === 'machines';
     const showRuntime = tab === 'overview' || tab === 'runtime';
@@ -468,21 +478,76 @@ export const SystemHealthPanel = React.memo(function SystemHealthPanel({
                 ) : null}
                 {showMachines ? (
                     <View style={styles.section}>
-                        <Text style={styles.sectionHeading}>{t('systemHealth.machinesTitle')}</Text>
+                        <View style={styles.sectionHeaderRow}>
+                            <Text style={styles.sectionHeading}>{t('systemHealth.machinesTitle')}</Text>
+                            {controller.machineRows.length > 1 ? (
+                                <Text style={styles.sectionCount}>{controller.machineRows.length}</Text>
+                            ) : null}
+                        </View>
                         {controller.machineRows.length === 0 ? (
                             <Text style={styles.mutedHint}>{t('systemHealth.noMachines')}</Text>
                         ) : (
-                            controller.machineRows.map((row) => (
-                                <MachineHealthCard
-                                    key={row.machine.id}
-                                    row={row}
-                                    inspection={controller.inspectionsByMachineId[row.machine.id]}
-                                    isInspecting={Boolean(controller.inspectingMachineIds[row.machine.id])}
-                                    inspectError={controller.inspectErrorsByMachineId[row.machine.id]}
-                                    onInspect={() => { void controller.inspectMachine(row.machine.id); }}
-                                    onOpenMachine={onOpenMachine ? () => onOpenMachine(row.machine.id) : undefined}
-                                />
-                            ))
+                            <>
+                                {controller.machineRows.length > 1 ? (
+                                    <View
+                                        accessibilityRole="tablist"
+                                        style={styles.machineSwitcher}
+                                        testID="system-health-machine-switcher"
+                                    >
+                                        {controller.machineRows.map((row) => {
+                                            const selected = activeMachineRow?.machine.id === row.machine.id;
+                                            const dotColor = row.online
+                                                ? getHealthLevelColor(row.level, theme.colors)
+                                                : theme.colors.status.disconnected;
+                                            return (
+                                                <InteractiveButton
+                                                    key={row.machine.id}
+                                                    accessibilityLabel={row.alerts.length > 0
+                                                        ? `${row.name} (${t('systemHealth.activeAlerts', { count: row.alerts.length })})`
+                                                        : `${row.name} (${row.online ? getHealthLevelLabel(row.level) : t('systemHealth.offline')})`}
+                                                    accessibilityRole="tab"
+                                                    accessibilityState={{ selected }}
+                                                    onPress={() => setSelectedMachineId(row.machine.id)}
+                                                    style={[
+                                                        styles.machinePill,
+                                                        selected && styles.machinePillActive,
+                                                    ]}
+                                                    testID={`system-health-machine-pill-${row.machine.id}`}
+                                                >
+                                                    <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
+                                                    <Text
+                                                        style={[
+                                                            styles.machinePillText,
+                                                            selected && styles.machinePillTextActive,
+                                                        ]}
+                                                        numberOfLines={1}
+                                                    >
+                                                        {row.name}
+                                                    </Text>
+                                                    {!row.online ? (
+                                                        <Text style={styles.machinePillMeta}>{t('systemHealth.offline')}</Text>
+                                                    ) : row.alerts.length > 0 ? (
+                                                        <Text style={[styles.machinePillAlertCount, { color: dotColor }]}>
+                                                            {row.alerts.length}
+                                                        </Text>
+                                                    ) : null}
+                                                </InteractiveButton>
+                                            );
+                                        })}
+                                    </View>
+                                ) : null}
+                                {activeMachineRow ? (
+                                    <MachineHealthCard
+                                        key={activeMachineRow.machine.id}
+                                        row={activeMachineRow}
+                                        inspection={controller.inspectionsByMachineId[activeMachineRow.machine.id]}
+                                        isInspecting={Boolean(controller.inspectingMachineIds[activeMachineRow.machine.id])}
+                                        inspectError={controller.inspectErrorsByMachineId[activeMachineRow.machine.id]}
+                                        onInspect={() => { void controller.inspectMachine(activeMachineRow.machine.id); }}
+                                        onOpenMachine={onOpenMachine ? () => onOpenMachine(activeMachineRow.machine.id) : undefined}
+                                    />
+                                ) : null}
+                            </>
                         )}
                     </View>
                 ) : null}
@@ -760,11 +825,61 @@ const styles = StyleSheet.create((theme) => ({
     section: {
         gap: 6,
     },
+    sectionHeaderRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        paddingHorizontal: 2,
+    },
     sectionHeading: {
         fontSize: 11,
         color: theme.colors.textSecondary,
-        paddingHorizontal: 2,
         ...Typography.default('semiBold'),
+    },
+    sectionCount: {
+        fontSize: 11,
+        color: theme.colors.textSecondary,
+        ...Typography.mono(),
+    },
+    machineSwitcher: {
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        gap: 6,
+    },
+    machinePill: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 6,
+        maxWidth: 190,
+        paddingHorizontal: 9,
+        paddingVertical: 5,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: theme.colors.divider,
+        backgroundColor: theme.colors.groupped.background,
+    },
+    machinePillActive: {
+        backgroundColor: theme.colors.surfaceSelected,
+        borderColor: theme.colors.textLink,
+    },
+    machinePillText: {
+        fontSize: 12,
+        color: theme.colors.textSecondary,
+        flexShrink: 1,
+        ...Typography.default(),
+    },
+    machinePillTextActive: {
+        color: theme.colors.text,
+        ...Typography.default('semiBold'),
+    },
+    machinePillMeta: {
+        fontSize: 10,
+        color: theme.colors.textSecondary,
+        ...Typography.default(),
+    },
+    machinePillAlertCount: {
+        fontSize: 11,
+        ...Typography.mono('semiBold'),
     },
     card: {
         backgroundColor: theme.colors.groupped.background,
