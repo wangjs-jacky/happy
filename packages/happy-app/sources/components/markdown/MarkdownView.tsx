@@ -25,6 +25,7 @@ import { isHttpMarkdownLink } from './linkUtils';
 import { openExternalUrl } from '@/utils/openExternalUrl';
 import { useOpenSessionFile } from '@/hooks/useOpenSessionFile';
 import { hapticsLight } from '../haptics';
+import { formatLegacyImageStyleOptionLabel, hasLegacyImageStyleOption } from '@/utils/imageStyleOptionMarker';
 import { CodeBlockCopyButton } from './CodeBlockCopyButton';
 import {
     getMarkdownTypography,
@@ -118,7 +119,8 @@ export const MarkdownView = React.memo((props: {
             const isQuestion = (candidate: typeof block | undefined) => candidate?.type === 'text'
                 && /[?？:：]$/.test(candidate.content.map(span => span.text).join('').trim());
             const isQuestionCard = (candidate: typeof block | undefined) => candidate?.type === 'options'
-                && Boolean(props.onOptionPress);
+                && Boolean(props.onOptionPress)
+                && !hasLegacyImageStyleOption(candidate.items);
             const first = index === 0;
             const last = index === blockList.length - 1;
             const renderBlock = () => {
@@ -457,6 +459,42 @@ function RenderOptionsBlock(props: {
     inactive?: boolean;
     onDismiss?: (key: string) => Promise<void>;
 }) {
+    const isRetiredImageStyleGroup = React.useMemo(() => hasLegacyImageStyleOption(props.items), [props.items]);
+    const typography = useMarkdownTypography();
+
+    if (isRetiredImageStyleGroup) {
+        return (
+            <View
+                testID="markdown-retired-image-style-options"
+                style={[
+                    style.optionsContainer,
+                    props.variant === 'foldedPrompt' && style.foldedOptionsContainer,
+                    props.first && style.first,
+                    props.last && style.last,
+                ]}
+            >
+                {props.items.map((item, index) => (
+                    <View
+                        key={index}
+                        testID={`retired-image-style-option-${index}`}
+                        style={[style.optionItem, props.variant === 'foldedPrompt' && style.foldedOptionItem]}
+                    >
+                        <Text
+                            selectable={props.selectable}
+                            style={[
+                                style.optionText,
+                                props.variant === 'foldedPrompt' && style.foldedOptionText,
+                                typography.body,
+                            ]}
+                        >
+                            {formatLegacyImageStyleOptionLabel(item)}
+                        </Text>
+                    </View>
+                ))}
+            </View>
+        );
+    }
+
     return <RenderQuestionOptions {...props} />;
 }
 

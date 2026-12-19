@@ -1,13 +1,11 @@
 import type { StewardDigestMessage, StewardOptionGroup } from '@slopus/happy-wire';
 import { parseMarkdown } from '@/components/markdown/parseMarkdown';
+import { hasLegacyImageStyleOption } from '@/utils/imageStyleOptionMarker';
 import { messageOptionKey } from './messageOptionResponses';
 import type { Message } from './typesMessage';
 
 const MAX_DIGEST_MESSAGES = 6;
 const MAX_DIGEST_CHARS = 1200;
-// Match legacy [[gpt-image-style:<id>]] option markers without importing the retired
-// image-effects catalog into the runtime bundle.
-const IMAGE_STYLE_OPTION_PATTERN = /^\[\[gpt-image-style:[^\]]+\]\]/;
 
 export interface ConversationStewardSummary {
     latestAssistantId: string | null;
@@ -42,8 +40,7 @@ export function extractOptionGroupsFromMarkdown(text: string, optionKey: string)
                 // Skip groups whose key exceeds 256 chars or any option exceeds 400 chars (wire schema cap),
                 // so long option text never fails advise validation and drops normal suggestions (R6 P2-7).
                 const fitsWireLimit = groupKey.length <= 256 && cappedItems.every(item => item.length <= 400);
-                const hasImageStyleOption = rawItems.some(item => IMAGE_STYLE_OPTION_PATTERN.test(item));
-                if (rawItems.length > 0 && fitsWireLimit && !hasImageStyleOption) {
+                if (rawItems.length > 0 && fitsWireLimit && !hasLegacyImageStyleOption(rawItems)) {
                     groups.push({ key: groupKey, items: cappedItems });
                 }
             }
