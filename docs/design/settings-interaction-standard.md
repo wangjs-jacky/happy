@@ -31,14 +31,39 @@
 
 ---
 
-## 2. 设置行结构、视觉密度与主题约束
+## 2. 设置面板样式、视觉层级与组件约束
 
-优先复用 [`SettingsRow`](../../packages/happy-app/sources/components/settings/SettingsRow.tsx)、[`SettingsSelect`](../../packages/happy-app/sources/components/settings/SettingsSelect.tsx)、[`SettingsScopeBar`](../../packages/happy-app/sources/components/settings/SettingsScopeBar.tsx) 及现有 `Item` / `ItemGroup`。
+后续所有设置页开发**必须直接复用**以下公共组件，不得在单个设置页里另起一套行样式、下拉按钮样式或卡片圆角体系：
 
-- **左文右控布局**：左侧为标题（`colors.text`）+ 可选次要说明（`colors.textSecondary`，清晰可读、不强行单行截断关键信息）；右侧为紧凑控件区（`SettingsSelect` / `Switch` / `Segmented` / 动作按钮）。
-- **单字段重置（`↺`）**：支持继承默认值或代码默认值的配置行，仅在存在用户覆盖时在控件左侧或紧邻位置显示单字段重置按钮（可访问名称明确，支持键盘聚焦），一键恢复默认；不强制用户翻到页面底部或清空全部配置。
-- **克制图标使用**：普通设置行（开关、下拉、文本选项）**不添加 29px 彩色装饰图标**。仅当图标承担实体识别职责时保留（如 Agent 品牌图标、第三方服务商 Logo、设备/项目徽标）。
-- **明确分隔与语义取色**：分组卡片内相邻行保留清晰的 `colors.divider` 分隔线；所有背景、边框、hover、选中、焦点、状态与危险色必须来自当前 Unistyles 主题 token，**严禁在设置页组件内写死 `#5856D6`、`#FF9500`、`#FF3B30` 等 hex 色值**。明暗态及至少一个非默认深色主题（优先 `ginghamDark`）必须无默认暖色残留。
+| 界面结构 | 唯一复用入口（样式事实源） | 约束说明 |
+| --- | --- | --- |
+| 桌面设置两栏弹窗壳、面包屑、侧栏导航 | [`DesktopAppStack.tsx`](../../packages/happy-app/sources/components/DesktopAppStack.tsx)、[`DesktopSettingsSidebar.web.tsx`](../../packages/happy-app/sources/components/desktopSettings/DesktopSettingsSidebar.web.tsx)、[`DesktopSettingsBreadcrumb.web.tsx`](../../packages/happy-app/sources/components/desktopSettings/DesktopSettingsBreadcrumb.web.tsx) | 新设置页接入 `desktopSettingsNav.web.ts` 即可获得统一两栏壳层与搜索；禁止在子页面内重复绘制页面级大标题栏或关闭按钮 |
+| 分组卡片容器 | [`ItemGroup.tsx`](../../packages/happy-app/sources/components/ItemGroup.tsx) | 统一承载卡片表面、标题与页脚说明；卡片宽度与 `SettingsScopeBar` 保持同宽左/右对齐 |
+| 标准配置行 | [`SettingsRow.tsx`](../../packages/happy-app/sources/components/settings/SettingsRow.tsx) | 左标题说明 + 右紧凑控件 + 覆盖时单字段 `↺` 重置；自动与 `ItemGroup` 配合绘制行间 `hairline` 分隔线（末行自动隐藏） |
+| 浮层下拉选择器 | [`SettingsSelect.web.tsx`](../../packages/happy-app/sources/components/settings/SettingsSelect.web.tsx) / [`SettingsSelect.tsx`](../../packages/happy-app/sources/components/settings/SettingsSelect.tsx) | 统一触发器高度（`default` / `compact`）、边框、圆角、右对齐倒三角、浮层边框阴影与选中态 `✓`；禁止各页面手写 `Pressable` 冒充下拉 |
+| 顶部作用域筛选条 | [`SettingsScopeBar.tsx`](../../packages/happy-app/sources/components/settings/SettingsScopeBar.tsx) | 跨设备/项目筛选与批量操作入口统一放置于内容区顶部，使用 `size="compact"` 下拉与等高轻量按钮 |
+| Master-Detail 双栏实体卡 | 参考 [`CodingAgentsSettings.tsx`](../../packages/happy-app/sources/components/codingAgents/CodingAgentsSettings.tsx) | 单张外框卡片内左右分栏，左栏定宽实体列表 + 右栏详情与参数区，窄屏自动上下堆叠 |
+
+### 视觉层级与主题表面角色（严禁手抄色板或硬编码 hex）
+
+设置面板严格按以下语义角色向当前 Unistyles 主题取色（准确数值以 [`theme.ts`](../../packages/happy-app/sources/theme.ts) 和 [`themePacks.ts`](../../packages/happy-app/sources/themePacks.ts) 为准）：
+
+| 层级 / 元素 | 语义 Token | 视觉约束 |
+| --- | --- | --- |
+| 右侧设置画布背景 | `colors.groupped.background` | 衬托前景独立卡片；不得改成裸 `surface` 导致卡片融成一片 |
+| 左侧导航栏 / 独立分组卡片 / 下拉浮层 | `colors.surface` | 统一卡片圆角与 `colors.divider` 细描边；浮层叠加 `colors.modal.border` 与 `colors.shadow.color` |
+| Master-Detail 左栏 / 次级徽标底色 | `colors.surfaceHigh` | 与右侧详情 `surface` 形成克制的明暗层次，不抢主内容焦点 |
+| 悬停与按下态 | `colors.surfacePressed` | 覆盖导航项、下拉触发器、下拉选项、重置/次级按钮 |
+| 选中与激活态 | `colors.surfaceSelected` | 覆盖当前导航项、Master 选中实体、下拉已选项、展开态触发器 |
+| 键盘聚焦环 | `colors.textLink` | 仅 `:focus-visible` 显示，不得移除焦点反馈或用硬编码蓝/焦糖色替代 |
+| 标题 / 次要说明 / 分组标题 | `colors.text` / `colors.textSecondary` / `colors.groupped.sectionTitle` | 遵循左文右控信息密度；正文使用 `Typography.default()`，不靠缩字掩盖排版拥挤 |
+| 分隔线 / 覆盖标记 / 危险操作 | `colors.divider` / `colors.accent` / `colors.textDestructive` | 卡片内相邻行保留 `hairline` 分隔线；已覆盖实体可用圆点或 `↺` 提示；删除类操作必须使用危险色 |
+
+### 视觉克制红线
+
+- **克制图标使用**：普通设置行（开关、下拉、文本选项）**不添加 29px 彩色装饰图标**。仅当图标承担实体识别职责时保留（如 Agent 品牌图标、第三方服务商 Logo、设备/项目缩写徽标）。
+- **单字段重置（`↺`）优先于整页清空**：支持继承默认值或代码默认值的配置行，仅在存在用户覆盖时在控件紧邻左侧显示单字段 `↺` 重置按钮，避免无覆盖时产生视觉噪音。
+- **严禁硬编码色值**：设置页组件及样式中禁止出现 `#5856D6`、`#FF9500`、`#FF3B30` 等字面量 hex；明暗态及至少一个非默认深色主题（优先 `ginghamDark`）必须无默认焦糖暖色残留。
 
 ---
 
