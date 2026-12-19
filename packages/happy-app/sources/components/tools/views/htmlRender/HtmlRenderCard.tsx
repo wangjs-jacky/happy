@@ -94,10 +94,6 @@ const HtmlRenderCardBody = React.memo(function HtmlRenderCardBody({
     const isDev = typeof __DEV__ !== 'undefined' && __DEV__;
     const parsed = parseMcpAppExternalUrl(url, { development: isDev });
     if (!parsed.ok) return;
-    if (Platform.OS === 'web') {
-      openExternalSafely(parsed.url);
-      return;
-    }
     void Modal.confirm(
       t('htmlRender.openExternalTitle'),
       parsed.url,

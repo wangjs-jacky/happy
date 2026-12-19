@@ -361,8 +361,8 @@ document.addEventListener("click",function(ev){
   var img=target.closest("img[src]");
   if(img&&!img.closest("button,label,[data-no-zoom]")){
     var src=img.getAttribute("src")||"";
-    if(/^(https?:\\/\\/|data:image\\/)/i.test(src)){
-      var all=Array.prototype.slice.call(document.querySelectorAll("img[src]")).map(function(el){return{src:el.getAttribute("src")||"",name:(el.getAttribute("alt")||el.getAttribute("title")||"Image").slice(0,120)};}).filter(function(item){return /^(https?:\\/\\/|data:image\\/)/i.test(item.src);});
+    if(/^data:image\\//i.test(src)){
+      var all=Array.prototype.slice.call(document.querySelectorAll("img[src]")).map(function(el){return{src:el.getAttribute("src")||"",name:(el.getAttribute("alt")||el.getAttribute("title")||"Image").slice(0,120)};}).filter(function(item){return /^data:image\\//i.test(item.src);});
       var idx=all.findIndex(function(item){return item.src===src;});
       postHost({method:${JSON.stringify(m.openImage)},params:{src:src,name:(img.getAttribute("alt")||img.getAttribute("title")||"Image").slice(0,120),images:all,index:idx>=0?idx:0}});
     }
@@ -402,7 +402,20 @@ const THEME_STYLE_RE = /<style\s+id="paws-theme"[^>]*>[\s\S]*?<\/style>/gi;
 const BASE_STYLE_RE = /<style\s+id="paws-html-render-base"[^>]*>[\s\S]*?<\/style>/gi;
 const CSP_META_RE = /<meta\s+id="paws-html-render-csp"[^>]*>/gi;
 
-/** Mask comments and raw-text blocks without shifting offsets so `<head>` lookup cannot be spoofed. */
+/**
+ * Only pure ASCII whitespace may precede `<!doctype>`, `<html>`, or `<head>` for
+ * in-place `<head>` injection. Any other preamble (scripts, tags, comments,
+ * abrupt `<!-->` comments, or arbitrary text) forces `<head>` + CSP injection
+ * before all document markup (immediately after a byte-0 `<!doctype>` if present,
+ * otherwise at byte 0) so no user `<script>` can ever run before CSP meta parses.
+ */
+const LEADING_HEAD_RE =
+  /^\uFEFF?[\t\n\f\r ]*(?:<!doctype(?:\s[^<>]*)?>[\t\n\f\r ]*)?(?:<html(?:\s(?:[^"'<>]|"[^"]*"|'[^']*')*)?>[\t\n\f\r ]*)?<head(?:\s(?:[^"'<>]|"[^"]*"|'[^']*')*)?>/i;
+const LEADING_HTML_RE =
+  /^\uFEFF?[\t\n\f\r ]*(?:<!doctype(?:\s[^<>]*)?>[\t\n\f\r ]*)?<html(?:\s(?:[^"'<>]|"[^"]*"|'[^']*')*)?>/i;
+const LEADING_DOCTYPE_RE = /^\uFEFF?[\t\n\f\r ]*<!doctype(?:\s[^<>]*)?>/i;
+
+/** Mask comments and raw-text blocks without shifting offsets for meta detection. */
 function maskNonMarkupForHeadScan(html: string): string {
   return html.replace(
     /<!--(?:-?>|[\s\S]*?(?:--!?>|$))|<(script|style|textarea|title|xmp|iframe|noembed|noframes|noscript)\b[\s\S]*?(?:<\/\1\s*>|$)|<plaintext\b[\s\S]*$/gi,
@@ -413,8 +426,8 @@ function maskNonMarkupForHeadScan(html: string): string {
 /**
  * Injects charset/viewport meta tags, optional strict CSP meta, theme CSS variables
  * (`#paws-theme`), transparent base styles, and the host bridge script.
- * Always strips any prior injected Paws tags and re-injects canonical copies at the
- * real `<head>` start so adversarial markup cannot spoof or bypass injection.
+ * Always strips any prior injected Paws tags and re-injects canonical copies before
+ * any user markup so adversarial preambles or spoofed markers cannot bypass CSP.
  */
 export function injectHtmlRenderBootstrap(
   html: string,
@@ -444,22 +457,23 @@ export function injectHtmlRenderBootstrap(
     `<script id="paws-html-render-bootstrap">${buildBootstrapScript()}</script>`,
   ].join('');
 
-  const headMatch = /<head(?:\s(?:[^"'<>]|"[^"]*"|'[^']*')*)?>/i.exec(scan);
+  const headMatch = LEADING_HEAD_RE.exec(cleaned);
   if (headMatch) {
-    const at = headMatch.index + headMatch[0].length;
+    const at = headMatch[0].length;
     return cleaned.slice(0, at) + headInject + cleaned.slice(at);
   }
-  const htmlMatch = /<html(?:\s(?:[^"'<>]|"[^"]*"|'[^']*')*)?>/i.exec(scan);
+  const htmlMatch = LEADING_HTML_RE.exec(cleaned);
   if (htmlMatch) {
-    const at = htmlMatch.index + htmlMatch[0].length;
+    const at = htmlMatch[0].length;
     return `${cleaned.slice(0, at)}<head>${headInject}</head>${cleaned.slice(at)}`;
   }
-  const doctypeMatch = /^\s*<!doctype[^>]*>/i.exec(cleaned);
+  const doctypeMatch = LEADING_DOCTYPE_RE.exec(cleaned);
   if (doctypeMatch) {
     const at = doctypeMatch[0].length;
     return `${cleaned.slice(0, at)}<head>${headInject}</head>${cleaned.slice(at)}`;
   }
-  return `<!doctype html><head>${headInject}</head>${cleaned}`;
+  const withoutBom = cleaned.startsWith('\uFEFF') ? cleaned.slice(1) : cleaned;
+  return `<!doctype html><head>${headInject}</head>${withoutBom}`;
 }
 
 export function createHtmlRenderThemeMessage(theme: HtmlRenderTheme) {
@@ -485,7 +499,7 @@ export type HtmlRenderHostMessage =
     };
 
 function isAllowedImageSrc(src: unknown): src is string {
-  return typeof src === 'string' && /^(https?:\/\/|data:image\/)/i.test(src);
+  return typeof src === 'string' && /^data:image\//i.test(src);
 }
 
 export function readHtmlRenderHostMessage(raw: unknown): HtmlRenderHostMessage | null {

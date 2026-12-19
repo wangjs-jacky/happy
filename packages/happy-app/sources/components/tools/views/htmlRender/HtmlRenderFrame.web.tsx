@@ -86,8 +86,8 @@ export const HtmlRenderFrame = React.memo(function HtmlRenderFrameWeb({
     ref: frameRef,
     title,
     srcDoc,
-    // Opaque origin sandbox: interactive scripts work, host cookies/storage/API remain unreachable.
-    sandbox: 'allow-scripts allow-forms allow-popups allow-downloads',
+    // Opaque origin sandbox: interactive scripts/forms work; host cookies/storage/API, popups, downloads, and top navigation remain blocked.
+    sandbox: 'allow-scripts allow-forms',
     allow: "camera 'none'; microphone 'none'; geolocation 'none'",
     referrerPolicy: 'no-referrer',
     onLoad: postTheme,
