@@ -13,11 +13,30 @@ import { toModelOption } from './sessionConfigMetadata';
 
 const DEFAULT_CODEX_MODEL_CATALOG_TIMEOUT_MS = 20_000;
 
+class SafeCodexCatalogError extends Error {}
+class CodexCatalogShutdownError extends SafeCodexCatalogError {}
+
 function applyCodexNetworkEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     const proxyUrl = env.HAPPY_CODEX_PROXY_URL || env.CODEX_PROXY_URL;
     return proxyUrl
         ? { ...env, HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, http_proxy: proxyUrl, https_proxy: proxyUrl }
         : env;
+}
+
+async function resolveCatalogDirectory(directory: string): Promise<string> {
+    if (!isAbsolute(directory)) {
+        throw new SafeCodexCatalogError('Model catalog requires an absolute working directory');
+    }
+    try {
+        const target = await realpath(directory);
+        if (!(await stat(target)).isDirectory()) {
+            throw new SafeCodexCatalogError('Model catalog working directory is unavailable');
+        }
+        return target;
+    } catch (error) {
+        if (error instanceof SafeCodexCatalogError) throw error;
+        throw new SafeCodexCatalogError('Model catalog working directory is unavailable');
+    }
 }
 
 export interface CodexModelCatalogClient {
@@ -58,7 +77,7 @@ async function listVisibleCodexModels(
         const timeoutPromise = new Promise<never>((_resolve, reject) => {
             timer = setTimeout(() => {
                 abortController.abort();
-                reject(new Error(`Codex model catalog timed out after ${timeoutMs}ms`));
+                reject(new SafeCodexCatalogError('Codex model catalog timed out'));
             }, timeoutMs);
             timer.unref?.();
         });
@@ -83,7 +102,7 @@ async function listVisibleCodexModels(
                     }
                     cursor = page.nextCursor ?? null;
                     if (cursor && (cursors.has(cursor) || cursors.size >= 20)) {
-                        throw new Error('Invalid Codex model catalog pagination');
+                        throw new SafeCodexCatalogError('Invalid Codex model catalog pagination');
                     }
                     if (cursor) cursors.add(cursor);
                 } while (cursor);
@@ -94,7 +113,11 @@ async function listVisibleCodexModels(
     } finally {
         if (timer) clearTimeout(timer);
         abortController.abort();
-        await client.disconnect({ waitForExit: true });
+        try {
+            await client.disconnect({ waitForExit: true });
+        } catch {
+            throw new CodexCatalogShutdownError('Codex model catalog shutdown could not be confirmed');
+        }
     }
 }
 
@@ -102,14 +125,13 @@ export async function readCodexModelCatalog(
     rawRequest: CodexModelCatalogRequest,
     deps: ReadCodexModelCatalogDeps = {},
 ): Promise<CodexModelCatalog> {
-    const request = CodexModelCatalogRequestSchema.parse(rawRequest);
-    if (!isAbsolute(request.directory)) {
-        throw new Error('Model catalog requires an absolute working directory');
+    let request: CodexModelCatalogRequest;
+    try {
+        request = CodexModelCatalogRequestSchema.parse(rawRequest);
+    } catch {
+        throw new SafeCodexCatalogError('Invalid Codex model catalog request');
     }
-    const target = await realpath(request.directory);
-    if (!(await stat(target)).isDirectory()) {
-        throw new Error('Model catalog working directory is unavailable');
-    }
+    const target = await resolveCatalogDirectory(request.directory);
 
     const baseEnv = deps.env ?? process.env;
     const timeoutMs = deps.timeoutMs ?? DEFAULT_CODEX_MODEL_CATALOG_TIMEOUT_MS;
@@ -118,39 +140,54 @@ export async function readCodexModelCatalog(
 
     if (request.codexSessionGrant) {
         if (!deps.api || !deps.machineId) {
-            throw new Error('Codex account model catalog is unavailable on this daemon');
+            throw new SafeCodexCatalogError('Codex account model catalog is unavailable on this daemon');
         }
         const prepareProbe = deps.prepareProbe ?? prepareCodexQuotaProbe;
         const finishProbe = deps.finishProbe ?? finishCodexQuotaProbe;
         let launch: CodexAccountLaunch | undefined;
+        let shutdownConfirmed = false;
         try {
             launch = await prepareProbe(deps.api, deps.machineId, request.codexSessionGrant);
             const env = applyCodexNetworkEnv(launch.environment(baseEnv));
             const client = createClient({ type: 'spawn' }, env, target);
             const models = await listVisibleCodexModels(client, timeoutMs);
+            shutdownConfirmed = true;
             return CodexModelCatalogSchema.parse({
                 source: 'codex-account',
                 observedAt: Date.now(),
                 profileId: launch.profileId,
                 models,
             });
+        } catch (error) {
+            if (!(error instanceof CodexCatalogShutdownError)) {
+                shutdownConfirmed = true;
+            }
+            if (error instanceof SafeCodexCatalogError) throw error;
+            throw new SafeCodexCatalogError('Could not read the Codex model catalog');
         } finally {
-            if (launch) {
+            // Only finalize and clean up isolated probe home once producer shutdown is confirmed,
+            // preserving activeHomes ownership and any rotated OAuth credentials if disconnect failed.
+            if (launch && shutdownConfirmed) {
                 await finishProbe(launch);
             }
         }
     }
 
-    const resolveConnection = deps.resolveConnection ?? resolveCodexAppServerConnection;
-    const connection = resolveConnection(baseEnv);
-    const env = applyCodexNetworkEnv(baseEnv);
-    const client = createClient(connection, env, target);
-    const models = await listVisibleCodexModels(client, timeoutMs);
-    return CodexModelCatalogSchema.parse({
-        source: 'codex-native',
-        observedAt: Date.now(),
-        models,
-    });
+    try {
+        const resolveConnection = deps.resolveConnection ?? resolveCodexAppServerConnection;
+        const connection = resolveConnection(baseEnv);
+        const env = applyCodexNetworkEnv(baseEnv);
+        const client = createClient(connection, env, target);
+        const models = await listVisibleCodexModels(client, timeoutMs);
+        return CodexModelCatalogSchema.parse({
+            source: 'codex-native',
+            observedAt: Date.now(),
+            models,
+        });
+    } catch (error) {
+        if (error instanceof SafeCodexCatalogError) throw error;
+        throw new SafeCodexCatalogError('Could not read the Codex model catalog');
+    }
 }
 
 /** Deduplicate concurrent native catalog reads per directory; keep single-use account grants isolated. */
@@ -162,18 +199,15 @@ export function createCodexModelCatalogReader(
         let request: CodexModelCatalogRequest;
         try {
             request = CodexModelCatalogRequestSchema.parse(raw);
-        } catch (error) {
-            return Promise.reject(error);
+        } catch {
+            return Promise.reject(new SafeCodexCatalogError('Invalid Codex model catalog request'));
         }
         if (!isAbsolute(request.directory)) {
-            return Promise.reject(new Error('Model catalog requires an absolute working directory'));
+            return Promise.reject(new SafeCodexCatalogError('Model catalog requires an absolute working directory'));
         }
         if (request.codexSessionGrant) {
             return (async () => {
-                const target = await realpath(request.directory);
-                if (!(await stat(target)).isDirectory()) {
-                    throw new Error('Model catalog working directory is unavailable');
-                }
+                const target = await resolveCatalogDirectory(request.directory);
                 return read({ directory: target, codexSessionGrant: request.codexSessionGrant });
             })();
         }
@@ -183,10 +217,7 @@ export function createCodexModelCatalogReader(
         let resolvedKey: string | null = null;
         let pending!: Promise<CodexModelCatalog>;
         pending = (async () => {
-            const target = await realpath(request.directory);
-            if (!(await stat(target)).isDirectory()) {
-                throw new Error('Model catalog working directory is unavailable');
-            }
+            const target = await resolveCatalogDirectory(request.directory);
             if (target !== rawKey) {
                 const existingTarget = inFlightNative.get(target);
                 if (existingTarget) return existingTarget;

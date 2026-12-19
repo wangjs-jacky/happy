@@ -84,3 +84,22 @@ it('keeps previous snapshot and flags error when refresh fails', async () => {
     expect(result.loading).toBe(false);
     expect(result.error).toBe(true);
 });
+
+it('distinguishes unconstrained (undefined) from pinned-native (null) expected profile scopes', async () => {
+    const first = deferred();
+    const second = deferred();
+    mocks.read.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    await act(async () => {
+        renderer = TestRenderer.create(<Harness machineId="mac" directory="/work" accountScopeKey={null} expectedCodexAccountProfileId={undefined} enabled />);
+    });
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+    await act(async () => {
+        renderer.update(<Harness machineId="mac" directory="/work" accountScopeKey={null} expectedCodexAccountProfileId={null} enabled />);
+    });
+    expect(mocks.read).toHaveBeenCalledTimes(2);
+    expect(mocks.read).toHaveBeenLastCalledWith('mac', '/work', { expectedCodexAccountProfileId: null });
+    await act(async () => { first.resolve(catalog('gpt-bound')); });
+    expect(result.catalog).toBeNull();
+    await act(async () => { second.resolve(catalog('gpt-native')); });
+    expect(result.catalog?.models[0].code).toBe('gpt-native');
+});

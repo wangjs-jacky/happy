@@ -10,8 +10,11 @@ export function useCodexModelCatalog(args: {
     enabled: boolean;
 }) {
     const { machineId, directory, accountScopeKey = null, expectedCodexAccountProfileId, enabled } = args;
+    const expectedConstraint = expectedCodexAccountProfileId === undefined
+        ? 'any'
+        : ['pin', expectedCodexAccountProfileId];
     const scope = enabled && machineId && directory
-        ? JSON.stringify([machineId, directory, accountScopeKey, expectedCodexAccountProfileId ?? null])
+        ? JSON.stringify([machineId, directory, accountScopeKey, expectedConstraint])
         : null;
     const activeScope = React.useRef({ scope, epoch: 0 });
     if (activeScope.current.scope !== scope) activeScope.current = { scope, epoch: activeScope.current.epoch + 1 };

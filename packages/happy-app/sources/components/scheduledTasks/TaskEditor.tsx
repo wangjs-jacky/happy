@@ -168,6 +168,8 @@ export const TaskEditor = React.memo(function TaskEditor({
     const [advanced, setAdvanced] = React.useState(false);
     const [advancedHovered, setAdvancedHovered] = React.useState(false);
     const [advancedFocused, setAdvancedFocused] = React.useState(false);
+    const [refreshHovered, setRefreshHovered] = React.useState(false);
+    const [refreshFocused, setRefreshFocused] = React.useState(false);
     const [busy, setBusy] = React.useState(false);
     const busyRef = React.useRef(false);
     const closingRef = React.useRef(false);
@@ -255,13 +257,27 @@ export const TaskEditor = React.memo(function TaskEditor({
     }, [machines, task, draft.machineId, draft.directory, selectedMachine]);
 
     const currentProfile = accounts.bindings.find(binding => binding.machineId === draft.machineId)?.profileId ?? undefined;
-    const pinnedCodexProfile = task?.config && !draft.resetBinding ? task.config.codexAccountProfileId : currentProfile;
-    const catalogDirectory = /^(\/|[A-Za-z]:[\\/]|\\\\)/.test(draft.directory.trim())
+    const usingPinnedTaskProfile = Boolean(task?.config && !draft.resetBinding);
+    const codexAccountReady = usingPinnedTaskProfile || !accounts.loading;
+    const pinnedCodexProfile = usingPinnedTaskProfile ? task?.config?.codexAccountProfileId : currentProfile;
+    const immediateCatalogDirectory = /^(\/|[A-Za-z]:[\\/]|\\\\)/.test(draft.directory.trim())
         ? draft.directory.trim()
         : (selectedMachine?.metadata?.homeDir || null);
+    const [catalogDirectory, setCatalogDirectory] = React.useState<string | null>(immediateCatalogDirectory);
+    React.useEffect(() => {
+        if (!directoryEdited.current || immediateCatalogDirectory === catalogDirectory) {
+            setCatalogDirectory(immediateCatalogDirectory);
+            return;
+        }
+        const timer = setTimeout(() => {
+            setCatalogDirectory(immediateCatalogDirectory);
+        }, 350);
+        return () => clearTimeout(timer);
+    }, [immediateCatalogDirectory, catalogDirectory]);
     const machineOnline = Boolean(selectedMachine && isMachineOnline(selectedMachine));
     const liveCodexCatalogEnabled = draft.agent === 'codex'
         && machineOnline
+        && codexAccountReady
         && selectedMachine?.metadata?.codexModelCatalog === 1
         && Boolean(catalogDirectory);
     const liveClaudeCatalogEnabled = draft.agent === 'claude'
@@ -271,7 +287,7 @@ export const TaskEditor = React.memo(function TaskEditor({
         machineId: draft.machineId || null,
         directory: catalogDirectory,
         accountScopeKey: pinnedCodexProfile ?? null,
-        expectedCodexAccountProfileId: task?.config && !draft.resetBinding ? (task.config.codexAccountProfileId ?? null) : undefined,
+        expectedCodexAccountProfileId: usingPinnedTaskProfile ? (task?.config?.codexAccountProfileId ?? null) : undefined,
         enabled: liveCodexCatalogEnabled,
     });
     const claudeCatalog = useClaudeModelCatalog({
@@ -283,7 +299,9 @@ export const TaskEditor = React.memo(function TaskEditor({
         sessions,
         selectedMachineId: draft.machineId,
         agent: draft.agent === 'claude' ? 'claude' : 'codex',
-        codexAccountProfileId: draft.agent === 'codex' ? (pinnedCodexProfile ?? null) : null,
+        codexAccountProfileId: draft.agent === 'codex'
+            ? (codexAccountReady ? (pinnedCodexProfile ?? null) : undefined)
+            : null,
     });
     const liveModels = draft.agent === 'codex' ? codexCatalog.catalog?.models : claudeCatalog.catalog?.models;
     const liveObservedAt = draft.agent === 'codex' ? codexCatalog.catalog?.observedAt : claudeCatalog.catalog?.observedAt;
@@ -771,7 +789,7 @@ export const TaskEditor = React.memo(function TaskEditor({
                 </View>
                 {liveCatalogEnabled && (
                     <View style={styles.modelCatalogRow} testID="scheduled-task-model-catalog-bar">
-                        <Text style={styles.modelCatalogStatus} numberOfLines={2}>
+                        <Text style={styles.modelCatalogStatus} accessibilityLiveRegion="polite" numberOfLines={2}>
                             {modelCatalogLoading
                                 ? t('scheduledTasks.loadingModels')
                                 : modelCatalogError
@@ -781,9 +799,19 @@ export const TaskEditor = React.memo(function TaskEditor({
                         <Pressable
                             accessibilityRole="button"
                             accessibilityLabel={t('scheduledTasks.refreshModels')}
+                            accessibilityState={{ disabled: busy || modelCatalogLoading }}
                             disabled={busy || modelCatalogLoading}
                             onPress={refreshModelCatalog}
-                            style={({ pressed }) => [styles.smallButton, pressed && styles.pressed, (busy || modelCatalogLoading) && styles.disabled]}
+                            onHoverIn={() => setRefreshHovered(true)}
+                            onHoverOut={() => setRefreshHovered(false)}
+                            onFocus={() => setRefreshFocused(true)}
+                            onBlur={() => setRefreshFocused(false)}
+                            style={({ pressed }) => [
+                                styles.smallButton,
+                                !(busy || modelCatalogLoading) && (refreshHovered || pressed) && styles.pressed,
+                                refreshFocused && styles.focused,
+                                (busy || modelCatalogLoading) && styles.disabled,
+                            ]}
                             testID="scheduled-task-refresh-models"
                         >
                             <Ionicons name="refresh-outline" size={14} color={theme.colors.text} />

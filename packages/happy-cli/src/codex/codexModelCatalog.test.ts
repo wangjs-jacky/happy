@@ -159,9 +159,9 @@ describe('readCodexModelCatalog', () => {
         expect(catalog.profileId).toBe('profile-123');
         expect(catalog.models[0]?.code).toBe('gpt-6.3-astra');
 
-        // Failure path must still disconnect and finalize probe credentials.
+        // Failure path must still disconnect and finalize probe credentials, while redacting raw provider errors.
         const failingClient: CodexModelCatalogClient = {
-            connect: vi.fn().mockRejectedValue(new Error('boom')),
+            connect: vi.fn().mockRejectedValue(new Error('secret-token-leak-details')),
             listModels: vi.fn(),
             disconnect: vi.fn().mockResolvedValue(undefined),
         };
@@ -176,9 +176,35 @@ describe('readCodexModelCatalog', () => {
                 finishProbe: finishProbe as any,
                 createClient: () => failingClient,
             },
-        )).rejects.toThrow('boom');
+        )).rejects.toThrow('Could not read the Codex model catalog');
         expect(failingClient.disconnect).toHaveBeenCalledWith({ waitForExit: true });
         expect(finishProbe).toHaveBeenCalledWith(launch);
+
+        // When producer shutdown cannot be confirmed, finishProbe MUST NOT run so activeHomes stays protected.
+        const stuckClient: CodexModelCatalogClient = {
+            connect: vi.fn().mockResolvedValue(undefined),
+            listModels: vi.fn().mockRejectedValue(new Error('rpc-timeout-with-proxy-url')),
+            disconnect: vi.fn().mockRejectedValue(new Error('child did not exit')),
+        };
+        finishProbe.mockClear();
+        await expect(readCodexModelCatalog(
+            { directory: dir, codexSessionGrant: grant },
+            {
+                api: {} as any,
+                machineId: 'machine-1',
+                env: {},
+                prepareProbe: prepareProbe as any,
+                finishProbe: finishProbe as any,
+                createClient: () => stuckClient,
+            },
+        )).rejects.toThrow('Codex model catalog shutdown could not be confirmed');
+        expect(stuckClient.disconnect).toHaveBeenCalledWith({ waitForExit: true });
+        expect(finishProbe).not.toHaveBeenCalled();
+    });
+
+    it('sanitizes missing directory errors without leaking host filesystem paths', async () => {
+        await expect(readCodexModelCatalog({ directory: '/nonexistent/secret-host-path-xyz' }))
+            .rejects.toThrow('Model catalog working directory is unavailable');
     });
 
     it('rejects relative directories and deduplicates concurrent native reads only', async () => {
