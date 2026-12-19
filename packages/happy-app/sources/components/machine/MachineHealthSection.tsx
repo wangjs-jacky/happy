@@ -10,7 +10,7 @@ import {
 } from '@slopus/happy-wire';
 import { Item } from '@/components/Item';
 import { ItemGroup } from '@/components/ItemGroup';
-import { useMachineHealth } from '@/sync/storage';
+import { storage, useMachineHealth } from '@/sync/storage';
 import { machineInspectHealth } from '@/sync/ops';
 import type { Machine } from '@/sync/storageTypes';
 import { isMachineOnline } from '@/utils/machineUtils';
@@ -65,6 +65,7 @@ export const MachineHealthSection = React.memo(function MachineHealthSection({
         setInspectError(null);
         try {
             const res = await machineInspectHealth(targetId);
+            storage.getState().applyMachineHealth({ [targetId]: res.health });
             if (!mountedRef.current || machineIdRef.current !== targetId) return;
             setInspection(res);
         } catch (error) {

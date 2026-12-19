@@ -96,6 +96,9 @@ export function useSystemHealth(options: { enabled?: boolean; panelOpen?: boolea
             setIsRefreshing(true);
             try {
                 const snap = await fetchSystemHealth();
+                if (Object.keys(snap.machines).length > 0) {
+                    storage.getState().applyMachineHealth(snap.machines);
+                }
                 if (!mountedRef.current) return;
                 setServerHealth(snap);
                 setServerError(null);
@@ -175,6 +178,7 @@ export function useSystemHealth(options: { enabled?: boolean; panelOpen?: boolea
         });
         try {
             const res = await machineInspectHealth(machineId);
+            storage.getState().applyMachineHealth({ [machineId]: res.health });
             if (!mountedRef.current) return;
             setInspectionsByMachineId((prev) => ({ ...prev, [machineId]: res }));
         } catch (error) {

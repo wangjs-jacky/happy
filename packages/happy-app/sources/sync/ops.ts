@@ -16,7 +16,6 @@ import {
  */
 
 import { apiSocket } from './apiSocket';
-import { storage } from './storage';
 import { callSessionFileRPC, resolveSessionRelativePath, sessionReadFileChunk, type SessionReadFileChunkRequest, type SessionReadFileChunkResponse } from './sessionFileRpc';
 import { ComposerPredictionResponseSchema, type ComposerPredictionRequest, type ComposerPredictionResponse } from '@slopus/happy-wire';
 import { sync } from './sync';
@@ -1731,11 +1730,7 @@ export async function fetchSystemHealth(signal?: AbortSignal): Promise<import('@
     if (!response.ok) {
         throw new Error(`System health request failed (${response.status})`);
     }
-    const parsed = ServerHealthSnapshotSchema.parse(await response.json());
-    if (Object.keys(parsed.machines).length > 0) {
-        storage.getState().applyMachineHealth(parsed.machines);
-    }
-    return parsed;
+    return ServerHealthSnapshotSchema.parse(await response.json());
 }
 
 export async function machineInspectHealth(
@@ -1746,7 +1741,5 @@ export async function machineInspectHealth(
         timeoutMs: 15_000,
         overallTimeoutMs: 15_000,
     });
-    const parsed = MachineHealthInspectResponseSchema.parse(result);
-    storage.getState().applyMachineHealth({ [machineId]: parsed.health });
-    return parsed;
+    return MachineHealthInspectResponseSchema.parse(result);
 }
