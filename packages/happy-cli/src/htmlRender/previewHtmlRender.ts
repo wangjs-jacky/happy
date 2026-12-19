@@ -302,7 +302,7 @@ export async function previewHtmlRender(input: {
         `--user-data-dir=${join(tempDir, 'profile')}`,
         'about:blank',
       ],
-      { stdio: ['ignore', 'ignore', 'pipe'] },
+      { stdio: ['ignore', 'ignore', 'pipe'], detached: process.platform !== 'win32' },
     );
 
     const browserWsUrl = await waitForDebugPort(proc, 10_000);
@@ -418,18 +418,47 @@ export async function previewHtmlRender(input: {
   } finally {
     cdp?.close();
     if (proc) {
+      const child = proc;
+      const exitWait =
+        child.exitCode !== null || child.signalCode !== null
+          ? Promise.resolve()
+          : new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, 1500);
+              child.once('close', () => {
+                clearTimeout(timer);
+                resolve();
+              });
+            });
       try {
-        proc.kill('SIGKILL');
+        if (process.platform !== 'win32' && child.pid) {
+          process.kill(-child.pid, 'SIGKILL');
+        } else {
+          child.kill('SIGKILL');
+        }
       } catch {
-        // ignore
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
       }
+      await exitWait;
     }
     if (previewServer) {
-      try {
-        previewServer.close();
-      } catch {
-        // ignore
-      }
+      const server = previewServer;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1500);
+        try {
+          server.closeAllConnections?.();
+          server.close(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        } catch {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
     }
     await rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }
