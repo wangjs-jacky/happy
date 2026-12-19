@@ -67,12 +67,6 @@ vi.mock('@/text', () => ({ t: (key: string) => key }));
 vi.mock('./linkUtils', () => ({ isHttpMarkdownLink: (url: string) => url.startsWith('http') }));
 vi.mock('@/utils/openExternalUrl', () => ({ openExternalUrl: vi.fn() }));
 vi.mock('../haptics', () => ({ hapticsLight: vi.fn() }));
-vi.mock('@/components/agents/imageStyleOptions', () => ({
-    MAX_IMAGE_STYLE_OPTION_COUNT: 3,
-    buildImageStyleContinuationPrompt: vi.fn(),
-    parseImageStyleOptions: () => [],
-}));
-vi.mock('@/components/agents/imageAgentPrompt', () => ({ MAX_IMAGE_AGENT_VARIANTS_PER_STYLE: 4 }));
 vi.mock('./CodeBlockCopyButton', () => ({ CodeBlockCopyButton: 'CodeBlockCopyButton' }));
 
 import { WEB_DEFAULT_FONT_FAMILY } from '@/constants/Typography';
