@@ -20,6 +20,24 @@ export const HTML_RENDER_RPC_METHODS = {
   openImage: 'paws/html-render/open-image',
 } as const;
 
+/** CSP shared by the native frame, web iframe, and local headless preview. */
+export const HTML_RENDER_CSP = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline'",
+  "style-src 'unsafe-inline'",
+  'img-src data: blob:',
+  'font-src data:',
+  "connect-src 'none'",
+  'media-src data: blob:',
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-src 'none'",
+  "worker-src 'none'",
+  "child-src 'none'",
+  "navigate-to 'none'",
+].join('; ');
+
 export const htmlRenderMeasuredHeightSchema = z.tuple([
   z.number().int().min(1).max(10_000),
   z.number().int().min(HTML_RENDER_MIN_HEIGHT).max(HTML_RENDER_MAX_HEIGHT),
@@ -379,12 +397,24 @@ function defaultThemeCssBlock(initialTheme?: HtmlRenderTheme): string {
   return `${light}@media (prefers-color-scheme: dark){${dark}}`;
 }
 
-const BOOTSTRAP_MARKER = 'id="paws-html-render-bootstrap"';
+const BOOTSTRAP_SCRIPT_RE = /<script\s+id="paws-html-render-bootstrap"[^>]*>[\s\S]*?<\/script>/gi;
+const THEME_STYLE_RE = /<style\s+id="paws-theme"[^>]*>[\s\S]*?<\/style>/gi;
+const BASE_STYLE_RE = /<style\s+id="paws-html-render-base"[^>]*>[\s\S]*?<\/style>/gi;
+const CSP_META_RE = /<meta\s+id="paws-html-render-csp"[^>]*>/gi;
+
+/** Mask comments and raw-text blocks without shifting offsets so `<head>` lookup cannot be spoofed. */
+function maskNonMarkupForHeadScan(html: string): string {
+  return html.replace(
+    /<!--(?:-?>|[\s\S]*?(?:--!?>|$))|<(script|style|textarea|title|xmp|iframe|noembed|noframes|noscript)\b[\s\S]*?(?:<\/\1\s*>|$)|<plaintext\b[\s\S]*$/gi,
+    (match) => ' '.repeat(match.length),
+  );
+}
 
 /**
- * Injects charset/viewport meta tags, theme CSS variables (`#paws-theme`),
- * transparent base styles, and the host bridge script. Safe to call on raw HTML
- * or to update `#paws-theme` in an already-bootstrapped document.
+ * Injects charset/viewport meta tags, optional strict CSP meta, theme CSS variables
+ * (`#paws-theme`), transparent base styles, and the host bridge script.
+ * Always strips any prior injected Paws tags and re-injects canonical copies at the
+ * real `<head>` start so adversarial markup cannot spoof or bypass injection.
  */
 export function injectHtmlRenderBootstrap(
   html: string,
@@ -393,47 +423,43 @@ export function injectHtmlRenderBootstrap(
     csp?: string;
   },
 ): string {
+  const cleaned = html
+    .replace(CSP_META_RE, '')
+    .replace(THEME_STYLE_RE, '')
+    .replace(BASE_STYLE_RE, '')
+    .replace(BOOTSTRAP_SCRIPT_RE, '');
+
   const themeCss = defaultThemeCssBlock(options?.theme);
   const cspTag = options?.csp
-    ? `<meta http-equiv="Content-Security-Policy" content="${options.csp.replace(/"/g, '&quot;')}">`
+    ? `<meta id="paws-html-render-csp" http-equiv="Content-Security-Policy" content="${options.csp.replace(/"/g, '&quot;')}">`
     : '';
 
-  if (html.includes(BOOTSTRAP_MARKER)) {
-    let updated = html.replace(
-      /<style id="paws-theme">[\s\S]*?<\/style>/i,
-      `<style id="paws-theme">${themeCss}</style>`,
-    );
-    if (cspTag && !/http-equiv="Content-Security-Policy"/i.test(updated.slice(0, 4096))) {
-      updated = updated.replace(/<head([^>]*)>/i, `<head$1>${cspTag}`);
-    }
-    return updated;
-  }
-
+  const scan = maskNonMarkupForHeadScan(cleaned);
   const headInject = [
-    hasCharsetMeta(html) ? '' : '<meta charset="utf-8">',
-    hasViewportMeta(html) ? '' : '<meta name="viewport" content="width=device-width, initial-scale=1">',
     cspTag,
+    hasCharsetMeta(scan) ? '' : '<meta charset="utf-8">',
+    hasViewportMeta(scan) ? '' : '<meta name="viewport" content="width=device-width, initial-scale=1">',
     `<style id="paws-theme">${themeCss}</style>`,
     `<style id="paws-html-render-base">${BASE_CSS}</style>`,
-    `<script ${BOOTSTRAP_MARKER}>${buildBootstrapScript()}</script>`,
+    `<script id="paws-html-render-bootstrap">${buildBootstrapScript()}</script>`,
   ].join('');
 
-  const headMatch = /<head(?:\s[^>]*)?>/i.exec(html);
+  const headMatch = /<head(?:\s(?:[^"'<>]|"[^"]*"|'[^']*')*)?>/i.exec(scan);
   if (headMatch) {
     const at = headMatch.index + headMatch[0].length;
-    return html.slice(0, at) + headInject + html.slice(at);
+    return cleaned.slice(0, at) + headInject + cleaned.slice(at);
   }
-  const htmlMatch = /<html(?:\s[^>]*)?>/i.exec(html);
+  const htmlMatch = /<html(?:\s(?:[^"'<>]|"[^"]*"|'[^']*')*)?>/i.exec(scan);
   if (htmlMatch) {
     const at = htmlMatch.index + htmlMatch[0].length;
-    return `${html.slice(0, at)}<head>${headInject}</head>${html.slice(at)}`;
+    return `${cleaned.slice(0, at)}<head>${headInject}</head>${cleaned.slice(at)}`;
   }
-  const doctypeMatch = /^\s*<!doctype[^>]*>/i.exec(html);
+  const doctypeMatch = /^\s*<!doctype[^>]*>/i.exec(cleaned);
   if (doctypeMatch) {
     const at = doctypeMatch[0].length;
-    return `${html.slice(0, at)}<head>${headInject}</head>${html.slice(at)}`;
+    return `${cleaned.slice(0, at)}<head>${headInject}</head>${cleaned.slice(at)}`;
   }
-  return `<!doctype html><head>${headInject}</head>${html}`;
+  return `<!doctype html><head>${headInject}</head>${cleaned}`;
 }
 
 export function createHtmlRenderThemeMessage(theme: HtmlRenderTheme) {

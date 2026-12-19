@@ -117,6 +117,16 @@ describe('htmlRender wire protocol', () => {
     expect(second.match(/id="paws-html-render-bootstrap"/g)?.length).toBe(1);
     expect(second).toContain('color-scheme:dark');
     expect(second).toContain('Content-Security-Policy');
+
+    const spoofed =
+      '<!doctype html><!-- <head> id="paws-html-render-bootstrap" --><html><head></head><body><p>id="paws-html-render-bootstrap"</p></body></html>';
+    const hardened = injectHtmlRenderBootstrap(spoofed, {
+      theme: DEFAULT_DARK_HTML_RENDER_THEME,
+      csp: "default-src 'none'; script-src 'unsafe-inline'; connect-src 'none';",
+    });
+    expect(hardened).toContain('id="paws-html-render-csp"');
+    expect(hardened).toContain('<script id="paws-html-render-bootstrap">');
+    expect(hardened).toContain('<head><meta id="paws-html-render-csp"');
   });
 
   it('parses host bridge JSON-RPC messages safely', () => {

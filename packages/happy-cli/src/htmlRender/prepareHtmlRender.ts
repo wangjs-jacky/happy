@@ -1,4 +1,5 @@
-import { stat, readFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { extname, isAbsolute } from 'node:path';
 import {
   findViewportHeightUnit,
@@ -133,6 +134,52 @@ export type PreparedHtmlRender = {
   missingImages: string[];
 };
 
+class BoundedReadSizeError extends Error {
+  readonly actualSize: number;
+  constructor(message: string, actualSize: number) {
+    super(message);
+    this.actualSize = actualSize;
+  }
+}
+
+class BoundedReadNotRegularFileError extends Error {}
+
+/**
+ * Open a single non-symlink file descriptor (`O_NOFOLLOW` when supported),
+ * `fstat` it, and stream at most `maxBytes` bytes to eliminate TOCTOU races,
+ * symlink escapes, and OOM amplification.
+ */
+async function readBoundedRegularFile(filePath: string, maxBytes: number): Promise<Uint8Array> {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  const handle = await open(filePath, flags);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      throw new BoundedReadNotRegularFileError(`${filePath} is not a regular file.`);
+    }
+    if (info.size > maxBytes) {
+      throw new BoundedReadSizeError(`${filePath} exceeds max size`, info.size);
+    }
+
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, maxBytes + 1);
+    while (true) {
+      const buf = Buffer.allocUnsafe(chunkSize);
+      const { bytesRead } = await handle.read(buf, 0, chunkSize, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new BoundedReadSizeError(`${filePath} exceeds max size`, total);
+      }
+      chunks.push(bytesRead === chunkSize ? buf : buf.subarray(0, bytesRead));
+    }
+    return new Uint8Array(Buffer.concat(chunks, total));
+  } finally {
+    await handle.close();
+  }
+}
+
 async function readSourceHtml(input: PrepareHtmlRenderInput): Promise<string> {
   if (input.path && input.html) {
     throw new Error('Provide either html or path, not both.');
@@ -145,19 +192,18 @@ async function readSourceHtml(input: PrepareHtmlRenderInput): Promise<string> {
     if (!isAbsolute(filePath) || !HTML_FILE_EXTENSION.test(filePath)) {
       throw new Error(`${filePath} must be an absolute path to a .html or .htm file.`);
     }
-    let info;
     try {
-      info = await stat(filePath);
-    } catch {
-      throw new Error(`${filePath} does not exist. Write the file first or pass html directly.`);
+      const bytes = await readBoundedRegularFile(filePath, HTML_RENDER_MAX_PAGE_BYTES);
+      return new TextDecoder('utf-8').decode(bytes);
+    } catch (err) {
+      if (err instanceof BoundedReadSizeError) {
+        throw new Error(`${filePath} is ${formatMib(err.actualSize)}; max allowed page size is ${formatMib(HTML_RENDER_MAX_PAGE_BYTES)}.`);
+      }
+      if (err instanceof BoundedReadNotRegularFileError) {
+        throw new Error(`${filePath} is not a regular file.`);
+      }
+      throw new Error(`${filePath} does not exist or is unreadable. Write the file first or pass html directly.`);
     }
-    if (!info.isFile()) {
-      throw new Error(`${filePath} is not a regular file.`);
-    }
-    if (info.size > HTML_RENDER_MAX_PAGE_BYTES) {
-      throw new Error(`${filePath} is ${formatMib(info.size)}; max allowed page size is ${formatMib(HTML_RENDER_MAX_PAGE_BYTES)}.`);
-    }
-    return await readFile(filePath, 'utf8');
   }
   return input.html!;
 }
@@ -197,21 +243,19 @@ export async function prepareHtmlRender(input: PrepareHtmlRenderInput): Promise<
     let resolvedBytes: Uint8Array | null = null;
     for (const candidate of candidates) {
       try {
-        const info = await stat(candidate);
-        if (!info.isFile()) continue;
-        if (info.size > HTML_RENDER_MAX_IMAGE_BYTES) {
-          throw new Error(
-            `${candidate} is ${formatMib(info.size)}; each local image must be at most ${formatMib(HTML_RENDER_MAX_IMAGE_BYTES)}.`,
-          );
-        }
-        const bytes = new Uint8Array(await readFile(candidate));
+        const bytes = await readBoundedRegularFile(candidate, HTML_RENDER_MAX_IMAGE_BYTES);
         if (!isValidImageBytes(bytes)) {
           throw new Error(`${candidate} is not a valid image file (failed magic-byte verification).`);
         }
         resolvedBytes = bytes;
         break;
       } catch (err) {
-        if (err instanceof Error && (err.message.includes('magic-byte') || err.message.includes('each local image'))) {
+        if (err instanceof BoundedReadSizeError) {
+          throw new Error(
+            `${candidate} is ${formatMib(err.actualSize)}; each local image must be at most ${formatMib(HTML_RENDER_MAX_IMAGE_BYTES)}.`,
+          );
+        }
+        if (err instanceof Error && err.message.includes('magic-byte')) {
           throw err;
         }
       }

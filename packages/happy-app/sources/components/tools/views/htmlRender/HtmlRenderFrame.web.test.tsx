@@ -28,6 +28,9 @@ describe('HtmlRenderFrame.web sandbox contract', () => {
     expect(markup).toContain('background-color:transparent');
     expect(markup).toContain('height:420px');
     expect(markup).toContain('Content-Security-Policy');
+    expect(markup).toContain('connect-src &#x27;none&#x27;');
+    expect(markup).not.toContain('unsafe-eval');
+    expect(markup).not.toContain('https:');
     expect(markup).toContain('paws-theme');
     expect(markup).toContain('paws-html-render-bootstrap');
     expect(markup).toContain(HTML_RENDER_RPC_METHODS.sizeChanged);

@@ -72,8 +72,11 @@ const HtmlRenderCardBody = React.memo(function HtmlRenderCardBody({
   const [measuredHeight, setMeasuredHeight] = React.useState<number | undefined>(() =>
     rememberedHeights.get(event.id),
   );
+  const fullscreenTriggerRef = React.useRef<View>(null);
+  const fullscreenCloseRef = React.useRef<View>(null);
+  const wasFullscreenRef = React.useRef(false);
 
-  const doc = useHtmlRenderDocument(sessionId, event.ref, event.encrypted !== false, retryNonce);
+  const doc = useHtmlRenderDocument(sessionId, event.ref, event.encrypted !== false, retryNonce, event.size);
 
   const rawFrameHeight = htmlRenderFrameHeight(event, containerWidth, measuredHeight);
   const isMobileClipped = Platform.OS !== 'web' && rawFrameHeight > MOBILE_INLINE_MAX_HEIGHT;
@@ -128,12 +131,26 @@ const HtmlRenderCardBody = React.memo(function HtmlRenderCardBody({
   }, []);
 
   React.useEffect(() => {
-    if (!fullscreen || Platform.OS !== 'web' || typeof window === 'undefined') return;
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') setFullscreen(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+    if (fullscreen) {
+      wasFullscreenRef.current = true;
+      const focusTimer = requestAnimationFrame(() => {
+        (fullscreenCloseRef.current as unknown as { focus?: () => void } | null)?.focus?.();
+      });
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key === 'Escape') setFullscreen(false);
+      };
+      window.addEventListener('keydown', onKeyDown);
+      return () => {
+        cancelAnimationFrame(focusTimer);
+        window.removeEventListener('keydown', onKeyDown);
+      };
+    }
+    if (wasFullscreenRef.current) {
+      wasFullscreenRef.current = false;
+      (fullscreenTriggerRef.current as unknown as { focus?: () => void } | null)?.focus?.();
+    }
+    return undefined;
   }, [fullscreen]);
 
   const showFloatingActions = Platform.OS !== 'web' || hovered;
@@ -222,6 +239,7 @@ const HtmlRenderCardBody = React.memo(function HtmlRenderCardBody({
             ]}
           >
             <Pressable
+              ref={fullscreenTriggerRef}
               testID="html-render-fullscreen-button"
               accessibilityRole="button"
               accessibilityLabel={t('htmlRender.fullscreen')}
@@ -275,6 +293,10 @@ const HtmlRenderCardBody = React.memo(function HtmlRenderCardBody({
                 ]}
               >
                 <View
+                  accessibilityViewIsModal
+                  {...(Platform.OS === 'web'
+                    ? ({ role: 'dialog', 'aria-modal': true, 'aria-label': event.title } as any)
+                    : {})}
                   style={[
                     styles.modalSheet,
                     {
@@ -288,6 +310,7 @@ const HtmlRenderCardBody = React.memo(function HtmlRenderCardBody({
                       {event.title}
                     </Text>
                     <Pressable
+                      ref={fullscreenCloseRef}
                       testID="html-render-fullscreen-close"
                       accessibilityRole="button"
                       accessibilityLabel={t('htmlRender.closeFullscreen')}

@@ -1,6 +1,9 @@
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
@@ -239,28 +242,69 @@ export async function previewHtmlRender(input: {
     };
   }
 
+  const PREVIEW_CSP = [
+    'sandbox allow-scripts allow-forms',
+    "default-src 'none'",
+    "script-src 'unsafe-inline'",
+    "style-src 'unsafe-inline'",
+    'img-src data: blob:',
+    'font-src data:',
+    'media-src data: blob:',
+    "connect-src 'none'",
+    "frame-src 'none'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+  ].join('; ');
+
   const tempDir = await mkdtemp(join(tmpdir(), 'paws-html-preview-'));
-  const htmlPath = join(tempDir, 'preview.html');
-  await writeFile(htmlPath, prepared.html, 'utf8');
-
-  const proc = spawn(
-    chromePath,
-    [
-      '--headless=new',
-      '--disable-gpu',
-      '--disable-extensions',
-      '--disable-background-networking',
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--remote-debugging-port=0',
-      `--user-data-dir=${join(tempDir, 'profile')}`,
-      'about:blank',
-    ],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
-  );
-
+  let previewServer: Server | null = null;
+  let proc: ReturnType<typeof spawn> | null = null;
   let cdp: CdpClient | null = null;
+
   try {
+    const previewPath = `/preview/${randomBytes(24).toString('hex')}`;
+    const htmlBuffer = Buffer.from(prepared.html, 'utf8');
+    previewServer = createServer((req, res) => {
+      if (req.url !== previewPath) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' }).end('Not Found');
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': PREVIEW_CSP,
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+        'Content-Length': String(htmlBuffer.byteLength),
+      });
+      res.end(htmlBuffer);
+    });
+
+    const previewUrl = await new Promise<string>((resolve, reject) => {
+      previewServer!.once('error', reject);
+      previewServer!.listen(0, '127.0.0.1', () => {
+        const addr = previewServer!.address() as AddressInfo;
+        resolve(`http://127.0.0.1:${addr.port}${previewPath}`);
+      });
+    });
+
+    proc = spawn(
+      chromePath,
+      [
+        '--headless=new',
+        '--disable-gpu',
+        '--disable-extensions',
+        '--disable-background-networking',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+        '--remote-debugging-port=0',
+        `--user-data-dir=${join(tempDir, 'profile')}`,
+        'about:blank',
+      ],
+      { stdio: ['ignore', 'ignore', 'pipe'] },
+    );
+
     const browserWsUrl = await waitForDebugPort(proc, 10_000);
     const debugOrigin = new URL(browserWsUrl).origin.replace(/^ws/, 'http');
     const targetsRes = await fetch(`${debugOrigin}/json/list`);
@@ -321,7 +365,7 @@ export async function previewHtmlRender(input: {
       color: appearance === 'dark' ? { r: 24, g: 23, b: 28, a: 1 } : { r: 251, g: 247, b: 240, a: 1 },
     });
 
-    await cdp.send('Page.navigate', { url: `file://${htmlPath}` });
+    await cdp.send('Page.navigate', { url: previewUrl });
     await Promise.race([loadDone, new Promise((r) => setTimeout(r, 4000))]);
 
     const measureAt = async (measureWidth: number): Promise<number> => {
@@ -373,10 +417,19 @@ export async function previewHtmlRender(input: {
     };
   } finally {
     cdp?.close();
-    try {
-      proc.kill('SIGKILL');
-    } catch {
-      // ignore
+    if (proc) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    if (previewServer) {
+      try {
+        previewServer.close();
+      } catch {
+        // ignore
+      }
     }
     await rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }

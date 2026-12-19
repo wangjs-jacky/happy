@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { HTML_RENDER_MAX_PAGE_BYTES } from '@slopus/happy-wire';
 import { sync } from '@/sync/sync';
 import { downloadEncryptedAttachment } from '@/sync/apiAttachments';
 import { decryptBlob } from '@/encryption/blob';
@@ -10,11 +11,16 @@ import {
 } from '@/sync/attachmentCacheContext';
 
 const MAX_CACHE_ENTRIES = 30;
+// Bounded ciphertext overhead for NaCl secretbox (nonce + MAC + framing).
+const ENCRYPTION_OVERHEAD_BYTES = 4096;
 const htmlCache = new Map<string, string>();
-const inFlight = new Map<string, Promise<string | null>>();
+const inFlight = new Map<string, { controller: AbortController; promise: Promise<string | null> }>();
 
 subscribeAttachmentCache(() => {
   htmlCache.clear();
+  for (const entry of inFlight.values()) {
+    entry.controller.abort();
+  }
   inFlight.clear();
 });
 
@@ -38,19 +44,33 @@ async function fetchAndDecryptHtml(
   sessionId: string,
   ref: string,
   encrypted: boolean,
+  expectedSize: number | undefined,
   context: AttachmentContext,
+  signal: AbortSignal,
 ): Promise<string | null> {
   const credentials = sync.getCredentials();
   if (!credentials || credentials.token !== context.token || !context.isCurrent()) {
     return null;
   }
 
+  const maxPlainBytes =
+    expectedSize !== undefined && Number.isFinite(expectedSize) && expectedSize >= 0
+      ? Math.min(HTML_RENDER_MAX_PAGE_BYTES, expectedSize)
+      : HTML_RENDER_MAX_PAGE_BYTES;
+  const maxDownloadBytes = maxPlainBytes + (encrypted ? ENCRYPTION_OVERHEAD_BYTES : 0);
+
   let raw: Uint8Array;
   try {
-    raw = await downloadEncryptedAttachment(credentials, sessionId, ref);
+    raw = await downloadEncryptedAttachment(credentials, sessionId, ref, {
+      maxBytes: maxDownloadBytes,
+      timeoutMs: 30_000,
+      signal,
+    });
   } catch {
     return null;
   }
+
+  if (signal.aborted) return null;
 
   let plainBytes = raw;
   if (encrypted) {
@@ -65,8 +85,15 @@ async function fetchAndDecryptHtml(
     plainBytes = decrypted;
   }
 
+  if (plainBytes.byteLength > HTML_RENDER_MAX_PAGE_BYTES) {
+    return null;
+  }
+  if (expectedSize !== undefined && plainBytes.byteLength !== expectedSize) {
+    return null;
+  }
+
   await context.assertCurrent();
-  if (sync.getCredentials()?.token !== context.token) return null;
+  if (signal.aborted || sync.getCredentials()?.token !== context.token) return null;
   return new TextDecoder('utf-8').decode(plainBytes);
 }
 
@@ -80,6 +107,7 @@ export function useHtmlRenderDocument(
   ref: string | undefined,
   encrypted: boolean = true,
   retryNonce: number = 0,
+  expectedSize?: number,
 ): HtmlRenderDocumentState {
   const generation = React.useSyncExternalStore(
     subscribeAttachmentCache,
@@ -108,6 +136,11 @@ export function useHtmlRenderDocument(
 
     if (retryNonce > 0) {
       htmlCache.delete(cacheKey);
+      const stale = inFlight.get(cacheKey);
+      if (stale) {
+        stale.controller.abort();
+        inFlight.delete(cacheKey);
+      }
     }
 
     const credentials = sync.getCredentials();
@@ -120,17 +153,19 @@ export function useHtmlRenderDocument(
     setState({ key: cacheKey, value: { status: 'loading' } });
 
     const context = captureAttachmentContext(credentials, sessionId);
-    let promise = inFlight.get(cacheKey);
-    if (!promise) {
-      promise = fetchAndDecryptHtml(sessionId, ref, encrypted, context).finally(() => {
-        if (inFlight.get(cacheKey) === promise) {
+    let entry = inFlight.get(cacheKey);
+    if (!entry) {
+      const controller = new AbortController();
+      const promise = fetchAndDecryptHtml(sessionId, ref, encrypted, expectedSize, context, controller.signal).finally(() => {
+        if (inFlight.get(cacheKey)?.promise === promise) {
           inFlight.delete(cacheKey);
         }
       });
-      inFlight.set(cacheKey, promise);
+      entry = { controller, promise };
+      inFlight.set(cacheKey, entry);
     }
 
-    void promise.then((html) => {
+    void entry.promise.then((html) => {
       if (cancelled) return;
       if (html !== null) {
         rememberHtml(cacheKey, html);
@@ -143,7 +178,7 @@ export function useHtmlRenderDocument(
     return () => {
       cancelled = true;
     };
-  }, [sessionId, ref, encrypted, cacheKey, retryNonce]);
+  }, [sessionId, ref, encrypted, expectedSize, cacheKey, retryNonce]);
 
   if (cached !== undefined && state.key === cacheKey && state.value.status !== 'ready') {
     return { status: 'ready', html: cached };
