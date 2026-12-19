@@ -1,11 +1,13 @@
 import type { StewardDigestMessage, StewardOptionGroup } from '@slopus/happy-wire';
-import { parseImageStyleOptions } from '@/components/agents/imageStyleOptions';
 import { parseMarkdown } from '@/components/markdown/parseMarkdown';
 import { messageOptionKey } from './messageOptionResponses';
 import type { Message } from './typesMessage';
 
 const MAX_DIGEST_MESSAGES = 6;
 const MAX_DIGEST_CHARS = 1200;
+// Match legacy [[gpt-image-style:<id>]] option markers without importing the retired
+// image-effects catalog into the runtime bundle.
+const IMAGE_STYLE_OPTION_PATTERN = /^\[\[gpt-image-style:[^\]]+\]\]/;
 
 export interface ConversationStewardSummary {
     latestAssistantId: string | null;
@@ -32,15 +34,16 @@ export function extractOptionGroupsFromMarkdown(text: string, optionKey: string)
             if (block.type === 'blockquote' && Array.isArray(block.blocks)) {
                 walk(block.blocks, `${keyPrefix}q${index}:`);
             } else if (block.type === 'options' && Array.isArray(block.items)) {
-                // Check the FULL unfiltered group against parseImageStyleOptions BEFORE slicing to 12
-                // so a 13th+ image-style item matches MarkdownView's picker detection (R4 P2-5).
+                // Check the FULL unfiltered group against the image-style marker BEFORE slicing to 12
+                // so a 13th+ legacy image-style item still skips the entire group (R4 P2-5).
                 const rawItems = block.items.map(item => item.trim()).filter(Boolean);
                 const groupKey = `${optionKey}:${keyPrefix}${index}`;
                 const cappedItems = rawItems.slice(0, 12);
                 // Skip groups whose key exceeds 256 chars or any option exceeds 400 chars (wire schema cap),
                 // so long option text never fails advise validation and drops normal suggestions (R6 P2-7).
                 const fitsWireLimit = groupKey.length <= 256 && cappedItems.every(item => item.length <= 400);
-                if (rawItems.length > 0 && fitsWireLimit && parseImageStyleOptions(rawItems).length === 0) {
+                const hasImageStyleOption = rawItems.some(item => IMAGE_STYLE_OPTION_PATTERN.test(item));
+                if (rawItems.length > 0 && fitsWireLimit && !hasImageStyleOption) {
                     groups.push({ key: groupKey, items: cappedItems });
                 }
             }
