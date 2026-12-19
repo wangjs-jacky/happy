@@ -47,8 +47,8 @@ export function formatClockTime(ts: number | null | undefined): string {
 
 export function getHealthLevelColor(level: HealthLevel, colors: Theme['colors']): string {
     if (level === 'critical') return colors.status.error;
-    if (level === 'warning') return colors.permission.bypass;
-    return colors.status.connected;
+    if (level === 'warning') return colors.markdown.alerts.warning.title;
+    return colors.markdown.alerts.tip.title;
 }
 
 export function getHealthLevelLabel(level: HealthLevel): string {

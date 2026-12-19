@@ -304,8 +304,8 @@ function MachineHealthCard({
                             styles.inspectSummary,
                             {
                                 color: inspection.untrackedWorkerCount > 0
-                                    ? theme.colors.permission.bypass
-                                    : theme.colors.status.connected,
+                                    ? getHealthLevelColor('warning', theme.colors)
+                                    : getHealthLevelColor('healthy', theme.colors),
                             },
                         ]}
                     >
@@ -370,6 +370,9 @@ export const SystemHealthPanel = React.memo(function SystemHealthPanel({
                         <Text style={styles.title} numberOfLines={1}>{t('systemHealth.title')}</Text>
                         <Text style={styles.subtitle} numberOfLines={1}>
                             {getHealthLevelLabel(controller.overallLevel)}
+                            {controller.alerts.length > 0
+                                ? ` · ${t('systemHealth.activeAlerts', { count: controller.alerts.length })}`
+                                : ''}
                             {controller.lastRefreshedAt
                                 ? ` · ${t('systemHealth.updatedAt', { time: formatClockTime(controller.lastRefreshedAt) })}`
                                 : ''}
@@ -404,37 +407,6 @@ export const SystemHealthPanel = React.memo(function SystemHealthPanel({
                 </View>
             </View>
 
-            {/* Active alerts banner */}
-            <View style={styles.alertBanner} testID="system-health-alerts-banner">
-                {controller.alerts.length === 0 ? (
-                    <View style={styles.alertRow}>
-                        <Ionicons name="checkmark-circle-outline" size={15} color={theme.colors.status.connected} />
-                        <Text style={styles.alertOkText}>{t('systemHealth.noAlerts')}</Text>
-                    </View>
-                ) : (
-                    <View style={styles.alertList}>
-                        <Text style={[styles.alertHeading, { color: overallColor }]}>
-                            {t('systemHealth.activeAlerts', { count: controller.alerts.length })}
-                        </Text>
-                        {controller.alerts.slice(0, 6).map((alert, idx) => {
-                            const alertColor = getHealthLevelColor(alert.level, theme.colors);
-                            return (
-                                <View key={`${alert.code}-${alert.targetId ?? idx}`} style={styles.alertRow}>
-                                    <Ionicons
-                                        name={alert.level === 'critical' ? 'alert-circle-outline' : 'warning-outline'}
-                                        size={14}
-                                        color={alertColor}
-                                    />
-                                    <Text style={[styles.alertItemText, { color: alertColor }]}>
-                                        {formatHealthAlertMessage(alert)}
-                                    </Text>
-                                </View>
-                            );
-                        })}
-                    </View>
-                )}
-            </View>
-
             {/* Tabs */}
             <View style={styles.tabs}>
                 {(['overview', 'machines', 'runtime'] as const).map((key) => {
@@ -462,6 +434,38 @@ export const SystemHealthPanel = React.memo(function SystemHealthPanel({
             </View>
 
             <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
+                {/* Active alerts card (inside scroll so sub-tabs get full panel height and all alerts stay reachable) */}
+                {tab === 'overview' ? (
+                    <View style={styles.alertBanner} testID="system-health-alerts-banner">
+                        {controller.alerts.length === 0 ? (
+                            <View style={styles.alertRow}>
+                                <Ionicons name="checkmark-circle-outline" size={15} color={getHealthLevelColor('healthy', theme.colors)} />
+                                <Text style={styles.alertOkText}>{t('systemHealth.noAlerts')}</Text>
+                            </View>
+                        ) : (
+                            <View style={styles.alertList}>
+                                <Text style={[styles.alertHeading, { color: overallColor }]}>
+                                    {t('systemHealth.activeAlerts', { count: controller.alerts.length })}
+                                </Text>
+                                {controller.alerts.map((alert, idx) => {
+                                    const alertColor = getHealthLevelColor(alert.level, theme.colors);
+                                    return (
+                                        <View key={`${alert.code}-${alert.targetId ?? idx}`} style={styles.alertRow}>
+                                            <Ionicons
+                                                name={alert.level === 'critical' ? 'alert-circle-outline' : 'warning-outline'}
+                                                size={14}
+                                                color={alertColor}
+                                            />
+                                            <Text style={[styles.alertItemText, { color: alertColor }]}>
+                                                {formatHealthAlertMessage(alert)}
+                                            </Text>
+                                        </View>
+                                    );
+                                })}
+                            </View>
+                        )}
+                    </View>
+                ) : null}
                 {showMachines ? (
                     <View style={styles.section}>
                         <Text style={styles.sectionHeading}>{t('systemHealth.machinesTitle')}</Text>
@@ -684,12 +688,12 @@ const styles = StyleSheet.create((theme) => ({
         justifyContent: 'center',
     },
     alertBanner: {
-        paddingHorizontal: 14,
+        paddingHorizontal: 11,
         paddingVertical: 9,
         backgroundColor: theme.colors.surfaceHigh,
-        borderBottomWidth: StyleSheet.hairlineWidth,
-        borderBottomColor: theme.colors.divider,
-        flexShrink: 0,
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: theme.colors.divider,
+        borderRadius: 10,
     },
     alertList: {
         gap: 4,
@@ -750,6 +754,7 @@ const styles = StyleSheet.create((theme) => ({
     },
     scrollContent: {
         padding: 12,
+        paddingBottom: 16,
         gap: 12,
     },
     section: {

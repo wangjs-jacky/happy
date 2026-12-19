@@ -34,8 +34,8 @@ describe('systemHealthFormat', () => {
     it('maps health severity strictly from current theme tokens (including ginghamDark)', () => {
         for (const themeName of ['caramelLight', 'caramelDark', 'ginghamDark'] as const) {
             const colors = appThemes[themeName].colors;
-            expect(getHealthLevelColor('healthy', colors)).toBe(colors.status.connected);
-            expect(getHealthLevelColor('warning', colors)).toBe(colors.permission.bypass);
+            expect(getHealthLevelColor('healthy', colors)).toBe(colors.markdown.alerts.tip.title);
+            expect(getHealthLevelColor('warning', colors)).toBe(colors.markdown.alerts.warning.title);
             expect(getHealthLevelColor('critical', colors)).toBe(colors.status.error);
         }
     });
