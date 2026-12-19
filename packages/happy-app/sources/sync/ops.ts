@@ -16,6 +16,7 @@ import {
  */
 
 import { apiSocket } from './apiSocket';
+import { storage } from './storage';
 import { callSessionFileRPC, resolveSessionRelativePath, sessionReadFileChunk, type SessionReadFileChunkRequest, type SessionReadFileChunkResponse } from './sessionFileRpc';
 import { ComposerPredictionResponseSchema, type ComposerPredictionRequest, type ComposerPredictionResponse } from '@slopus/happy-wire';
 import { sync } from './sync';
@@ -1719,4 +1720,33 @@ export async function machineTailscaleCloseLocalPreview(
         overallTimeoutMs: 15_000,
     });
     return TailscaleLocalPreviewCloseResponseSchema.parse(result);
+}
+
+export async function fetchSystemHealth(signal?: AbortSignal): Promise<import('@slopus/happy-wire').ServerHealthSnapshot> {
+    const { ServerHealthSnapshotSchema } = await import('@slopus/happy-wire');
+    const response = await apiSocket.request('/v1/system/health', {
+        method: 'GET',
+        signal,
+    });
+    if (!response.ok) {
+        throw new Error(`System health request failed (${response.status})`);
+    }
+    const parsed = ServerHealthSnapshotSchema.parse(await response.json());
+    if (Object.keys(parsed.machines).length > 0) {
+        storage.getState().applyMachineHealth(parsed.machines);
+    }
+    return parsed;
+}
+
+export async function machineInspectHealth(
+    machineId: string,
+): Promise<import('@slopus/happy-wire').MachineHealthInspectResponse> {
+    const { MachineHealthInspectResponseSchema } = await import('@slopus/happy-wire');
+    const result = await apiSocket.machineRPC(machineId, 'machine-health-inspect', {}, {
+        timeoutMs: 15_000,
+        overallTimeoutMs: 15_000,
+    });
+    const parsed = MachineHealthInspectResponseSchema.parse(result);
+    storage.getState().applyMachineHealth({ [machineId]: parsed.health });
+    return parsed;
 }
