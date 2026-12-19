@@ -36,16 +36,35 @@ describe('appRootFonts.web', () => {
         loadedFontMaps.length = 0;
     });
 
-    it('loads active icon families and skips dev-only FontAwesome and MaterialIcons packs', async () => {
+    it('loads only active icon families and omits dev-only FontAwesome and MaterialIcons font keys', async () => {
         await loadAppRootFonts();
         expect(loadedFontMaps).toHaveLength(1);
-        expect(loadedFontMaps[0]).toMatchObject({
-            feather: 'feather-ttf',
-            ionicons: 'ionicons-ttf',
-            'material-community': 'mci-ttf',
-            octicons: 'octicons-ttf',
-        });
-        expect(loadedFontMaps[0]).not.toHaveProperty('fontawesome');
-        expect(loadedFontMaps[0]).not.toHaveProperty('material');
+        const loadedKeys = Object.keys(loadedFontMaps[0]).sort();
+        expect(loadedKeys).toEqual([
+            'BricolageGrotesque-Bold',
+            'Fredoka-Bold',
+            'Fredoka-SemiBold',
+            'IBMPlexSans-Italic',
+            'IBMPlexSans-Regular',
+            'IBMPlexSans-SemiBold',
+            'MapleMonoNL-Italic',
+            'MapleMonoNL-Regular',
+            'MapleMonoNL-SemiBold',
+            'SpaceMono',
+            'feather',
+            'ionicons',
+            'material-community',
+            'octicons',
+        ]);
+        for (const omittedKey of [
+            'FontAwesome',
+            'FontAwesome5Free-Regular',
+            'FontAwesome5Free-Solid',
+            'FontAwesome5Brands-Regular',
+            'material',
+            'MaterialIcons',
+        ]) {
+            expect(loadedFontMaps[0]).not.toHaveProperty(omittedKey);
+        }
     });
 });

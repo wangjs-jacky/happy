@@ -10,22 +10,18 @@ import {
     PaywallOptions,
 } from './types';
 
-// Web billing / Stripe checkout is retired in Paws Web.
-// Keep the platform interface as a no-op stub so @revenuecat/purchases-js is never bundled for Web.
-class RevenueCatWeb implements RevenueCatInterface {
-    private appUserId = '';
+const WEB_PURCHASES_DISABLED_ERROR = 'Web purchases are disabled';
 
-    configure(config: RevenueCatConfig): void {
-        this.appUserId = config.appUserID;
+// Web billing / Stripe checkout is retired in Paws Web.
+// Keep the platform interface without importing @revenuecat/purchases-js, and
+// refuse configuration/sync so stale Stripe env vars never overwrite cached local entitlements.
+class RevenueCatWeb implements RevenueCatInterface {
+    configure(_config: RevenueCatConfig): void {
+        throw new Error(WEB_PURCHASES_DISABLED_ERROR);
     }
 
     async getCustomerInfo(): Promise<CustomerInfo> {
-        return {
-            activeSubscriptions: {},
-            entitlements: { all: {} },
-            originalAppUserId: this.appUserId,
-            requestDate: new Date(),
-        };
+        throw new Error(WEB_PURCHASES_DISABLED_ERROR);
     }
 
     async getOfferings(): Promise<Offerings> {
@@ -40,11 +36,11 @@ class RevenueCatWeb implements RevenueCatInterface {
     }
 
     async purchaseStoreProduct(_product: Product): Promise<PurchaseResult> {
-        throw new Error('Web purchases are disabled');
+        throw new Error(WEB_PURCHASES_DISABLED_ERROR);
     }
 
     async syncPurchases(): Promise<void> {
-        // No-op on Web.
+        throw new Error(WEB_PURCHASES_DISABLED_ERROR);
     }
 
     setLogLevel(_level: LogLevel): void {
