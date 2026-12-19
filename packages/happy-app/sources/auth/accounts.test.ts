@@ -148,6 +148,24 @@ describe('account registry', () => {
         expect(mocks.clearCanvasPreviews).toHaveBeenCalledExactlyOnceWith(a.key);
         expect(await api.listSavedAccounts()).toEqual([]);
     });
+    it('saves the same account secret from raw Base64URL and grouped backup input', async () => {
+        const api = await import('./accounts');
+        const { formatSecretKeyForBackup } = await import('./secretKeyBackup');
+        const raw = Buffer.alloc(32, 0xfb).toString('base64url');
+        const serverUrl = 'https://example.com';
+        const network = vi.fn();
+        vi.stubGlobal('fetch', network);
+        await expect(api.addSavedAccount({ secret: raw.slice(1), serverUrl })).rejects.toThrow();
+        expect(network).not.toHaveBeenCalled();
+        for (const secret of [raw, formatSecretKeyForBackup(raw)]) {
+            network.mockResolvedValueOnce({ ok: true, json: async () => ({ token: credentials('B').token }) })
+                .mockResolvedValueOnce({ ok: true, json: async () => ({ id: 'B' }) });
+            const account = await api.addSavedAccount({ secret, serverUrl, expectedAccountId: 'B' });
+            expect(mocks.vault.get(account.key).secret).toBe(raw);
+        }
+        expect(await api.listSavedAccounts()).toHaveLength(1);
+    });
+
     it('rejects a recovery key for a different target account before storing', async () => {
         const api = await import('./accounts');
         vi.stubGlobal('fetch', vi.fn()
