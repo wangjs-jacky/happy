@@ -5,7 +5,6 @@ import {
     type StewardBotGoalProjectRef,
     type StewardBotHandoffSnapshot,
 } from '@slopus/happy-wire';
-import { loadGoalProjects } from '@/sync/projectGoals';
 import { machineLaunchStewardBot } from '@/sync/ops';
 import type { Machine, Session } from '@/sync/storageTypes';
 import { getCurrentLanguage, t } from '@/text';
@@ -64,6 +63,7 @@ async function resolveGoalProjectBestEffort(
     if (!normalizeDir(sessionPath)) return null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
+        const { loadGoalProjects } = await import('@/sync/projectGoals');
         const projects = await Promise.race<GoalProject[] | null>([
             loadGoalProjects(machineId).catch(() => null),
             new Promise<null>(resolve => {
