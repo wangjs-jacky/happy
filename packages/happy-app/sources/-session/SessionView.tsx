@@ -4647,13 +4647,17 @@ function SessionViewLoaded({
                             <ChatList
                                 session={session}
                                 activity={
-                                    <>
-                                        <SessionWorkflowGateBanner
-                                            run={session.metadata?.workflowRunV1 ?? null}
-                                            onOpenFlow={() => onOpenWorkflowPanel?.()}
-                                        />
+                                    isWorkflowAwaitingHuman(session.metadata?.workflowRunV1) ? (
+                                        <>
+                                            <SessionWorkflowGateBanner
+                                                run={session.metadata?.workflowRunV1 ?? null}
+                                                onOpenFlow={() => onOpenWorkflowPanel?.()}
+                                            />
+                                            <ConversationAgentStatus sessionId={sessionId} />
+                                        </>
+                                    ) : (
                                         <ConversationAgentStatus sessionId={sessionId} />
-                                    </>
+                                    )
                                 }
                                 replyAgentRelay={agentComposer?.replyRelay}
                                 followLatestRequest={followLatestRequest}

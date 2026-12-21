@@ -59,8 +59,8 @@ const styles = StyleSheet.create(theme => ({
         gap: 10,
         borderRadius: 10,
         borderWidth: 1,
-        borderColor: theme.colors.box.warning.border,
-        backgroundColor: theme.colors.box.warning.background,
+        borderColor: theme.colors.box?.warning?.border ?? theme.colors.divider,
+        backgroundColor: theme.colors.box?.warning?.background ?? theme.colors.surfaceHigh,
         paddingHorizontal: 12,
         paddingVertical: 9,
     },
@@ -72,7 +72,7 @@ const styles = StyleSheet.create(theme => ({
     title: {
         fontSize: 12,
         lineHeight: 17,
-        color: theme.colors.box.warning.text,
+        color: theme.colors.box?.warning?.text ?? theme.colors.text,
         ...Typography.default('semiBold'),
     },
     subtitle: {

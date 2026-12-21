@@ -22,10 +22,10 @@ export const SessionWorkflowHeaderPill = React.memo(function SessionWorkflowHead
     if (!active) return null;
 
     const dotColor = awaiting
-        ? theme.colors.box.warning.text
+        ? (theme.colors.box?.warning?.text ?? theme.colors.text)
         : run.status === 'failed'
-            ? theme.colors.textDestructive
-            : theme.colors.textLink;
+            ? (theme.colors.textDestructive ?? theme.colors.text)
+            : (theme.colors.textLink ?? theme.colors.accent);
 
     const label = compact
         ? t('workflow.headerPillCompact')

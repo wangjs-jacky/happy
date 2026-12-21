@@ -229,19 +229,19 @@ export const SessionWorkflowPanel = React.memo(function SessionWorkflowPanel({
                     const canRevise = localRun.round < localRun.maxRounds;
 
                     const connectorColor = node.status === 'done'
-                        ? theme.colors.success
+                        ? (theme.colors.success ?? theme.colors.text)
                         : node.status === 'awaiting-human' || node.status === 'running'
-                            ? theme.colors.box.warning.border
+                            ? (theme.colors.box?.warning?.border ?? theme.colors.divider)
                             : theme.colors.divider;
 
                     const statusColor = glyph.tone === 'done'
-                        ? theme.colors.success
+                        ? (theme.colors.success ?? theme.colors.text)
                         : glyph.tone === 'running'
-                            ? theme.colors.textLink
+                            ? (theme.colors.textLink ?? theme.colors.accent)
                             : glyph.tone === 'human'
-                                ? theme.colors.box.warning.text
+                                ? (theme.colors.box?.warning?.text ?? theme.colors.text)
                                 : glyph.tone === 'failed'
-                                    ? theme.colors.textDestructive
+                                    ? (theme.colors.textDestructive ?? theme.colors.text)
                                     : theme.colors.textSecondary;
 
                     const toggleExpand = () => {
@@ -346,7 +346,7 @@ export const SessionWorkflowPanel = React.memo(function SessionWorkflowPanel({
                                             maxLength={2000}
                                             onChangeText={setNote}
                                             placeholder={t('workflow.gateNotePlaceholder')}
-                                            placeholderTextColor={theme.colors.input.placeholder}
+                                            placeholderTextColor={theme.colors.input?.placeholder ?? theme.colors.textSecondary}
                                             style={styles.gateInput}
                                             testID="workflow-gate-note-input"
                                             value={note}
@@ -496,20 +496,20 @@ const styles = StyleSheet.create(theme => ({
         opacity: 0.72,
     },
     nodeCardRunning: {
-        borderColor: theme.colors.textLink,
+        borderColor: theme.colors.textLink ?? theme.colors.accent,
         backgroundColor: theme.colors.surfaceHigh,
     },
     nodeCardGate: {
-        borderColor: theme.colors.box.warning.border,
-        backgroundColor: theme.colors.box.warning.background,
+        borderColor: theme.colors.box?.warning?.border ?? theme.colors.divider,
+        backgroundColor: theme.colors.box?.warning?.background ?? theme.colors.surfaceHigh,
     },
     nodeCardFailed: {
-        borderColor: theme.colors.box.error.border,
-        backgroundColor: theme.colors.box.error.background,
+        borderColor: theme.colors.box?.error?.border ?? theme.colors.divider,
+        backgroundColor: theme.colors.box?.error?.background ?? theme.colors.surfaceHigh,
     },
     nodeCardSelected: {
-        borderColor: theme.colors.textLink,
-        backgroundColor: theme.colors.surfaceSelected,
+        borderColor: theme.colors.textLink ?? theme.colors.accent,
+        backgroundColor: theme.colors.surfaceSelected ?? theme.colors.surfaceHigh,
     },
     nodeHeaderPressable: {
         paddingHorizontal: 10,
@@ -558,7 +558,7 @@ const styles = StyleSheet.create(theme => ({
         flexShrink: 0,
     },
     ctxTagBlind: {
-        backgroundColor: theme.colors.surfaceSelected,
+        backgroundColor: theme.colors.surfaceSelected ?? theme.colors.surfaceHigh,
     },
     ctxTagText: {
         fontSize: 10,
@@ -577,7 +577,7 @@ const styles = StyleSheet.create(theme => ({
         paddingLeft: 25,
         fontSize: 11.5,
         lineHeight: 16,
-        color: theme.colors.textDestructive,
+        color: theme.colors.textDestructive ?? theme.colors.text,
         ...Typography.default(),
     },
     outputBox: {
@@ -600,13 +600,13 @@ const styles = StyleSheet.create(theme => ({
         paddingBottom: 10,
         paddingTop: 8,
         borderTopWidth: 1,
-        borderTopColor: theme.colors.box.warning.border,
+        borderTopColor: theme.colors.box?.warning?.border ?? theme.colors.divider,
         gap: 8,
     },
     gatePrompt: {
         fontSize: 12,
         lineHeight: 17,
-        color: theme.colors.box.warning.text,
+        color: theme.colors.box?.warning?.text ?? theme.colors.text,
         ...Typography.default('semiBold'),
     },
     gateInput: {
@@ -614,8 +614,8 @@ const styles = StyleSheet.create(theme => ({
         borderRadius: 8,
         borderWidth: 1,
         borderColor: theme.colors.divider,
-        backgroundColor: theme.colors.input.background,
-        color: theme.colors.input.text,
+        backgroundColor: theme.colors.input?.background ?? theme.colors.surface,
+        color: theme.colors.input?.text ?? theme.colors.text,
         paddingHorizontal: 9,
         paddingVertical: 6,
         fontSize: 12,
@@ -631,7 +631,7 @@ const styles = StyleSheet.create(theme => ({
     gateError: {
         fontSize: 11.5,
         lineHeight: 16,
-        color: theme.colors.textDestructive,
+        color: theme.colors.textDestructive ?? theme.colors.text,
         ...Typography.default(),
     },
     gateActions: {
@@ -651,8 +651,8 @@ const styles = StyleSheet.create(theme => ({
         justifyContent: 'center',
     },
     actionButtonPrimary: {
-        borderColor: theme.colors.button.primary.background,
-        backgroundColor: theme.colors.button.primary.background,
+        borderColor: theme.colors.button?.primary?.background ?? theme.colors.accent,
+        backgroundColor: theme.colors.button?.primary?.background ?? theme.colors.accent,
     },
     actionButtonGhost: {
         borderColor: 'transparent',
@@ -665,7 +665,7 @@ const styles = StyleSheet.create(theme => ({
         opacity: 0.86,
     },
     actionButtonFocused: {
-        borderColor: theme.colors.textLink,
+        borderColor: theme.colors.textLink ?? theme.colors.accent,
     },
     actionButtonDisabled: {
         opacity: 0.45,
@@ -677,7 +677,7 @@ const styles = StyleSheet.create(theme => ({
         ...Typography.default('semiBold'),
     },
     actionButtonPrimaryText: {
-        color: theme.colors.button.primary.tint,
+        color: theme.colors.button?.primary?.tint ?? theme.colors.text,
     },
     actionButtonGhostText: {
         color: theme.colors.textSecondary,
