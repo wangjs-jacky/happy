@@ -3,6 +3,7 @@ import {
     getAgentPermissionModeForTaskLevel,
     getTaskPermissionLevelForAgentMode,
     isTaskPermissionModeSelectable,
+    normalizeTaskPermissionMode,
     resolveTaskPermissionAgent,
 } from './taskPermissionModes';
 
@@ -50,5 +51,11 @@ describe('task permission mode adapter', () => {
         expect(isTaskPermissionModeSelectable('antigravity', 'default')).toBe(false);
         expect(isTaskPermissionModeSelectable('antigravity', 'bypassPermissions')).toBe(true);
         expect(isTaskPermissionModeSelectable('antigravity', 'confirm')).toBe(false);
+    });
+
+    it('normalizes legacy Antigravity defaults and full-access aliases', () => {
+        expect(normalizeTaskPermissionMode('antigravity', 'default')).toBe('bypassPermissions');
+        expect(normalizeTaskPermissionMode('antigravity', 'yolo')).toBe('bypassPermissions');
+        expect(normalizeTaskPermissionMode('antigravity', 'confirm')).toBe('confirm');
     });
 });

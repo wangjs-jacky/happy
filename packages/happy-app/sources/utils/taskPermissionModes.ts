@@ -57,7 +57,7 @@ export function normalizeTaskPermissionMode(
     mode: string | null | undefined,
 ): string | undefined {
     if (mode == null) return undefined;
-    return resolveTaskPermissionAgent(flavor) === 'antigravity' && mode === 'default'
+    return resolveTaskPermissionAgent(flavor) === 'antigravity' && (mode === 'default' || mode === 'yolo')
         ? 'bypassPermissions'
         : mode;
 }
