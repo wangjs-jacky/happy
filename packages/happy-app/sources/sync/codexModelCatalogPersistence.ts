@@ -57,6 +57,10 @@ function readCache(): Cache {
         decoded = { encoded, cache: parsed.data };
         return parsed.data;
     } catch {
+        // A truncated or otherwise unreadable value must not poison every future read.
+        // The cache is optional, so clear it and let the live catalog path continue.
+        try { disk.delete(CACHE_KEY); } catch { /* optional cache */ }
+        decoded = undefined;
         return emptyCache();
     }
 }

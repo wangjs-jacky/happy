@@ -44,11 +44,12 @@ export function useCodexModelCatalog(args: {
     const epoch = activeScope.current.epoch;
     const mounted = React.useRef(true);
     React.useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-    const [state, setState] = React.useState<{ scope: string | null; catalog: CodexModelCatalog | null; loading: boolean; error: boolean }>({
+    const [state, setState] = React.useState<{ scope: string | null; catalog: CodexModelCatalog | null; loading: boolean; error: boolean; fresh: boolean }>({
         scope: null,
         catalog: null,
         loading: false,
         error: false,
+        fresh: false,
     });
     const pending = React.useRef<{ scope: string; epoch: number; promise: Promise<void> } | null>(null);
     const refresh = React.useCallback((): Promise<void> => {
@@ -64,13 +65,14 @@ export function useCodexModelCatalog(args: {
                 catalog: previous.scope === scope ? previous.catalog : cached,
                 loading: true,
                 error: false,
+                fresh: false,
             }));
         }
         const promise = machineGetCodexModelCatalog(machineId, directory, {
             ...(expectedCodexAccountProfileId !== undefined ? { expectedCodexAccountProfileId } : {}),
         }).then(catalog => {
             saveCodexModelCatalogCache(cacheScope, catalog);
-            if (current()) setState({ scope, catalog, loading: false, error: false });
+            if (current()) setState({ scope, catalog, loading: false, error: false, fresh: true });
         }).catch(error => {
             if (current()) {
                 setState(previous => ({
@@ -78,6 +80,7 @@ export function useCodexModelCatalog(args: {
                     catalog: previous.scope === scope ? previous.catalog : cached,
                     loading: false,
                     error: true,
+                    fresh: false,
                 }));
             }
             throw error;
@@ -96,6 +99,7 @@ export function useCodexModelCatalog(args: {
         catalog,
         loading: state.scope === scope && Boolean(scope) && state.loading,
         error: state.scope === scope && state.error,
+        fresh: state.scope === scope && state.fresh,
         refresh,
     };
 }

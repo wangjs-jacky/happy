@@ -61,4 +61,21 @@ describe('Codex model catalog persistence', () => {
         saveCodexModelCatalogCache(accountScope, { ...catalog, profileId: 'profile-b' });
         expect(readCodexModelCatalogCache(accountScope)).toEqual(catalog);
     });
+
+    it('drops corrupt and unknown cache structures before the next read', () => {
+        persistedValues.set('snapshots', '{broken-json');
+        expect(readCodexModelCatalogCache(nativeScope)).toBeNull();
+        expect(persistedValues.has('snapshots')).toBe(false);
+
+        persistedValues.set('snapshots', JSON.stringify({ version: 99, entries: [] }));
+        expect(readCodexModelCatalogCache(nativeScope)).toBeNull();
+        expect(persistedValues.has('snapshots')).toBe(false);
+
+        persistedValues.set('snapshots', JSON.stringify({
+            version: 1,
+            entries: [{ scopeKey: 'bad-entry', catalog: { source: 'codex-native' }, savedAt: 1 }],
+        }));
+        expect(readCodexModelCatalogCache(nativeScope)).toBeNull();
+        expect(persistedValues.has('snapshots')).toBe(false);
+    });
 });

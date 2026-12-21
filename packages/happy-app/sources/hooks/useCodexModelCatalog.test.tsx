@@ -57,6 +57,7 @@ it('loads latest codex models, coalesces in-flight refresh, and refetches on exp
     expect(mocks.read).toHaveBeenCalledTimes(1);
     await act(async () => { first.resolve(catalog('gpt-6.2-sol')); await coalesced; });
     expect(result.loading).toBe(false);
+    expect(result.fresh).toBe(true);
     expect(result.catalog?.models[0].code).toBe('gpt-6.2-sol');
     await act(async () => { await result.refresh(); });
     expect(result.catalog?.models[0].code).toBe('gpt-6.3-astra');
@@ -111,6 +112,7 @@ it('serves the persisted scope snapshot when the next native refresh is unavaila
     });
     expect(result.catalog?.models[0].code).toBe('gpt-6.2-sol');
     expect(result.error).toBe(true);
+    expect(result.fresh).toBe(false);
 });
 
 it('distinguishes unconstrained (undefined) from pinned-native (null) expected profile scopes', async () => {

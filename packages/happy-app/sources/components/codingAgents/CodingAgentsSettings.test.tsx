@@ -221,6 +221,7 @@ describe('coding agent settings (unified Master-Detail)', () => {
                 supportedEffortLevels: ['low', 'ultra'],
             }],
         };
+        mocks.codexCatalog.fresh = true;
         let renderer: any;
         await act(async () => { renderer = TestRenderer.create(<CodingAgentsSettings />); });
 
@@ -236,6 +237,30 @@ describe('coding agent settings (unified Master-Detail)', () => {
         act(() => modelTrigger.props.onPress());
         expect(findHostByTestID(renderer.root, 'agent-default-option-codex-modelMode-gpt-6.3-astra')).toBeDefined();
         expect(renderer.root.findAllByType('Text').some((node: any) => node.props.children === 'GPT-6.3-Astra')).toBe(true);
+        act(() => renderer.unmount());
+    });
+
+    it('falls back to the code default when a saved Codex model disappears from a fresh catalog', async () => {
+        mocks.overrides = { codex: { modelMode: 'removed-model', effortLevel: 'ultra' } };
+        mocks.codexCatalog = {
+            catalog: {
+                source: 'codex-native',
+                observedAt: 1700000000000,
+                models: [{ code: 'gpt-6.3-astra', value: 'GPT-6.3-Astra', supportedEffortLevels: ['low'] }],
+            },
+            loading: false,
+            error: false,
+            fresh: true,
+            refresh: vi.fn(),
+        };
+        let renderer: any;
+        await act(async () => { renderer = TestRenderer.create(<CodingAgentsSettings />); });
+
+        const modelTrigger = findHostByTestID(renderer.root, 'agent-default-select-codex-modelMode');
+        const effortTrigger = findHostByTestID(renderer.root, 'agent-default-select-codex-effortLevel');
+        expect(modelTrigger.props.accessibilityLabel).toContain('agentDefaults.defaultValue');
+        expect(effortTrigger.props.accessibilityLabel).toContain('agentDefaults.defaultValue');
+        expect(renderer.root.findAllByProps({ testID: 'agent-default-option-codex-modelMode-removed-model' })).toHaveLength(0);
         act(() => renderer.unmount());
     });
 

@@ -586,6 +586,7 @@ export default function CodingAgentsSettings() {
                                 onUpdateOverride={updateOverride}
                                 modelOptions={selectedAgentId === 'codex' ? liveCodexModelOptions : undefined}
                                 modelMetadata={selectedAgentId === 'codex' ? liveCodexMetadata : undefined}
+                                modelCatalogFresh={selectedAgentId === 'codex' ? codexCatalog.fresh : undefined}
                             />
                         </View>
                     </View>

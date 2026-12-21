@@ -60,6 +60,8 @@ export interface AgentDefaultsFieldsProps {
     readonly modelOptions?: readonly ModeOption[] | null;
     /** The same live catalog used to resolve model-specific reasoning levels. */
     readonly modelMetadata?: Metadata | null;
+    /** True only after a fresh native model/list response for the current scope. */
+    readonly modelCatalogFresh?: boolean;
     readonly disabled?: boolean;
 }
 
@@ -69,6 +71,7 @@ export const AgentDefaultsFields = React.memo<AgentDefaultsFieldsProps>(function
     onUpdateOverride,
     modelOptions: liveModelOptions,
     modelMetadata,
+    modelCatalogFresh = false,
     disabled = false,
 }) {
     const codeDefaults = getCodeAgentDefaults(agent);
@@ -76,7 +79,11 @@ export const AgentDefaultsFields = React.memo<AgentDefaultsFieldsProps>(function
     const permissionOptions = getHardcodedPermissionModes(agent, t);
     const modelOptions = (liveModelOptions?.length ? [...liveModelOptions] : getHardcodedModelModes(agent, t))
         .filter((option) => option.key !== 'default');
-    const effortOptions = getEffortLevelsForModel(agent, effectiveDefaults.modelMode, modelMetadata);
+    const modelOverrideMissing = modelCatalogFresh
+        && effectiveDefaults.modelMode !== 'default'
+        && !modelOptions.some((option) => option.key === effectiveDefaults.modelMode);
+    const effortModelKey = modelOverrideMissing ? getCodeAgentDefaults(agent).modelMode : effectiveDefaults.modelMode;
+    const effortOptions = getEffortLevelsForModel(agent, effortModelKey, modelMetadata);
 
     const fields: FieldConfig[] = [
         {
@@ -108,9 +115,14 @@ export const AgentDefaultsFields = React.memo<AgentDefaultsFieldsProps>(function
                 const displayOptions = config.field === 'permissionMode'
                     ? getKnownPermissionModes(agent, t)
                     : config.options;
-                const detail = hasOverride
+                const selectedValueMissing = modelCatalogFresh
+                    && config.field !== 'permissionMode'
+                    && (modelOverrideMissing
+                        || (effectiveValue !== 'default' && !config.options.some((option) => option.key === effectiveValue)));
+                const detailValue = selectedValueMissing ? config.codeDefaultKey : effectiveValue;
+                const detail = hasOverride && !selectedValueMissing
                     ? optionName(displayOptions, overrideValue)
-                    : t('agentDefaults.defaultValue', { value: optionName(displayOptions, effectiveValue) });
+                    : t('agentDefaults.defaultValue', { value: optionName(displayOptions, detailValue) });
                 const codeDefaultLabel = optionName(config.options, config.codeDefaultKey);
 
                 const selectOptions: SettingsSelectOption<string>[] = [
@@ -129,7 +141,9 @@ export const AgentDefaultsFields = React.memo<AgentDefaultsFieldsProps>(function
                     })),
                 ];
 
-                const selectedValue = hasOverride ? (overrideValue ?? CODE_DEFAULT_OPTION_VALUE) : CODE_DEFAULT_OPTION_VALUE;
+                const selectedValue = hasOverride && !selectedValueMissing
+                    ? (overrideValue ?? CODE_DEFAULT_OPTION_VALUE)
+                    : CODE_DEFAULT_OPTION_VALUE;
 
                 return (
                     <SettingsRow
