@@ -18,9 +18,13 @@ export type ConversationSubmissionSnapshot = { id: string; metadata: Conversatio
 const unavailable = () => new ConversationSubmissionFailure('unavailable');
 const changed = () => new ConversationSubmissionFailure('changed');
 const ended = (m: ConversationMetadata) => m.conversationDeletePlan || ['archived', 'archiveRequested'].includes(m.lifecycleState ?? '');
+const normalizeAntigravityPermissionMode = (agent: string, mode: string | undefined): string | undefined => (
+    agent === 'antigravity' && (mode === 'default' || mode === 'yolo') ? 'bypassPermissions' : mode
+);
 const normalizeConversationRequest = (request: QueueConversationInputRequest): QueueConversationInputRequest => (
-    request.configuration.agent === 'antigravity' && request.configuration.permissionMode === 'default'
-        ? { ...request, configuration: { ...request.configuration, permissionMode: 'bypassPermissions' } }
+    request.configuration.agent === 'antigravity'
+        ? { ...request, configuration: { ...request.configuration,
+            permissionMode: normalizeAntigravityPermissionMode(request.configuration.agent, request.configuration.permissionMode)! } }
         : request
 );
 
@@ -63,9 +67,7 @@ export async function createDaemonConversationSubmissionRuntime(input: {
             const user = UserMessageSchema.safeParse(raw);
             if (user.success) {
                 const metadata = user.data.meta;
-                const messagePermissionMode = config.agent === 'antigravity' && metadata?.permissionMode === 'default'
-                    ? 'bypassPermissions'
-                    : metadata?.permissionMode;
+                const messagePermissionMode = normalizeAntigravityPermissionMode(config.agent, metadata?.permissionMode);
                 const contextSource = (raw as { meta?: { continuationContextSourceId?: unknown } }).meta?.continuationContextSourceId;
                 if (++textCount !== 1 || index !== transport.messages.length - 1
                     || messagePermissionMode !== config.permissionMode
