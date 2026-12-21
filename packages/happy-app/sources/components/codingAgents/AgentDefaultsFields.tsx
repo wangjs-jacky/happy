@@ -1,4 +1,5 @@
 import * as React from 'react';
+import type { Metadata } from '@/sync/storageTypes';
 import {
     getEffortLevelsForModel,
     getHardcodedModelModes,
@@ -55,6 +56,10 @@ export interface AgentDefaultsFieldsProps {
     readonly agent: AgentKey;
     readonly overrides: AgentDefaultOverrides | null | undefined;
     readonly onUpdateOverride: (agent: AgentKey, field: AgentDefaultField, value: string | null) => void;
+    /** Live options from the selected runner connection, when a catalog was read. */
+    readonly modelOptions?: readonly ModeOption[] | null;
+    /** The same live catalog used to resolve model-specific reasoning levels. */
+    readonly modelMetadata?: Metadata | null;
     readonly disabled?: boolean;
 }
 
@@ -62,13 +67,16 @@ export const AgentDefaultsFields = React.memo<AgentDefaultsFieldsProps>(function
     agent,
     overrides,
     onUpdateOverride,
+    modelOptions: liveModelOptions,
+    modelMetadata,
     disabled = false,
 }) {
     const codeDefaults = getCodeAgentDefaults(agent);
     const effectiveDefaults = resolveAgentDefaultConfig(overrides, agent);
     const permissionOptions = getHardcodedPermissionModes(agent, t);
-    const modelOptions = getHardcodedModelModes(agent, t).filter((option) => option.key !== 'default');
-    const effortOptions = getEffortLevelsForModel(agent, effectiveDefaults.modelMode);
+    const modelOptions = (liveModelOptions?.length ? [...liveModelOptions] : getHardcodedModelModes(agent, t))
+        .filter((option) => option.key !== 'default');
+    const effortOptions = getEffortLevelsForModel(agent, effectiveDefaults.modelMode, modelMetadata);
 
     const fields: FieldConfig[] = [
         {
