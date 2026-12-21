@@ -651,7 +651,7 @@ function RenderQuestionOptions(props: {
             })}
             {props.onOptionPress ? (
                 <View style={[style.questionFooter, compactFooter && style.questionFooterCompact]}>
-                    <View testID="question-input-row" style={[style.optionCustomRow, compactFooter && style.optionCustomRowCompact, inputFocused && style.optionCustomRowFocused]}>
+                    <View testID="question-input-row" style={[style.optionCustomRow, compactFooter ? style.optionCustomRowCompact : style.optionCustomRowWide, inputFocused && style.optionCustomRowFocused]}>
                         <Ionicons name="create-outline" size={18} color={theme.colors.textSecondary} />
                         <TextInput
                             testID="question-custom-input"
@@ -1220,7 +1220,6 @@ const style = StyleSheet.create((theme) => ({
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
-        flex: 1,
         minWidth: 180,
         minHeight: 40,
         paddingHorizontal: 8,
@@ -1230,7 +1229,16 @@ const style = StyleSheet.create((theme) => ({
         borderRadius: 12,
         backgroundColor: theme.colors.surface,
     },
-    optionCustomRowCompact: { flex: 0, width: '100%', minWidth: 0 },
+    optionCustomRowWide: {
+        flex: 1,
+    },
+    optionCustomRowCompact: {
+        flexGrow: 0,
+        flexShrink: 0,
+        flexBasis: 'auto',
+        width: '100%',
+        minWidth: 0,
+    },
     optionCustomRowFocused: { borderColor: theme.colors.textLink },
     optionCustomInput: {
         ...Typography.default(),

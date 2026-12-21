@@ -675,3 +675,45 @@ describe('MarkdownView retired image-style options', () => {
         }
     });
 });
+
+describe('MarkdownView question footer flex layout', () => {
+    it('uses explicit auto flex-basis instead of flex: 0 in compact footer and flex: 1 in wide footer', () => {
+        let renderer: any;
+        act(() => {
+            renderer = TestRenderer.create(
+                <MarkdownView
+                    markdown={QUESTION_MARKDOWN}
+                    optionKey="msg-layout"
+                    onOptionPress={vi.fn()}
+                />,
+            );
+        });
+
+        try {
+            const compactRowStyle = flattenStyle(renderer.root.findByProps({ testID: 'question-input-row' }).props.style);
+            expect(compactRowStyle).toMatchObject({
+                flexGrow: 0,
+                flexShrink: 0,
+                flexBasis: 'auto',
+                width: '100%',
+                minWidth: 0,
+            });
+            expect(compactRowStyle.flex).toBeUndefined();
+
+            const card = renderer.root.findByProps({ testID: 'markdown-question-card' });
+            act(() => {
+                card.props.onLayout({ nativeEvent: { layout: { width: 640 } } });
+            });
+
+            const wideRowStyle = flattenStyle(renderer.root.findByProps({ testID: 'question-input-row' }).props.style);
+            expect(wideRowStyle).toMatchObject({
+                flex: 1,
+                minWidth: 180,
+            });
+            expect(wideRowStyle.flexBasis).toBeUndefined();
+            expect(wideRowStyle.width).toBeUndefined();
+        } finally {
+            act(() => renderer.unmount());
+        }
+    });
+});

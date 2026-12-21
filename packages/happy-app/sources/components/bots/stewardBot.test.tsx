@@ -832,6 +832,122 @@ describe('Steward Bot UI & utilities (M1)', () => {
         expect(onCreated).toHaveBeenCalledWith(expect.objectContaining({ botId: 'custom-12345678' }));
     });
 
+    it('keeps BotTemplateGalleryModal desktop columns at explicit 54%/46% flex-basis without flex: 0 collapse and preserves mobile single-column fill', async () => {
+        const flattenStyle = (style: unknown): Record<string, unknown> => {
+            const out: Record<string, unknown> = {};
+            const visit = (value: unknown) => {
+                if (Array.isArray(value)) {
+                    value.forEach(visit);
+                } else if (value && typeof value === 'object') {
+                    Object.assign(out, value);
+                }
+            };
+            visit(style);
+            return out;
+        };
+
+        mocks.windowWidth = 1280;
+        await act(async () => {
+            tree = TestRenderer.create(
+                <BotTemplateGalleryModal
+                    visible
+                    machineId="machine-1"
+                    supportsStewardBots
+                    existingBots={[]}
+                    onBotCreated={vi.fn()}
+                    onOpenExistingBot={vi.fn()}
+                    onClose={vi.fn()}
+                />,
+            );
+        });
+
+        const wideBody = flattenStyle(tree.root.findByProps({ testID: 'steward-bot-template-body' }).props.style);
+        const wideLeft = flattenStyle(tree.root.findByProps({ testID: 'steward-bot-template-left-pane' }).props.style);
+        const wideRight = flattenStyle(tree.root.findByProps({ testID: 'steward-bot-template-right-pane' }).props.style);
+
+        expect(wideBody).toMatchObject({ flex: 1, minHeight: 0, flexDirection: 'row' });
+        expect(wideLeft).toMatchObject({
+            flexGrow: 0,
+            flexShrink: 0,
+            flexBasis: '54%',
+            width: '54%',
+            minWidth: 0,
+            minHeight: 0,
+        });
+        expect(wideLeft.flex).toBeUndefined();
+        expect(wideRight).toMatchObject({
+            flexGrow: 0,
+            flexShrink: 0,
+            flexBasis: '46%',
+            width: '46%',
+            minWidth: 0,
+            minHeight: 0,
+        });
+        expect(wideRight.flex).toBeUndefined();
+
+        // Switching right pane to Blank Bot mode on desktop keeps both column widths intact.
+        await act(async () => {
+            tree.root.findByProps({ testID: 'steward-bot-open-blank' }).props.onPress();
+        });
+        expect(tree.root.findByProps({ testID: 'steward-bot-blank-form' })).toBeTruthy();
+        expect(flattenStyle(tree.root.findByProps({ testID: 'steward-bot-template-left-pane' }).props.style)).toMatchObject({
+            flexGrow: 0,
+            flexShrink: 0,
+            flexBasis: '54%',
+            width: '54%',
+        });
+        expect(flattenStyle(tree.root.findByProps({ testID: 'steward-bot-template-right-pane' }).props.style)).toMatchObject({
+            flexGrow: 0,
+            flexShrink: 0,
+            flexBasis: '46%',
+            width: '46%',
+        });
+
+        // Mobile narrow viewport (<720px) switches cleanly to single-column flex: 1 list and drill-in detail.
+        mocks.windowWidth = 390;
+        await act(async () => {
+            tree.update(
+                <BotTemplateGalleryModal
+                    visible={false}
+                    machineId="machine-1"
+                    supportsStewardBots
+                    existingBots={[]}
+                    onBotCreated={vi.fn()}
+                    onOpenExistingBot={vi.fn()}
+                    onClose={vi.fn()}
+                />,
+            );
+        });
+        await act(async () => {
+            tree.update(
+                <BotTemplateGalleryModal
+                    visible
+                    machineId="machine-1"
+                    supportsStewardBots
+                    existingBots={[]}
+                    onBotCreated={vi.fn()}
+                    onOpenExistingBot={vi.fn()}
+                    onClose={vi.fn()}
+                />,
+            );
+        });
+
+        const mobileBody = flattenStyle(tree.root.findByProps({ testID: 'steward-bot-template-body' }).props.style);
+        const mobileLeft = flattenStyle(tree.root.findByProps({ testID: 'steward-bot-template-left-pane' }).props.style);
+        expect(mobileBody.flexDirection).toBeUndefined();
+        expect(mobileLeft).toMatchObject({ flex: 1, minHeight: 0 });
+        expect(mobileLeft.flexBasis).toBeUndefined();
+        expect(tree.root.findAllByProps({ testID: 'steward-bot-template-right-pane' })).toHaveLength(0);
+
+        await act(async () => {
+            tree.root.findByProps({ testID: 'steward-bot-template-row-arch-reviewer' }).props.onPress();
+        });
+        expect(tree.root.findAllByProps({ testID: 'steward-bot-template-left-pane' })).toHaveLength(0);
+        const mobileRight = flattenStyle(tree.root.findByProps({ testID: 'steward-bot-template-right-pane' }).props.style);
+        expect(mobileRight).toMatchObject({ flex: 1, minHeight: 0 });
+        expect(mobileRight.flexBasis).toBeUndefined();
+    });
+
     it('supports one-click ordinary session lossless handoff with goal-first-ops auto-matching and empty-state handoff status', async () => {
         const machine = { id: 'machine-1', active: true, metadata: { stewardBots: 1 } } as any;
         const ordinarySession: Session = {
