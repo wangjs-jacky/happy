@@ -1480,7 +1480,7 @@ export async function startDaemon(): Promise<void> {
       }
     };
 
-    const resumeSession = (happySessionId: string, options?: { model?: string; permissionMode?: string; effort?: string | null; codexSessionGrant?: string; scheduledPermissionMode?: string; preventLiveRestart?: boolean; expectedFailedTurn?: { turnId?: string; updatedAt: number }; expectedWorkerPid?: number }): Promise<DaemonResumeResult> => {
+    const resumeSessionInternal = (happySessionId: string, options?: { model?: string; permissionMode?: string; effort?: string | null; codexSessionGrant?: string; scheduledPermissionMode?: string; preventLiveRestart?: boolean; expectedFailedTurn?: { turnId?: string; updatedAt: number }; expectedWorkerPid?: number }): Promise<DaemonResumeResult> => {
       const existing = resumeSessionInFlight.get(happySessionId);
       if (existing) return existing;
       const pending = resumeSessionUnlocked(happySessionId, options);
@@ -1496,6 +1496,13 @@ export async function startDaemon(): Promise<void> {
         () => resumeSessionInFlight.delete(happySessionId),
       );
       return pending;
+    };
+
+    const resumeSession = async (happySessionId: string, options?: { model?: string; permissionMode?: string; effort?: string | null; codexSessionGrant?: string; scheduledPermissionMode?: string; preventLiveRestart?: boolean; expectedFailedTurn?: { turnId?: string; updatedAt: number }; expectedWorkerPid?: number }): Promise<SpawnSessionResult> => {
+      const result = await resumeSessionInternal(happySessionId, options);
+      return result.type === 'success'
+        ? { type: 'success', sessionId: result.sessionId }
+        : result;
     };
 
     // Stop a session by sessionId or PID fallback
@@ -1806,7 +1813,7 @@ export async function startDaemon(): Promise<void> {
             .then(result => result.grant)
             .catch(() => undefined);
         }
-        return resumeSession(sessionId, {
+        return resumeSessionInternal(sessionId, {
           ...opts,
           ...(codexSessionGrant ? { codexSessionGrant } : {}),
         });
