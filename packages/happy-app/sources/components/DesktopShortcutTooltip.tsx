@@ -133,7 +133,9 @@ const styles = StyleSheet.create((theme) => ({
         flexShrink: 0,
     },
     labelMultiline: {
-        flex: 0,
+        flexGrow: 0,
+        flexShrink: 0,
+        flexBasis: 'auto',
         lineHeight: 17,
     },
     shortcut: {

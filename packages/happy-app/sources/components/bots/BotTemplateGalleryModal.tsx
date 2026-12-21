@@ -636,13 +636,16 @@ export const BotTemplateGalleryModal = React.memo(function BotTemplateGalleryMod
                         </View>
                     ) : null}
 
-                    <View style={[styles.body, isWide && styles.bodyWide]}>
+                    <View style={[styles.body, isWide && styles.bodyWide]} testID="steward-bot-template-body">
                         {showListPane ? (
                             <View
                                 style={[
                                     styles.leftPane,
-                                    isWide && [styles.leftPaneWide, { borderRightColor: theme.colors.divider }],
+                                    isWide
+                                        ? [styles.leftPaneWide, { borderRightColor: theme.colors.divider }]
+                                        : styles.paneSingle,
                                 ]}
+                                testID="steward-bot-template-left-pane"
                             >
                                 <View style={[styles.searchBox, { backgroundColor: theme.colors.input.background, borderColor: theme.colors.divider }]}>
                                     <Ionicons name="search-outline" size={15} color={theme.colors.textSecondary} />
@@ -810,7 +813,13 @@ export const BotTemplateGalleryModal = React.memo(function BotTemplateGalleryMod
                         ) : null}
 
                         {showDetailPane ? (
-                            <View style={[styles.rightPane, isWide && styles.rightPaneWide]}>
+                            <View
+                                style={[
+                                    styles.rightPane,
+                                    isWide ? styles.rightPaneWide : styles.paneSingle,
+                                ]}
+                                testID="steward-bot-template-right-pane"
+                            >
                                 {blankMode
                                     ? renderBlankForm()
                                     : activeTemplate
@@ -925,24 +934,31 @@ const stylesheet = StyleSheet.create((theme) => ({
     bodyWide: {
         flexDirection: 'row',
     },
-    leftPane: {
+    paneSingle: {
         flex: 1,
+    },
+    leftPane: {
         minHeight: 0,
         padding: 12,
         gap: 10,
     },
     leftPaneWide: {
-        flex: 0,
+        flexGrow: 0,
+        flexShrink: 0,
+        flexBasis: '54%',
         width: '54%',
+        minWidth: 0,
         borderRightWidth: StyleSheet.hairlineWidth,
     },
     rightPane: {
-        flex: 1,
         minHeight: 0,
     },
     rightPaneWide: {
-        flex: 0,
+        flexGrow: 0,
+        flexShrink: 0,
+        flexBasis: '46%',
         width: '46%',
+        minWidth: 0,
     },
     searchBox: {
         flexDirection: 'row',
