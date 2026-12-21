@@ -694,6 +694,7 @@ export const TaskEditor = React.memo(function TaskEditor({
         accountScopeKey: pinnedCodexProfile ?? null,
         expectedCodexAccountProfileId: usingPinnedTaskProfile ? (task?.config?.codexAccountProfileId ?? null) : undefined,
         enabled: liveCodexCatalogEnabled,
+        cacheEnabled: draft.agent === 'codex' && codexAccountReady && Boolean(catalogDirectory),
     });
     const claudeCatalog = useClaudeModelCatalog({
         machineId: draft.machineId || null,

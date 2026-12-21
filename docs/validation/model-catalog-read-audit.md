@@ -12,13 +12,15 @@
 
 用户在设置页检查或更新 Codex CLI 后，会触发一次目录刷新。没有目录能力、机器离线、账号读取失败或旧 daemon 时，页面保留静态兼容回退。回退列表已包含当前已知的 `gpt-6.3-astra`。静态回退不会与实时目录合并，避免把一个连接不支持的模型伪装成可选项。
 
+每次成功读取的目录现在按账号、机器、目录和账号约束写入本地 MMKV 快照，最多保留 32 个作用域。下一次打开设置页或定时任务编辑器时，会先显示同一作用域的缓存，再发起一次原生刷新。刷新失败时继续使用经过作用域校验的快照，切换机器、目录或账号不会复用其他作用域的模型。
+
 ## 模型读取清点
 
 | 位置 | 读取方式 | 结论 |
 | --- | --- | --- |
-| `components/codingAgents/CodingAgentsSettings.tsx` | 机器/账号作用域的 `useCodexModelCatalog` | 已修复。设置页使用原生目录 |
+| `components/codingAgents/CodingAgentsSettings.tsx` | 机器/账号作用域的 `useCodexModelCatalog` | 已修复。设置页使用原生目录和持久缓存 |
 | `components/codingAgents/AgentDefaultsFields.tsx` | 接收实时 options，缺少目录时调用 hardcoded fallback | 已修复。组件不再强制只读静态列表 |
-| `components/scheduledTasks/TaskEditor.tsx` | `useCodexModelCatalog` | 已有动态读取，保留账号与目录作用域 |
+| `components/scheduledTasks/TaskEditor.tsx` | `useCodexModelCatalog` | 已有动态读取，并复用同作用域缓存 |
 | `components/SessionConfigPanel.tsx`、session composer | 会话 metadata 和连接目录 | 已有动态读取。缺目录时才回退到默认选项 |
 | `components/steward/useStewardModelOptions.ts` | Steward 的原生 `codex_catalog` | 已有动态读取。Codex 使用独立 judge home |
 | `utils/newSessionModeSelection.ts` | 调用方提供 `modelOptions`，缺少时才调用 fallback | 保留为无连接上下文时的纯解析回退 |
@@ -34,6 +36,7 @@
 4. 模型对应的 effort 也要从同一份目录解析。不能从另一个连接、另一个模型或旧会话猜测支持范围。
 5. CLI 更新、账号切换、机器切换和用户明确刷新属于单次事件触发。目录读取不使用轮询。
 6. 新增模型相关 UI 时，回归测试至少覆盖一个目录中新增的模型、机器/账号 scope 以及目录不可用时的回退行为。
+7. 动态目录成功后必须写入作用域缓存。缓存只能加速展示和离线回退，不能取代再次向当前连接刷新。
 
 ## 验证记录
 

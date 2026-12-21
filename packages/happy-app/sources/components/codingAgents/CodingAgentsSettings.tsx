@@ -114,6 +114,10 @@ export default function CodingAgentsSettings() {
             && !codexAccounts.error
             && machine?.metadata?.codexModelCatalog === 1
             && Boolean(machine?.metadata?.homeDir),
+        cacheEnabled: selectedAgentId === 'codex'
+            && !codexAccounts.loading
+            && !codexAccounts.error
+            && Boolean(machine?.metadata?.homeDir),
     });
     const liveCodexModelOptions = React.useMemo(
         () => codexCatalog.catalog ? mapMetadataOptions(codexCatalog.catalog.models) : null,
