@@ -18,6 +18,11 @@ export type ConversationSubmissionSnapshot = { id: string; metadata: Conversatio
 const unavailable = () => new ConversationSubmissionFailure('unavailable');
 const changed = () => new ConversationSubmissionFailure('changed');
 const ended = (m: ConversationMetadata) => m.conversationDeletePlan || ['archived', 'archiveRequested'].includes(m.lifecycleState ?? '');
+const normalizeConversationRequest = (request: QueueConversationInputRequest): QueueConversationInputRequest => (
+    request.configuration.agent === 'antigravity' && request.configuration.permissionMode === 'default'
+        ? { ...request, configuration: { ...request.configuration, permissionMode: 'bypassPermissions' } }
+        : request
+);
 
 /** Uses only retained session keys and ordinary guarded user-message admission. */
 export async function createDaemonConversationSubmissionRuntime(input: {
@@ -58,11 +63,14 @@ export async function createDaemonConversationSubmissionRuntime(input: {
             const user = UserMessageSchema.safeParse(raw);
             if (user.success) {
                 const metadata = user.data.meta;
+                const messagePermissionMode = config.agent === 'antigravity' && metadata?.permissionMode === 'default'
+                    ? 'bypassPermissions'
+                    : metadata?.permissionMode;
                 const contextSource = (raw as { meta?: { continuationContextSourceId?: unknown } }).meta?.continuationContextSourceId;
                 if (++textCount !== 1 || index !== transport.messages.length - 1
-                    || metadata?.permissionMode !== config.permissionMode
-                    || metadata.delegation || metadata.scheduledRun
-                    || (metadata.model ?? undefined) !== config.model || (metadata.effort ?? undefined) !== config.effort
+                    || messagePermissionMode !== config.permissionMode
+                    || metadata?.delegation || metadata?.scheduledRun
+                    || (metadata?.model ?? undefined) !== config.model || (metadata?.effort ?? undefined) !== config.effort
                     || (contextSource !== undefined && contextSource !== request.record.sourceId)) throw changed();
             } else {
                 const file = FileEventMessageSchema.safeParse(raw);
@@ -155,6 +163,7 @@ export async function createDaemonConversationSubmissionRuntime(input: {
         try { assertConversationLaunchIdle(source); } catch { throw changed(); }
     }
     async function validate(request: QueueConversationInputRequest, sourceSeq?: number) {
+        request = normalizeConversationRequest(request);
         const config = request.configuration;
         if (config.agent === 'codex') {
             if (!isRemoteCodexPermissionMode(config.permissionMode) || config.permissionMode === 'safe-yolo'
@@ -185,7 +194,7 @@ export async function createDaemonConversationSubmissionRuntime(input: {
         return current;
     }
     async function prepare(entry: Entry): Promise<ConversationPrepareResponse> {
-        const request = entry.request;
+        const request = normalizeConversationRequest(entry.request);
         const snapshots = await repairTargetHint(request, await bundle(request));
         checkSource(request, snapshots, entry.sourceSeq);
         await verifyArchive(snapshots.target);
@@ -255,8 +264,9 @@ export async function createDaemonConversationSubmissionRuntime(input: {
     return createConversationSubmissionController({ journal, deps: {
         validate, prepare, publish: input.publish,
         async plan(entry) {
-            const snapshots = await repairTargetHint(entry.request, await bundle(entry.request));
-            checkSource(entry.request, snapshots, entry.sourceSeq);
+            const request = normalizeConversationRequest(entry.request);
+            const snapshots = await repairTargetHint(request, await bundle(request));
+            checkSource(request, snapshots, entry.sourceSeq);
             await verifyArchive(snapshots.target);
             try { assertConversationLaunchIdle(snapshots.target); } catch { throw changed(); }
             const prepared = entry.prepared, m = snapshots.target.metadata;
@@ -264,7 +274,7 @@ export async function createDaemonConversationSubmissionRuntime(input: {
                 || (prepared.agent === 'codex' ? m.currentOperatingModeCode : m.acpPermissionMode) !== prepared.permissionMode) {
                 throw new ConversationSubmissionFailure('configuration-rejected');
             }
-            const transport = decodeTransport(entry.request);
+            const transport = decodeTransport(normalizeConversationRequest(entry.request));
             return transport.messages.map(message => ({ localId: message.localId, content: message.content,
                 conversationGuard: { rootSessionId: entry.state.rootId, rootMetadataVersion: snapshots.root.metadataVersion,
                     targetMetadataVersion: snapshots.target.metadataVersion } }));
@@ -286,7 +296,7 @@ export async function createDaemonConversationSubmissionRuntime(input: {
             return rows.map((row: any) => ({ localId: row.localId, seq: row.seq, ...(typeof row.id === 'string' ? { id: row.id } : {}) }));
         },
         async commit(entry) {
-            const request = entry.request;
+            const request = normalizeConversationRequest(entry.request);
             let snapshots = await bundle(request);
             const committed = () => snapshots.root.metadata.conversationActiveSessionId === request.record.targetId && !snapshots.root.metadata.conversationSwitch;
             checkTarget(request, snapshots.root, snapshots.target, { allowWorkerChange: committed() });
