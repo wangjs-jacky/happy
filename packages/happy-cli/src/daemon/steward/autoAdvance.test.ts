@@ -189,6 +189,8 @@ describe('steward auto-advance', () => {
         const dir = await makeTempDir();
         const h = makeHarness({ dir, countdownMs: 30 });
         await h.coordinator.load();
+        // load() must never block daemon startup by calling onStatusMapChange before socket connect.
+        expect(h.statusHistory).toHaveLength(0);
 
         const res = await h.coordinator.setSessionEnabled({ sessionId: 'sess-1', enabled: true, language: 'zh-Hans' });
         expect(res.ok).toBe(true);

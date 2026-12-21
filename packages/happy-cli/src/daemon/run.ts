@@ -2197,6 +2197,7 @@ export async function startDaemon(): Promise<void> {
         sentFrom: STEWARD_AUTO_ADVANCE_SENT_FROM,
       }),
       onStatusMapChange: async statuses => {
+        if (!apiMachine.isConnected()) return;
         await apiMachine.updateDaemonState((current: DaemonState | null) => ({
           ...current,
           status: current?.status ?? 'running',

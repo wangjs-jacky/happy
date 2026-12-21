@@ -1192,7 +1192,8 @@ export function createStewardAutoAdvanceCoordinator(options: StewardAutoAdvanceC
                 }
             }
             pruneState(now());
-            await publishStatuses();
+            // Do not publish statuses during load(): daemon calls republishStatusMap()
+            // once apiMachine.connect() completes so startup never blocks on an unconnected socket.
         },
 
         republishStatusMap(): void {
