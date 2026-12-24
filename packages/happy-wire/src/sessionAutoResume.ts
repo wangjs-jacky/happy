@@ -11,6 +11,10 @@ export const SESSION_AUTO_RESUME_DEFAULT_MAX_CONSECUTIVE = 2;
 export const SESSION_AUTO_RESUME_DEFAULT_MAX_HOURLY = 6;
 export const SESSION_AUTO_RESUME_BACKOFF_MS = [15_000, 45_000] as const;
 
+export function sessionAutoResumeLocalId(turnKey: string): string {
+    return `auto-resume:${turnKey}`;
+}
+
 export const SessionAutoResumeStateValueSchema = z.enum([
     'scheduled',
     'resuming',
@@ -93,13 +97,15 @@ const NON_RETRYABLE_PATTERNS: ReadonlyArray<{ code: string; pattern: RegExp }> =
     { code: 'permission', pattern: /permission denied|\bEACCES\b|\bEPERM\b|read-only(?: mode| locked)?/i },
     { code: 'invalid-directory', pattern: /\bENOENT\b|no such file or directory|working directory.*(?:missing|not found|unavailable)/i },
     { code: 'archived', pattern: /session (?:is )?archived|session not found/i },
-    { code: 'unsupported-model', pattern: /model change (?:failed|was not confirmed)|unsupported model|(?:unsupported|failed to confirm) reasoning effort/i },
+    { code: 'unsupported-model', pattern: /unsupported model|unsupported reasoning effort/i },
+    { code: 'session-load-unsupported', pattern: /ACP session reload unsupported|ACP load returned a different native session/i },
 ];
 
 const RETRYABLE_PATTERNS: ReadonlyArray<{ code: string; pattern: RegExp }> = [
-    { code: 'stall-timeout', pattern: /ACP worker unresponsive|未能确认停止|没有新进展|timed? ?out|\bETIMEDOUT\b/i },
-    { code: 'network-reset', pattern: /\bECONNRESET\b|\bECONNREFUSED\b|\bEPIPE\b|socket hang up|network|stream (?:closed|ended|reset)|unexpected EOF|connection (?:closed|lost|reset)/i },
+    { code: 'stall-timeout', pattern: /ACP worker unresponsive|未能确认停止|没有新进展|timed? ?out|\bETIMEDOUT\b|context deadline exceeded/i },
+    { code: 'network-reset', pattern: /\b(?:ECONNRESET|ECONNREFUSED|EPIPE|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH)\b|socket hang up|network|stream (?:closed|ended|reset)|unexpected EOF|connection (?:closed|lost|reset)/i },
     { code: 'upstream-5xx', pattern: /\b(?:500|502|503|504)\b|internal server error|bad gateway|service unavailable|overloaded/i },
+    { code: 'model-catalog-unavailable', pattern: /ACP model catalog unavailable/i },
 ];
 
 /**
@@ -107,7 +113,8 @@ const RETRYABLE_PATTERNS: ReadonlyArray<{ code: string; pattern: RegExp }> = [
  * from transient process/network/stall failures eligible for bounded auto-resume.
  */
 export function classifyAutoResumeError(rawReason: string | undefined | null): AutoResumeErrorClassification {
-    const cleaned = (rawReason ?? '').replace(/\s+/g, ' ').trim().slice(0, 320);
+    const reason = (rawReason ?? '').replace(/\s+/g, ' ').trim();
+    const cleaned = reason.slice(0, 320);
     if (!cleaned) {
         return {
             retryable: true,
@@ -116,7 +123,7 @@ export function classifyAutoResumeError(rawReason: string | undefined | null): A
         };
     }
     for (const rule of NON_RETRYABLE_PATTERNS) {
-        if (rule.pattern.test(cleaned)) {
+        if (rule.pattern.test(reason)) {
             return {
                 retryable: false,
                 errorCode: rule.code,
@@ -125,13 +132,18 @@ export function classifyAutoResumeError(rawReason: string | undefined | null): A
         }
     }
     for (const rule of RETRYABLE_PATTERNS) {
-        if (rule.pattern.test(cleaned)) {
+        if (rule.pattern.test(reason)) {
             return {
                 retryable: true,
                 errorCode: rule.code,
                 reason: cleaned,
             };
         }
+    }
+    // Confirmation alone is not evidence of a transport failure. Check the
+    // wrapped cause before treating it as a permanent selection mismatch.
+    if (/model change (?:failed|was not confirmed)|failed to confirm reasoning effort/i.test(reason)) {
+        return { retryable: false, errorCode: 'unsupported-model', reason: cleaned };
     }
     return {
         retryable: true,

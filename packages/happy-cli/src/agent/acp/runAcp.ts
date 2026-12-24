@@ -34,7 +34,7 @@ import {
   scheduledLaunchPermission,
 } from '@/daemon/scheduledTasks/permissions';
 import { scheduledTaskControlProof } from '@/daemon/scheduledTasks/mcpControlHandler';
-import { classifyAutoResumeError } from '@slopus/happy-wire';
+import { classifyAutoResumeError, SESSION_AUTO_RESUME_CONTINUE_PROMPT, sessionAutoResumeLocalId } from '@slopus/happy-wire';
 import { encodeBase64 } from '@/api/encryption';
 import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler';
 import { startHappyServer } from '@/claude/utils/startHappyServer';
@@ -66,6 +66,7 @@ import type { SessionConfigOption, SessionModeState, SessionModelState } from '@
 import { registerSessionTitleWorker } from '@/title/sessionTitleWorker';
 
 const MODEL_CATALOG_TIMEOUT_MS = 5 * 60 * 1000;
+const UNSENT_RETRY_TTL_MS = 5 * 60 * 1000;
 const ACP_EVENT_PREVIEW_CHARS = 240;
 const ACP_RAW_PREVIEW_CHARS = 2000;
 const ACP_COLOR_RESET = '\u001b[0m';
@@ -302,6 +303,7 @@ function formatEnvelopeForServerLog(agentName: string, envelope: SessionEnvelope
 }
 
 type AcpSwitchMode = {
+  retryUnsent?: boolean;
   attachmentError?: string;
   imageBatchId?: string;
   effort?: string | null;
@@ -311,6 +313,8 @@ type AcpSwitchMode = {
   scheduledRun?: boolean;
   scheduledReadOnly?: boolean;
 };
+
+type AcpBatch = NonNullable<Awaited<ReturnType<MessageQueue2<AcpSwitchMode>['waitForMessagesAndGetAsString']>>>;
 
 type AcpSelectableOption = {
   code: string;
@@ -329,6 +333,7 @@ type AcpRootTurn = {
   cancelled: boolean;
   promptStarted: boolean;
   cancellation?: Promise<void>;
+  reloading?: AcpBackend;
   watchdog?: ReturnType<typeof createTurnWatchdog>;
   stalled?: boolean;
 };
@@ -1248,7 +1253,7 @@ export async function runAcp(opts: {
   const effectiveBackendArgs = opts.agentName === 'antigravity' && botSkillIsolation?.agent === 'antigravity' && botSkillIsolation.geminiDir
     ? [...opts.args, '--gemini-dir', botSkillIsolation.geminiDir, '--include-default-customizations=false']
     : opts.args;
-  const backend = new AcpBackend({
+  let backend = new AcpBackend({
     agentName: opts.agentName,
     cwd: process.cwd(),
     command: opts.agentName === 'antigravity' && opts.command === 'agy'
@@ -1286,6 +1291,14 @@ export async function runAcp(opts: {
   void configOptionsReady.catch(() => {});
   let configOptionsReceived = false;
   let backendReadinessReported = false;
+  const hasModelCatalog = () => Boolean(modelSelector ? modelSelector.options.length : legacyModels?.availableModels.length);
+  const confirmPromptSelection = ({ model, effort }: AcpSwitchMode) => {
+    if (!hasModelCatalog()) throw new Error('ACP model catalog unavailable before prompt');
+    if (model && (modelSelector?.currentCode ?? legacyModels?.currentModelId) !== model) {
+      throw new Error('Model change was not confirmed');
+    }
+    if (effort && effortSelector?.currentCode !== effort) throw new Error('Failed to confirm reasoning effort');
+  };
   const updateBackendReady = () => {
     if (acpSessionId && (modelSelector?.options.length || legacyModels?.availableModels.length) && !backendReadinessReported) {
       backendReadinessReported = true;
@@ -1452,6 +1465,7 @@ export async function runAcp(opts: {
       }
       const switched = await backend.setSessionConfigOption(modelSelector.configId, resolved);
       if (switched) {
+        if (opts.agentName === 'antigravity' && !hasModelCatalog()) throw new Error('ACP model catalog unavailable after model change');
         if ((opts.agentName === 'antigravity' || independent) && modelSelector?.currentCode !== resolved) throw new Error('Model change was not confirmed');
         modelSelector.currentCode = resolved;
         return;
@@ -1490,8 +1504,9 @@ export async function runAcp(opts: {
       throw new Error(`Unsupported reasoning effort for the selected model: ${effort}`);
     }
     if (selector.currentCode === effort) return;
-    if (!await backend.setSessionConfigOption(selector.configId, effort)
-      || effortSelector?.currentCode !== effort) {
+    const switched = await backend.setSessionConfigOption(selector.configId, effort);
+    if (opts.agentName === 'antigravity' && !hasModelCatalog()) throw new Error('ACP model catalog unavailable after effort change');
+    if (!switched || effortSelector?.currentCode !== effort) {
       throw new Error(`Failed to confirm reasoning effort: ${effort}`);
     }
   };
@@ -1564,9 +1579,12 @@ export async function runAcp(opts: {
         // Match metadata reconciliation: only explicitly categorized selects
         // take precedence over legacy catalogs (selectors also use heuristics).
         hasCategorizedModeConfig = configOptions.some(option => option.type === 'select' && option.category === 'mode');
+        const hadModelConfig = hasCategorizedModelConfig;
         hasCategorizedModelConfig = configOptions.some(option => option.type === 'select' && option.category === 'model');
         modeSelector = extractConfigSelector(configOptions, 'mode');
         modelSelector = extractConfigSelector(configOptions, 'model');
+        // A legacy list from a previous full snapshot cannot confirm a dropped selector.
+        if (opts.agentName === 'antigravity' && hadModelConfig && !modelSelector?.options.length) legacyModels = null;
         effortSelector = extractConfigSelector(configOptions, 'thought_level');
         configSnapshot = configOptions;
         if (!configOptionsReceived) {
@@ -1690,6 +1708,82 @@ export async function runAcp(opts: {
 
   backend.onMessage(onBackendMessage);
 
+  const updateSteerSupport = () => {
+    const supported = backend.supportsSteer?.() === true;
+    if (supported === steerSupported) return;
+    steerSupported = supported;
+    if (steerSupported) {
+      bindSteerHandler?.();
+      publishPermissionPolicy(true);
+    }
+  };
+
+  // A mode-only session/new can outlive a failed FetchAvailableModels request.
+  // An independent catalog probe cannot set options on that session. Load its
+  // exact native history on a fresh connection, once per serialized attempt.
+  const reloadModelCatalog = async (root: AcpRootTurn) => {
+    const previous = backend;
+    const candidate = previous.createSessionReload();
+    root.reloading = candidate;
+    const settings = new Map<string, Extract<AgentMessage, { type: 'event' }>>();
+    const collect = (message: AgentMessage) => {
+      if (message.type === 'event') settings.set(message.name, message);
+    };
+    candidate.onMessage(collect);
+    try {
+      const started = await candidate.startSession();
+      if (shouldExit || root.cancelled || root.cancellation || root !== activeRoot || hasModelCatalog()) return;
+      const config = extractConfigOptionsFromPayload(settings.get('config_options_update')?.payload);
+      const selector = config && extractConfigSelector(config, 'model');
+      const models = extractModelStateFromPayload(settings.get('models_update')?.payload);
+      if (!(selector ? selector.options.length : models?.availableModels.length)) {
+        throw new Error('ACP model catalog unavailable after reloading the Antigravity session');
+      }
+
+      // Publish only the confirmed replacement's metadata, never startup errors
+      // from the candidate or a mixture of old and new model/effort selectors.
+      previous.offMessage(onBackendMessage);
+      candidate.offMessage(collect);
+      backend = candidate;
+      root.reloading = undefined;
+      acpSessionId = started.sessionId;
+      modeSelector = modelSelector = effortSelector = null;
+      legacyModes = legacyModels = null;
+      configSnapshot = [];
+      hasCategorizedModeConfig = hasCategorizedModelConfig = false;
+      backend.onMessage(onBackendMessage);
+      for (const update of settings.values()) onBackendMessage(update);
+      updateSteerSupport();
+      await previous.dispose();
+    } catch (error) {
+      if (!root.cancelled && !root.cancellation && !shouldExit) throw error;
+    } finally {
+      root.reloading = undefined;
+      if (backend !== candidate) await candidate.dispose();
+    }
+  };
+
+  // Only an exact daemon retry of the latest failed turn can claim unsent
+  // input. Keep at most one in-memory batch, including its decrypted images.
+  let resumeTarget: { localId: string; unsent?: AcpBatch } | undefined;
+  let resumeExpiry: ReturnType<typeof setTimeout> | undefined;
+  const clearResumeTarget = () => {
+    clearTimeout(resumeExpiry);
+    resumeTarget = undefined;
+  };
+  const finishTurn = (status: 'completed' | 'cancelled' | 'failed', unsent?: AcpBatch) => {
+    const envelopes = sessionManager.endTurn(status);
+    const end = envelopes.find(envelope => envelope.ev.t === 'turn-end');
+    if (opts.agentName === 'antigravity' && status === 'failed' && end?.turn) {
+      resumeTarget = { localId: sessionAutoResumeLocalId(`${end.turn}:${end.time}`), unsent };
+      if (unsent) {
+        resumeExpiry = setTimeout(clearResumeTarget, UNSENT_RETRY_TTL_MS);
+        resumeExpiry.unref?.();
+      }
+    }
+    sendEnvelopes(envelopes);
+  };
+
   type ImageDownload = { image: ImageAttachment } | { error: string };
   const acceptsImageAttachments = opts.agentName === 'opencode' || opts.agentName === 'antigravity';
   const agentDisplayName = opts.agentName === 'opencode'
@@ -1704,6 +1798,7 @@ export async function runAcp(opts: {
 
   const handleFileEvent = (fileEvent: FileEventMessage) => {
     if (shouldExit) return;
+    clearResumeTarget();
     const ev = fileEvent.content.data.ev;
     // Start downloading immediately, but retain both success and failure until
     // the next text claims this exact bucket. No rejected background promises.
@@ -1723,6 +1818,21 @@ export async function runAcp(opts: {
     })());
   };
   const handleUserMessage: Parameters<ApiSessionClient['onUserMessage']>[0] = (message) => {
+    if (opts.agentName === 'antigravity' && message.meta?.sentFrom === 'paws-session-auto-resume') {
+      if (shouldExit || !resumeTarget || resumeTarget.localId !== message.localId
+        || message.content.text !== SESSION_AUTO_RESUME_CONTINUE_PROMPT
+        || pendingImages.length || pendingInputCount || messageQueue.size()) {
+        if (message.localId) session.discardUserInputs([message.localId]);
+        return;
+      }
+      const { unsent } = resumeTarget;
+      clearResumeTarget();
+      if (unsent) {
+        messageQueue.push(unsent.message, { ...unsent.mode, retryUnsent: true }, unsent.attachments, message.localId, true);
+        return;
+      }
+    }
+    clearResumeTarget();
     const claimedImages = pendingImages;
     pendingImages = [];
     const scheduledWorkerId = message.meta?.scheduledRun?.workerInstanceId;
@@ -1796,6 +1906,7 @@ export async function runAcp(opts: {
     });
   };
   bindInputHandlers = () => {
+    clearResumeTarget();
     pendingImages = [];
     session.onUserMessage(handleUserMessage, acceptsImageAttachments ? handleFileEvent : undefined);
   };
@@ -1807,6 +1918,7 @@ export async function runAcp(opts: {
   }, 2000);
 
   async function handleAbort() {
+    clearResumeTarget();
     const root = activeRoot;
     if (root?.cancellation) return root.cancellation;
     invalidateRoleSaveScope();
@@ -1816,7 +1928,9 @@ export async function runAcp(opts: {
     const cancellation = Promise.resolve().then(async () => {
       resumeOnFailure = root?.watchdog?.beginCancellation();
       permissionHandler.abortAll();
-      if (acpSessionId) {
+      if (root?.reloading) {
+        await root.reloading.dispose();
+      } else if (acpSessionId) {
         const cancel = backend.cancel(acpSessionId);
         await (root?.watchdog ? root.watchdog.wait(cancel) : cancel);
       }
@@ -2151,11 +2265,7 @@ export async function runAcp(opts: {
     try {
       const started = await backend.startSession();
       acpSessionId = started.sessionId;
-      steerSupported = backend.supportsSteer?.() === true;
-      if (steerSupported) {
-        bindSteerHandler?.();
-        publishPermissionPolicy(true);
-      }
+      updateSteerSupport();
       updateBackendReady();
       if (independent) {
         await reportSessionStarted(await prepareIndependent());
@@ -2245,6 +2355,7 @@ export async function runAcp(opts: {
         break;
       }
       clearEphemeralIdleTimer();
+      clearResumeTarget();
 
       if (!acpSessionId) {
         throw new Error('ACP session is not started');
@@ -2307,7 +2418,7 @@ export async function runAcp(opts: {
       };
       if (batch.mode.attachmentError) {
         sendEnvelopes(sessionManager.mapMessage({ type: 'model-output', textDelta: batch.mode.attachmentError }));
-        sendEnvelopes(sessionManager.endTurn('failed'));
+        finishTurn('failed');
         if (!suppressAutoResumeTurnNotification) {
           const classified = classifyAutoResumeError(`AcpImagePromptError: ${batch.mode.attachmentError}`);
           void notifyDaemonSessionTurnFailed({
@@ -2345,8 +2456,14 @@ export async function runAcp(opts: {
         void handleAbort().catch(error => watchdog.interrupt(error));
       });
       root.watchdog = watchdog;
+      const recoverModelConfig = opts.agentName === 'antigravity' && !suppressAutoResumeTurnNotification
+        && Boolean(batch.mode.model || batch.mode.effort);
       try {
         await watchdog.wait(serializeConfig(async () => {
+          if (recoverModelConfig && !hasModelCatalog()) {
+            await reloadModelCatalog(root);
+            if (shouldExit || root.cancelled || root.cancellation) return;
+          }
           if (batch.mode.scheduledRun && opts.agentName === 'antigravity') {
             activeScheduledTurn = true;
             const waitWithTimeout = async (promise: Promise<void>, message: string) => {
@@ -2408,7 +2525,10 @@ export async function runAcp(opts: {
         const stewardBotUpdate = !root.cancelled ? await watchdog.wait(stewardBotPrompt.getUpdate()) : undefined;
         const globalPlaybookUpdate = !root.cancelled ? await watchdog.wait(globalPlaybookPrompt.getUpdate()) : undefined;
         if (root.cancellation) await watchdog.wait(root.cancellation.catch(() => {}));
+        // User input can supersede an automatic attempt during session/load.
+        if (batch.mode.retryUnsent && (pendingImages.length || pendingInputCount || messageQueue.size())) root.cancelled = true;
         if (!root.cancelled) {
+          if (recoverModelConfig) confirmPromptSelection(batch.mode);
           root.promptStarted = true;
           const images = (batch.attachments ?? []).filter((a): a is ImageAttachment => !isMediaAttachment(a));
           const systemInstructions = !appendSystemPromptInjected && batch.mode.appendSystemPrompt?.trim()
@@ -2440,7 +2560,7 @@ export async function runAcp(opts: {
         restoreScheduledPermissions();
         await restoreScheduledModelEffort();
         const turnOutcome = root.cancelled ? (root.stalled ? 'failed' : 'cancelled') : 'completed';
-        sendEnvelopes(sessionManager.endTurn(turnOutcome));
+        finishTurn(turnOutcome);
         if (!suppressAutoResumeTurnNotification) {
           if (turnOutcome === 'completed') {
             void notifyDaemonSessionTurnCompleted({
@@ -2507,9 +2627,10 @@ export async function runAcp(opts: {
           restoreScheduledPermissions();
           await restoreScheduledModelEffort();
           sendEnvelopes(sessionManager.mapMessage({ type: 'model-output', textDelta: error instanceof Error ? error.message : String(error) }));
-          sendEnvelopes(sessionManager.endTurn('failed'));
+          const classified = classifyAutoResumeError(rawErrMsg);
+          const retryUnsent = recoverModelConfig && classified.retryable && !root.promptStarted && !root.cancelled && !root.cancellation;
+          finishTurn('failed', retryUnsent ? batch : undefined);
           if (!suppressAutoResumeTurnNotification) {
-            const classified = classifyAutoResumeError(rawErrMsg);
             void notifyDaemonSessionTurnFailed({
               sessionId: session.sessionId,
               workerPid: process.pid,
@@ -2532,7 +2653,7 @@ export async function runAcp(opts: {
         } else if (batch.attachments?.length) {
           sendEnvelopes(sessionManager.mapMessage({ type: 'model-output', textDelta: `${agentDisplayName} could not process this image message. Please retry.` }));
         }
-        sendEnvelopes(sessionManager.endTurn('failed'));
+        finishTurn('failed');
         if (!suppressAutoResumeTurnNotification) {
           const classified = classifyAutoResumeError(watchdog.failed ? 'ACP worker unresponsive' : rawErrMsg);
           await notifyDaemonSessionTurnFailed({
@@ -2552,6 +2673,7 @@ export async function runAcp(opts: {
         throw error;
       } finally {
         watchdog.close();
+        if (root.reloading) await root.reloading.dispose().catch(error => logger.debug('[acp] Failed to dispose reload candidate:', error));
         restoreScheduledPermissions();
         await restoreScheduledModelEffort();
         endScheduledDispatch?.();
@@ -2565,6 +2687,7 @@ export async function runAcp(opts: {
   } finally {
     shouldExit = true;
     clearEphemeralIdleTimer();
+    clearResumeTarget();
     rejectBackendReady(new Error('ACP runner shutting down'));
     rejectConfigOptionsReady(new Error('ACP runner shutting down'));
     unbindPermissionMetadata?.();

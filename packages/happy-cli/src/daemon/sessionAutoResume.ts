@@ -12,6 +12,7 @@ import {
     type SessionTurnCompletedNotification,
     type SessionTurnFailedNotification,
     classifyAutoResumeError,
+    sessionAutoResumeLocalId,
 } from '@slopus/happy-wire';
 import type { AgentState, Metadata } from '@/api/types';
 import type { SpawnSessionResult } from '@/modules/common/registerCommonHandlers';
@@ -615,7 +616,7 @@ export function createSessionAutoResumeCoordinator(options: SessionAutoResumeCoo
                 return;
             }
 
-            const localId = `auto-resume:${pending.turnKey}`;
+            const localId = sessionAutoResumeLocalId(pending.turnKey);
             const displayText = `【自动续跑 ${attempt}/${maxAttempts}】${SESSION_AUTO_RESUME_CONTINUE_PROMPT}`;
             await options.deliverContinueMessage({
                 sessionId: pending.sessionId,
