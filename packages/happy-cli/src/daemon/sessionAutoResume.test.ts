@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { SessionAutoResumeStatus } from '@slopus/happy-wire';
+import { classifyAutoResumeError, type SessionAutoResumeStatus } from '@slopus/happy-wire';
 import {
     createSessionAutoResumeCoordinator,
     sessionAutoResumeControlProof,
@@ -158,6 +158,47 @@ describe('sessionAutoResume', () => {
         });
         expect(alerts).toEqual([{ state: 'exhausted', attempt: 2 }]);
         coord.dispose();
+    });
+
+    it('bounds model catalog recovery on a live Antigravity worker and deduplicates failed turns', async () => {
+        vi.useFakeTimers();
+        let snapshot = makeSnapshot();
+        const deliverContinueMessage = vi.fn(async () => {});
+        const resumeSession = vi.fn();
+        const coord = createSessionAutoResumeCoordinator({
+            stateFilePath: await makeTempStateFile(),
+            machineId: 'machine-1',
+            findSession: () => makeTrackedSession(),
+            isWorkerAlive: () => true,
+            fetchSnapshot: async () => snapshot,
+            deliverContinueMessage, resumeSession,
+        });
+        try {
+            await coord.load();
+            for (const [index, delayMs] of [15_000, 45_000, 0].entries()) {
+                const turn = { turnId: `model-${index}`, updatedAt: Date.now() };
+                snapshot = makeSnapshot({
+                    metadata: { ...snapshot.metadata, flavor: 'antigravity', codexThreadId: undefined },
+                    agentState: { turnStatus: { ...turn, status: 'failed' } },
+                });
+                const hint = { sessionId: 'sess-1', workerPid: 1001, ...turn,
+                    ...classifyAutoResumeError(index ? 'ACP model catalog unavailable' : 'Model change failed: TLS handshake timeout') };
+                await coord.onTurnFailed(hint);
+                await coord.onTurnFailed(hint);
+                if (delayMs) {
+                    await vi.advanceTimersByTimeAsync(delayMs - 1);
+                    expect(deliverContinueMessage).toHaveBeenCalledTimes(index);
+                    await vi.advanceTimersByTimeAsync(1);
+                    await coord.flush();
+                    expect(deliverContinueMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+                        localId: `auto-resume:${turn.turnId}:${turn.updatedAt}`,
+                    }));
+                }
+            }
+            expect(coord.getActiveStatuses()['sess-1']).toMatchObject({ state: 'exhausted', attempt: 2 });
+            expect(deliverContinueMessage).toHaveBeenCalledTimes(2);
+            expect(resumeSession).not.toHaveBeenCalled();
+        } finally { coord.dispose(); }
     });
 
     it('cancels immediately if human sends a newer message during backoff', async () => {

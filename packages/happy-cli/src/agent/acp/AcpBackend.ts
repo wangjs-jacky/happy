@@ -398,7 +398,7 @@ export interface AcpPermissionHandler {
  * Configuration for AcpBackend
  */
 export interface AcpBackendOptions {
-  /** Catalog probes never retry session creation after a failed handshake. */
+  /** Catalog probes and reloads make a single attempt per request. */
   startupAttempts?: 1;
   /** Agent name for identification */
   agentName: string;
@@ -491,9 +491,14 @@ function nodeToWebStreams(
   return { writable, readable };
 }
 
-/**
- * Helper to run an async operation with retry logic
- */
+// The ACP SDK can reject with a JSON-RPC error object instead of an Error.
+function acpErrorMessage(error: unknown): string {
+  if (!error || typeof error !== 'object') return String(error);
+  const code = 'code' in error && (typeof error.code === 'string' || typeof error.code === 'number') ? error.code : '';
+  const message = 'message' in error && typeof error.message === 'string' ? error.message : String(error);
+  return code ? `${code}: ${message}` : message;
+}
+
 async function withRetry<T>(
   operation: () => Promise<T>,
   options: {
@@ -511,7 +516,7 @@ async function withRetry<T>(
     try {
       return await operation();
     } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error));
+      lastError = error instanceof Error ? error : new Error(acpErrorMessage(error));
 
       const shouldRetry = options.shouldRetry ? options.shouldRetry(lastError) : true;
       if (attempt < options.maxAttempts && shouldRetry) {
@@ -556,6 +561,7 @@ export class AcpBackend implements AgentBackend {
   private process: ChildProcess | null = null;
   private connection: ClientSideConnection | null = null;
   private acpSessionId: string | null = null;
+  private reloadSessionId?: string;
   private agentVersion: string | null = null;
   private disposed = false;
   private acceptsImages = false;
@@ -619,12 +625,22 @@ export class AcpBackend implements AgentBackend {
     }
   }
 
+  /** Only an idle live worker can request a fresh transport for its own native history. */
+  createSessionReload(): AcpBackend {
+    if (this.options.agentName !== 'antigravity' || this.disposed || !this.acpSessionId || this.activePrompt) {
+      throw new Error('ACP session reload unsupported for this worker');
+    }
+    const next = new AcpBackend({ ...this.options, startupAttempts: 1 });
+    next.reloadSessionId = this.acpSessionId;
+    return next;
+  }
+
   async startSession(initialPrompt?: string): Promise<StartSessionResult> {
     if (this.disposed) {
       throw new Error('Backend has been disposed');
     }
 
-    const sessionId = randomUUID();
+    const sessionId = this.reloadSessionId ?? randomUUID();
     this.emit({ type: 'status', status: 'starting' });
     let startupStatusErrorEmitted = false;
 
@@ -721,6 +737,10 @@ export class AcpBackend implements AgentBackend {
       });
 
       this.process.on('exit', (code, signal) => {
+        // A cancelled session/load may never receive an RPC reply.
+        if (this.reloadSessionId && !this.acpSessionId) {
+          signalStartupFailure(new Error('ACP session reload interrupted'));
+        }
         if (!this.disposed && code !== 0 && code !== null) {
           signalStartupFailure(new Error(`Exit code: ${code}`));
           logger.debug(`[AcpBackend] Process exited with code ${code}, signal ${signal}`);
@@ -820,7 +840,9 @@ export class AcpBackend implements AgentBackend {
           this.handleSessionUpdate(params);
         },
         requestPermission: async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
-          
+          if (this.disposed || (this.reloadSessionId && (!this.acpSessionId || params.sessionId !== this.reloadSessionId))) {
+            return { outcome: { outcome: 'cancelled' } };
+          }
           const normalized = normalizeAcpPermissionRequest(params);
           const extendedParams = normalized.extendedParams;
           const toolCall = extendedParams.toolCall;
@@ -973,7 +995,10 @@ export class AcpBackend implements AgentBackend {
         );
       }
 
-      // Create a new session with retry
+      const reloadId = this.reloadSessionId;
+      if (reloadId && initializeResponse.agentCapabilities?.loadSession !== true) {
+        throw new Error('ACP session reload unsupported by this agent');
+      }
       const mcpServers = this.options.mcpServers
         ? Object.entries(this.options.mcpServers).map(([name, config]) => ({
             name,
@@ -990,7 +1015,8 @@ export class AcpBackend implements AgentBackend {
         mcpServers: mcpServers as unknown as NewSessionRequest['mcpServers'],
       };
 
-      logger.debug(`[AcpBackend] Creating new session...`);
+      const operation = reloadId ? 'LoadSession' : 'NewSession';
+      logger.debug(`[AcpBackend] Starting ${operation}...`);
 
       const sessionResponse = await withRetry(
         async () => {
@@ -998,7 +1024,9 @@ export class AcpBackend implements AgentBackend {
           try {
             const result = await Promise.race([
               startupFailurePromise,
-              this.connection!.newSession(newSessionRequest).then((res) => {
+              (reloadId
+                ? this.loadOriginalSession(newSessionRequest, reloadId)
+                : this.connection!.newSession(newSessionRequest)).then((res) => {
                 if (timeoutHandle) {
                   clearTimeout(timeoutHandle);
                   timeoutHandle = null;
@@ -1007,7 +1035,7 @@ export class AcpBackend implements AgentBackend {
               }),
               new Promise<never>((_, reject) => {
                 timeoutHandle = setTimeout(() => {
-                  reject(new Error(`New session timeout after ${initTimeout}ms - ${this.transport.agentName} did not respond`));
+                  reject(new Error(`${reloadId ? 'Load' : 'New'} session timeout after ${initTimeout}ms - ${this.transport.agentName} did not respond`));
                 }, initTimeout);
               }),
             ]);
@@ -1019,7 +1047,7 @@ export class AcpBackend implements AgentBackend {
           }
         },
         {
-          operationName: 'NewSession',
+          operationName: operation,
           maxAttempts: this.options.startupAttempts ?? RETRY_CONFIG.maxAttempts,
           baseDelayMs: RETRY_CONFIG.baseDelayMs,
           maxDelayMs: RETRY_CONFIG.maxDelayMs,
@@ -1027,10 +1055,10 @@ export class AcpBackend implements AgentBackend {
         }
       );
       this.acpSessionId = sessionResponse.sessionId;
-      logger.debug(`[AcpBackend] Session created: ${this.acpSessionId}`);
+      logger.debug(`[AcpBackend] Session ${reloadId ? 'loaded' : 'created'}: ${this.acpSessionId}`);
       if (this.options.verbose) {
         logAcpBackendMuted(
-          `Incoming newSession response from ${this.options.agentName}: ${summarizeSessionMetadataPayload(sessionResponse)}`,
+          `Incoming ${operation} response from ${this.options.agentName}: ${summarizeSessionMetadataPayload(sessionResponse)}`,
         );
       }
       this.emitInitialSessionMetadata(sessionResponse);
@@ -1062,9 +1090,15 @@ export class AcpBackend implements AgentBackend {
     }
   }
 
-  /**
-   * Create handler context for session update processing
-   */
+  private async loadOriginalSession(request: NewSessionRequest, sessionId: string): Promise<NewSessionResponse> {
+    const response = await this.connection!.loadSession({ ...request, sessionId });
+    if ('sessionId' in response && response.sessionId !== sessionId) {
+      throw new Error('ACP load returned a different native session');
+    }
+    return { ...response, sessionId };
+  }
+
+  /** Create handler context for session update processing. */
   private createHandlerContext(): HandlerContext {
     return {
       transport: this.transport,
@@ -1134,6 +1168,11 @@ export class AcpBackend implements AgentBackend {
 
     const sessionUpdateType = update.sessionUpdate;
     const updateType = sessionUpdateType as string | undefined;
+    if (this.reloadSessionId) {
+      if (params.sessionId !== this.reloadSessionId) return;
+      // session/load replays history. Only current settings may cross into the new turn.
+      if (!this.acpSessionId && !['available_commands_update', 'config_option_update', 'config_options_update', 'current_mode_update'].includes(updateType ?? '')) return;
+    }
     const isRedactedUserChunk = updateType === 'user_message_chunk';
     const logPayload = isRedactedUserChunk
       ? JSON.stringify({ sessionUpdate: updateType, redacted: true })
@@ -1573,7 +1612,7 @@ export class AcpBackend implements AgentBackend {
 
   /**
    * Set a session config option value.
-   * Returns false when unsupported or when the update fails.
+   * Preserve Antigravity RPC causes so transport errors survive model confirmation.
    */
   async setSessionConfigOption(configId: string, value: string): Promise<boolean> {
     if (this.disposed || !this.connection || !this.acpSessionId) {
@@ -1602,6 +1641,7 @@ export class AcpBackend implements AgentBackend {
         value,
         error,
       });
+      if (this.options.agentName === 'antigravity') throw new Error(`Model change failed: ${acpErrorMessage(error)}`);
       return false;
     }
   }
@@ -1655,6 +1695,7 @@ export class AcpBackend implements AgentBackend {
       return true;
     } catch (error) {
       logger.debug('[AcpBackend] Failed to set session model:', { modelId, error });
+      if (this.options.agentName === 'antigravity') throw new Error(`Model change failed: ${acpErrorMessage(error)}`);
       return false;
     }
   }
