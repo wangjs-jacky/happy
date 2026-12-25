@@ -1,0 +1,911 @@
+{
+  "version": 1,
+  "rules": [
+    "as-any",
+    "explicit-any",
+    "ts-ignore",
+    "ts-expect-error-without-reason",
+    "ts-nocheck"
+  ],
+  "files": {
+    "packages/happy-app/sources/-session/SessionView.tsx": {
+      "as-any": 5
+    },
+    "packages/happy-app/sources/app/(app)/accounts.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/app/(app)/artifacts/edit/[id].tsx": {
+      "as-any": 3
+    },
+    "packages/happy-app/sources/app/(app)/artifacts/new.tsx": {
+      "as-any": 3
+    },
+    "packages/happy-app/sources/app/(app)/dev/device-info.tsx": {
+      "ts-ignore": 2
+    },
+    "packages/happy-app/sources/app/(app)/dev/expo-constants.tsx": {
+      "explicit-any": 1,
+      "ts-ignore": 5
+    },
+    "packages/happy-app/sources/app/(app)/dev/index.tsx": {
+      "as-any": 2
+    },
+    "packages/happy-app/sources/app/(app)/dev/input-styles.tsx": {
+      "as-any": 2
+    },
+    "packages/happy-app/sources/app/(app)/dev/inverted-list.tsx": {
+      "as-any": 3
+    },
+    "packages/happy-app/sources/app/(app)/dev/messages-demo.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/app/(app)/dev/purchases.tsx": {
+      "explicit-any": 3
+    },
+    "packages/happy-app/sources/app/(app)/dev/session-composer.tsx": {
+      "as-any": 5
+    },
+    "packages/happy-app/sources/app/(app)/dev/tools2.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/app/(app)/dev/typography.tsx": {
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/app/(app)/machine/[id].tsx": {
+      "as-any": 4,
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/app/(app)/ota-switch.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/app/(app)/relationship-advisor.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/app/(app)/session/[id].tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/app/(app)/session/[id]/file.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/app/(app)/session/[id]/files.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/app/(app)/settings/custom-instructions.tsx": {
+      "as-any": 2
+    },
+    "packages/happy-app/sources/app/(app)/settings/relationship-advisor.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/app/(app)/settings/skills.tsx": {
+      "as-any": 3
+    },
+    "packages/happy-app/sources/auth/AuthContext.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/ActiveSessionsGroupCompact.tsx": {
+      "as-any": 4,
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/components/AgentInputAttachmentStrip.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/AttachmentSourceSheet.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/Avatar.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/CommandPalette/CommandPalette.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/CommandPalette/CommandPaletteInput.tsx": {
+      "as-any": 1,
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/CommandPalette/CommandPaletteItem.tsx": {
+      "as-any": 2,
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/CommandPalette/CommandPaletteModal.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/CommandPalette/CommandPaletteProvider.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/CommandPalette/CommandPaletteResults.tsx": {
+      "as-any": 4
+    },
+    "packages/happy-app/sources/components/ComposeHome.tsx": {
+      "as-any": 3
+    },
+    "packages/happy-app/sources/components/ComposerReferenceChips.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/ConversationTranscript.tsx": {
+      "as-any": 7
+    },
+    "packages/happy-app/sources/components/DesktopAppStack.tsx": {
+      "as-any": 1,
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/components/DesktopDialogFrame.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/DesktopPanelResizeHandle.tsx": {
+      "as-any": 2,
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/DesktopPresenceTransition.web.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/DesktopRightPanel.tsx": {
+      "as-any": 2
+    },
+    "packages/happy-app/sources/components/DesktopSettingsModal.tsx": {
+      "as-any": 2
+    },
+    "packages/happy-app/sources/components/DesktopSidebarSessionsNavigation.tsx": {
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/components/DesktopSkinCanvas.web.tsx": {
+      "as-any": 3
+    },
+    "packages/happy-app/sources/components/DesktopSkinPicker.tsx": {
+      "as-any": 3
+    },
+    "packages/happy-app/sources/components/DesktopTagDialog.tsx": {
+      "explicit-any": 3
+    },
+    "packages/happy-app/sources/components/DuplicateSheet.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/ExternalLink.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/FileViewPanel.tsx": {
+      "as-any": 1,
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/FilesSidebar.tsx": {
+      "as-any": 3
+    },
+    "packages/happy-app/sources/components/HorizontalScrollView.tsx": {
+      "as-any": 2
+    },
+    "packages/happy-app/sources/components/ImageViewer.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/ItemGroup.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/KeyboardShortcuts/KeyboardShortcutsModal.tsx": {
+      "as-any": 2,
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/MessageView.tsx": {
+      "as-any": 3
+    },
+    "packages/happy-app/sources/components/MultiTextInput.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/MultiTextInput.web.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/OAuthView.tsx": {
+      "explicit-any": 3
+    },
+    "packages/happy-app/sources/components/OtaPreviewFloatingButton.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/PlaceholderContainerView.tsx": {
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/components/PlusPlus.web.tsx": {
+      "as-any": 1,
+      "ts-ignore": 1
+    },
+    "packages/happy-app/sources/components/ProjectSectionHeader.tsx": {
+      "as-any": 3,
+      "explicit-any": 4
+    },
+    "packages/happy-app/sources/components/RightSwipePanelHost.tsx": {
+      "as-any": 1,
+      "explicit-any": 3
+    },
+    "packages/happy-app/sources/components/RoundButton.tsx": {
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/components/SearchableListSelector.tsx": {
+      "explicit-any": 5
+    },
+    "packages/happy-app/sources/components/SessionActionsPopover.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/SessionComposerDirectorySelector.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/SessionComposerModeSelector.tsx": {
+      "as-any": 5,
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/components/SessionComposerPermissionSelector.tsx": {
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/components/SessionConfigPanel.tsx": {
+      "as-any": 10,
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/components/SessionDeleteConfirmation.tsx": {
+      "as-any": 1,
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/components/SessionInfoDropdown.tsx": {
+      "as-any": 7,
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/SessionOrganizerDialog.tsx": {
+      "as-any": 1,
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/SessionRowChrome.tsx": {
+      "as-any": 2,
+      "explicit-any": 10
+    },
+    "packages/happy-app/sources/components/SettingsView.tsx": {
+      "as-any": 7
+    },
+    "packages/happy-app/sources/components/Shaker.web.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/SidebarAccountMenu.tsx": {
+      "as-any": 1,
+      "explicit-any": 3
+    },
+    "packages/happy-app/sources/components/SidebarHelpMenu.tsx": {
+      "as-any": 1,
+      "explicit-any": 3
+    },
+    "packages/happy-app/sources/components/SidebarNavigator.tsx": {
+      "as-any": 6
+    },
+    "packages/happy-app/sources/components/SidebarView.tsx": {
+      "as-any": 3,
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/SimpleSyntaxHighlighter.tsx": {
+      "as-any": 2,
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/TranscriptList.web.tsx": {
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/components/VoiceAssistantStatusBar.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/WorkGroupViewport.web.tsx": {
+      "as-any": 2,
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/accounts/SavedAccountsMenu.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/anchoredWebVirtualizedList.ts": {
+      "explicit-any": 11
+    },
+    "packages/happy-app/sources/components/appRoot/appRootFonts.ts": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/associations/AssociationMenuSection.web.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/bots/sessionSteward.web.ts": {
+      "explicit-any": 6
+    },
+    "packages/happy-app/sources/components/diff/PierreDiffView.tsx": {
+      "as-any": 1,
+      "explicit-any": 5
+    },
+    "packages/happy-app/sources/components/fileWorkspace/FileWorkspace.tsx": {
+      "as-any": 4,
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/components/fileWorkspace/VersionHistoryPanel.tsx": {
+      "as-any": 1,
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/components/fileWorkspace/WorkspaceButton.tsx": {
+      "as-any": 2
+    },
+    "packages/happy-app/sources/components/fileWorkspace/versionController.ts": {
+      "explicit-any": 3
+    },
+    "packages/happy-app/sources/components/goalBoard/MobileTaskWorkspace.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/goalBoard/ProjectDetailsPanel.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/goalBoard/ProjectDetailsPanel.web.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/goalBoard/ProjectGallery.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/goalBoard/ProjectGoalsWorkspace.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/goalBoard/ProjectSavedItems.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/markdown/MarkdownView.tsx": {
+      "as-any": 4,
+      "explicit-any": 1,
+      "ts-ignore": 2
+    },
+    "packages/happy-app/sources/components/markdown/MermaidRenderer.tsx": {
+      "ts-ignore": 3
+    },
+    "packages/happy-app/sources/components/markdown/mermaidRuntime.ts": {
+      "explicit-any": 38
+    },
+    "packages/happy-app/sources/components/modelModeOptions.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/navigation/Header.tsx": {
+      "explicit-any": 4
+    },
+    "packages/happy-app/sources/components/plugins/DynamicPluginConfiguration.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/plugins/PluginMarketplaceModal.tsx": {
+      "as-any": 4
+    },
+    "packages/happy-app/sources/components/rightPanel/CapabilityHubDetailView.tsx": {
+      "as-any": 3
+    },
+    "packages/happy-app/sources/components/sessionActivity/ProjectSessionMonitor.web.tsx": {
+      "as-any": 3,
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/tools/PermissionFooter.tsx": {
+      "as-any": 8,
+      "explicit-any": 3
+    },
+    "packages/happy-app/sources/components/tools/ToolDiffView.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/tools/ToolHeader.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/tools/ToolView.tsx": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/components/tools/knownTools.tsx": {
+      "explicit-any": 3
+    },
+    "packages/happy-app/sources/components/tools/mcpApps/NativeMcpAppFrameAdapter.native.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/tools/mcpApps/frameAdapter.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/tools/views/CodexPatchView.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/tools/views/GeminiEditView.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/tools/views/GeminiExecuteView.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/tools/views/TaskView.tsx": {
+      "as-any": 2
+    },
+    "packages/happy-app/sources/components/tools/views/TodoView.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/components/transcriptReading.tsx": {
+      "as-any": 1,
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/components/usage/UsageDialog.tsx": {
+      "as-any": 2,
+      "explicit-any": 3
+    },
+    "packages/happy-app/sources/dev/messages-demo-data.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/dev/testRunner.ts": {
+      "as-any": 4,
+      "explicit-any": 4
+    },
+    "packages/happy-app/sources/encryption/libsodium.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/hooks/useConnectAccount.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/hooks/useConnectTerminal.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/hooks/useGroupedMessages.ts": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/hooks/useSessionQuickActions.ts": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/hooks/useTauriDrag.ts": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/modal/ModalManager.ts": {
+      "ts-ignore": 1
+    },
+    "packages/happy-app/sources/modal/types.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/navigation/browserRouteObserver.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/persistence/webStateDatabase.ts": {
+      "explicit-any": 3
+    },
+    "packages/happy-app/sources/realtime/RealtimeVoiceSession.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/realtime/RealtimeVoiceSession.web.tsx": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/realtime/hooks/contextFormatters.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/realtime/hooks/voiceHooks.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/scripts/compareTranslations.ts": {
+      "explicit-any": 5
+    },
+    "packages/happy-app/sources/sync/apiServices.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/sync/apiSocket.ts": {
+      "explicit-any": 6
+    },
+    "packages/happy-app/sources/sync/encryption/artifactEncryption.ts": {
+      "as-any": 2
+    },
+    "packages/happy-app/sources/sync/encryption/encryption.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/sync/encryption/encryptionCache.ts": {
+      "explicit-any": 3
+    },
+    "packages/happy-app/sources/sync/encryption/encryptor.ts": {
+      "explicit-any": 10
+    },
+    "packages/happy-app/sources/sync/encryption/machineEncryption.ts": {
+      "explicit-any": 4
+    },
+    "packages/happy-app/sources/sync/encryption/sessionEncryption.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/sync/messageStagingQueuePersistence.ts": {
+      "explicit-any": 3
+    },
+    "packages/happy-app/sources/sync/persistence.ts": {
+      "as-any": 1,
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/sync/reducer/reducer.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/sync/reducer/reducerTracer.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/sync/relationshipAdvisorClient.ts": {
+      "explicit-any": 3
+    },
+    "packages/happy-app/sources/sync/revenueCat/revenueCat.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/sync/revenueCat/revenueCat.web.ts": {
+      "as-any": 1,
+      "explicit-any": 3
+    },
+    "packages/happy-app/sources/sync/revenueCat/types.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/sync/serverConfig.ts": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/sync/settings.ts": {
+      "as-any": 4
+    },
+    "packages/happy-app/sources/sync/storageTypes.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/sync/sync.ts": {
+      "as-any": 1,
+      "explicit-any": 4
+    },
+    "packages/happy-app/sources/sync/typesMessage.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/sync/typesRaw.ts": {
+      "as-any": 1,
+      "explicit-any": 6
+    },
+    "packages/happy-app/sources/sync/webCompletionNotifications.web.ts": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/text/_default.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/text/index.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-app/sources/track/tracking.ts": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/utils/consoleLogging.ts": {
+      "explicit-any": 3
+    },
+    "packages/happy-app/sources/utils/formatPermissionParams.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/utils/isTauri.ts": {
+      "as-any": 1
+    },
+    "packages/happy-app/sources/utils/messageExecutionMode.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/utils/messageUtils.ts": {
+      "explicit-any": 3
+    },
+    "packages/happy-app/sources/utils/microphonePermissions.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/utils/oauth.ts": {
+      "as-any": 1,
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/utils/platform.ts": {
+      "ts-ignore": 1
+    },
+    "packages/happy-app/sources/utils/responsive.ts": {
+      "ts-ignore": 4
+    },
+    "packages/happy-app/sources/utils/runningSessionTurnModes.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/utils/time.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-app/sources/utils/toolComparison.ts": {
+      "explicit-any": 4
+    },
+    "packages/happy-app/sources/utils/toolDisplay.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/api/api.ts": {
+      "as-any": 2,
+      "explicit-any": 4
+    },
+    "packages/happy-cli/src/api/apiMachine.ts": {
+      "as-any": 2,
+      "explicit-any": 16
+    },
+    "packages/happy-cli/src/api/apiSession.ts": {
+      "as-any": 2,
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/api/encryption.ts": {
+      "explicit-any": 6
+    },
+    "packages/happy-cli/src/api/pushNotifications.ts": {
+      "explicit-any": 3
+    },
+    "packages/happy-cli/src/api/rpc/RpcHandlerManager.ts": {
+      "explicit-any": 4
+    },
+    "packages/happy-cli/src/api/rpc/types.ts": {
+      "explicit-any": 4
+    },
+    "packages/happy-cli/src/api/types.ts": {
+      "explicit-any": 3
+    },
+    "packages/happy-cli/src/claude/claudeLocal.ts": {
+      "as-any": 2,
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/claude/claudeRemote.ts": {
+      "as-any": 1,
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/claude/claudeRemoteLauncher.ts": {
+      "as-any": 5,
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/claude/loop.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/claude/modelCatalog.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-cli/src/claude/modelCatalogContext.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-cli/src/claude/runClaude.ts": {
+      "as-any": 3
+    },
+    "packages/happy-cli/src/claude/session.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-cli/src/claude/utils/OutgoingMessageQueue.ts": {
+      "explicit-any": 3
+    },
+    "packages/happy-cli/src/claude/utils/claudeSessionFork.ts": {
+      "explicit-any": 3
+    },
+    "packages/happy-cli/src/claude/utils/sdkToLogConverter.ts": {
+      "as-any": 12
+    },
+    "packages/happy-cli/src/claude/utils/sessionProtocolMapper.ts": {
+      "as-any": 1
+    },
+    "packages/happy-cli/src/claude/utils/startHappyServer.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/cliMain.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/codex/codexAccountHistory.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/codex/codexAppServerClient.ts": {
+      "explicit-any": 11
+    },
+    "packages/happy-cli/src/codex/codexHistorySchema.ts": {
+      "explicit-any": 4
+    },
+    "packages/happy-cli/src/codex/codexThreadFork.ts": {
+      "explicit-any": 4
+    },
+    "packages/happy-cli/src/codex/mcpApps/registerMcpAppRpcHandlers.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-cli/src/codex/resumeExistingThread.ts": {
+      "explicit-any": 4
+    },
+    "packages/happy-cli/src/codex/runCodex.ts": {
+      "as-any": 14,
+      "explicit-any": 6
+    },
+    "packages/happy-cli/src/codex/utils/diffProcessor.ts": {
+      "explicit-any": 3
+    },
+    "packages/happy-cli/src/commands/connect/authenticateClaude.ts": {
+      "as-any": 2
+    },
+    "packages/happy-cli/src/commands/connect/authenticateCodex.ts": {
+      "as-any": 2,
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/commands/connect/authenticateGemini.ts": {
+      "as-any": 1
+    },
+    "packages/happy-cli/src/commands/connect/types.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/continuation/history.ts": {
+      "as-any": 4,
+      "explicit-any": 5
+    },
+    "packages/happy-cli/src/continuation/nativeHistory.ts": {
+      "explicit-any": 6
+    },
+    "packages/happy-cli/src/continuation/recoverToolResult.ts": {
+      "explicit-any": 4
+    },
+    "packages/happy-cli/src/daemon/appDelegation/appChatWorker.ts": {
+      "as-any": 1
+    },
+    "packages/happy-cli/src/daemon/appDelegation/nativeSessionRuntime.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/daemon/appDelegation/restrictedClaude.ts": {
+      "explicit-any": 4
+    },
+    "packages/happy-cli/src/daemon/appDelegation/restrictedCodex.ts": {
+      "explicit-any": 3
+    },
+    "packages/happy-cli/src/daemon/appDelegation/serviceCapabilities.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/daemon/controlClient.ts": {
+      "explicit-any": 6
+    },
+    "packages/happy-cli/src/daemon/conversationSubmissionRuntime.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/daemon/nativeConversationCoverage.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-cli/src/daemon/projectGoalRuntime.ts": {
+      "as-any": 1,
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/daemon/run.ts": {
+      "as-any": 1,
+      "explicit-any": 2
+    },
+    "packages/happy-cli/src/gemini/runGemini.ts": {
+      "as-any": 12
+    },
+    "packages/happy-cli/src/gemini/utils/config.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/gemini/utils/diffProcessor.ts": {
+      "as-any": 3,
+      "explicit-any": 4
+    },
+    "packages/happy-cli/src/modules/artifacts/rpc.ts": {
+      "as-any": 1
+    },
+    "packages/happy-cli/src/modules/goalBoard/projectService.ts": {
+      "explicit-any": 4
+    },
+    "packages/happy-cli/src/modules/goalBoard/registerGoalBoardHandlers.ts": {
+      "explicit-any": 6
+    },
+    "packages/happy-cli/src/modules/motionWorkbench/lifecycle.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-cli/src/modules/watcher/startFileWatcher.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/persistence.ts": {
+      "explicit-any": 6
+    },
+    "packages/happy-cli/src/previews/previewApi.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/ui/doctor.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-cli/src/utils/BaseReasoningProcessor.ts": {
+      "explicit-any": 3
+    },
+    "packages/happy-cli/src/utils/PushableAsyncIterable.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-cli/src/utils/deterministicJson.ts": {
+      "explicit-any": 10
+    },
+    "packages/happy-cli/src/utils/future.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-cli/src/utils/lidState.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-cli/src/utils/runtime.ts": {
+      "as-any": 2
+    },
+    "packages/happy-cli/src/utils/time.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-server/sources/app/api/api.ts": {
+      "as-any": 2,
+      "explicit-any": 1
+    },
+    "packages/happy-server/sources/app/api/routes/artifactsRoutes.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-server/sources/app/api/routes/connectRoutes.ts": {
+      "as-any": 3,
+      "explicit-any": 3
+    },
+    "packages/happy-server/sources/app/api/routes/externalSessionShareRoutes.ts": {
+      "explicit-any": 6
+    },
+    "packages/happy-server/sources/app/api/routes/fileRoutes.ts": {
+      "as-any": 1
+    },
+    "packages/happy-server/sources/app/api/routes/pluginRoutes.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-server/sources/app/api/routes/publicSessionShareRoutes.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-server/sources/app/api/routes/sharedAIServiceRoutes.ts": {
+      "as-any": 1
+    },
+    "packages/happy-server/sources/app/api/socket.ts": {
+      "as-any": 1,
+      "explicit-any": 2
+    },
+    "packages/happy-server/sources/app/api/socket/accessKeyHandler.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-server/sources/app/api/socket/artifactUpdateHandler.ts": {
+      "explicit-any": 8
+    },
+    "packages/happy-server/sources/app/api/socket/machineUpdateHandler.ts": {
+      "explicit-any": 4
+    },
+    "packages/happy-server/sources/app/api/socket/pingHandler.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-server/sources/app/api/socket/rpcHandler.ts": {
+      "explicit-any": 5
+    },
+    "packages/happy-server/sources/app/api/socket/sessionUpdateHandler.ts": {
+      "explicit-any": 6
+    },
+    "packages/happy-server/sources/app/api/socket/usageHandler.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-server/sources/app/api/types.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-server/sources/app/api/utils/enableAuthentication.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-server/sources/app/api/utils/enableErrorHandlers.ts": {
+      "explicit-any": 4
+    },
+    "packages/happy-server/sources/app/auth/auth.ts": {
+      "explicit-any": 4
+    },
+    "packages/happy-server/sources/app/events/eventRouter.ts": {
+      "explicit-any": 5
+    },
+    "packages/happy-server/sources/app/kv/kvList.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-server/sources/app/previews/cloudflareClient.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-server/sources/app/previews/cloudflareCredentialStore.ts": {
+      "explicit-any": 6
+    },
+    "packages/happy-server/sources/app/previews/previewService.ts": {
+      "as-any": 41,
+      "explicit-any": 7
+    },
+    "packages/happy-server/sources/app/previews/previewStorage.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-server/sources/modules/github.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-server/sources/recipes/testConvTokenMatch.ts": {
+      "as-any": 1,
+      "explicit-any": 5
+    },
+    "packages/happy-server/sources/standalone.ts": {
+      "as-any": 1,
+      "explicit-any": 6
+    },
+    "packages/happy-server/sources/storage/db.ts": {
+      "as-any": 1
+    },
+    "packages/happy-server/sources/storage/files.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-server/sources/storage/inTx.ts": {
+      "as-any": 3
+    },
+    "packages/happy-server/sources/storage/pgliteAdapter.ts": {
+      "explicit-any": 2
+    },
+    "packages/happy-server/sources/utils/backoff.ts": {
+      "explicit-any": 1
+    },
+    "packages/happy-server/sources/utils/log.ts": {
+      "explicit-any": 9
+    },
+    "packages/happy-server/sources/utils/shutdown.ts": {
+      "explicit-any": 1
+    }
+  }
+}
