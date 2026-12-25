@@ -14,6 +14,16 @@ const path = require('node:path');
 
 const SUPPORTED_EXPO_CAMERA_VERSION = '55.0.10';
 const CAMERA_MODULE_RELATIVE_PATH = 'expo-camera/ios/CameraViewModule.swift';
+const ANDROID_CAMERA_MODULE_RELATIVE_PATH = 'expo-camera/android/src/main/java/expo/modules/camera/CameraViewModule.kt';
+
+const originalAndroidScannerLaunch = `        val scanner = GmsBarcodeScanning.getClient(reactContext, options)
+        scanner.startScan()
+        scanner.startScan()
+          .addOnSuccessListener { barcode ->`;
+
+const patchedAndroidScannerLaunch = `        val scanner = GmsBarcodeScanning.getClient(reactContext, options)
+        scanner.startScan()
+          .addOnSuccessListener { barcode ->`;
 
 const originalSupportTypes = `struct ScannerContext {
   var controller: Any?
@@ -621,6 +631,24 @@ function patchCameraModule(source, sourcePath) {
     return updated;
 }
 
+function patchAndroidCameraModule(source, sourcePath) {
+    const originalCount = countOccurrences(source, originalAndroidScannerLaunch);
+    const patchedCount = countOccurrences(source, patchedAndroidScannerLaunch);
+
+    if (originalCount === 1 && patchedCount === 0) {
+        return source.replace(originalAndroidScannerLaunch, patchedAndroidScannerLaunch);
+    }
+
+    if (originalCount === 0 && patchedCount === 1) {
+        return null;
+    }
+
+    throw new Error(
+        `[patch] Expo Camera ${SUPPORTED_EXPO_CAMERA_VERSION} Android scanner source does not match `
+        + `the expected single-launch implementation: ${sourcePath}`,
+    );
+}
+
 function applyExpoCameraScannerTransitionPatch({
     repositoryRoot = path.resolve(__dirname, '..'),
     log = console.log,
@@ -649,15 +677,28 @@ function applyExpoCameraScannerTransitionPatch({
             );
         }
 
-        const sourcePath = path.join(nodeModulesRoot, CAMERA_MODULE_RELATIVE_PATH);
-        if (!fs.existsSync(sourcePath)) {
-            throw new Error(`[patch] expo-camera is missing ${sourcePath}`);
-        }
+        const modules = [
+            {
+                patch: patchCameraModule,
+                relativePath: CAMERA_MODULE_RELATIVE_PATH,
+            },
+            {
+                patch: patchAndroidCameraModule,
+                relativePath: ANDROID_CAMERA_MODULE_RELATIVE_PATH,
+            },
+        ];
 
-        const source = fs.readFileSync(sourcePath, 'utf8');
-        const updated = patchCameraModule(source, sourcePath);
-        if (updated !== null) {
-            updates.push({ sourcePath, updated });
+        for (const { patch, relativePath } of modules) {
+            const sourcePath = path.join(nodeModulesRoot, relativePath);
+            if (!fs.existsSync(sourcePath)) {
+                throw new Error(`[patch] expo-camera is missing ${sourcePath}`);
+            }
+
+            const source = fs.readFileSync(sourcePath, 'utf8');
+            const updated = patch(source, sourcePath);
+            if (updated !== null) {
+                updates.push({ sourcePath, updated });
+            }
         }
     }
 
@@ -670,7 +711,7 @@ function applyExpoCameraScannerTransitionPatch({
     if (found === 0) {
         warn?.('[patch] expo-camera is not installed; scanner transition patch skipped');
     } else if (patched > 0) {
-        log?.(`[patch] Await Expo Camera iOS scanner transitions (${patched} file(s))`);
+        log?.(`[patch] Harden Expo Camera scanner transitions (${patched} file(s))`);
     }
 
     return { found, patched };
