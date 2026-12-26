@@ -1445,6 +1445,25 @@ describe('SessionView Agent-space boundary', () => {
         act(() => renderer.unmount());
     });
 
+    it('releases the compact panel shortcut while a new session screen covers the chat', () => {
+        mocks.isDataReady = true;
+        mocks.windowWidth = 1024;
+        mocks.isTablet = true;
+        mocks.platformOS = 'web';
+        const Focus = mocks.focusContext.Provider;
+        const chat = (focused: boolean) => <Focus value={focused}><SessionView id="session-1" /></Focus>;
+        let renderer: any;
+        act(() => { renderer = TestRenderer.create(chat(true)); });
+        try {
+            expect(mocks.globalRightSidebarShortcut).toBeTypeOf('function');
+            act(() => renderer.update(chat(false)));
+            expect(mocks.globalRightSidebarShortcut).toBeUndefined();
+            act(() => renderer.update(chat(true)));
+            act(() => mocks.globalRightSidebarShortcut?.());
+            expect(renderer.root.findByType('RightSwipePanelHost').props.open).toBe(true);
+        } finally { act(() => renderer.unmount()); }
+    });
+
     it('uses the T14 header toggle to control a compact drawer at 1024px', () => {
         mocks.isDataReady = true;
         mocks.windowWidth = 1024;

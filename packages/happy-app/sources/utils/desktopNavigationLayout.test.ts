@@ -152,8 +152,9 @@ describe('desktopNavigationLayout', () => {
     });
 
     it.each([
-        ['/', true],
-        ['/new', true],
+        ['/', false],
+        ['/new', false],
+        ['/projects', true],
         ['/session/abc', true],
         ['/session/abc/', true],
         ['/session/search', false],

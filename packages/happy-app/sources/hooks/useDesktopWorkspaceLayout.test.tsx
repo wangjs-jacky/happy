@@ -39,12 +39,32 @@ describe('desktop workspace sidebar integration', () => {
     }
     beforeEach(() => {
         vi.useFakeTimers();
-        storage.pathname = '/'; storage.width = 1100;
+        storage.pathname = '/session/s'; storage.width = 1100;
         storage.writes.mockClear();
         storage.values = { desktopLeftSidebarCollapsed: true, desktopRightPanelCollapsed: false, desktopLeftSidebarWidth: 360, desktopRightPanelWidth: 320 };
         mount();
     });
     afterEach(() => { act(() => renderer.unmount()); vi.useRealTimers(); });
+
+    it.each(['/', '/new'])('leaves the session panel preference untouched on %s', pathname => {
+        const navigate = (path: string) => {
+            storage.pathname = path;
+            act(() => renderer.update(<DesktopWorkspaceLayoutProvider enabled><Consumer /></DesktopWorkspaceLayoutProvider>));
+        };
+        for (const collapsed of [false, true]) {
+            act(() => storage.setters.desktopRightPanelCollapsed(collapsed));
+            storage.writes.mockClear();
+            navigate(pathname);
+            expect(layout.rightPanelAvailable).toBe(false);
+            expect(layout.rightVisible).toBe(false);
+            expect(layout.rightWidth).toBe(0);
+            act(() => layout.toggleRightSidebar());
+            expect(storage.writes).not.toHaveBeenCalled();
+            navigate('/session/s');
+            expect(layout.rightPanelAvailable).toBe(true);
+            expect(layout.rightVisible).toBe(!collapsed);
+        }
+    });
 
     it.each(['/session/s/file', '/session/s/files'])('can hand files back to the desktop workspace from %s even without a right panel on that route', pathname => {
         act(() => renderer.unmount()); storage.pathname = pathname; mount();
