@@ -3691,19 +3691,43 @@ test('桌面侧栏导航控件不覆盖底部账户入口', async ({ page }) => 
     await page.screenshot({ path: 'test-results/desktop-sidebar-navigation.png', fullPage: true });
 });
 
-test('桌面三栏工作区支持独立折叠并保留偏好', async ({ page }) => {
+async function openSessionWithRightPanel(page: Page, request: APIRequestContext) {
+    const sessionId = await createE2ESession(request);
+    const sessionUrl = authenticatedRoute(`/session/${sessionId}`);
+    await page.goto(sessionUrl);
+    const toggle = page.locator('[data-testid="desktop-right-panel-toggle-button"]:visible');
+    await expect(toggle).toBeVisible();
+    if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
+    await expect(page.getByTestId('desktop-right-panel')).toBeVisible();
+    return sessionUrl;
+}
+
+test('新建会话不显示能力中心，快捷键也不改变已有会话的展开偏好', async ({ page, request }) => {
     await page.setViewportSize({ width: 1280, height: 720 });
+    const sessionUrl = await openSessionWithRightPanel(page, request);
+    const toggle = page.getByTestId('desktop-right-panel-toggle-button');
     await page.goto(authenticatedRoute('/new'));
-    await expect(page.getByRole('textbox')).toBeVisible();
+    await expect(page.getByTestId('new-session-message-input')).toBeVisible();
+    await expect(toggle).toHaveCount(0);
+    await expect(page.getByTestId('desktop-right-panel')).toHaveCount(0);
+    await page.keyboard.press('Alt+Meta+KeyB');
+    await expect(page.getByTestId('desktop-right-panel')).toHaveCount(0);
+    await expect(page.getByTestId('right-swipe-panel-host')).toHaveCount(0);
+
+    await page.goto(sessionUrl);
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await expect(page.getByTestId('desktop-right-panel')).toBeVisible();
+});
+
+test('桌面三栏工作区支持独立折叠并保留偏好', async ({ page, request }) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await openSessionWithRightPanel(page, request);
 
     const sidebarToggle = page.getByTestId('desktop-navigation-sidebar-button');
     const accountFooter = page.getByTestId('sidebar-account-footer');
 
     if (await sidebarToggle.getAttribute('aria-expanded') === 'false') {
         await sidebarToggle.click();
-    }
-    if (!await page.locator('[data-testid="desktop-right-panel"]:visible').isVisible()) {
-        await page.locator('[data-testid="desktop-right-panel-toggle-button"]:visible').click();
     }
 
     const rightPanel = page.locator('[data-testid="desktop-right-panel"]:visible');
@@ -3861,10 +3885,9 @@ test('桌面三栏工作区支持独立折叠并保留偏好', async ({ page }) 
     await pauseForRecordedReview(page, 900);
 });
 
-test('超宽桌面左右侧栏保持各自最大宽度', async ({ page }) => {
+test('超宽桌面左右侧栏保持各自最大宽度', async ({ page, request }) => {
     await page.setViewportSize({ width: 1920, height: 1080 });
-    await page.goto(authenticatedRoute('/new'));
-    await expect(page.getByRole('textbox')).toBeVisible();
+    await openSessionWithRightPanel(page, request);
 
     const leftPanel = page.getByTestId('desktop-left-sidebar');
     const leftPanelSurface = page.getByTestId('sidebar-desktop-density');
