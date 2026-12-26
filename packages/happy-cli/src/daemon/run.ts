@@ -47,6 +47,7 @@ import {
   STEWARD_AUTO_ADVANCE_SENT_FROM,
   createStewardAutoAdvanceCoordinator,
   extractTranscriptMessagesFromDecryptedRows,
+  formatAutoAdvanceAlertPushTitle,
   type StewardAutoAdvanceCoordinator,
 } from './steward/autoAdvance';
 import { createStewardService, type StewardService } from './steward/service';
@@ -2230,11 +2231,9 @@ export async function startDaemon(): Promise<void> {
           logger.debug('[PR WATCH] Failed syncing daemonState.prWatches:', error);
         });
         for (const [sid, snap] of Object.entries(watches)) {
-          if (snap.state === 'ready_to_merge' || snap.state === 'conflict' || snap.state === 'exhausted') {
-            void stewardAutoAdvanceRuntime?.onPrWatchStateChanged(sid, snap).catch(error => {
-              logger.debug('[STEWARD AUTO-ADVANCE] Failed handling PR Watch transition:', error);
-            });
-          }
+          void stewardAutoAdvanceRuntime?.onPrWatchStateChanged(sid, snap).catch(error => {
+            logger.debug('[STEWARD AUTO-ADVANCE] Failed handling PR Watch transition:', error);
+          });
         }
       },
       onAlertPush: ({ sessionId, snapshot, kind }) => {
@@ -2541,17 +2540,14 @@ export async function startDaemon(): Promise<void> {
           logger.debug('[STEWARD AUTO-ADVANCE] Failed syncing daemonState.stewardAutoAdvance:', error);
         });
       },
-      onAlertPush: ({ sessionId, metadata, reason, summary, stepCount, maxSteps }) => {
-        const sessionLabel = metadata.summary?.text?.trim()
-          || metadata.path?.split(/[\\/]/).filter(Boolean).at(-1)
-          || 'Session';
-        const title = reason === 'completed'
-          ? `自动推进已完成 · ${sessionLabel}`
-          : reason === 'safety_block'
-            ? `自动推进已拦截高危操作 · ${sessionLabel}`
-            : reason === 'step_limit'
-              ? `自动推进已达上限（${stepCount}/${maxSteps}）· ${sessionLabel}`
-              : `自动推进需你拍板 · ${sessionLabel}`;
+      onAlertPush: ({ sessionId, metadata, reason, summary, stepCount, maxSteps, locale }) => {
+        const title = formatAutoAdvanceAlertPushTitle({
+          reason,
+          metadata,
+          stepCount,
+          maxSteps,
+          locale,
+        });
         try {
           api.push().sendToAllDevices(title, summary.slice(0, 160), {
             sessionId,
