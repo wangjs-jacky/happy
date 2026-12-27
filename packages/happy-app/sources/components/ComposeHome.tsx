@@ -6,7 +6,7 @@ import * as React from 'react';
 import { View, Text, Pressable, Platform, ScrollView, useWindowDimensions } from 'react-native';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { useRouter, useNavigation, useLocalSearchParams } from 'expo-router';
-import { DrawerActions, useIsFocused } from '@react-navigation/native';
+import { DrawerActions } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
@@ -19,16 +19,14 @@ import { SessionConfigPanel, type SessionConfigPanelHandle } from './SessionConf
 import { ComposeHomeParticles } from './ComposeHomeParticles';
 import { useIsTablet } from '@/utils/responsive';
 import {
-    DESKTOP_MAIN_MIN_WIDTH,
     getPersistentHeaderContentInset,
-    getDesktopRightPanelPresentation,
     getPersistentNavigationControlsWidth,
     TAURI_HEADER_CONTROL_LEFT,
 } from '@/utils/desktopNavigationLayout';
 import { isTauri } from '@/utils/isTauri';
 import { Typography } from '@/constants/Typography';
 import { t } from '@/text';
-import { storage, useProfile, useAllMachines, useIsDataReady, useLocalSetting, useLocalSettingMutable, useSetting } from '@/sync/storage';
+import { storage, useProfile, useAllMachines, useIsDataReady, useLocalSetting, useSetting } from '@/sync/storage';
 import { useNewSessionDraft, useNewSessionDraftStore } from '@/hooks/useNewSessionDraft';
 import { useFirstSubmission } from '@/hooks/useFirstSubmission';
 import { canSubmitFirstSubmission, containsSubmissionAttachments, matchSubmissionAttachmentIds } from '@/sync/firstSubmission';
@@ -39,9 +37,6 @@ import { buildRoleConfigurationContext, readRoleConfiguration } from '@/sync/rol
 import { useImagePicker } from '@/hooks/useImagePicker';
 import { getDisplayName, getAvatarUrl } from '@/sync/profile';
 import { Avatar } from './Avatar';
-import { RightSwipePanelHost, useRightSwipePanel } from './RightSwipePanelHost';
-import { CapabilityHubPlaceholder } from './rightPanel/CapabilityHubPlaceholder';
-import { DesktopRightPanel, DesktopRightPanelToggleButton } from './DesktopRightPanel';
 import { isMachineOnline } from '@/utils/machineUtils';
 import { resolveNewSessionModeSelection } from '@/utils/newSessionModeSelection';
 import { resolveNewSessionSpawnSettings } from '@/utils/newSessionSpawnSettings';
@@ -95,25 +90,6 @@ type SubmittedComposeSnapshot = {
     images: AttachmentPreview[];
 };
 
-const CompactRightPanelToggleButton = React.memo(function CompactRightPanelToggleButton({
-    panelLabel,
-}: {
-    panelLabel: string;
-}) {
-    const panel = useRightSwipePanel();
-    if (!panel) return null;
-
-    return (
-        <DesktopRightPanelToggleButton
-            expanded={panel.isOpen}
-            label={panel.isOpen
-                ? t('desktopWorkspace.hidePanel', { panel: panelLabel })
-                : t('desktopWorkspace.showPanel', { panel: panelLabel })}
-            onPress={panel.isOpen ? () => panel.closePanel() : panel.openPanel}
-        />
-    );
-});
-
 export const ComposeHome = React.memo(({ variant = 'home', roleConfigurationId }: ComposeHomeProps) => {
     const isScreen = variant === 'screen';
     const roleConfigurationReturn = useRoleConfigurationReturn({ reference: roleConfigurationId });
@@ -123,7 +99,6 @@ export const ComposeHome = React.memo(({ variant = 'home', roleConfigurationId }
     const navigation = useNavigation();
     const insets = useSafeAreaInsets();
     const isTablet = useIsTablet();
-    const isFocused = useIsFocused();
     const desktopWeb = Platform.OS === 'web' && isTablet;
     const { width: windowWidth, height: windowHeight } = useWindowDimensions();
     const inTauri = isTauri();
@@ -137,14 +112,10 @@ export const ComposeHome = React.memo(({ variant = 'home', roleConfigurationId }
         return () => clearTimeout(timer);
     }, [isDataReady]);
     const desktopSkinId = useLocalSetting('desktopSkinId');
-    const dreamskin = Platform.OS === 'web' && isTablet && desktopSkinId !== 'default';
-    const [desktopRightPanelCollapsed, setDesktopRightPanelCollapsed] = useLocalSettingMutable('desktopRightPanelCollapsed');
+    const dreamskin = desktopWeb && desktopSkinId !== 'default';
     const {
         leftVisible: desktopLeftSidebarVisible,
         leftWidth: desktopLeftSidebarWidth,
-        rightPanelAvailable: desktopRightPanelAvailable,
-        rightExpandedWidth: desktopRightPanelExpandedWidth,
-        rightWidth: desktopRightPanelWidth,
     } = useDesktopWorkspaceLayout();
     const agentDefaultOverrides = useSetting('agentDefaultOverrides');
     const codingAgentMachines = useSetting('codingAgentMachines');
@@ -372,11 +343,6 @@ export const ComposeHome = React.memo(({ variant = 'home', roleConfigurationId }
     // isSendDisabled) instead of letting a doomed spawn through.
     const canSpawn = online && worktreeKey !== '__new__' && availableCodingAgents.some(agent => agent.key === agentType);
     const canSubmit = canSpawn;
-    const desktopRightPanelPresentation = getDesktopRightPanelPresentation({
-        available: desktopRightPanelAvailable,
-        collapsed: desktopRightPanelCollapsed,
-    });
-    const showDesktopRightPanel = desktopRightPanelPresentation === 'expanded';
     const persistentHeaderContentInset = isTablet && Platform.OS !== 'web'
         ? getPersistentHeaderContentInset({
             windowWidth,
@@ -384,7 +350,6 @@ export const ComposeHome = React.memo(({ variant = 'home', roleConfigurationId }
             headerHorizontalPadding: Platform.select({ ios: 8, default: 16 }) ?? 16,
             sidebarVisible: desktopLeftSidebarVisible,
             sidebarWidth: desktopLeftSidebarWidth,
-            rightPanelWidth: showDesktopRightPanel ? desktopRightPanelWidth : 0,
             // SidebarNavigator 同时存在 `left: sidebar + 16` 和非 Tauri 环境下的
             // `paddingLeft: 16`，命中区域计算必须包含第二段偏移。
             controlStartPadding: isMacTauri ? TAURI_HEADER_CONTROL_LEFT : 16,
@@ -394,23 +359,17 @@ export const ComposeHome = React.memo(({ variant = 'home', roleConfigurationId }
         })
         : 0;
 
-    const capabilityHubLabel = t('rightPanelCapabilityHub.title');
-    const rightPanelToggleButton = desktopRightPanelAvailable ? (
-        <DesktopRightPanelToggleButton
-            globalPlacement={desktopWeb && isFocused}
-            expanded={showDesktopRightPanel}
-            label={showDesktopRightPanel
-                ? t('desktopWorkspace.hidePanel', { panel: capabilityHubLabel })
-                : t('desktopWorkspace.showPanel', { panel: capabilityHubLabel })}
-            onPress={() => setDesktopRightPanelCollapsed(showDesktopRightPanel)}
-        />
-    ) : !isTablet ? (
-        <CompactRightPanelToggleButton panelLabel={capabilityHubLabel} />
-    ) : null;
     const nativeHome = Platform.OS !== 'web';
     const HomeBodyContainer = dreamskin || nativeHome ? ScrollView : View;
-    const composeContent = (
-        <View style={[styles.container, Platform.OS === 'web' && isTablet && { backgroundColor: dreamskin ? 'transparent' : theme.colors.surface }]}>
+    return (
+        <View
+            testID={desktopWeb ? 'desktop-workspace-main' : undefined}
+            style={[
+                styles.container,
+                desktopWeb && styles.desktopMain,
+                desktopWeb && { backgroundColor: dreamskin ? 'transparent' : theme.colors.surface },
+            ]}
+        >
             <Header
                 title={undefined}
                 headerShadowVisible={false}
@@ -439,11 +398,10 @@ export const ComposeHome = React.memo(({ variant = 'home', roleConfigurationId }
                         </DrawerTap>
                     ) : null
                 )}
-                headerRight={isScreen && !rightPanelToggleButton && !roleConfigurationReturn ? undefined : () => (
+                headerRight={isScreen && !roleConfigurationReturn ? undefined : () => (
                     <View style={styles.desktopHeaderActions}>
                         {roleConfigurationReturn && <RoleConfigurationReturnButton onPress={roleConfigurationReturn.back} />}
                         {!isScreen && (!isTablet || Platform.OS !== 'web') && <GlobalSessionMobileHeaderEntry />}
-                        {rightPanelToggleButton}
                         {!isScreen && (
                             <Pressable
                                 accessibilityLabel={t('settings.title')}
@@ -598,73 +556,6 @@ export const ComposeHome = React.memo(({ variant = 'home', roleConfigurationId }
             </KeyboardAvoidingView>
         </View>
     );
-
-    if (!desktopRightPanelAvailable) {
-        return (
-            <RightSwipePanelHost
-                closeAccessibilityLabel={t('desktopWorkspace.hidePanel', { panel: capabilityHubLabel })}
-                gestureEnabled={false}
-                openAccessibilityLabel={t('desktopWorkspace.showPanel', { panel: capabilityHubLabel })}
-                panelAccessibilityLabel={capabilityHubLabel}
-                panelContent={<CapabilityHubPlaceholder />}
-            >
-                {composeContent}
-            </RightSwipePanelHost>
-        );
-    }
-
-    return (
-        <View style={[styles.desktopWorkspace, dreamskin && { backgroundColor: 'transparent' }]}>
-            <View style={styles.desktopWorkspaceMain} testID="desktop-workspace-main">
-                {composeContent}
-            </View>
-            <View
-                {...(Platform.OS === 'web' ? { inert: showDesktopRightPanel ? undefined : true } as any : {})}
-                aria-hidden={!showDesktopRightPanel}
-                accessibilityElementsHidden={!showDesktopRightPanel}
-                importantForAccessibility={showDesktopRightPanel ? 'auto' : 'no-hide-descendants'}
-                pointerEvents={showDesktopRightPanel ? 'auto' : 'none'}
-                style={[
-                    styles.desktopWorkspacePanelClip,
-                    { width: showDesktopRightPanel ? desktopRightPanelWidth : 0 },
-                ]}
-            >
-                <View
-                    {...(Platform.OS === 'web' ? {
-                        dataSet: {
-                            happyMotion: 'desktop-panel',
-                            happyMotionSide: 'right',
-                            happyMotionState: showDesktopRightPanel ? 'open' : 'closed',
-                        },
-                    } as any : {})}
-                    style={[
-                        styles.desktopWorkspacePanel,
-                        { width: desktopRightPanelExpandedWidth },
-                        Platform.OS === 'web' && styles.desktopWorkspacePanelWeb,
-                    ]}
-                    testID="desktop-right-panel-motion"
-                >
-                    <DesktopRightPanel
-                        activeTab="capabilities"
-                        collapseAccessibilityLabel={t('desktopWorkspace.hidePanel', {
-                            panel: t('rightPanelCapabilityHub.title'),
-                        })}
-                        collapseLabel={t('desktopWorkspace.hidePanelShort')}
-                        onCollapse={() => setDesktopRightPanelCollapsed(true)}
-                        onTabChange={() => undefined}
-                        showCollapseButton={false}
-                        tabs={[{
-                            key: 'capabilities',
-                            label: t('rightPanelCapabilityHub.title'),
-                            icon: 'sparkles-outline',
-                        }]}
-                    >
-                        <CapabilityHubPlaceholder />
-                    </DesktopRightPanel>
-                </View>
-            </View>
-        </View>
-    );
 });
 
 const styles = StyleSheet.create((theme) => ({
@@ -676,31 +567,9 @@ const styles = StyleSheet.create((theme) => ({
     startingSubmissionText: { ...Typography.default(), color: theme.colors.text, fontSize: 14 },
     startingSubmissionProgress: { ...Typography.default(), color: theme.colors.textSecondary, fontSize: 13 },
     startingSubmissionActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-    desktopWorkspace: {
-        backgroundColor: theme.colors.groupped.background,
-        flex: 1,
-        flexDirection: 'row',
-    },
-    desktopWorkspaceMain: {
-        ...(Platform.OS === 'web' ? { borderRadius: 20, overflow: 'hidden' as const } : {}),
-        flex: 1,
-        minWidth: DESKTOP_MAIN_MIN_WIDTH,
-    },
-    desktopWorkspacePanel: {
-        flex: 1,
-        flexShrink: 0,
-    },
-    desktopWorkspacePanelClip: {
-        minWidth: 0,
-        alignSelf: 'stretch',
-        overflow: Platform.OS === 'web' ? 'visible' : 'hidden',
-    },
-    desktopWorkspacePanelWeb: {
-        paddingLeft: 10,
-        position: 'absolute',
-        top: 0,
-        right: 0,
-        bottom: 0,
+    desktopMain: {
+        borderRadius: 20,
+        overflow: 'hidden',
     },
     desktopHeaderActions: {
         flexDirection: 'row',

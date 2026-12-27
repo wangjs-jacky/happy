@@ -33,6 +33,7 @@ vi.mock('@/sync/sessionStartupTraceRuntime', () => ({ sessionStartupTraceRuntime
 
 const mocks = vi.hoisted(() => ({
     platformOS: 'web',
+    isTablet: false,
     codingAgents: {} as Record<string, string[]>,
     modelUnavailable: false,
     configSelection: null as { modelKey: string; effortKey: string; worktreeKey: string; fastMode: boolean } | null,
@@ -86,7 +87,7 @@ vi.mock('react-native', () => ({
         select: (values: Record<string, unknown>) => values[mocks.platformOS] ?? values.default,
     },
     Dimensions: { get: () => ({ width: 480, height: 800 }) },
-    useWindowDimensions: () => ({ width: 480, height: 800 }),
+    useWindowDimensions: () => ({ width: mocks.isTablet ? 1440 : 480, height: 800 }),
 }));
 vi.mock('react-native-unistyles', () => {
     const colors = {
@@ -126,7 +127,7 @@ vi.mock('@react-navigation/native', () => ({ DrawerActions: { openDrawer: vi.fn(
 vi.mock('@expo/vector-icons', () => ({ Ionicons: 'Ionicons' }));
 vi.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0 }) }));
 vi.mock('react-native-keyboard-controller', () => ({ KeyboardAvoidingView: 'KeyboardAvoidingView' }));
-vi.mock('@/utils/responsive', () => ({ useHeaderHeight: () => 44, useIsTablet: () => false }));
+vi.mock('@/utils/responsive', () => ({ useHeaderHeight: () => 44, useIsTablet: () => mocks.isTablet }));
 vi.mock('@/utils/isTauri', () => ({ isTauri: () => false }));
 vi.mock('@/constants/Typography', () => ({ Typography: { default: () => ({}), display: () => ({}), mono: () => ({}) } }));
 vi.mock('@/text', () => ({
@@ -207,9 +208,10 @@ vi.mock('@/hooks/useDesktopWorkspaceLayout', () => ({
     useDesktopWorkspaceLayout: () => ({
         leftVisible: false,
         leftWidth: 0,
-        rightPanelAvailable: false,
-        rightExpandedWidth: 0,
-        rightWidth: 0,
+        // A previously expanded chat can still own layout during a route transition.
+        rightPanelAvailable: mocks.isTablet,
+        rightExpandedWidth: mocks.isTablet ? 320 : 0,
+        rightWidth: mocks.isTablet ? 320 : 0,
     }),
 }));
 vi.mock('./DesktopSettingsModal', () => ({ useDesktopSettingsModal: () => ({ openSettings: vi.fn() }) }));
@@ -253,6 +255,24 @@ describe('ComposeHome session hydration recovery', () => {
     const originalConsoleError = console.error;
     let consoleErrorSpy: ReturnType<typeof vi.spyOn>;
 
+    it.each([
+        { platform: 'web', desktop: true },
+        { platform: 'web', desktop: false },
+        { platform: 'android', desktop: false },
+    ])('keeps the composer without a capability panel or toggle on $platform (desktop=$desktop)', async ({ platform, desktop }) => {
+        mocks.platformOS = platform;
+        mocks.isTablet = desktop;
+        let renderer: any;
+        await act(async () => { renderer = TestRenderer.create(<ComposeHome variant="screen" />); });
+        try {
+            expect(renderer.root.findByType('MessageComposer')).toBeDefined();
+            expect(renderer.root.findByType('Header').props.headerRight).toBeUndefined();
+            expect(renderer.root.findAllByType('RightSwipePanelHost')).toHaveLength(0);
+            expect(renderer.root.findAllByType('DesktopRightPanel')).toHaveLength(0);
+            if (desktop) expect(renderer.root.findByProps({ testID: 'desktop-workspace-main' })).toBeDefined();
+        } finally { act(() => renderer.unmount()); }
+    });
+
     it('allows the native home to scroll when the keyboard and long content exhaust the viewport', async () => {
         mocks.platformOS = 'android';
         let renderer: any;
@@ -282,6 +302,7 @@ describe('ComposeHome session hydration recovery', () => {
         vi.clearAllMocks();
         setFirstSubmissionScope(`test-${Math.random()}`, 'http://test');
         mocks.platformOS = 'web';
+        mocks.isTablet = false;
         mocks.isDataReady = true;
         mocks.routeParams = {};
         mocks.agents = [];

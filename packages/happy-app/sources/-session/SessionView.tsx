@@ -2332,7 +2332,7 @@ const SessionViewContent = React.memo((props: SessionViewContentProps) => {
         setRightDrawerOpen(true);
     }, [compactRightDrawerAvailable, rightDrawerOpen, subagentInspector, roleDetailOpen]);
     useGlobalKeyboard(undefined, {
-        onToggleRightSidebar: compactRightDrawerAvailable ? toggleCompactRightDrawer : undefined,
+        onToggleRightSidebar: isFocused && compactRightDrawerAvailable ? toggleCompactRightDrawer : undefined,
     });
     const sessionOnline = session?.presence === 'online';
     const agentLabel = React.useMemo(() => {
