@@ -52,6 +52,7 @@ export const MetadataSchema = z.object({
     antigravitySessionId: z.string().optional(),
     antigravityEphemeral: z.boolean().optional(),
     antigravityScheduledPermission: z.enum(['read-only', 'default', 'yolo']).optional(),
+    acpScheduledPermissionMode: z.enum(['read-only', 'default', 'bypassPermissions']).optional(),
     thoughtLevels: z.array(z.object({
         code: z.string(),
         value: z.string(),

@@ -40,7 +40,7 @@ import {
     prepareScheduleDraft,
     type ScheduleDraft,
 } from './draft';
-import { formatDraftScheduleSummary, getAgentDisplayName } from './scheduleFormat';
+import { displayedSchedulePermission, formatDraftScheduleSummary, getAgentDisplayName } from './scheduleFormat';
 import { ScheduleChoice as Choice } from './ScheduleChoice';
 
 type RepeatChoiceKey = 'interval_minutes' | 'interval' | 'daily' | 'weekly' | 'once' | 'webhook';
@@ -558,9 +558,13 @@ export const TaskEditor = React.memo(function TaskEditor({
                 if (template.repeat) draft.repeat = template.repeat;
             }
         }
+        // Only a new timed task in the trusted editor inherits the interactive
+        // default. Never migrate stored tasks or grant inbound webhooks access.
+        if (!task && draft.repeat !== 'webhook') draft.permissionMode = 'yolo';
         return draft;
     }, []);
     const baseline = React.useRef(initial);
+    const permissionSelected = React.useRef(false);
     const directoryEdited = React.useRef(Boolean(initialSession?.metadata?.path));
     const [draft, setDraft] = React.useState(initial);
     const [webhookState, setWebhookState] = React.useState<WebhookEditorState>(DEFAULT_WEBHOOK_STATE);
@@ -873,6 +877,7 @@ export const TaskEditor = React.memo(function TaskEditor({
     const update = <K extends keyof ScheduleDraft>(key: K, value: ScheduleDraft[K]) => {
         if (busyRef.current) return;
         if (key === 'directory') directoryEdited.current = true;
+        if (key === 'permissionMode') permissionSelected.current = true;
         setDraft(current => ({ ...current, [key]: value }));
     };
 
@@ -1132,6 +1137,9 @@ export const TaskEditor = React.memo(function TaskEditor({
                 ]}
                 disabled={busy}
                 onChange={key => updateDraft(current => {
+                    if (!task && !permissionSelected.current && (key === 'webhook' || current.repeat === 'webhook')) {
+                        current = { ...current, permissionMode: key === 'webhook' ? 'read-only' : 'yolo' };
+                    }
                     if (key === 'interval_minutes') {
                         return { ...current, repeat: 'interval', intervalUnit: 'minutes', intervalAnchor: undefined };
                     }
@@ -1468,11 +1476,11 @@ export const TaskEditor = React.memo(function TaskEditor({
 
             <Choice
                 title={t('scheduledTasks.permissions')}
-                value={draft.permissionMode}
+                value={displayedSchedulePermission(effectiveAgent, draft.permissionMode)}
                 options={[
                     { key: 'read-only', name: t('scheduledTasks.readOnly') },
                     { key: 'default', name: t('scheduledTasks.standard') },
-                    ...(effectiveAgent !== 'antigravity' || draft.permissionMode === 'acceptEdits'
+                    ...(effectiveAgent !== 'antigravity'
                         ? [{ key: 'acceptEdits', name: t('scheduledTasks.acceptEdits') }]
                         : []),
                     { key: 'plan', name: t('scheduledTasks.plan') },
