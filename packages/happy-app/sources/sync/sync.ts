@@ -6430,22 +6430,23 @@ class Sync {
                     if (isTaskComplete || isTaskStarted) {
                         console.log(`🔄 [Sync] Updating thinking state: isTaskComplete=${isTaskComplete}, isTaskStarted=${isTaskStarted}`);
                     }
-                    const session = storage.getState().sessions[updateData.body.sid];
+                    const storageState = storage.getState();
+                    const session = storageState.sessions[updateData.body.sid];
                     // Observe strictly realtime bot milestones & silent-noop turns BEFORE visibility/cache projection gates
                     // so unopened or cache-evicted Bot sessions still get exact unread badges and history replay never false-fires.
                     const sid = updateData.body.sid;
                     if (!isSubagentEvent && isTaskStarted) {
                         this.liveTurnSilentNoop.delete(sid);
-                        storage.getState().setSessionSuppressNextIdleUnread(sid, false);
+                        storageState.setSessionSuppressNextIdleUnread?.(sid, false);
                     }
                     if (!isSubagentEvent && (sessionEventType === 'file' || sessionEventType === 'interactive-preview' || sessionEventType === 'html-render')) {
                         this.liveTurnSilentNoop.set(sid, false);
-                        storage.getState().setSessionSuppressNextIdleUnread(sid, false);
+                        storageState.setSessionSuppressNextIdleUnread?.(sid, false);
                     }
                     if (lastMessage?.role === 'agent') {
                         if (lastMessage.meta?.botMilestone) {
                             if (lastMessage.meta.botMilestone.notify !== false) {
-                                storage.getState().markRealtimeBotMilestoneUnread(sid);
+                                storageState.markRealtimeBotMilestoneUnread?.(sid);
                             }
                         } else if (!lastMessage.isSidechain) {
                             for (const block of lastMessage.content) {
@@ -6453,11 +6454,11 @@ class Sync {
                                     if (isSilentNoopScheduledReply(block.text)) {
                                         if (this.liveTurnSilentNoop.get(sid) !== false) {
                                             this.liveTurnSilentNoop.set(sid, true);
-                                            storage.getState().setSessionSuppressNextIdleUnread(sid, true);
+                                            storageState.setSessionSuppressNextIdleUnread?.(sid, true);
                                         }
                                     } else {
                                         this.liveTurnSilentNoop.set(sid, false);
-                                        storage.getState().setSessionSuppressNextIdleUnread(sid, false);
+                                        storageState.setSessionSuppressNextIdleUnread?.(sid, false);
                                     }
                                 }
                             }
@@ -6465,7 +6466,7 @@ class Sync {
                     }
                     if (!isSubagentEvent && isTaskComplete) {
                         const completedSilentNoop = this.liveTurnSilentNoop.get(sid) === true;
-                        storage.getState().setSessionSuppressNextIdleUnread(sid, completedSilentNoop);
+                        storageState.setSessionSuppressNextIdleUnread?.(sid, completedSilentNoop);
                         this.liveTurnSilentNoop.delete(sid);
                     }
                     if (session) {
