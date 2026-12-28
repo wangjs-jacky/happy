@@ -51,6 +51,25 @@ describe('archive behavior of the wired message staging runtime', () => {
         messageStagingQueue.clear();
     });
 
+    it('wakes a stopped scheduled Antigravity session only on delivery to its upgraded original machine', async () => {
+        mocks.state.sessions.app = { id: 'app', active: false, presence: 10,
+            metadata: { flavor: 'antigravity', machineId: 'mac', path: '/work', hostPid: 1234,
+                antigravitySessionId: '0ac32ea2-cb71-447a-816b-c6c01670aa19', lifecycleState: 'running' },
+            agentState: { turnStatus: { turnId: 'quiz', status: 'completed', updatedAt: 10 } },
+        };
+        mocks.state.machines = { mac: { id: 'mac', active: true, metadata: {} } };
+        messageStagingQueue.refresh();
+        expect(mocks.send).not.toHaveBeenCalled();
+        await stageSessionMessage('app', 'My answer');
+        expect(mocks.send).not.toHaveBeenCalled();
+        mocks.state.machines.mac.metadata.antigravityResume = 1;
+        messageStagingQueue.refresh();
+        await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledWith('app', 'My answer', expect.objectContaining({ deferSending: true })));
+        expect(messageStagingQueue.getSnapshot().messages).toHaveLength(0);
+        messageStagingQueue.refresh();
+        expect(mocks.send).toHaveBeenCalledTimes(1);
+    });
+
     it('snapshots discussion policy, preserves visible text and restores ordinary permissions after exit', async () => {
         mocks.state.localSettings = { sessionDiscussionModes: { app: true } };
         mocks.state.sessions.app.metadata.flavor = 'codex';

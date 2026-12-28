@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { canResumeAntigravity } from '@slopus/happy-wire';
 
 import type { Metadata } from '@/api/types';
 import { spawnHappyCLI } from '@/utils/spawnHappyCLI';
@@ -6,7 +7,9 @@ import { readPersistedSessions } from '@/persistence';
 import { PERSONAL_AGENT_RETIRED_MESSAGE, retiredAgentMessage } from '@/utils/retiredAgent';
 import { isRecordedStewardBotIdentity } from '@/daemon/stewardBotRegistry';
 
-import { resolveHappySession, type ResumableHappySession } from './resolveHappySession';
+import { resolveReconnectableSession, type ResumableHappySession } from './resolveHappySession';
+import { assertAntigravityBinding, sessionReconnectEnvironment } from './antigravityResume';
+import { scheduledWorkerPresence } from '@/daemon/scheduledTasks/workerPresence';
 
 export type ResumeLaunch = {
     cwd: string;
@@ -41,7 +44,8 @@ export function parseResumeCommandArgs(args: string[]): { showHelp: boolean; ses
     };
 }
 
-function resolveFlavor(metadata: Metadata): 'codex' | 'claude' | null {
+function resolveFlavor(metadata: Metadata): 'codex' | 'claude' | 'antigravity' | null {
+    if (metadata.flavor === 'antigravity') return 'antigravity';
     if (metadata.flavor === 'codex' || metadata.codexThreadId) {
         return 'codex';
     }
@@ -56,6 +60,13 @@ export function buildResumeLaunch(session: ResumableHappySession, options: Resum
     const retired = retiredAgentMessage(metadata.flavor);
     if (retired) throw new Error(retired);
     const flavor = resolveFlavor(metadata);
+
+    if (flavor === 'antigravity') {
+        if (!canResumeAntigravity(metadata)) throw new Error('Missing or invalid Antigravity session binding.');
+        const args = ['acp', 'antigravity', '--resume', metadata.antigravitySessionId];
+        if (options.startedBy) args.push('--started-by', options.startedBy);
+        return { cwd: metadata.path, args };
+    }
 
     if (flavor === 'codex') {
         if (!metadata.codexThreadId && !options.restartUnusedCodexThread) {
@@ -108,11 +119,11 @@ export function formatResumeHelp(): string {
     ].join('\n');
 }
 
-function spawnResumeChild(launch: ResumeLaunch): Promise<number | null> {
+function spawnResumeChild(launch: ResumeLaunch, env = process.env): Promise<number | null> {
     return new Promise((resolve, reject) => {
         const child = spawnHappyCLI(launch.args, {
             cwd: launch.cwd,
-            env: process.env,
+            env,
             stdio: 'inherit',
         });
 
@@ -138,9 +149,9 @@ export async function handleResumeCommand(args: string[]): Promise<void> {
         id.startsWith(parsed.sessionId) && retiredAgentMessage(saved.metadata.flavor));
     if (matchesRetiredSession) throw new Error(PERSONAL_AGENT_RETIRED_MESSAGE);
 
-    const session = await resolveHappySession(parsed.sessionId);
+    const session = await resolveReconnectableSession(parsed.sessionId);
     if (
-        session.metadata.goalBoard?.stewardBot === true
+        session.metadata.stewardBot || session.metadata.goalBoard?.stewardBot === true
         || await isRecordedStewardBotIdentity({
             sessionId: session.id,
             codexThreadId: session.metadata.codexThreadId,
@@ -155,7 +166,16 @@ export async function handleResumeCommand(args: string[]): Promise<void> {
         throw new Error(`Saved session path does not exist: ${launch.cwd}`);
     }
 
-    const exitCode = await spawnResumeChild(launch);
+    let env = process.env;
+    if (session.metadata.flavor === 'antigravity') {
+        const saved = readPersistedSessions()[session.id]?.metadata;
+        if (!saved?.machineId || session.active || scheduledWorkerPresence(session.metadata.hostPid) !== 'stopped') {
+            throw new Error('Cannot verify that this Antigravity worker has stopped on this machine.');
+        }
+        assertAntigravityBinding(saved, session.metadata, saved.machineId);
+        env = { ...env, ...sessionReconnectEnvironment(session.id, session.metadata, session) };
+    }
+    const exitCode = await spawnResumeChild(launch, env);
     if (typeof exitCode === 'number' && exitCode !== 0) {
         process.exit(exitCode);
     }

@@ -423,6 +423,7 @@ Conversation history is preserved on the server, but in-flight tool calls are in
         agentName: resolved.agentName,
         command: resolved.command,
         args: resolved.args,
+        resumeSessionId: resolved.resumeSessionId,
         startupLifecycle,
       });
     } catch (error) {

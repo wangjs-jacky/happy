@@ -114,7 +114,8 @@ import { log } from '@/log';
 import { gitStatusSync } from './gitStatusSync';
 import { resyncOnForeground } from './foregroundResync';
 import { AsyncLock } from '@/utils/lock';
-import { FailedCodexSessionRecovery } from './failedCodexSessionRecovery';
+import { isArchivedLifecycleState } from '@/utils/sessionLifecycle';
+import { SessionSendRecovery } from './sessionSendRecovery';
 import { voiceHooks } from '@/realtime/hooks/voiceHooks';
 import { Message } from './typesMessage';
 import { EncryptionCache } from './encryption/encryptionCache';
@@ -2248,7 +2249,7 @@ class Sync {
         const fingerprint = (value: Metadata | null | undefined) => JSON.stringify([
             value?.machineId, value?.path, value?.conversationRootSessionId, value?.continuationOfSessionId,
             value?.parentSessionId, value?.forkedFromMessageId, value?.portableFork, value?.portableContextBoundary,
-            value?.flavor, value?.claudeSessionId, value?.codexThreadId,
+            value?.flavor, value?.claudeSessionId, value?.codexThreadId, value?.antigravitySessionId,
             value?.codexAccountProfileId, value?.codexMagpieConnection, value?.claudeModelConnectionKey,
             value?.portableContext?.id, value?.portableContext?.sha256,
             value?.lifecycleState,
@@ -2527,7 +2528,7 @@ class Sync {
         });
     };
 
-    private failedCodexRecovery = new FailedCodexSessionRecovery();
+    private sessionSendRecovery = new SessionSendRecovery();
 
     async sendMessage(sessionId: string, text: string, options?: SendMessageOptions): Promise<LocalMessageQueueReceipt> {
         const originalEncryptionOwner = this.encryption;
@@ -2572,29 +2573,44 @@ class Sync {
         const userSentAt = Date.now();
         options = { ...options, modeMeta: permissionMode, userSentAt };
         const recoveryOwner = this.encryption;
-        const failedSession = storage.getState().sessions[sessionId];
+        const deliverySession = storage.getState().sessions[sessionId];
+        if (originalSession.metadata?.antigravitySessionId && (originalSession.metadata.antigravitySessionId !== deliverySession.metadata?.antigravitySessionId
+            || originalSession.metadata.machineId !== deliverySession.metadata.machineId || originalSession.metadata.path !== deliverySession.metadata.path)) {
+            throw new Error('local-message-session-unavailable');
+        }
         const recoveryIsCurrent = () => {
             if (this.encryption !== recoveryOwner || !accountRuntimeCurrent() || options?.isCurrent?.() === false) return false;
+            if (deliverySession?.metadata?.flavor === 'antigravity') {
+                const current = storage.getState().sessions[sessionId]?.metadata;
+                if (current?.flavor !== 'antigravity' || current.machineId !== deliverySession.metadata.machineId
+                    || (deliverySession.metadata.antigravitySessionId !== undefined
+                        && current.antigravitySessionId !== deliverySession.metadata.antigravitySessionId)
+                    || current.path !== deliverySession.metadata.path || isArchivedLifecycleState(current.lifecycleState)) return false;
+            }
             try {
                 assertSendOwner();
                 assertConversationSendAllowed(sessionId, options?.conversationSwitchRequestId);
                 return true;
             } catch { return false; }
         };
-        await this.failedCodexRecovery.ensure(failedSession, recoveryOwner, async () => {
+        await this.sessionSendRecovery.ensure(deliverySession, recoveryOwner, async () => {
             const { machineResumeSession } = await import('./ops');
             if (!recoveryIsCurrent()) {
                 throw new Error('local-message-session-unavailable');
             }
-            const modes = resolveMessageModeMeta(failedSession!, storage.getState().settings);
-            return machineResumeSession({ machineId: failedSession!.metadata!.machineId!, sessionId, agent: 'codex',
+            if (deliverySession?.metadata?.flavor === 'antigravity') {
+                return machineResumeSession({ machineId: deliverySession.metadata.machineId!, sessionId,
+                    agent: 'antigravity', expectedWorkerPid: deliverySession.metadata.hostPid, isCurrent: recoveryIsCurrent });
+            }
+            const modes = resolveMessageModeMeta(deliverySession!, storage.getState().settings);
+            return machineResumeSession({ machineId: deliverySession!.metadata!.machineId!, sessionId, agent: 'codex',
                 isCurrent: recoveryIsCurrent,
-                codexMagpieConnection: failedSession!.metadata!.codexMagpieConnection,
+                codexMagpieConnection: deliverySession!.metadata!.codexMagpieConnection,
                 model: modes.model ?? undefined, permissionMode: modes.permissionMode, effort: modes.effort,
-                ...(failedSession!.agentState!.turnStatus!.status === 'failed'
-                    ? { expectedFailedTurn: failedSession!.agentState!.turnStatus! }
-                    : { expectedWorkerPid: failedSession!.metadata!.hostPid }) });
-        });
+                ...(deliverySession!.agentState!.turnStatus!.status === 'failed'
+                    ? { expectedFailedTurn: deliverySession!.agentState!.turnStatus! }
+                    : { expectedWorkerPid: deliverySession!.metadata!.hostPid }) });
+        }, storage.getState().machines?.[deliverySession?.metadata?.machineId ?? '']);
         if (!recoveryIsCurrent()) {
             throw new Error('local-message-session-unavailable');
         }
@@ -5433,7 +5449,7 @@ class Sync {
             if (!m || m.sideChat?.preparing || isRetiredSession(target) || isAgyConfigPending(id) || m.conversationSwitch || m.conversationDeletePlan
                 || m.lifecycleState === 'archived' || m.lifecycleState === 'archiveRequested') return;
             identity.push([id, this.sessionDeletionMutationGenerations.get(id), startup ? null : target.seq, target.active,
-                m.machineId, m.hostPid, m.path, m.flavor, m.codexThreadId, m.claudeSessionId,
+                m.machineId, m.hostPid, m.path, m.flavor, m.codexThreadId, m.claudeSessionId, startup ? null : m.antigravitySessionId,
                 m.codexAccountProfileId, m.codexAccountCredentialVersion, m.lifecycleState,
                 m.conversationRootSessionId, m.conversationActiveSessionId, m.sideChat, m.parentSessionId,
                 m.portableContextBoundary, m.portableContext, m.continuationOfSessionId, m.continuationContext,

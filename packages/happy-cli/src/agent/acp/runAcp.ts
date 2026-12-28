@@ -64,6 +64,7 @@ import {
 } from './sessionConfigMetadata';
 import type { SessionConfigOption, SessionModeState, SessionModelState } from '@agentclientprotocol/sdk';
 import { registerSessionTitleWorker } from '@/title/sessionTitleWorker';
+import { assertAntigravityBinding, takeAntigravityReconnect } from '@/resume/antigravityResume';
 
 const MODEL_CATALOG_TIMEOUT_MS = 5 * 60 * 1000;
 const ACP_EVENT_PREVIEW_CHARS = 240;
@@ -964,10 +965,14 @@ export async function runAcp(opts: {
   agentName: string;
   command: string;
   args: string[];
+  resumeSessionId?: string;
   startedBy?: 'daemon' | 'terminal';
   verbose?: boolean;
   startupLifecycle?: WorkerSessionStartupLifecycle;
 }): Promise<void> {
+  const requireDefaultPermission = process.env.HAPPY_RECONNECT_REQUIRE_DEFAULT === '1';
+  const reconnect = takeAntigravityReconnect(opts.agentName, opts.resumeSessionId);
+  let reconnectPending = Boolean(reconnect);
   const verbose = opts.verbose === true;
   const stewardBotLaunchScope = consumeStewardBotLaunchScope();
   const stewardBotLaunchBinding = consumeStewardBotLaunchBinding();
@@ -1000,7 +1005,10 @@ export async function runAcp(opts: {
     crossAgentRequestId: process.env.HAPPY_CROSS_AGENT_REQUEST_ID,
   });
   delete process.env.HAPPY_CROSS_AGENT_REQUEST_ID;
-  const ephemeralScheduledRun = opts.agentName === 'antigravity' && process.env[SCHEDULED_EPHEMERAL_RUN_ENV] === '1';
+  if (reconnect) {
+    assertAntigravityBinding(reconnect.metadata, { ...reconnect.metadata, path: metadata.path }, settings.machineId);
+  }
+  const ephemeralScheduledRun = !reconnect && opts.agentName === 'antigravity' && process.env[SCHEDULED_EPHEMERAL_RUN_ENV] === '1';
   delete process.env[SCHEDULED_EPHEMERAL_RUN_ENV];
   // Keep HAPPY_SCHEDULED_PERMISSION_MODE in process.env (matching runClaude/runCodex) so startHappyServer's MCP guard stays active.
   const initialScheduledPermission = opts.agentName === 'antigravity'
@@ -1018,12 +1026,11 @@ export async function runAcp(opts: {
       ? initialScheduledPermission
       : undefined)
     : undefined;
-  const deferScheduledSessionStarted = opts.agentName === 'antigravity'
-    && Boolean(initialScheduledPermission || ephemeralScheduledRun)
-    && !delegatedLaunch
-    && !independent;
+  // The daemon persists the verified native binding from this webhook.
+  const deferSessionStarted = opts.agentName === 'antigravity' && !delegatedLaunch && !independent;
   const antigravityFullAccess = opts.agentName === 'antigravity'
     && !readOnlyLocked
+    && (!reconnect || (!requireDefaultPermission && reconnect.metadata.acpPermissionMode === 'bypassPermissions'))
     && (!scheduledPermissionCeiling || scheduledPermissionCeiling === 'bypassPermissions');
   const isDelegatedBotChild = Boolean(
     delegatedLaunch
@@ -1060,8 +1067,11 @@ export async function runAcp(opts: {
     }
   }
   if (antigravityFullAccess) metadata.acpPermissionMode = 'bypassPermissions';
+  else if (reconnect) metadata.acpPermissionMode = 'default';
+  if (scheduledPermissionCeiling) metadata.antigravityScheduledPermission =
+    scheduledPermissionCeiling === 'bypassPermissions' ? 'yolo' : scheduledPermissionCeiling;
   if (opts.agentName === 'antigravity') metadata.capabilities = { ...metadata.capabilities, acpPermissionPolicy: true };
-  const response = await api.getOrCreateSession({ tag: sessionTag, metadata, state });
+  const response = reconnect ?? await api.getOrCreateSession({ tag: sessionTag, metadata, state });
   if (response) {
     logAcp('muted', `Happy Session ID: ${response.id}`);
   }
@@ -1087,7 +1097,10 @@ export async function runAcp(opts: {
     sessionTag,
     metadata,
     state,
-    response,
+    // No agent-state body travels through the child environment. Start the
+    // state cursor at zero so the first CAS imports any newer server state
+    // before applying a reset instead of overwriting it with an empty object.
+    response: reconnect ? { ...reconnect, agentStateVersion: 0 } : response,
     onSessionSwap: (newSession) => {
       invalidateRoleSaveScope();
       session = newSession;
@@ -1102,8 +1115,9 @@ export async function runAcp(opts: {
     },
   });
   session = initialSession;
+  if (reconnect) session.skipExistingMessages();
 
-  const reportSessionStarted = async (receipt?: SelectionReceipt) => {
+  const reportSessionStarted = async (receipt?: SelectionReceipt, startupError?: string) => {
     if (!response) return;
     try {
       const encryption = {
@@ -1117,18 +1131,20 @@ export async function runAcp(opts: {
         ? {
           perTurnPermissions: 1 as const,
           sandboxEnabled: Boolean(settings.sandboxConfig?.enabled),
-          metadataSynced: true,
+          metadataSynced: !startupError,
+          ...(startupError ? { startupError } : {}),
           controlProof: opts.credentials.token ? scheduledTaskControlProof(opts.credentials.token) : undefined,
         }
         : undefined;
-      if (receipt) await notifyDaemonSessionStarted(response.id, metadata, encryption, scheduledRuntime, receipt);
-      else if (scheduledRuntime) await notifyDaemonSessionStarted(response.id, metadata, encryption, scheduledRuntime);
+      const reported = !startupError && metadata.antigravitySessionId ? session.getMetadata() ?? metadata : metadata;
+      if (receipt) await notifyDaemonSessionStarted(response.id, reported, encryption, scheduledRuntime, receipt);
+      else if (scheduledRuntime) await notifyDaemonSessionStarted(response.id, reported, encryption, scheduledRuntime);
       else await notifyDaemonSessionStarted(response.id, metadata, encryption);
     } catch (error) {
       logger.debug('[acp] Failed to report session to daemon:', error);
     }
   };
-  if (!delegatedLaunch && !independent && !deferScheduledSessionStarted) await reportSessionStarted();
+  if (!delegatedLaunch && !independent && !deferSessionStarted) await reportSessionStarted();
 
   const sessionManager = new AcpSessionManager();
   invalidateRoleReceipts = () => sessionManager.invalidateRoleSaveObservations();
@@ -1167,14 +1183,14 @@ export async function runAcp(opts: {
   // call in claudeRemoteLauncher for the full rationale.
   permissionHandler.reset('Previous CLI process exited before responding');
   const messageQueue = new MessageQueue2<AcpSwitchMode>((mode) => hashObject(mode));
-  let currentPermissionMode: string | undefined = readOnlyLocked
+  let currentPermissionMode: string | undefined = readOnlyLocked || (reconnect && !antigravityFullAccess)
     ? 'default'
     : initialScheduledPermission
       ? (initialScheduledPermission === 'bypassPermissions' ? 'bypassPermissions' : 'default')
       : antigravityFullAccess
         ? 'bypassPermissions'
         : undefined;
-  let permissionModeOverride: 'default' | 'bypassPermissions' | null = readOnlyLocked
+  let permissionModeOverride: 'default' | 'bypassPermissions' | null = readOnlyLocked || (reconnect && !antigravityFullAccess)
     ? 'default'
     : initialScheduledPermission
       ? (initialScheduledPermission === 'bypassPermissions' ? 'bypassPermissions' : 'default')
@@ -1255,6 +1271,7 @@ export async function runAcp(opts: {
       ? await resolveExecutable('agy', process.env.PATH, [join(homedir(), '.local/bin/agy')]) ?? 'agy'
       : opts.command,
     args: effectiveBackendArgs,
+    ...(reconnect ? { resumeSessionId: opts.resumeSessionId, startupAttempts: 1 as const } : {}),
     mcpServers,
     permissionHandler,
     transportHandler: new DefaultTransport(opts.agentName),
@@ -1800,10 +1817,10 @@ export async function runAcp(opts: {
     session.onUserMessage(handleUserMessage, acceptsImageAttachments ? handleFileEvent : undefined);
   };
   bindInputHandlers();
-  session.keepAlive(thinking, 'remote');
+  if (!reconnectPending) session.keepAlive(thinking, 'remote');
 
   const keepAliveInterval = setInterval(() => {
-    session.keepAlive(thinking, 'remote');
+    if (!reconnectPending) session.keepAlive(thinking, 'remote');
   }, 2000);
 
   async function handleAbort() {
@@ -2101,7 +2118,10 @@ export async function runAcp(opts: {
   registerKillSessionHandler(session.rpcHandlerManager, () => requestSessionArchive());
   archivedBinder = createSessionArchivedBinder({
     getCurrentSession: () => session,
-    isSuppressed: () => delegationRetiring,
+    // A restored archived snapshot can be echoed by the server during
+    // session/load. Never swallow a subsequent user archive after readiness.
+    isSuppressed: () => delegationRetiring || (reconnectPending && reconnect?.metadata.lifecycleState === 'archived'
+      && session.getMetadata()?.lifecycleState === 'archived'),
     onArchived: () => {
       logger.debug(`[${opts.agentName}] Session archived from web/mobile, shutting down...`);
       void requestSessionArchive('Archived from app');
@@ -2152,6 +2172,33 @@ export async function runAcp(opts: {
       const started = await backend.startSession();
       acpSessionId = started.sessionId;
       steerSupported = backend.supportsSteer?.() === true;
+      if (reconnect && started.resumableSessionId !== opts.resumeSessionId) {
+        throw new Error('Antigravity did not confirm the original conversation');
+      }
+      if (started.resumableSessionId && !delegatedLaunch) {
+        metadata.antigravitySessionId = started.resumableSessionId;
+        if (response) {
+          const synced = await session.updateMetadataAndVerify(current => {
+            if (reconnect) {
+              try { assertAntigravityBinding(reconnect.metadata, current, settings.machineId!); }
+              catch { return current; }
+            }
+            if (current.hostPid !== (reconnect?.metadata.hostPid ?? process.pid)
+              || current.lifecycleState === 'archiveRequested'
+              || (current.lifecycleState === 'archived' && reconnect?.metadata.lifecycleState !== 'archived')
+              || (current.antigravitySessionId && current.antigravitySessionId !== started.resumableSessionId)) return current;
+            return {
+              ...current, ...metadata,
+              capabilities: { ...current.capabilities, ...metadata.capabilities, steer: steerSupported },
+              archivedBy: undefined, archiveReason: undefined,
+            };
+          }, { timeoutMs: 15_000 });
+          const saved = session.getMetadata();
+          if (!synced || saved?.antigravitySessionId !== started.resumableSessionId || saved.hostPid !== process.pid
+            || saved.lifecycleState !== 'running' || saved.machineId !== metadata.machineId || saved.path !== metadata.path
+            || saved.antigravityScheduledPermission !== metadata.antigravityScheduledPermission) throw new Error('Antigravity session binding was not acknowledged');
+        }
+      }
       if (steerSupported) {
         bindSteerHandler?.();
         publishPermissionPolicy(true);
@@ -2192,17 +2239,25 @@ export async function runAcp(opts: {
       }
     } catch (error) {
       if (independent) await reportSessionStarted(selectionError(error));
+      else if (deferSessionStarted && opts.startedBy === 'daemon') await reportSessionStarted(undefined, reconnect
+        ? 'Could not restore the original Antigravity session.' : 'Could not start the Antigravity session.');
       await session.failScheduledProcessorStartup?.().catch(() => {});
       throw error;
     }
+    if (reconnectPending) {
+      reconnectPending = false;
+      session.keepAlive(thinking, 'remote');
+    }
     session.processorReady?.();
     session.sendSessionEvent({ type: 'ready' });
-    if (deferScheduledSessionStarted) {
+    if (deferSessionStarted) {
       // Flush the initial `ready` event and drain startup metadata writes before
       // reporting `/session-started`, so the daemon's `/deliver` seq/metadataVersion
       // fences observe a settled session rather than racing startup churn.
-      await session.flushOutboxAndAwait?.(10_000).catch(() => {});
-      await session.awaitPendingMetadata?.().catch(() => {});
+      if (initialScheduledPermission || ephemeralScheduledRun || reconnect) {
+        await session.flushOutboxAndAwait?.(10_000).catch(() => {});
+        await session.awaitPendingMetadata?.().catch(() => {});
+      }
       await reportSessionStarted();
     }
     if (verbose) {
@@ -2611,7 +2666,7 @@ export async function runAcp(opts: {
     }
 
     try {
-      if (!scheduledEphemeralExiting) {
+      if (!scheduledEphemeralExiting && !reconnectPending) {
         session.updateMetadata((currentMetadata) => ({
           ...currentMetadata,
           lifecycleState: 'archived',
@@ -2620,7 +2675,7 @@ export async function runAcp(opts: {
           archiveReason,
         }));
       }
-      session.sendSessionDeath();
+      if (!reconnectPending) session.sendSessionDeath();
       await session.flush();
       await session.close();
     } catch (error) {

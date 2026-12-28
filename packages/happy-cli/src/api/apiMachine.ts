@@ -1321,6 +1321,8 @@ export class ApiMachineClient {
             // installed capabilities only after their RPC registrations have been emitted.
             const advertiseAntigravity = this.rpcHandlerManager.hasHandler('antigravity-model-catalog')
                 && this.machine.metadata?.antigravityModelCatalog !== 1;
+            const advertiseAntigravityResume = this.rpcHandlerManager.hasHandler('resume-happy-session')
+                && this.machine.metadata?.antigravityResume !== 1;
             const advertiseCodexModelCatalog = this.rpcHandlerManager.hasHandler('codex-model-catalog')
                 && this.machine.metadata?.codexModelCatalog !== 1;
             const advertiseMachineWorkspaceFiles = this.rpcHandlerManager.hasHandler('machineWorkspaceReadFile')
@@ -1328,10 +1330,11 @@ export class ApiMachineClient {
                 && this.rpcHandlerManager.hasHandler('machineWorkspaceWriteFile')
                 && this.rpcHandlerManager.hasHandler('machineRipgrep')
                 && this.machine.metadata?.machineWorkspaceFiles !== 1;
-            if (advertiseAntigravity || advertiseCodexModelCatalog || advertiseMachineWorkspaceFiles) {
+            if (advertiseAntigravity || advertiseAntigravityResume || advertiseCodexModelCatalog || advertiseMachineWorkspaceFiles) {
                 void this.updateMachineMetadata(metadata => ({
                     ...(metadata ?? this.machine.metadata),
                     ...(advertiseAntigravity ? { antigravityModelCatalog: 1 as const } : {}),
+                    ...(advertiseAntigravityResume ? { antigravityResume: 1 as const } : {}),
                     ...(advertiseCodexModelCatalog ? { codexModelCatalog: 1 as const } : {}),
                     ...(advertiseMachineWorkspaceFiles ? { machineWorkspaceFiles: 1 as const } : {}),
                 })).catch(error => logger.debug('[API MACHINE] Failed to advertise machine capabilities:', error));

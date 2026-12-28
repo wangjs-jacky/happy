@@ -49,6 +49,8 @@ export const MetadataSchema = z.object({
     })).optional(),
     currentOperatingModeCode: z.string().optional(),
     acpPermissionMode: z.enum(['default', 'bypassPermissions']).optional(),
+    antigravitySessionId: z.string().optional(),
+    antigravityScheduledPermission: z.enum(['read-only', 'default', 'yolo']).optional(),
     thoughtLevels: z.array(z.object({
         code: z.string(),
         value: z.string(),
@@ -306,6 +308,7 @@ export const MachineMetadataSchema = z.object({
     magpieModelCatalog: z.literal(1).optional(),
     codexModelCatalog: z.literal(1).optional(),
     antigravityModelCatalog: z.literal(1).optional(),
+    antigravityResume: z.literal(1).optional(),
     tailscaleDirect: z.literal(1).optional(),
     machineWorkspaceFiles: z.literal(1).optional(),
     cliAvailability: z.object({

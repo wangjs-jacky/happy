@@ -30,7 +30,7 @@ import { useSessionManagementPreferences } from './useSessionManagementPreferenc
 import { isSessionArchived } from '@/utils/sessionLifecycle';
 import { buildDirectMessageForkOptions, resolveCodexMessageForkRewindPointId, type MessageForkTarget } from '@/utils/messageForkPoint';
 import { describeSpawnSessionError } from '@/utils/spawnSessionError';
-import { resolveSessionResumeAvailability } from '@/utils/sessionResumeAvailability';
+import { sessionResumeAvailability } from '@/utils/sessionResumeAvailability';
 import { getConversationRootSessionId, resolveConversationRootSessionId, resolveConversationSessionId } from '@/sync/conversationSession';
 import { canHandoffSessionToStewardBot } from '@/components/bots/stewardBotUtils';
 import { handoffSessionToStewardBot } from '@/components/bots/stewardBotHandoff';
@@ -74,14 +74,7 @@ function isRegenerateTitleRpcUnavailable(message: string | undefined): boolean {
 
 function getResumeAvailability(session: Session, machine: Machine | null | undefined, isConnected: boolean): ResumeAvailability {
     if (isRetiredSession(session)) return { canResume: false, canShowResume: false, subtitle: '', message: '' };
-    const availability = resolveSessionResumeAvailability({
-        isConnected,
-        hasMachineId: Boolean(session.metadata?.machineId),
-        hasBackendResumeId: Boolean(session.metadata?.claudeSessionId || session.metadata?.codexThreadId),
-        hasMachine: Boolean(machine),
-        machineOnline: Boolean(machine && isMachineOnline(machine)),
-        rpcAvailable: machine?.metadata?.resumeSupport?.rpcAvailable,
-    });
+    const availability = sessionResumeAvailability(session, machine, isConnected);
     if (availability === 'hidden') {
         return {
             canResume: false,
@@ -309,6 +302,9 @@ export function useSessionQuickActions(
 
         switch (result.type) {
             case 'success': {
+                if (currentSession.metadata?.flavor === 'antigravity' && result.sessionId !== currentSession.id) {
+                    throw new HappyError(t('session.agentSwitchChanged'), false);
+                }
                 // Session reconnects to the same ID, so messages are preserved.
                 // Refresh to pick up the updated session state.
                 await sync.refreshSessions();

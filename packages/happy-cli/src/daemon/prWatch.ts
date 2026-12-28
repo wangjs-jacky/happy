@@ -5,6 +5,7 @@ import { dirname } from 'node:path';
 import { promisify } from 'node:util';
 import {
     PR_WATCH_COALESCE_MS,
+    canResumeAntigravity,
     PR_WATCH_DEBOUNCE_MS,
     PR_WATCH_DEFAULT_MAX_FIX_ROUNDS,
     PR_WATCH_MAX_CONCURRENT_WATCHES,
@@ -319,6 +320,7 @@ function sanitizeGitRefName(raw: string | undefined): string {
 }
 
 function canResumeDeadWorker(metadata: Metadata): boolean {
+    if (metadata.flavor === 'antigravity') return canResumeAntigravity(metadata);
     if (metadata.flavor === 'codex' || Boolean(metadata.codexThreadId)) return true;
     if ((metadata.flavor === 'claude' || Boolean(metadata.claudeSessionId)) && Boolean(metadata.claudeSessionId)) return true;
     return false;

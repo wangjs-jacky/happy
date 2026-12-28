@@ -7,6 +7,7 @@ import TestRenderer from 'react-test-renderer';
 import { useSessionQuickActions } from './useSessionQuickActions';
 
 const mocks = vi.hoisted(() => ({
+    antigravityResume: undefined as number | undefined,
     connected: false,
     online: true,
     latestSession: undefined as Session | undefined,
@@ -53,12 +54,12 @@ vi.mock('@/sync/sync', () => ({ sync: { refreshSessions: mocks.refresh, refreshC
     removeSessionLocally: mocks.removeLocal, ensureMessagesLoaded: mocks.ensureMessages } }));
 vi.mock('@/sync/ensureSessionHydratedWithRetry', () => ({ ensureSessionHydratedWithRetry: mocks.hydrate }));
 vi.mock('@/sync/storage', () => ({
-    useMachine: () => ({ id: 'machine-1', metadata: {} }),
+    useMachine: () => ({ id: 'machine-1', metadata: { antigravityResume: mocks.antigravityResume } }),
     useSetting: () => false,
     useSession: (id: string) => id === 'original-session' ? mocks.latestSession : mocks.extraSessions[id],
     storage: { getState: () => ({ settings: {},
         sessions: { ...mocks.extraSessions, ...(mocks.latestSession ? { 'original-session': mocks.latestSession } : {}) },
-        machines: { 'machine-1': { id: 'machine-1', metadata: {} } },
+        machines: { 'machine-1': { id: 'machine-1', metadata: { antigravityResume: mocks.antigravityResume } } },
         updateSessionPermissionMode: mocks.updatePermission,
         updateSessionModelMode: mocks.updateModel,
         updateSessionEffortLevel: mocks.updateEffort,
@@ -130,6 +131,7 @@ describe('restoring archived sessions', () => {
     beforeEach(() => {
         vi.clearAllMocks();
         mocks.retainHistory.mockResolvedValue(undefined);
+        mocks.antigravityResume = undefined;
         mocks.connected = false;
         mocks.online = true;
         mocks.latestSession = session;
@@ -164,6 +166,23 @@ describe('restoring archived sessions', () => {
         });
     });
     afterEach(() => { act(() => renderer?.unmount()); vi.restoreAllMocks(); });
+
+    it.each(['available', 'old-daemon', 'legacy-record'])('offers in-place Antigravity resume only for a verified binding (%s)', async scenario => {
+        mocks.antigravityResume = scenario === 'old-daemon' ? undefined : 1;
+        const target = { ...session, active: false, metadata: { machineId: 'machine-1', hostPid: 1234, path: '/project',
+            flavor: 'antigravity', antigravitySessionId: scenario === 'legacy-record' ? undefined : '11437e01-a249-44aa-8b99-2c351f042379',
+            lifecycleState: 'running' } } as Session;
+        mocks.latestSession = target;
+        mount(target);
+        expect(actions.canResume).toBe(scenario === 'available');
+        expect(mocks.resume).not.toHaveBeenCalled();
+        if (scenario === 'available') {
+            await act(async () => { actions.resumeSession(); });
+            expect(mocks.resume).toHaveBeenCalledWith(expect.objectContaining({ machineId: 'machine-1',
+                sessionId: 'original-session', agent: 'antigravity' }));
+            expect(mocks.refresh).toHaveBeenCalledOnce();
+        }
+    });
 
     it('reconnects the original worker before unarchiving can release queued input', async () => {
         mount();
