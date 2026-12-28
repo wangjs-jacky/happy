@@ -544,7 +544,7 @@ function AgentTextBlock(props: {
     ? `${replyWireId}${replyBlockKey ? '#' + replyBlockKey : ''}`
     : props.message.localId ?? props.message.id;
   const renderMarkdown = (markdown: string, viewOnly = false) => (
-    <MarkdownView readOnly={restrictedContent || viewOnly} optionKey={optionKey} optionResponses={props.metadata?.messageOptionResponses} optionResponse={props.optionResponse} optionRecommendation={viewOnly ? null : matchedOptionRecommendation} optionsInactive={viewOnly || effectiveOptionsInactive} onOptionDismiss={viewOnly ? undefined : handleOptionDismiss} markdown={markdown} onOptionPress={!viewOnly && !effectiveOptionsInactive && props.sessionId ? handleOptionPress : undefined} sessionId={props.sessionId} typography="chatMono" />
+    <MarkdownView readOnly={restrictedContent || viewOnly} optionKey={optionKey} optionResponses={props.metadata?.messageOptionResponses} optionResponse={props.optionResponse} optionRecommendation={viewOnly ? null : matchedOptionRecommendation} optionsInactive={viewOnly || effectiveOptionsInactive} onOptionDismiss={viewOnly ? undefined : handleOptionDismiss} markdown={markdown} onOptionPress={!viewOnly && !readOnly && props.sessionId ? handleOptionPress : undefined} sessionId={props.sessionId} typography="chatMono" />
   );
 
   // Hide thinking messages
