@@ -55,7 +55,7 @@ export const messageStagingQueue = createMessageStagingQueue({
         const resolved = resolveSessionState(session);
         const online = accountRuntimeCurrent() && !!sync.getCredentials() && state.socketStatus === 'connected';
         return {
-            connected: online && !isArchivedLifecycleState(session.metadata?.lifecycleState) && resolved.isConnected,
+            connected: online && !session.metadata?.antigravityEphemeral && !isArchivedLifecycleState(session.metadata?.lifecycleState) && resolved.isConnected,
             canWake: online && canWakeAntigravity(session, state.machines?.[session.metadata?.machineId ?? '']),
             state: resolved.state,
             turnId: session.agentState?.turnStatus?.turnId,

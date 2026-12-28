@@ -13,6 +13,7 @@ import {
     getTaskPermissionLevelForAgentMode,
     resolveTaskPermissionAgent,
     normalizeTaskPermissionMode,
+    scheduledAntigravityLimit,
     supportsTaskPermissionLevel,
     type TaskPermissionLevel,
 } from '@/utils/taskPermissionModes';
@@ -44,18 +45,19 @@ export function useSessionTaskPermission(
         () => isRetiredAgentFlavor(flavor) ? { permissionMode: 'default' } : resolveAgentDefaultConfig(agentDefaultOverrides, defaultsFlavor),
         [agentDefaultOverrides, defaultsFlavor, flavor],
     );
-    const currentAgentMode = normalizeTaskPermissionMode(flavor,
+    const limit = scheduledAntigravityLimit(session.metadata);
+    const currentAgentMode = limit ?? normalizeTaskPermissionMode(flavor,
         agent === 'antigravity'
             ? session.metadata?.acpPermissionMode ?? effectiveDefaults.permissionMode
             : session.permissionMode ?? session.metadata?.currentOperatingModeCode ?? effectiveDefaults.permissionMode);
-    const supported = agent !== null && (agent !== 'antigravity' || session.metadata?.capabilities?.acpPermissionPolicy === true || session.metadata?.acpPermissionMode !== undefined);
-    const level = supported ? getTaskPermissionLevelForAgentMode(flavor, currentAgentMode) : null;
+    const supported = agent !== null && (agent !== 'antigravity' || !!limit || session.metadata?.capabilities?.acpPermissionPolicy === true || session.metadata?.acpPermissionMode !== undefined);
+    const level = limit === 'read-only' ? null : limit === 'default' ? 'confirm' : supported ? getTaskPermissionLevelForAgentMode(flavor, currentAgentMode) : null;
     const unavailableReason = online
         ? (supported ? null : t(agent === 'antigravity' ? 'agentInput.taskPermission.updateCli' : 'agentInput.taskPermission.unsupported'))
         : t('newSession.machineOffline');
 
     const onLevelChange = React.useCallback(async (nextLevel: TaskPermissionLevel) => {
-        if (!online || !agent || !supported) {
+        if (limit || !online || !agent || !supported) {
             return false;
         }
         const nextAgentMode = getAgentPermissionModeForTaskLevel(flavor, nextLevel);
@@ -97,7 +99,7 @@ export function useSessionTaskPermission(
             Modal.alert(t('common.error'), error instanceof Error ? error.message : String(error));
             return false;
         }
-    }, [agent, flavor, online, session.id, supported]);
+    }, [agent, flavor, limit, online, session.id, supported]);
 
     return React.useMemo(() => ({
         online,

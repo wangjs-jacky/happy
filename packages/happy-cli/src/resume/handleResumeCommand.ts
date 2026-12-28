@@ -8,7 +8,7 @@ import { PERSONAL_AGENT_RETIRED_MESSAGE, retiredAgentMessage } from '@/utils/ret
 import { isRecordedStewardBotIdentity } from '@/daemon/stewardBotRegistry';
 
 import { resolveReconnectableSession, type ResumableHappySession } from './resolveHappySession';
-import { assertAntigravityBinding, sessionReconnectEnvironment } from './antigravityResume';
+import { assertAntigravityBinding } from './antigravityResume';
 import { scheduledWorkerPresence } from '@/daemon/scheduledTasks/workerPresence';
 
 export type ResumeLaunch = {
@@ -119,11 +119,11 @@ export function formatResumeHelp(): string {
     ].join('\n');
 }
 
-function spawnResumeChild(launch: ResumeLaunch, env = process.env): Promise<number | null> {
+function spawnResumeChild(launch: ResumeLaunch): Promise<number | null> {
     return new Promise((resolve, reject) => {
         const child = spawnHappyCLI(launch.args, {
             cwd: launch.cwd,
-            env,
+            env: process.env,
             stdio: 'inherit',
         });
 
@@ -166,16 +166,21 @@ export async function handleResumeCommand(args: string[]): Promise<void> {
         throw new Error(`Saved session path does not exist: ${launch.cwd}`);
     }
 
-    let env = process.env;
     if (session.metadata.flavor === 'antigravity') {
         const saved = readPersistedSessions()[session.id]?.metadata;
         if (!saved?.machineId || session.active || scheduledWorkerPresence(session.metadata.hostPid) !== 'stopped') {
             throw new Error('Cannot verify that this Antigravity worker has stopped on this machine.');
         }
         assertAntigravityBinding(saved, session.metadata, saved.machineId);
-        env = { ...env, ...sessionReconnectEnvironment(session.id, session.metadata, session) };
+        // The daemon owns the same per-session lock for terminal and App requests.
+        // Never spawn a second wrapper with reconnect secrets in its parent env.
+        const { ensureDaemonRunning } = await import('@/daemon/ensureDaemonRunning');
+        const { resumeAntigravityViaDaemon } = await import('@/daemon/controlClient');
+        await ensureDaemonRunning();
+        await resumeAntigravityViaDaemon(session.id, session.metadata.hostPid!);
+        return;
     }
-    const exitCode = await spawnResumeChild(launch, env);
+    const exitCode = await spawnResumeChild(launch);
     if (typeof exitCode === 'number' && exitCode !== 0) {
         process.exit(exitCode);
     }

@@ -4930,7 +4930,7 @@ function SessionViewLoaded({
                     submissionSending={agentComposer?.submissionSending}
                     messages={projectConversationStagedMessages(stagedSnapshot.messages, sessionId, conversationSessionIds).filter(message => message.id !== editingRecoveryId)}
                     executionSessionId={sessionId}
-                    session={{ connected: !isDisconnected && socketStatus === 'connected', state: sessionStatus.state,
+                    session={{ connected: !isDisconnected && !session.metadata?.antigravityEphemeral && socketStatus === 'connected', state: sessionStatus.state,
                         canWake: socketStatus === 'connected' && canWakeAntigravity(session, composerMachine),
                         supportsSteer: session.metadata?.capabilities?.steer === true || session.metadata?.capabilities?.codexSteer === true,
                         steerCapableAgent: session.metadata?.flavor === 'codex' || session.metadata?.flavor === 'antigravity',

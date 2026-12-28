@@ -64,7 +64,7 @@ import {
 } from './sessionConfigMetadata';
 import type { SessionConfigOption, SessionModeState, SessionModelState } from '@agentclientprotocol/sdk';
 import { registerSessionTitleWorker } from '@/title/sessionTitleWorker';
-import { assertAntigravityBinding, takeAntigravityReconnect } from '@/resume/antigravityResume';
+import { assertAntigravityBinding, sameAntigravityArchive, takeAntigravityReconnect } from '@/resume/antigravityResume';
 
 const MODEL_CATALOG_TIMEOUT_MS = 5 * 60 * 1000;
 const ACP_EVENT_PREVIEW_CHARS = 240;
@@ -1006,10 +1006,13 @@ export async function runAcp(opts: {
   });
   delete process.env.HAPPY_CROSS_AGENT_REQUEST_ID;
   if (reconnect) {
-    assertAntigravityBinding(reconnect.metadata, { ...reconnect.metadata, path: metadata.path }, settings.machineId);
+    assertAntigravityBinding(reconnect.metadata, { ...reconnect.metadata, path: metadata.path }, settings.machineId, true);
   }
   const ephemeralScheduledRun = !reconnect && opts.agentName === 'antigravity' && process.env[SCHEDULED_EPHEMERAL_RUN_ENV] === '1';
   delete process.env[SCHEDULED_EPHEMERAL_RUN_ENV];
+  // One-shot workers are never interactive delivery targets. The client keeps
+  // replies durable until session-end, including the push/teardown window.
+  if (ephemeralScheduledRun || reconnect) metadata.antigravityEphemeral = ephemeralScheduledRun;
   // Keep HAPPY_SCHEDULED_PERMISSION_MODE in process.env (matching runClaude/runCodex) so startHappyServer's MCP guard stays active.
   const initialScheduledPermission = opts.agentName === 'antigravity'
     ? scheduledLaunchPermission('antigravity')
@@ -1181,7 +1184,7 @@ export async function runAcp(opts: {
   // Drop any permission requests left in agent state from a previous CLI
   // process that died while a tool prompt was open — see the matching
   // call in claudeRemoteLauncher for the full rationale.
-  permissionHandler.reset('Previous CLI process exited before responding');
+  if (!reconnect) permissionHandler.reset('Previous CLI process exited before responding');
   const messageQueue = new MessageQueue2<AcpSwitchMode>((mode) => hashObject(mode));
   let currentPermissionMode: string | undefined = readOnlyLocked || (reconnect && !antigravityFullAccess)
     ? 'default'
@@ -2120,8 +2123,8 @@ export async function runAcp(opts: {
     getCurrentSession: () => session,
     // A restored archived snapshot can be echoed by the server during
     // session/load. Never swallow a subsequent user archive after readiness.
-    isSuppressed: () => delegationRetiring || (reconnectPending && reconnect?.metadata.lifecycleState === 'archived'
-      && session.getMetadata()?.lifecycleState === 'archived'),
+    isSuppressed: () => delegationRetiring || (reconnectPending && !!reconnect
+      && sameAntigravityArchive(reconnect.metadata, session.getMetadata())),
     onArchived: () => {
       logger.debug(`[${opts.agentName}] Session archived from web/mobile, shutting down...`);
       void requestSessionArchive('Archived from app');
@@ -2180,12 +2183,12 @@ export async function runAcp(opts: {
         if (response) {
           const synced = await session.updateMetadataAndVerify(current => {
             if (reconnect) {
-              try { assertAntigravityBinding(reconnect.metadata, current, settings.machineId!); }
+              try { assertAntigravityBinding(reconnect.metadata, current, settings.machineId!, sameAntigravityArchive(reconnect.metadata, current)); }
               catch { return current; }
             }
             if (current.hostPid !== (reconnect?.metadata.hostPid ?? process.pid)
-              || current.lifecycleState === 'archiveRequested'
-              || (current.lifecycleState === 'archived' && reconnect?.metadata.lifecycleState !== 'archived')
+              || ((current.lifecycleState === 'archiveRequested' || current.lifecycleState === 'archived')
+                && (!reconnect || !sameAntigravityArchive(reconnect.metadata, current)))
               || (current.antigravitySessionId && current.antigravitySessionId !== started.resumableSessionId)) return current;
             return {
               ...current, ...metadata,
@@ -2245,6 +2248,8 @@ export async function runAcp(opts: {
       throw error;
     }
     if (reconnectPending) {
+      // Only the winner of the metadata compare-and-swap owns shared approvals.
+      permissionHandler.reset('Previous CLI process exited before responding');
       reconnectPending = false;
       session.keepAlive(thinking, 'remote');
     }
@@ -2629,7 +2634,7 @@ export async function runAcp(opts: {
     reconnectionHandle?.cancel();
 
     try {
-      permissionHandler.reset();
+      if (!reconnectPending) permissionHandler.reset();
     } catch (error) {
       logger.debug(`[${opts.agentName}] Failed to reset permission handler:`, error);
     }

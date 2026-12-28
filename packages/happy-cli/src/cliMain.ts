@@ -413,8 +413,9 @@ Conversation history is preserved on the server, but in-flight tool calls are in
       }
 
       const resolved = resolveAcpAgentConfig(acpArgs);
+      if (resolved.resumeSessionId && startedBy !== 'daemon') throw new Error('Use happy resume <session-id> to restore Antigravity');
       const { credentials, startupLifecycle } = await traceWorkerAuthentication(authAndSetupMachineIfNeeded);
-      await ensureDaemonRunning()
+      await ensureDaemonRunning({ startedBy })
 
       await runAcp({
         credentials,

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Metadata } from '@/api/types';
 import { resolveAcpAgentConfig } from '@/agent/acp/acpAgentConfig';
 import { buildResumeLaunch } from './handleResumeCommand';
-import { assertAntigravityBinding, sessionReconnectEnvironment, takeAntigravityReconnect } from './antigravityResume';
+import { assertAntigravityBinding, sameAntigravityArchive, sessionReconnectEnvironment, takeAntigravityReconnect } from './antigravityResume';
 
 const nativeId = '153e54cb-2218-472d-bc49-c8ac0a1bfc45';
 const metadata = { flavor: 'antigravity', antigravitySessionId: nativeId, machineId: 'mac', path: '/work',
@@ -40,6 +40,17 @@ describe('Antigravity native reconnect', () => {
         expect(() => takeAntigravityReconnect('antigravity', nativeId, env)).toThrow();
         expect(env).toEqual({});
     });
+    it.each(['archived', 'archiveRequested'])('only restores the exact user-selected %s snapshot', lifecycleState => {
+        const archived = { ...metadata, lifecycleState, lifecycleStateSince: 10 };
+        const env = sessionReconnectEnvironment('paws', archived, encryption);
+        expect(() => assertAntigravityBinding(metadata, archived, 'mac')).toThrow();
+        expect(() => takeAntigravityReconnect('antigravity', nativeId, { ...env })).toThrow();
+        expect(() => takeAntigravityReconnect('antigravity', nativeId, { ...env, HAPPY_RECONNECT_RESTORE_VERSION: '2' })).toThrow();
+        const restored = takeAntigravityReconnect('antigravity', nativeId, { ...env, HAPPY_RECONNECT_RESTORE_VERSION: '3' });
+        expect(sameAntigravityArchive(archived, restored?.metadata)).toBe(true);
+        expect(sameAntigravityArchive(archived, { ...archived, lifecycleStateSince: 11 })).toBe(false);
+    });
+
     it('never treats a partial resume as permission to start a fresh session', () => {
         expect(() => takeAntigravityReconnect('antigravity', nativeId, {})).toThrow();
         expect(() => takeAntigravityReconnect('antigravity', undefined, sessionReconnectEnvironment('paws', metadata, encryption))).toThrow();

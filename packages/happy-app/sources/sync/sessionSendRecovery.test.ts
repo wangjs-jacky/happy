@@ -128,7 +128,8 @@ describe('Antigravity wake before delivery', () => {
         }
         const legacy = offline();
         delete legacy.metadata!.antigravitySessionId;
-        await recovery.ensure(legacy, owner, resume, machine);
+        await expect(recovery.ensure(legacy, owner, resume, machine)).rejects.toThrow('unavailable');
+        await recovery.ensure({ ...legacy, seq: 0, agentState: null }, owner, resume, machine);
         for (const patch of [{ antigravitySessionId: 'local-id' },
             { lifecycleState: 'archived' }, { lifecycleState: 'archiveRequested' }, { codexThreadId: 'foreign' }, { hostPid: undefined }]) {
             const value = offline();

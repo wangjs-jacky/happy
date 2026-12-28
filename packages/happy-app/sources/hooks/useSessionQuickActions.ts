@@ -276,7 +276,7 @@ export function useSessionQuickActions(
         sessionManagement.togglePinned(rootId);
     }, [rootId, sessionManagement]);
 
-    const resumeOriginalSession = React.useCallback(async (actionRootId = rootId) => {
+    const resumeOriginalSession = React.useCallback(async (actionRootId = rootId, restoreMetadataVersion?: number) => {
         // Restore awaits metadata and refresh first. Another device may have
         // reconnected the worker during that time; never restart it using the
         // availability captured when the action was rendered.
@@ -294,6 +294,7 @@ export function useSessionQuickActions(
             machineId: currentMachineId,
             sessionId: currentSession.id,
             agent: currentSession.metadata?.flavor ?? 'claude',
+            ...(restoreMetadataVersion !== undefined ? { restoreMetadataVersion } : {}),
             codexMagpieConnection: currentSession.metadata?.codexMagpieConnection,
             model: modeMeta.model ?? undefined,
             permissionMode: modeMeta.permissionMode,
@@ -388,8 +389,10 @@ export function useSessionQuickActions(
         const currentMachineId = current.metadata?.machineId ?? '';
         const connected = current.presence === 'online' && !isArchivedLifecycleState(current.metadata?.lifecycleState);
         const availability = getResumeAvailability(current, storage.getState().machines[currentMachineId], connected);
+        const nativeRestore = (resumeAtStart || availability.canResume) && current.metadata?.flavor === 'antigravity'
+            && isArchivedLifecycleState(current.metadata.lifecycleState);
         if (resumeAtStart || availability.canResume) {
-            await resumeOriginalSession(authority.root.id);
+            await resumeOriginalSession(authority.root.id, nativeRestore ? current.metadataVersion : undefined);
         }
         // Resume refreshes the worker metadata. Do not write the object from
         // the archived render back over its new PID, capabilities or cursor.
@@ -400,7 +403,7 @@ export function useSessionQuickActions(
                 try {
                     const latest = storage.getState().sessions[member.id];
                     if (!latest) throw new Error(t('errors.sessionDeleted'));
-                    await sessionRestoreMetadata(latest);
+                    if (!nativeRestore || member.id !== current.id) await sessionRestoreMetadata(latest);
                     completedIds.push(member.id);
                 } catch (error) {
                     const message = error instanceof Error ? error.message : t('errors.unknownError');
@@ -409,7 +412,7 @@ export function useSessionQuickActions(
                     throw new HappyError(message, false);
                 }
             }
-        } else {
+        } else if (!nativeRestore) {
             const currentSession = requireExecutionSession(authority.root.id);
             await sessionRestoreMetadata(currentSession);
         }

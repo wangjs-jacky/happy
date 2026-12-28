@@ -11,9 +11,13 @@ export class SessionSendRecovery {
         const turn = session?.agentState?.turnStatus;
         if (!session || !metadata) return;
         if (metadata.flavor === 'antigravity') {
-            // A first input can precede publication of the native handle. Leave
-            // legacy/startup delivery alone. Only a bound worker can be woken.
-            if (metadata.antigravitySessionId === undefined || session.active !== false || session.presence === 'online') return;
+            if (metadata.antigravityEphemeral && (session.active !== false || session.presence === 'online')) {
+                throw new Error('session-recovery-unavailable');
+            }
+            if (session.active !== false || session.presence === 'online') return;
+            // The very first input can precede publication of the native handle.
+            // A disconnected conversation with history cannot accept a direct reply.
+            if (metadata.antigravitySessionId === undefined && session.seq === 0 && !session.agentState?.turnStatus) return;
             if (!canWakeAntigravity(session, machine)) throw new Error('session-recovery-unavailable');
         } else {
             if (metadata.flavor !== 'codex' || !metadata.codexAccountProfileId

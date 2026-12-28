@@ -5,14 +5,24 @@ import type { Metadata, Session } from '@/api/types';
 import type { SessionEncryptionData } from '@/daemon/types';
 import { scheduledLaunchPermission, SCHEDULED_PERMISSION_ENV } from '@/daemon/scheduledTasks/permissions';
 
-export function assertAntigravityBinding(saved: Metadata, current: Metadata | undefined, machineId: string): void {
+export function isAntigravityArchive(metadata: Metadata): boolean {
+    return metadata.lifecycleState === 'archiveRequested' || metadata.lifecycleState === 'archived';
+}
+
+/** Only the exact archive snapshot selected by Restore may be reopened. */
+export function sameAntigravityArchive(saved: Metadata, current: Metadata | null | undefined): boolean {
+    return !!current && isAntigravityArchive(saved) && saved.lifecycleState === current.lifecycleState
+        && saved.lifecycleStateSince === current.lifecycleStateSince;
+}
+
+export function assertAntigravityBinding(saved: Metadata, current: Metadata | undefined, machineId: string, allowRestore = false): void {
     if (!canResumeAntigravity(saved) || !canResumeAntigravity(current)
         || saved.machineId !== machineId || current.machineId !== machineId
         || !current.path || current.path !== saved.path || current.antigravitySessionId !== saved.antigravitySessionId
         || current.antigravityScheduledPermission !== saved.antigravityScheduledPermission
         || current.portableContextBoundary?.id !== saved.portableContextBoundary?.id
         || current.conversationSwitch || current.conversationDeletePlan
-        || current.lifecycleState === 'archiveRequested') {
+        || (isAntigravityArchive(current) && !allowRestore)) {
         throw new Error('Cannot verify the original Antigravity session on this machine.');
     }
 }
@@ -53,6 +63,9 @@ export function takeAntigravityReconnect(agent: string, resumeId: string | undef
     try { metadata = JSON.parse(reconnect.HAPPY_RECONNECT_METADATA_JSON ?? ''); }
     catch { throw invalid; }
     if (!canResumeAntigravity(metadata) || metadata.antigravitySessionId !== resumeId) throw invalid;
+    const restoreVersion = reconnect.HAPPY_RECONNECT_RESTORE_VERSION;
+    if (isAntigravityArchive(metadata) !== (restoreVersion !== undefined)
+        || (restoreVersion !== undefined && version(restoreVersion) !== version(reconnect.HAPPY_RECONNECT_METADATA_VERSION))) throw invalid;
     const session: Session = {
         id, metadata, encryptionKey, encryptionVariant: variant, agentState: null,
         seq: version(reconnect.HAPPY_RECONNECT_SEQ),

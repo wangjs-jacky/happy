@@ -457,6 +457,7 @@ export type Metadata = {
   currentOperatingModeCode?: string,
   acpPermissionMode?: 'default' | 'bypassPermissions',
   antigravitySessionId?: string,
+  antigravityEphemeral?: boolean,
   antigravityScheduledPermission?: 'read-only' | 'default' | 'yolo',
   thoughtLevels?: Array<{ code: string; value: string; description?: string | null }>,
   currentThoughtLevelCode?: string,

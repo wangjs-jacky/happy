@@ -208,6 +208,19 @@ describe('restoring archived sessions', () => {
         expect(mocks.success).toHaveBeenCalledOnce();
     });
 
+    it.each(['archiveRequested', 'archived'])('binds explicit Antigravity restore to the exact %s snapshot', async lifecycleState => {
+        mocks.antigravityResume = 1;
+        const target = { ...session, active: false, metadata: { machineId: 'machine-1', hostPid: 1234, path: '/project',
+            flavor: 'antigravity', antigravitySessionId: '11437e01-a249-44aa-8b99-2c351f042379',
+            lifecycleState, lifecycleStateSince: 123 } } as Session;
+        mocks.latestSession = target;
+        mount(target);
+        await restore();
+        expect(mocks.resume).toHaveBeenCalledWith(expect.objectContaining({ restoreMetadataVersion: 4 }));
+        expect(mocks.restore).not.toHaveBeenCalled();
+        expect(mocks.success).toHaveBeenCalledOnce();
+    });
+
     it('reports resume failure so an unarchived but disconnected chat is not presented as ready', async () => {
         mocks.resume.mockResolvedValue({ type: 'error', errorMessage: 'Original thread unavailable' });
         mount();

@@ -7,7 +7,7 @@ import { withSessionActivityDismissed } from './sessionActivityDismiss';
 import { resolveConversationRootSessionId } from './conversationSession';
 import { observeRoleConfigurationRealtimeMessage, observeRoleConfigurationSavedMessages } from './roleConfigurationSavedMessages';
 import { isAgyConfigPending } from './agyConfigPending';
-import { isTaskPermissionModeSelectable, normalizeTaskPermissionMode } from '@/utils/taskPermissionModes';
+import { isTaskPermissionModeSelectable, normalizeTaskPermissionMode, scheduledAntigravityLimit } from '@/utils/taskPermissionModes';
 import { createScheduledTasksController } from './scheduledTasks';
 import { resolveComposerReferences, resolveExplicitComposerReferences, parseComposerDraft, composerReferenceDisplay, buildComposerReferenceExcerpt, type ComposerReference } from './composerReferences';
 import { getUserMessageDisplayText } from '@/components/messageDisplayText';
@@ -2535,6 +2535,7 @@ class Sync {
         const originalSessionEncryption = originalEncryptionOwner.getSessionEncryption(sessionId);
         const originalDeletion = this.sessionDeletionMutationGenerations.get(sessionId) ?? 0;
         const originalSession = storage.getState().sessions[sessionId];
+        const originalBinding = originalSession?.metadata?.flavor === 'antigravity' ? { ...originalSession.metadata } : undefined;
         if (!originalSession || !originalSessionEncryption) throw new Error('local-message-session-unavailable');
         const assertSendOwner = () => {
             if (this.encryption !== originalEncryptionOwner || !accountRuntimeCurrent()
@@ -2565,27 +2566,30 @@ class Sync {
         if (isRetiredSession(storage.getState().sessions[sessionId] ?? {})) throw new Error('personal-agent-retired');
         const permissionSession = storage.getState().sessions[sessionId];
         const rawPermissionMode = options?.modeMeta ?? resolveMessageModeMeta(permissionSession, storage.getState().settings);
+        const limit = scheduledAntigravityLimit(permissionSession.metadata);
         const permissionMode = {
             ...rawPermissionMode,
-            permissionMode: normalizeTaskPermissionMode(permissionSession.metadata?.flavor, rawPermissionMode.permissionMode),
+            permissionMode: limit ?? normalizeTaskPermissionMode(permissionSession.metadata?.flavor, rawPermissionMode.permissionMode),
         };
-        if (!isTaskPermissionModeSelectable(permissionSession.metadata?.flavor, permissionMode.permissionMode)) throw new Error(t('agentInput.taskPermission.chooseSupported'));
+        if (!limit && !isTaskPermissionModeSelectable(permissionSession.metadata?.flavor, permissionMode.permissionMode)) throw new Error(t('agentInput.taskPermission.chooseSupported'));
         const userSentAt = Date.now();
         options = { ...options, modeMeta: permissionMode, userSentAt };
         const recoveryOwner = this.encryption;
         const deliverySession = storage.getState().sessions[sessionId];
-        if (originalSession.metadata?.antigravitySessionId && (originalSession.metadata.antigravitySessionId !== deliverySession.metadata?.antigravitySessionId
-            || originalSession.metadata.machineId !== deliverySession.metadata.machineId || originalSession.metadata.path !== deliverySession.metadata.path)) {
+        if (originalBinding && (deliverySession.metadata?.flavor !== 'antigravity'
+            || (originalBinding.antigravitySessionId !== undefined && originalBinding.antigravitySessionId !== deliverySession.metadata.antigravitySessionId)
+            || originalBinding.machineId !== deliverySession.metadata.machineId || originalBinding.path !== deliverySession.metadata.path)) {
             throw new Error('local-message-session-unavailable');
         }
+        const binding = deliverySession?.metadata?.flavor === 'antigravity' ? { ...deliverySession.metadata } : undefined;
         const recoveryIsCurrent = () => {
             if (this.encryption !== recoveryOwner || !accountRuntimeCurrent() || options?.isCurrent?.() === false) return false;
-            if (deliverySession?.metadata?.flavor === 'antigravity') {
+            if (binding) {
                 const current = storage.getState().sessions[sessionId]?.metadata;
-                if (current?.flavor !== 'antigravity' || current.machineId !== deliverySession.metadata.machineId
-                    || (deliverySession.metadata.antigravitySessionId !== undefined
-                        && current.antigravitySessionId !== deliverySession.metadata.antigravitySessionId)
-                    || current.path !== deliverySession.metadata.path || isArchivedLifecycleState(current.lifecycleState)) return false;
+                if (current?.flavor !== 'antigravity' || current.machineId !== binding.machineId
+                    || (binding.antigravitySessionId !== undefined && current.antigravitySessionId !== binding.antigravitySessionId)
+                    || current.antigravityScheduledPermission !== binding.antigravityScheduledPermission
+                    || current.path !== binding.path || isArchivedLifecycleState(current.lifecycleState)) return false;
             }
             try {
                 assertSendOwner();
@@ -2620,11 +2624,11 @@ class Sync {
         }
         const snapshots = { session: storage.getState().sessions[sessionId], settings: storage.getState().settings };
         if (!snapshots.session?.metadata?.continuationContext || !snapshots.session.metadata.continuationOfSessionId) {
-            return this.sendMessageWithContext(sessionId, text, options, snapshots);
+            return this.sendMessageWithContext(sessionId, text, binding ? { ...options, isCurrent: recoveryIsCurrent } : options, snapshots);
         }
         const encryptionOwner = this.encryption;
         const encryption = encryptionOwner.getSessionEncryption(sessionId);
-        const isCurrent = () => accountRuntimeCurrent() && (options?.isCurrent?.() ?? true)
+        const isCurrent = () => (binding ? recoveryIsCurrent() : accountRuntimeCurrent() && (options?.isCurrent?.() ?? true))
             && this.encryption === encryptionOwner && encryptionOwner.getSessionEncryption(sessionId) === encryption
             && !!storage.getState().sessions[sessionId];
         let lock = this.continuationSendLocks.get(sessionId);
@@ -2840,11 +2844,12 @@ class Sync {
         const stagedMessages: NormalizedMessage[] = [];
 
         const rawModeMeta = options?.modeMeta ?? resolveMessageModeMeta(modeSessionSnapshot ?? session, modeSettingsSnapshot);
+        const limit = scheduledAntigravityLimit((modeSessionSnapshot ?? session).metadata);
         const modeMeta = {
             ...rawModeMeta,
-            permissionMode: normalizeTaskPermissionMode((modeSessionSnapshot ?? session).metadata?.flavor, rawModeMeta.permissionMode),
+            permissionMode: limit ?? normalizeTaskPermissionMode((modeSessionSnapshot ?? session).metadata?.flavor, rawModeMeta.permissionMode),
         };
-        if (!isTaskPermissionModeSelectable((modeSessionSnapshot ?? session).metadata?.flavor, modeMeta.permissionMode)) throw new Error(t('agentInput.taskPermission.chooseSupported'));
+        if (!limit && !isTaskPermissionModeSelectable((modeSessionSnapshot ?? session).metadata?.flavor, modeMeta.permissionMode)) throw new Error(t('agentInput.taskPermission.chooseSupported'));
         const { editedFromMessageId, source = 'chat', attachments } = options ?? {};
         let displayText = options?.displayText;
         let annotationReview = options?.annotationReview;
@@ -3096,7 +3101,7 @@ class Sync {
             const destination = (target: Session) => JSON.stringify([
                 target.seq, target.active, target.metadata?.machineId, target.metadata?.hostPid,
                 target.metadata?.flavor, target.metadata?.path, target.metadata?.codexThreadId,
-                target.metadata?.codexAccountProfileId, target.metadata?.claudeSessionId,
+                target.metadata?.codexAccountProfileId, target.metadata?.claudeSessionId, target.metadata?.antigravitySessionId,
                 resolveMessageModeMeta(target, storage.getState().settings),
             ]);
             const baseline = destination(storage.getState().sessions[sessionId]);
@@ -5453,7 +5458,7 @@ class Sync {
                 m.codexAccountProfileId, m.codexAccountCredentialVersion, m.lifecycleState,
                 m.conversationRootSessionId, m.conversationActiveSessionId, m.sideChat, m.parentSessionId,
                 m.portableContextBoundary, m.portableContext, m.continuationOfSessionId, m.continuationContext,
-                m.acpPermissionMode, target.agentState?.turnStatus?.turnId,
+                m.acpPermissionMode, m.antigravityScheduledPermission, target.agentState?.turnStatus?.turnId,
                 // The worker publishes its catalog before its first ready event.
                 // The draft's explicit choices are already sealed in the ciphertext.
                 startup ? [target.permissionMode, target.modelMode, target.effortLevel, target.fastMode]

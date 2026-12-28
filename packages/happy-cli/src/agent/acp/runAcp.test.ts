@@ -2910,7 +2910,10 @@ describe('runAcp', () => {
       mocks.mockSession.updateMetadataAndVerify.mockResolvedValueOnce(false);
     }
     try {
+      const requests = { winningWorker: { tool: 'read', createdAt: Date.now() } };
+      mocks.mockSession.updateAgentState(() => ({ requests }));
       await expect(reconnectAntigravity()).rejects.toThrow(/Antigravity/);
+      expect(mocks.getAgentState().requests).toEqual(requests);
       expect(mocks.mockGetOrCreateSession).not.toHaveBeenCalled();
       expect(mocks.mockSession.processorReady).not.toHaveBeenCalled();
       expect(mocks.mockSession.keepAlive).not.toHaveBeenCalled();

@@ -51,6 +51,24 @@ describe('archive behavior of the wired message staging runtime', () => {
         messageStagingQueue.clear();
     });
 
+    it('holds replies while the one-shot worker is finishing its push and dispatches once after exit', async () => {
+        mocks.state.sessions.app = { id: 'app', active: true, presence: 'online',
+            metadata: { flavor: 'antigravity', machineId: 'mac', path: '/work', hostPid: 1234,
+                antigravityEphemeral: true, antigravitySessionId: '0ac32ea2-cb71-447a-816b-c6c01670aa19', lifecycleState: 'running' },
+            agentState: { turnStatus: { turnId: 'quiz', status: 'completed', updatedAt: 10 } },
+        };
+        mocks.state.machines = { mac: { id: 'mac', active: true, metadata: { antigravityResume: 1 } } };
+        await stageSessionMessage('app', 'answer during shutdown');
+        messageStagingQueue.refresh();
+        expect(messageStagingQueue.getSnapshot().messages).toHaveLength(1);
+        expect(mocks.send).not.toHaveBeenCalled();
+        Object.assign(mocks.state.sessions.app, { active: false, presence: 10 });
+        messageStagingQueue.refresh();
+        messageStagingQueue.refresh();
+        await vi.waitFor(() => expect(messageStagingQueue.getSnapshot().messages).toHaveLength(0));
+        expect(mocks.send).toHaveBeenCalledTimes(1);
+    });
+
     it('wakes a stopped scheduled Antigravity session only on delivery to its upgraded original machine', async () => {
         mocks.state.sessions.app = { id: 'app', active: false, presence: 10,
             metadata: { flavor: 'antigravity', machineId: 'mac', path: '/work', hostPid: 1234,
