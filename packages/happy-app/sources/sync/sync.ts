@@ -27,7 +27,7 @@ import type { HistoryViewportReader, HistoryViewportRange } from './historyWindo
 import Constants from 'expo-constants';
 import { refreshNativeUpdateStatus } from './nativeUpdate';
 import type { PluginCatalogResponse } from '@slopus/happy-wire';
-import { SessionStreamEnvelopeSchema, ConversationWriteGuardSchema, type ConversationWriteGuard } from '@slopus/happy-wire';
+import { SessionStreamEnvelopeSchema, ConversationWriteGuardSchema, isSilentNoopScheduledReply, type ConversationWriteGuard } from '@slopus/happy-wire';
 import {
     activateSecondarySessionTextStream,
     clearSecondarySessionTextStreams,
@@ -585,6 +585,7 @@ class Sync {
     private localHistory: LocalHistory | null = null;
     private historyPrefetch = new SessionHistoryPrefetch();
     private historyWindows = new Map<string, HistoryWindow>();
+    private liveTurnSilentNoop = new Map<string, boolean>();
     private liveHistoryStarts = new Map<string, () => number | undefined>();
     public registerLiveHistoryStart = (id: string, read: () => number | undefined) => {
         this.liveHistoryStarts.set(id, read);
@@ -872,6 +873,7 @@ class Sync {
         this.localHistory = Platform.OS === 'web' && this.sessionWarmCacheAccountKey
             ? await openLocalHistory(this.sessionWarmCacheAccountKey) : null;
         this.historyWindows.clear();
+        this.liveTurnSilentNoop.clear();
         this.historyReplayCache.clear();
         this.historyWireProvenance.clear();
         this.memoryReadingStates.clear();
@@ -978,6 +980,7 @@ class Sync {
         this.localHistory = null;
         for (const id of [...this.historyWindows.keys()]) this.releaseSessionMessageCache(id);
         this.historyWindows.clear();
+        this.liveTurnSilentNoop.clear();
         this.historyReplayCache.clear();
         this.historyWireProvenance.clear();
         this.memoryReadingStates.clear();
@@ -6428,6 +6431,43 @@ class Sync {
                         console.log(`🔄 [Sync] Updating thinking state: isTaskComplete=${isTaskComplete}, isTaskStarted=${isTaskStarted}`);
                     }
                     const session = storage.getState().sessions[updateData.body.sid];
+                    // Observe strictly realtime bot milestones & silent-noop turns BEFORE visibility/cache projection gates
+                    // so unopened or cache-evicted Bot sessions still get exact unread badges and history replay never false-fires.
+                    const sid = updateData.body.sid;
+                    if (!isSubagentEvent && isTaskStarted) {
+                        this.liveTurnSilentNoop.delete(sid);
+                        storage.getState().setSessionSuppressNextIdleUnread(sid, false);
+                    }
+                    if (!isSubagentEvent && (sessionEventType === 'file' || sessionEventType === 'interactive-preview' || sessionEventType === 'html-render')) {
+                        this.liveTurnSilentNoop.set(sid, false);
+                        storage.getState().setSessionSuppressNextIdleUnread(sid, false);
+                    }
+                    if (lastMessage?.role === 'agent') {
+                        if (lastMessage.meta?.botMilestone) {
+                            if (lastMessage.meta.botMilestone.notify !== false) {
+                                storage.getState().markRealtimeBotMilestoneUnread(sid);
+                            }
+                        } else if (!lastMessage.isSidechain) {
+                            for (const block of lastMessage.content) {
+                                if (block.type === 'text' && block.text.trim()) {
+                                    if (isSilentNoopScheduledReply(block.text)) {
+                                        if (this.liveTurnSilentNoop.get(sid) !== false) {
+                                            this.liveTurnSilentNoop.set(sid, true);
+                                            storage.getState().setSessionSuppressNextIdleUnread(sid, true);
+                                        }
+                                    } else {
+                                        this.liveTurnSilentNoop.set(sid, false);
+                                        storage.getState().setSessionSuppressNextIdleUnread(sid, false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!isSubagentEvent && isTaskComplete) {
+                        const completedSilentNoop = this.liveTurnSilentNoop.get(sid) === true;
+                        storage.getState().setSessionSuppressNextIdleUnread(sid, completedSilentNoop);
+                        this.liveTurnSilentNoop.delete(sid);
+                    }
                     if (session) {
                         const times = this.observeSessionActivity(session.id,
                             getConversationMessageTime(decrypted, lastMessage),
