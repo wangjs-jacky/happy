@@ -1151,6 +1151,55 @@ describe('SessionConfigPanel composer layout', () => {
         expect(renderer.root.findAllByProps({ testID: 'session-config-picker-path' })).toHaveLength(0);
     });
 
+    it.each(['android', 'ios'] as const)('hides the static full-access permission badge from the %s composer bar while keeping full-access default', async (platform) => {
+        (Platform as { OS: string }).OS = platform;
+        mocks.viewport.width = 390;
+        const ref = React.createRef<any>();
+        let capturedLeading: React.ReactNode = 'unset';
+        let capturedTrailing: React.ReactNode = null;
+        await act(async () => {
+            renderer = TestRenderer.create(
+                <SessionConfigPanel
+                    ref={ref}
+                    layout="composer"
+                    collapsible={false}
+                    renderComposer={({ leading, trailing, below }) => {
+                        capturedLeading = leading;
+                        capturedTrailing = trailing;
+                        return <>{leading}{trailing}{below}</>;
+                    }}
+                />,
+            );
+            await Promise.resolve();
+        });
+        expect(capturedLeading).toBeNull();
+        expect(capturedTrailing).toBeTruthy();
+        expect(renderer.root.findAllByProps({ testID: 'session-composer-permission-selector' })).toHaveLength(0);
+        expect(renderer.root.findByProps({ testID: 'session-composer-mode-trigger' })).toBeTruthy();
+        expect(ref.current.getSelection().permissionKey).toBe('yolo');
+    });
+
+    it('keeps the composer permission selector on web', async () => {
+        (Platform as { OS: string }).OS = 'web';
+        mocks.viewport.width = 1024;
+        let capturedLeading: React.ReactNode = null;
+        await act(async () => {
+            renderer = TestRenderer.create(
+                <SessionConfigPanel
+                    layout="composer"
+                    collapsible={false}
+                    renderComposer={({ leading, trailing, below }) => {
+                        capturedLeading = leading;
+                        return <>{leading}{trailing}{below}</>;
+                    }}
+                />,
+            );
+            await Promise.resolve();
+        });
+        expect(capturedLeading).toBeTruthy();
+        expect(renderer.root.findByProps({ testID: 'session-composer-permission-selector' })).toBeTruthy();
+    });
+
 
     it.each(['web', 'android'])('selects an external project from the location picker on %s', async (platform) => {
         (Platform as { OS: string }).OS = platform;
@@ -1521,6 +1570,65 @@ describe('SessionConfigPanel composer layout', () => {
         };
         expect(resolveRowStyle({ pressed: false, hovered: false }).backgroundColor).toBe(appThemes.ginghamDark.colors.surfaceSelected);
         expect(resolveRowStyle({ pressed: true, hovered: false }).backgroundColor).toBe(appThemes.ginghamDark.colors.surfacePressed);
+    });
+
+    it('scopes live model catalogs to lockedWorkspace, omits below controls, and never mutates global /new machine/path/worktree state', async () => {
+        mocks.discoverCodex = true;
+        mocks.readCodexModels.mockResolvedValue({
+            source: 'codex-native',
+            observedAt: 1700000010000,
+            models: [{
+                code: 'gpt-6.3-astra',
+                value: 'GPT-6.3 Astra',
+                isDefault: true,
+                supportedEffortLevels: ['low', 'high'],
+            }],
+        });
+        mocks.draftStore.setState({
+            selectedMachineId: 'mac',
+            selectedPath: '/Users/test/original-home-repo',
+            worktreeKey: '/Users/test/original-wt',
+            sessionType: 'worktree',
+            agentType: 'codex',
+            modelMode: 'default',
+            modelSelection: undefined,
+            effortSelection: undefined,
+        });
+        mocks.setPath.mockClear();
+        mocks.setWorktreeKey.mockClear();
+        mocks.setSessionType.mockClear();
+        mocks.readCodexModels.mockClear();
+
+        let capturedBelow: any = 'not-rendered';
+        const ref = React.createRef<any>();
+        await act(async () => {
+            renderer = TestRenderer.create(
+                <SessionConfigPanel
+                    ref={ref}
+                    layout="composer"
+                    collapsible={false}
+                    lockedWorkspace={{ machineId: 'mac', directory: '/Users/test/goals/visual-ops' }}
+                    renderComposer={controls => {
+                        capturedBelow = controls.below;
+                        return React.createElement('View', { testID: 'locked-composer-host' }, controls.leading, controls.trailing);
+                    }}
+                />,
+            );
+            await Promise.resolve();
+        });
+
+        expect(capturedBelow).toBeNull();
+        expect(mocks.readCodexModels).toHaveBeenCalledWith('mac', '/Users/test/goals/visual-ops', { expectedCodexAccountProfileId: null });
+        expect(ref.current.getSelection()).toMatchObject({
+            modelKey: 'gpt-6.3-astra',
+            worktreeKey: '__none__',
+        });
+        // Must NEVER overwrite global /new machine/path/worktree preferences!
+        expect(mocks.draftStore.getState().selectedMachineId).toBe('mac');
+        expect(mocks.draftStore.getState().selectedPath).toBe('/Users/test/original-home-repo');
+        expect(mocks.setPath).not.toHaveBeenCalled();
+        expect(mocks.setWorktreeKey).not.toHaveBeenCalled();
+        expect(mocks.setSessionType).not.toHaveBeenCalled();
     });
 
     it('immediately drops stale worktree selection when selectedPath transitions externally to No project', async () => {
