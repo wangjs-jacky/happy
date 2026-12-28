@@ -57,6 +57,28 @@ describe('sessionAutoResume wire contracts', () => {
         }).success).toBe(false);
     });
 
+    it.each([
+        ['Model change was not confirmed: FetchAvailableModels: net/http: TLS handshake timeout', 'stall-timeout'],
+        ['Model change failed: ' + 'x'.repeat(350) + ' ETIMEDOUT', 'stall-timeout'],
+        ['Failed to confirm reasoning effort: read ECONNRESET', 'network-reset'],
+        ['Model change failed: EAI_AGAIN', 'network-reset'],
+        ['ACP model catalog unavailable', 'model-catalog-unavailable'],
+    ])('keeps transient model configuration failures retryable (%s)', (message, errorCode) => {
+        const result = classifyAutoResumeError(message);
+        expect(result).toMatchObject({ retryable: true, errorCode });
+        expect(result.reason.length).toBeLessThanOrEqual(320);
+    });
+
+    it.each([
+        ['Unsupported model: network timeout', 'unsupported-model'],
+        ['Model change failed: 403 Forbidden, TLS handshake timeout', 'auth'],
+        ['Model change was not confirmed: quota exceeded, ECONNRESET', 'quota'],
+        ['ACP session reload unsupported', 'session-load-unsupported'],
+        ['ACP load returned a different native session', 'session-load-unsupported'],
+    ])('keeps definitive rejections non-retryable (%s)', (message, errorCode) => {
+        expect(classifyAutoResumeError(message)).toMatchObject({ retryable: false, errorCode });
+    });
+
     it('classifies permanent errors as non-retryable and transient/stall errors as retryable', () => {
         expect(classifyAutoResumeError('HTTP 401 Unauthorized: invalid API key')).toMatchObject({
             retryable: false,

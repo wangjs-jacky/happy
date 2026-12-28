@@ -1,4 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { SESSION_AUTO_RESUME_CONTINUE_PROMPT } from '@slopus/happy-wire';
 
 const mocks = vi.hoisted(() => {
   const sessionHandlers = new Map<string, (params: any) => Promise<any> | any>();
@@ -62,6 +66,7 @@ const mocks = vi.hoisted(() => {
   };
 
   const backendState = {
+    nativeBackend: null as (new (args: any) => any) | null,
     listeners: [] as Array<(message: any) => void>,
     prompts: [] as Array<{ sessionId: string; prompt: string; rawPrompt: string; images?: unknown[] }>,
     configResponse: null as null | ((id: string, value: string) => any),
@@ -193,6 +198,7 @@ vi.mock('./AcpBackend', async (importOriginal) => ({
   ...await importOriginal<typeof import('./AcpBackend')>(),
   AcpBackend: class MockAcpBackend {
     constructor(args: any) {
+      if (mocks.backendState.nativeBackend) return new mocks.backendState.nativeBackend(args);
       mocks.backendState.constructorArgs = args;
     }
 
@@ -323,6 +329,7 @@ describe('runAcp', () => {
     mocks.setUserMessageHandler(null);
     mocks.setKillHandler(null);
     mocks.backendState.listeners = [];
+    mocks.backendState.nativeBackend = null;
     mocks.backendState.prompts = [];
     mocks.backendState.setConfigOptionCalls = [];
     mocks.backendState.configResponse = null;
@@ -582,6 +589,159 @@ describe('runAcp', () => {
   const startImages = (agentName: 'opencode' | 'antigravity' = 'opencode') => runAcp({
     credentials: { token: 'token', encryption: { type: 'legacy', secret: new Uint8Array(32) } },
     agentName, command: agentName === 'antigravity' ? 'agy' : 'opencode', args: ['acp'],
+  });
+
+  // Use real ACP stdio and a deterministic child in place of agy. Each reload
+  // is a fresh process, so the transcript also checks native session identity.
+  async function withCatalogFailure(scenario: string, test: (requests: () => Promise<any[]>) => Promise<void>) {
+    const dir = await mkdtemp(join(tmpdir(), 'paws-acp-catalog-'));
+    const log = join(dir, 'requests.jsonl');
+    const script = `
+      const fs = require('node:fs');
+      const scenario = ${JSON.stringify(scenario)};
+      const log = ${JSON.stringify(log)};
+      const send = msg => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\\n');
+      const sessionId = 'original-native-id';
+      const update = update => send({ method: 'session/update', params: { sessionId, update } });
+      const select = (id, currentValue, values) => ({ type: 'select', id, name: id, category: id,
+        currentValue, options: values.map(value => ({ value, name: value })) });
+      const mode = select('mode', 'default', ['default']);
+      let model = 'argon', effort = 'medium';
+      const config = () => [mode, select('model', model, ['argon', 'neon']),
+        select('thought_level', effort, model === 'neon' ? ['medium', 'xhigh'] : ['medium'])];
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const { id, method, params } = JSON.parse(line);
+        if (id === undefined) return;
+        fs.appendFileSync(log, JSON.stringify({ method, params }) + '\\n');
+        const count = name => fs.readFileSync(log, 'utf8').trim().split('\\n').filter(row => JSON.parse(row).method === name).length;
+        let result = {};
+        if (method === 'initialize') result = { protocolVersion: 1, agentCapabilities: {
+          loadSession: scenario !== 'unsupported', promptCapabilities: { image: true } } };
+        if (method === 'session/new') result = { sessionId, configOptions: ['switch', 'dropped'].includes(scenario) ? config() : [mode] };
+        if (method === 'session/load') {
+          if (scenario === 'hang') return;
+          if (scenario === 'timeout' && count(method) === 1) {
+            send({ id, error: { code: -32603, message: 'FetchAvailableModels: net/http: TLS handshake timeout' } });
+            return;
+          }
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OLD HISTORY' } });
+          update({ sessionUpdate: 'tool_call', toolCallId: 'old-tool', title: 'OLD TOOL', kind: 'read', status: 'pending' });
+          update({ sessionUpdate: 'current_mode_update', currentModeId: 'default' });
+          result = { configOptions: scenario === 'empty' ? [mode] : config() };
+          if (scenario === 'mismatch') result.sessionId = 'other-session';
+        }
+        if (method === 'session/set_config_option') {
+          if (scenario === 'switch' && count(method) === 1) {
+            send({ id, error: { code: -32603, message: 'TLS handshake timeout' } });
+            return;
+          }
+          if (params.configId === 'model' && scenario !== 'unconfirmed') model = params.value;
+          if (params.configId === 'thought_level') effort = params.value;
+          if (scenario === 'drift' && params.configId === 'thought_level') model = 'argon';
+          result = { configOptions: scenario === 'dropped' && count(method) === 1 ? [mode] : config() };
+        }
+        if (method === 'session/prompt') result = { stopReason: 'end_turn' };
+        send({ id, result });
+      });`;
+    mocks.backendState.nativeBackend = (await vi.importActual<typeof import('./AcpBackend')>('./AcpBackend')).AcpBackend;
+    const run = runAcp({ credentials: { token: 'token', encryption: { type: 'legacy', secret: new Uint8Array(32) } },
+      agentName: 'antigravity', command: process.execPath, args: ['-e', script] });
+    try {
+      await vi.waitFor(() => expect(mocks.mockSession.processorReady).toHaveBeenCalledOnce());
+      await test(async () => (await readFile(log, 'utf8')).trim().split('\n').map(row => JSON.parse(row)));
+    } finally {
+      await mocks.getKillHandler()?.();
+      await run;
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  function daemonRetry() {
+    const end = mocks.mockSession.sendSessionProtocolMessage.mock.calls.map(([e]) => e)
+      .reverse().find(e => e.ev.t === 'turn-end' && e.ev.status === 'failed');
+    return { localId: `auto-resume:${end.turn}:${end.time}`, meta: { sentFrom: 'paws-session-auto-resume' },
+      content: { text: SESSION_AUTO_RESUME_CONTINUE_PROMPT } };
+  }
+
+  it.each([
+    ['timeout', 'stall-timeout', 2, ['neon', 'xhigh']],
+    ['switch', 'stall-timeout', 0, ['neon', 'neon', 'xhigh']],
+    ['dropped', 'model-catalog-unavailable', 1, ['neon', 'neon', 'xhigh']],
+  ] as const)('retries an unsent model configuration failure once with the original images (%s)', async (scenario, errorCode, loads, changes) => {
+    await withCatalogFailure(scenario, async requests => {
+      const send = mocks.getUserMessageHandler()!;
+      mocks.getFileHandler()!(imageEvent('first'));
+      mocks.getFileHandler()!(imageEvent('second'));
+      send({ localId: 'original', content: { text: 'compare the two pictures' }, meta: { model: 'neon', effort: 'xhigh' } });
+      await vi.waitFor(() => expect(mocks.mockNotifyDaemonSessionTurnFailed).toHaveBeenCalledWith(
+        expect.objectContaining({ retryable: true, errorCode })));
+      expect((await requests()).some(r => r.method === 'session/prompt')).toBe(false);
+      const retry = daemonRetry();
+      send({ ...retry, localId: 'auto-resume:stale:123' });
+      send(retry);
+      send(retry);
+      await vi.waitFor(() => expect(mocks.mockNotifyDaemonSessionTurnCompleted).toHaveBeenCalledOnce());
+      const rows = await requests();
+      expect(rows.filter(r => r.method === 'session/new')).toHaveLength(1);
+      expect(rows.filter(r => r.method === 'session/load')).toHaveLength(loads);
+      expect(rows.filter(r => r.method === 'session/set_config_option').map(r => r.params.value)).toEqual(changes);
+      expect(rows.filter(r => r.method.startsWith('session/') && r.method !== 'session/new')
+        .every(r => r.params.sessionId === 'original-native-id')).toBe(true);
+      expect(rows.filter(r => r.method === 'session/prompt').map(r => r.params.prompt)).toEqual([[
+        { type: 'text', text: expect.stringContaining('compare the two pictures') },
+        { type: 'image', data: 'iVBORw==', mimeType: 'image/png' },
+        { type: 'image', data: 'iVBORw==', mimeType: 'image/png' },
+      ]]);
+      expect(mocks.mockSession.downloadAndDecryptAttachment).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(mocks.mockSession.sendSessionProtocolMessage.mock.calls)).not.toContain('OLD');
+      expect(mocks.mockSession.discardUserInputs).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it.each([
+    ['empty', 'neon', 'model-catalog-unavailable', true],
+    ['unsupported', 'neon', 'session-load-unsupported', false],
+    ['mismatch', 'neon', 'session-load-unsupported', false],
+    ['recovered', 'removed', 'unsupported-model', false],
+    ['unconfirmed', 'neon', 'unsupported-model', false],
+    ['drift', 'neon', 'unsupported-model', false],
+  ] as const)('fails closed when catalog reload gives %s', async (scenario, model, errorCode, retryable) => {
+    await withCatalogFailure(scenario, async requests => {
+      mocks.getUserMessageHandler()!({ content: { text: 'original' }, meta: { model, effort: 'xhigh' } });
+      await vi.waitFor(() => expect(mocks.mockNotifyDaemonSessionTurnFailed).toHaveBeenCalledWith(
+        expect.objectContaining({ retryable, errorCode })));
+      const methods = (await requests()).map(r => r.method);
+      expect(methods.filter(m => m === 'session/new')).toHaveLength(1);
+      expect(methods.filter(m => m === 'session/load')).toHaveLength(scenario === 'unsupported' ? 0 : 1);
+      expect(methods).not.toContain('session/prompt');
+    });
+  });
+
+  it.each(['before', 'during'])('skips obsolete input when a user intervenes %s a retry', async when => {
+    await withCatalogFailure('timeout', async requests => {
+      const send = mocks.getUserMessageHandler()!;
+      send({ content: { text: 'obsolete' }, meta: { model: 'neon' } });
+      await vi.waitFor(() => expect(mocks.mockNotifyDaemonSessionTurnFailed).toHaveBeenCalledOnce());
+      const stale = daemonRetry();
+      if (when === 'during') send(stale);
+      send({ content: { text: 'new request' }, meta: { model: 'argon' } });
+      send(stale);
+      await vi.waitFor(() => expect(mocks.mockNotifyDaemonSessionTurnCompleted).toHaveBeenCalledOnce());
+      expect((await requests()).filter(r => r.method === 'session/prompt').map(r => r.params.prompt[0].text))
+        .toEqual([expect.stringContaining('new request')]);
+    });
+  });
+
+  it('cancels a stalled catalog reload without prompting or scheduling another attempt', async () => {
+    await withCatalogFailure('hang', async requests => {
+      mocks.getUserMessageHandler()!({ content: { text: 'stop me' }, meta: { model: 'neon' } });
+      await vi.waitFor(async () => expect((await requests()).some(r => r.method === 'session/load')).toBe(true));
+      await mocks.sessionHandlers.get('abort')!({});
+      await vi.waitFor(() => expect(mocks.mockSession.sendSessionProtocolMessage.mock.calls
+        .some(([e]) => e.ev.t === 'turn-end' && e.ev.status === 'cancelled')).toBe(true));
+      expect(mocks.mockNotifyDaemonSessionTurnFailed).not.toHaveBeenCalled();
+      expect((await requests()).some(r => r.method === 'session/prompt')).toBe(false);
+    });
   });
 
   it.each(['opencode', 'antigravity'] as const)('forwards decrypted images with their owning text despite out-of-order downloads (%s)', async agentName => {
