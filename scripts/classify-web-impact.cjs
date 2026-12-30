@@ -11,7 +11,7 @@ const DEFAULT_MARKER_TIMEOUT_MS = 10000;
 const SHA40_RE = /^[0-9a-f]{40}$/;
 
 // Monorepo packages verified to have zero runtime/build imports from Paws Web,
-// Project Canvas (@paws/dsh-canvas), embedded Bots Web (@rakazo/web), or happy-wire.
+// embedded Bots Web (@rakazo/web), or happy-wire.
 const NON_WEB_PACKAGE_PREFIXES = [
   'packages/happy-cli/',
   'packages/happy-server/',
@@ -191,7 +191,7 @@ async function evaluateWebReleaseImpact(options = {}) {
   }
 
   // On a push event, live === head only happens during an explicit workflow re-run
-  // (e.g., retrying after a post-switch or secondary canvas failure). Never skip it.
+  // (e.g., retrying after a post-switch failure). Never skip it.
   if (liveRevision === headRevision) {
     return {
       shouldDeploy: true,

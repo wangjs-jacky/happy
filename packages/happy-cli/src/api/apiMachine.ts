@@ -35,8 +35,6 @@ import { registerMotionAssociationCatalog } from '@/modules/motionWorkbench/asso
 import { registerProjectGoalHandlers, type ProjectGoalDependencies } from '@/modules/goalBoard/projectService';
 import { projectGoalChangeState } from './projectGoalChangeState';
 import { motionContextToolError, type MotionProjectLocalRequest, type MotionProjectActivity } from '@/modules/motionWorkbench/contextTools';
-import { invokeBoundProjectCanvas } from '@/daemon/projectCanvasLocal';
-import type { ProjectCanvasLocalRequest } from '@/modules/goalBoard/projectCanvasTools';
 import { registerArtifactHandlers } from '@/modules/artifacts/rpc';
 import { createMotionMachineHost, type MotionMachineSession } from '@/modules/motionWorkbench/machineHost';
 import type { NativeSessionHooks } from '@/daemon/appDelegation/nativeSessionRuntime';
@@ -235,10 +233,6 @@ export class ApiMachineClient {
     private getTrackedSessionPids: () => number[] = () => [];
     private machineHealthCollector: MachineHealthCollector;
 
-    async invokeProjectCanvas(request: ProjectCanvasLocalRequest, session?: Pick<Metadata, 'path' | 'goalBoard'>) {
-        if (!this.projectGoals) throw new Error('Project canvas is unavailable on this machine');
-        return invokeBoundProjectCanvas(this.projectGoals, request, session);
-    }
     async invokeMotionProjectActivity(request: MotionProjectActivity) {
         if (!this.motionWorkbench) return { updated: false };
         const result = await this.motionWorkbench.activity(request);
@@ -529,7 +523,7 @@ export class ApiMachineClient {
             ...projectGoals, machineId: this.machine.id, readSession: resolveMotionSession ? async id => (await resolveMotionSession(id)).metadata as Metadata : undefined, spawn: spawnSession, workingDirectory: process.cwd(),
             getArtifactStore: this.getArtifactStore,
             storageDirectory: join(configuration.happyHomeDir, 'goal-projects', artifactAccountScope(this.machine.encryptionKey, configuration.serverUrl, this.machine.id)),
-            changed: async (change) => { await this.updateDaemonState(state => projectGoalChangeState(state, change)); },
+            changed: async () => { await this.updateDaemonState(state => projectGoalChangeState(state)); },
         });
 
         type SpawnLaunchEntry = {
@@ -1305,16 +1299,13 @@ export class ApiMachineClient {
                 httpPort: this.machine.daemonState?.httpPort,
                 startedAt,
             })).then(async () => {
-                // Persisted metadata can outlive an upgrade. Bind its capability
-                // to the connection that registered the current canvas handlers.
                 if (!this.socket.connected || this.machine.daemonState?.startedAt !== startedAt) return;
                 if (this.projectGoals) await this.updateMachineMetadata(metadata => ({
                     ...(metadata ?? this.machine.metadata),
-                    projectCanvas: { version: 1, daemonStartedAt: startedAt, previewReceipts: true },
                     goalAssociations: this.goalAssociationsAvailable ? 1 : undefined,
                 }));
                 await this.advertiseMotionWorkbench(startedAt);
-            }).catch(error => logger.debug('[API MACHINE] Failed to publish daemon state or canvas capability:', error));
+            }).catch(error => logger.debug('[API MACHINE] Failed to publish daemon state or project capability:', error));
 
             this.rpcHandlerManager.onSocketConnect(this.socket);
             // Registration returns saved metadata for existing machines. Announce the

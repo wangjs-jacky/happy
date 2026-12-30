@@ -1,4 +1,4 @@
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,14 +7,9 @@ import { gzipSync } from 'node:zlib';
 const [origin, indexPath, mode, browserOriginArgument] = process.argv.slice(2);
 
 if (!origin || !indexPath) {
-    throw new Error('Usage: node scripts/verify-web-release.mjs <origin> <index.html> [--immutable <browser-origin>|--secondary-canvas]');
+    throw new Error('Usage: node scripts/verify-web-release.mjs <origin> <index.html> [--immutable <browser-origin>]');
 }
-if (mode && !['--immutable', '--secondary-canvas'].includes(mode)) throw new Error(`unknown verification mode: ${mode}`);
-const secondaryCanvasMode = mode === '--secondary-canvas';
-if (secondaryCanvasMode && origin !== 'https://121.43.32.242:8443') {
-    throw new Error('Secondary canvas verification requires the exact approved origin https://121.43.32.242:8443.');
-}
-if (secondaryCanvasMode && process.argv.slice(2).length !== 3) throw new Error('--secondary-canvas accepts no additional origin or options.');
+if (mode && mode !== '--immutable') throw new Error(`unknown verification mode: ${mode}`);
 if (mode === '--immutable' && !browserOriginArgument) throw new Error('--immutable requires the browser origin used for CORS');
 
 const normalizedOrigin = origin.replace(/\/+$/, '');
@@ -27,50 +22,35 @@ const expectedRevision = (await readFile(join(distDirectory, '.paws-release-revi
 if (!/^[0-9a-f]{40}$/.test(expectedRevision)) {
     throw new Error(`invalid local release revision: ${JSON.stringify(expectedRevision)}`);
 }
-const canvasEntry = projectCanvasEntry(html);
-const canvasDirectory = await stat(join(distDirectory, 'dsh-image-canvas')).catch(error => {
-    if (error.code !== 'ENOENT') throw error;
-});
-if (Boolean(canvasDirectory?.isDirectory()) !== Boolean(canvasEntry)) {
-    throw new Error('The Project Canvas renderer and release entry must be included together.');
-}
-if (secondaryCanvasMode && !canvasEntry) throw new Error('Secondary canvas verification requires an enabled Project Canvas renderer.');
 const references = new Set();
 const attributePattern = /(?:src|href)=["']([^"']+)["']/gi;
 
 for (const match of html.matchAll(attributePattern)) {
     const reference = match[1];
-    if (reference.startsWith('/') && !reference.startsWith('//')
-        && (!secondaryCanvasMode || /\.(?:[cm]?js|css|ttf|woff2?|otf)$/i.test(new URL(reference, normalizedOrigin).pathname))) {
+    if (reference.startsWith('/') && !reference.startsWith('//')) {
         references.add(reference);
     }
 }
 
-if (secondaryCanvasMode && ![...references].some(reference => /\.[cm]?js$/i.test(new URL(reference, normalizedOrigin).pathname))) {
-    throw new Error('Secondary canvas verification requires a declared app JavaScript entry.');
+// Bots is loaded on demand from immutable metadata, not a script tag in the
+// initial document. Verify both assets before activating this release as well.
+const botsReferences = [...html.matchAll(/<meta\s+name=["']paws-bots-(entry|style)["']\s+content=["']([^"']+)["'][^>]*>/gi)];
+if (botsReferences.length) {
+    if (botsReferences.length !== 2 || new Set(botsReferences.map(match => match[1])).size !== 2) throw new Error('incomplete Bots asset metadata');
+    for (const match of botsReferences) {
+        const extension = match[1] === 'entry' ? 'js' : 'css';
+        if (!new RegExp(`^/assets/bots/bots-[a-f0-9]{20}\\.${extension}$`).test(match[2])) throw new Error('invalid immutable Bots asset path');
+        references.add(match[2]);
+    }
 }
 
-if (!secondaryCanvasMode) {
-    // Bots is loaded on demand from immutable metadata, not a script tag in the
-    // initial document. Verify both assets before activating this release as well.
-    const botsReferences = [...html.matchAll(/<meta\s+name=["']paws-bots-(entry|style)["']\s+content=["']([^"']+)["'][^>]*>/gi)];
-    if (botsReferences.length) {
-        if (botsReferences.length !== 2 || new Set(botsReferences.map(match => match[1])).size !== 2) throw new Error('incomplete Bots asset metadata');
-        for (const match of botsReferences) {
-            const extension = match[1] === 'entry' ? 'js' : 'css';
-            if (!new RegExp(`^/assets/bots/bots-[a-f0-9]{20}\\.${extension}$`).test(match[2])) throw new Error('invalid immutable Bots asset path');
-            references.add(match[2]);
-        }
-    }
-
-    for (const requiredPath of [
-        '/metadata.json',
-        '/canvaskit.wasm',
-        '/.well-known/apple-app-site-association',
-        '/.well-known/assetlinks.json',
-    ]) {
-        references.add(requiredPath);
-    }
+for (const requiredPath of [
+    '/metadata.json',
+    '/canvaskit.wasm',
+    '/.well-known/apple-app-site-association',
+    '/.well-known/assetlinks.json',
+]) {
+    references.add(requiredPath);
 }
 
 const MULTIPART_THRESHOLD = 8 * 1024 * 1024;
@@ -162,54 +142,6 @@ async function readRequiredBody(label, url, response, method) {
     }
 }
 
-function projectCanvasEntry(body) {
-    const entries = [...body.matchAll(/<meta\s+name=["']paws-project-canvas-entry["']\s+content=["']([^"']+)["'][^>]*>/gi)];
-    if (entries.length === 0) return undefined;
-    const expected = `/dsh-image-canvas/${expectedRevision}/index.html`;
-    if (entries.length !== 1 || entries[0][1] !== expected) {
-        throw new Error(`invalid Project Canvas release entry: expected one ${expected}`);
-    }
-    return expected;
-}
-
-async function verifyProjectCanvas() {
-    if (!canvasEntry) return;
-    const area = 'dsh-image-canvas';
-    const prefix = immutableMode ? `/web/releases/${expectedRevision}/${area}/` : canvasEntry.slice(0, -'index.html'.length);
-    const files = [
-        'index.html',
-        'canvas.js',
-        'canvas.css',
-        'upstream-build.json',
-        'NOTICE.txt',
-        'DSH-Image-Gen-LICENSE.txt',
-        'tldraw-LICENSE.md',
-        'assets/fonts/Shantell_Sans-Informal_Regular.woff2',
-        'assets/icons/icon/0_merged.svg',
-        'assets/translations/en.json',
-        'assets/translations/zh-cn.json',
-    ];
-    await Promise.all(files.map(async file => {
-        const path = prefix + file;
-        const label = `Project Canvas ${file}`;
-        const [expected, response] = await Promise.all([
-            readFile(join(distDirectory, area, file)),
-            fetchRequired(label, normalizedOrigin + path, { redirect: 'manual' }),
-        ]);
-        assertMime(label, path, response);
-        assertCachePolicy(label, path, response);
-        if (!expected.equals(Buffer.from(await readRequiredBody(label, normalizedOrigin + path, response, 'arrayBuffer')))) throw new Error(`${label} content mismatch`);
-        if (!immutableMode) {
-            if (response.headers.get('x-content-type-options')?.toLowerCase() !== 'nosniff'
-                || response.headers.get('x-frame-options')?.toUpperCase() !== 'SAMEORIGIN'
-                || response.headers.has('content-disposition') || response.headers.has('set-cookie')) {
-                throw new Error(`${label} is missing same-origin proxy protections`);
-            }
-        }
-    }));
-    console.log(`OK Project Canvas assets are pinned to ${expectedRevision}`);
-}
-
 function positiveDuration(name, fallback) {
     const raw = process.env[name];
     if (raw === undefined) return fallback;
@@ -296,7 +228,6 @@ function assertHtmlRevision(label, body) {
     if (actualRevision !== expectedRevision) {
         throw new Error(`${label} release revision mismatch: expected ${expectedRevision}, got ${actualRevision ?? '(missing)'}`);
     }
-    if (projectCanvasEntry(body) !== canvasEntry) throw new Error(`${label} Project Canvas entry mismatch`);
     console.log(`OK ${expectedRevision} ${label} release revision`);
 }
 
@@ -362,7 +293,7 @@ function assertMime(label, pathname, response) {
 function assertCachePolicy(label, pathname, response) {
     const cacheControl = response.headers.get('cache-control') ?? '';
     const immutable = pathname.startsWith('/web/releases/') || pathname.startsWith('/_expo/') || pathname.startsWith('/assets/')
-        || pathname.startsWith('/desktop-skins/') || pathname.startsWith(`/dsh-image-canvas/${expectedRevision}/`);
+        || pathname.startsWith('/desktop-skins/');
     if (immutable) {
         if (!/\bmax-age=31536000\b/i.test(cacheControl) || !/\bimmutable\b/i.test(cacheControl)) {
             throw new Error(`${label} cache-control is not immutable: ${cacheControl || '(missing)'}`);
@@ -409,70 +340,67 @@ for (const family of ['Ionicons', 'Octicons']) {
     assertHeadMetadata(family, response, await readFile(fontPath));
 }
 
-// The secondary canvas does not own unrelated app feature assets or routes.
-if (!secondaryCanvasMode) {
-    const representativeImagePath = assetFiles.find((filePath) => /\.(?:png|jpe?g|gif|webp|svg)$/i.test(filePath));
-    if (!representativeImagePath) throw new Error(`representative image asset not found in ${join(distDirectory, 'assets')}`);
-    const representativeImageUrl = assetUrlForFile(representativeImagePath);
-    const representativeImageResponse = await fetchHeadRequired('representative image asset', representativeImageUrl);
-    assertMime('representative image asset', representativeImagePath, representativeImageResponse);
-    assertCachePolicy('representative image asset', representativeImageUrl.slice(normalizedOrigin.length), representativeImageResponse);
-    assertHeadMetadata('representative image asset', representativeImageResponse, await readFile(representativeImagePath));
+const representativeImagePath = assetFiles.find((filePath) => /\.(?:png|jpe?g|gif|webp|svg)$/i.test(filePath));
+if (!representativeImagePath) throw new Error(`representative image asset not found in ${join(distDirectory, 'assets')}`);
+const representativeImageUrl = assetUrlForFile(representativeImagePath);
+const representativeImageResponse = await fetchHeadRequired('representative image asset', representativeImageUrl);
+assertMime('representative image asset', representativeImagePath, representativeImageResponse);
+assertCachePolicy('representative image asset', representativeImageUrl.slice(normalizedOrigin.length), representativeImageResponse);
+assertHeadMetadata('representative image asset', representativeImageResponse, await readFile(representativeImagePath));
 
-    const skinDirectory = join(distDirectory, 'desktop-skins');
-    const skinFiles = await listFiles(skinDirectory).catch((error) => {
-        if (error?.code === 'ENOENT') return [];
-        throw error;
-    });
-    const skinManifest = JSON.parse(await readFile(fileURLToPath(new URL('./desktop-skin-assets.json', import.meta.url)), 'utf8'));
-    const requiredSkins = new Map(skinManifest.skins.map((skin) => [skin.assetId, skin.filename]));
-    if (skinManifest.schemaVersion !== 1 || requiredSkins.size !== skinManifest.skins.length || skinFiles.length !== requiredSkins.size) {
-        throw new Error(`desktop skin background missing or ambiguous: found ${skinFiles.length}`);
+const skinDirectory = join(distDirectory, 'desktop-skins');
+const skinFiles = await listFiles(skinDirectory).catch((error) => {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+});
+const skinManifest = JSON.parse(await readFile(fileURLToPath(new URL('./desktop-skin-assets.json', import.meta.url)), 'utf8'));
+const requiredSkins = new Map(skinManifest.skins.map((skin) => [skin.assetId, skin.filename]));
+if (skinManifest.schemaVersion !== 1 || requiredSkins.size !== skinManifest.skins.length || skinFiles.length !== requiredSkins.size) {
+    throw new Error(`desktop skin background missing or ambiguous: found ${skinFiles.length}`);
+}
+const foundSkinIds = new Set();
+for (const skinPath of skinFiles) {
+    const relativePath = relative(skinDirectory, skinPath).split(sep).join('/');
+    const localBytes = await readFile(skinPath);
+    const expectedHash = createHash('sha256').update(localBytes).digest('hex');
+    const skinId = relativePath.split('/')[0];
+    if (requiredSkins.get(skinId) !== `background.${expectedHash.slice(0, 16)}.webp`
+        || relativePath !== `${skinId}/${requiredSkins.get(skinId)}`) {
+        throw new Error(`desktop skin background is not content-addressed: ${relativePath}`);
     }
-    const foundSkinIds = new Set();
-    for (const skinPath of skinFiles) {
-        const relativePath = relative(skinDirectory, skinPath).split(sep).join('/');
-        const localBytes = await readFile(skinPath);
-        const expectedHash = createHash('sha256').update(localBytes).digest('hex');
-        const skinId = relativePath.split('/')[0];
-        if (requiredSkins.get(skinId) !== `background.${expectedHash.slice(0, 16)}.webp`
-            || relativePath !== `${skinId}/${requiredSkins.get(skinId)}`) {
-            throw new Error(`desktop skin background is not content-addressed: ${relativePath}`);
-        }
-        foundSkinIds.add(skinId);
-        const pathname = `/desktop-skins/${relativePath}`;
-        const url = `${normalizedOrigin}${pathname}`;
-        const headResponse = await fetchHeadRequired('desktop skin background', url);
-        assertMime('desktop skin background', pathname, headResponse);
-        assertCachePolicy('desktop skin background', pathname, headResponse);
-        if (!assertHeadMetadata(`desktop skin background ${pathname}`, headResponse, localBytes)) {
-            const response = await fetchRequired('desktop skin background', url);
-            assertMime('desktop skin background', pathname, response);
-            assertCachePolicy('desktop skin background', pathname, response);
-            const remoteHash = createHash('sha256').update(Buffer.from(await readRequiredBody('desktop skin background', url, response, 'arrayBuffer'))).digest('hex');
-            if (remoteHash !== expectedHash) throw new Error(`desktop skin background SHA-256 mismatch: ${pathname}`);
-        }
+    foundSkinIds.add(skinId);
+    const pathname = `/desktop-skins/${relativePath}`;
+    const url = `${normalizedOrigin}${pathname}`;
+    const headResponse = await fetchHeadRequired('desktop skin background', url);
+    assertMime('desktop skin background', pathname, headResponse);
+    assertCachePolicy('desktop skin background', pathname, headResponse);
+    if (!assertHeadMetadata(`desktop skin background ${pathname}`, headResponse, localBytes)) {
+        const response = await fetchRequired('desktop skin background', url);
+        assertMime('desktop skin background', pathname, response);
+        assertCachePolicy('desktop skin background', pathname, response);
+        const remoteHash = createHash('sha256').update(Buffer.from(await readRequiredBody('desktop skin background', url, response, 'arrayBuffer'))).digest('hex');
+        if (remoteHash !== expectedHash) throw new Error(`desktop skin background SHA-256 mismatch: ${pathname}`);
     }
-    if (foundSkinIds.size !== requiredSkins.size) throw new Error('desktop skin background missing for a required skin');
+}
+if (foundSkinIds.size !== requiredSkins.size) throw new Error('desktop skin background missing for a required skin');
 
-    const requiredSoundPaths = ['approval', 'complete', 'error', 'start', 'submit']
-        .map((name) => `assets/sounds/codeisland/8bit_${name}.wav`);
-    for (const soundPath of requiredSoundPaths) {
-        const filePath = join(distDirectory, ...soundPath.split('/'));
-        if (!assetFiles.includes(filePath)) throw new Error(`required audio asset missing from Web export: ${soundPath}`);
-        const expectedBytes = await readFile(filePath);
-        const url = `${normalizedOrigin}/${soundPath}`;
-        const headResponse = await fetchHeadRequired(`audio asset ${soundPath}`, url);
-        assertMime(`audio asset ${soundPath}`, soundPath, headResponse);
-        assertCachePolicy(`audio asset ${soundPath}`, `/${soundPath}`, headResponse);
-        if (!assertHeadMetadata(`audio asset ${soundPath}`, headResponse, expectedBytes)) {
-            const response = await fetchRequired(`audio asset ${soundPath}`, url);
-            assertMime(`audio asset ${soundPath}`, soundPath, response);
-            assertCachePolicy(`audio asset ${soundPath}`, `/${soundPath}`, response);
-            const remoteBytes = await readRequiredBody(`audio asset ${soundPath}`, url, response, 'arrayBuffer');
-            if (!expectedBytes.equals(Buffer.from(remoteBytes))) {
-                throw new Error(`audio asset ${soundPath} content mismatch`);
-            }
+const requiredSoundPaths = ['approval', 'complete', 'error', 'start', 'submit']
+    .map((name) => `assets/sounds/codeisland/8bit_${name}.wav`);
+for (const soundPath of requiredSoundPaths) {
+    const filePath = join(distDirectory, ...soundPath.split('/'));
+    if (!assetFiles.includes(filePath)) throw new Error(`required audio asset missing from Web export: ${soundPath}`);
+    const expectedBytes = await readFile(filePath);
+    const url = `${normalizedOrigin}/${soundPath}`;
+    const headResponse = await fetchHeadRequired(`audio asset ${soundPath}`, url);
+    assertMime(`audio asset ${soundPath}`, soundPath, headResponse);
+    assertCachePolicy(`audio asset ${soundPath}`, `/${soundPath}`, headResponse);
+    if (!assertHeadMetadata(`audio asset ${soundPath}`, headResponse, expectedBytes)) {
+        const response = await fetchRequired(`audio asset ${soundPath}`, url);
+        assertMime(`audio asset ${soundPath}`, soundPath, response);
+        assertCachePolicy(`audio asset ${soundPath}`, `/${soundPath}`, response);
+        const remoteBytes = await readRequiredBody(`audio asset ${soundPath}`, url, response, 'arrayBuffer');
+        if (!expectedBytes.equals(Buffer.from(remoteBytes))) {
+            throw new Error(`audio asset ${soundPath} content mismatch`);
         }
     }
 }
@@ -488,7 +416,6 @@ if (immutableMode) {
     assertCachePolicy('immutable release marker', `${releasePrefix}/.paws-release-revision`, markerResponse);
     const remoteMarker = (await readRequiredBody('immutable release marker', `${normalizedOrigin}${releasePrefix}/.paws-release-revision`, markerResponse, 'text')).trim();
     if (remoteMarker !== expectedRevision) throw new Error(`immutable release marker mismatch: expected ${expectedRevision}, got ${remoteMarker}`);
-    await verifyProjectCanvas();
 
     for (const reference of references) {
         const pathname = new URL(reference, normalizedOrigin).pathname;
@@ -501,52 +428,43 @@ if (immutableMode) {
     console.log(`OK immutable OSS release ${expectedRevision} is safe to activate`);
 } else {
     await waitForHealthyServer();
-    if (!secondaryCanvasMode) await waitForLegacyWebRedirect();
+    await waitForLegacyWebRedirect();
     for (const { label, url } of [
         { label: 'Web entry', url: `${normalizedOrigin}/` },
         { label: 'SPA route', url: `${normalizedOrigin}/session/web-deploy-check` },
     ]) {
         const response = await fetchRequired(label, url);
-        if (secondaryCanvasMode) assertMime(label, '/index.html', response);
         assertMutableHtmlCachePolicy(label, response);
         assertHtmlRevision(label, await readRequiredBody(label, url, response, 'text'));
     }
-    await verifyProjectCanvas();
     for (const reference of references) {
         const pathname = new URL(reference, normalizedOrigin).pathname;
-        const browserFont = secondaryCanvasMode && /\.(?:ttf|woff2?|otf)$/i.test(pathname);
-        const response = await fetchHeadRequired(reference, `${normalizedOrigin}${reference}`,
-            browserFont ? { headers: { Origin: browserOrigin } } : undefined);
+        const response = await fetchHeadRequired(reference, `${normalizedOrigin}${reference}`);
         assertMime(reference, pathname, response);
         assertCachePolicy(reference, reference, response);
-        if (browserFont) assertBrowserFontCors(reference, response);
         const localBytes = await readLocalAssetIfPresent(pathname);
         if (localBytes) assertHeadMetadata(reference, response, localBytes, pathname);
     }
 
-    if (secondaryCanvasMode) {
-        console.log(`OK secondary canvas release ${expectedRevision} verified on ${normalizedOrigin}`);
-    } else {
-        const publicShareUrl = `${normalizedOrigin}/share/public-deployment-probe`;
-        const publicShareResponse = await fetchRequired('public share SPA route', publicShareUrl);
-        const publicShareContentType = publicShareResponse.headers.get('content-type') ?? '';
-        if (!publicShareContentType.includes('text/html')) {
-            throw new Error(`public share SPA route did not return HTML: ${publicShareContentType || '(missing)'}`);
-        }
-        const expectedPublicHeaders = {
-            'cache-control': 'no-store',
-            'x-robots-tag': 'noindex',
-            'x-content-type-options': 'nosniff',
-            'referrer-policy': 'no-referrer',
-            'content-security-policy': "default-src 'self'",
-        };
-        for (const [header, expected] of Object.entries(expectedPublicHeaders)) {
-            const actual = publicShareResponse.headers.get(header) ?? '';
-            if (!actual.toLowerCase().includes(expected.toLowerCase())) {
-                throw new Error(`public share header ${header} missing ${JSON.stringify(expected)}: ${JSON.stringify(actual)}`);
-            }
-        }
-        assertHtmlRevision('public share SPA route', await readRequiredBody('public share SPA route', publicShareUrl, publicShareResponse, 'text'));
-        console.log('OK public share SPA route security headers');
+    const publicShareUrl = `${normalizedOrigin}/share/public-deployment-probe`;
+    const publicShareResponse = await fetchRequired('public share SPA route', publicShareUrl);
+    const publicShareContentType = publicShareResponse.headers.get('content-type') ?? '';
+    if (!publicShareContentType.includes('text/html')) {
+        throw new Error(`public share SPA route did not return HTML: ${publicShareContentType || '(missing)'}`);
     }
+    const expectedPublicHeaders = {
+        'cache-control': 'no-store',
+        'x-robots-tag': 'noindex',
+        'x-content-type-options': 'nosniff',
+        'referrer-policy': 'no-referrer',
+        'content-security-policy': "default-src 'self'",
+    };
+    for (const [header, expected] of Object.entries(expectedPublicHeaders)) {
+        const actual = publicShareResponse.headers.get(header) ?? '';
+        if (!actual.toLowerCase().includes(expected.toLowerCase())) {
+            throw new Error(`public share header ${header} missing ${JSON.stringify(expected)}: ${JSON.stringify(actual)}`);
+        }
+    }
+    assertHtmlRevision('public share SPA route', await readRequiredBody('public share SPA route', publicShareUrl, publicShareResponse, 'text'));
+    console.log('OK public share SPA route security headers');
 }

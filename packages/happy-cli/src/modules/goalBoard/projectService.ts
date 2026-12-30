@@ -8,13 +8,12 @@ import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { GoalAuthorAgentSchema, goalOutputRecognition, GoalProjectConversationCandidateSchema, GoalProjectConversationIndexEntrySchema, GoalProjectStewardConfigReadRequestSchema, GoalProjectStewardConfigWriteRequestSchema, ProjectStewardTemplateIdSchema } from '@slopus/happy-wire';
-import type { GoalAssociationTarget, GoalTask, GoalTaskSession, GoalProjectConversation, GoalProjectConversationGroup, GoalProjectConversationCandidate, GoalProjectConversationCatalogPage, GoalProjectConversationCatalogManifestPage, GoalProjectConversationIndexEntry, GoalProjectCanvasChangeNotice, GoalAssociationState } from '@slopus/happy-wire';
+import type { GoalAssociationTarget, GoalTask, GoalTaskSession, GoalProjectConversation, GoalProjectConversationGroup, GoalProjectConversationCandidate, GoalProjectConversationCatalogPage, GoalProjectConversationCatalogManifestPage, GoalProjectConversationIndexEntry, GoalAssociationState } from '@slopus/happy-wire';
 import { ensureStewardBotInitialized, readStewardBotConfig, writeStewardBotConfig } from './stewardBotStore';
 import { discoverRoots, readCatalog, readProjects, safePath, within, catalogSummary, MAX_CATALOG, type CatalogRecord } from './catalog';
 import { digest, goalFileRevision, goalOf, titleOf, parseBoard, readBoundedFile } from './parser';
 import { goalBoardTaskPrompt } from './taskPrompt';
 import { openAuthorizedFile } from './authorizedFiles';
-import { createProjectCanvasService } from './projectCanvas';
 import { createGoalArchiveManager } from './archiveManager';
 import { createGoalTrashExpiryScheduler } from './trashExpiry';
 import type { SpawnSessionOptions, SpawnSessionResult } from '../common/registerCommonHandlers';
@@ -39,7 +38,7 @@ export type ProjectGoalDependencies = {
     conversationCatalog?: (projectPath: string, input: { snapshotId?: string; cursor?: string; format?: 'manifest'; sessionIds?: string[] }) => Promise<GoalProjectConversationCatalogPage | GoalProjectConversationCatalogManifestPage>;
     conversationIndex?: (projectPath: string, input: { snapshotId: string; catalogFingerprint: string; entries: GoalProjectConversationIndexEntry[] }) => Promise<{ success: true }>;
     releaseConversationCatalog?: (projectPath: string, snapshotId: string) => boolean | Promise<boolean>;
-    changed: (change?: GoalProjectCanvasChangeNotice) => void | Promise<void>;
+    changed: () => void | Promise<void>;
     getArtifactStore?: () => Promise<import('../artifacts/store').ArtifactStore>;
 };
 const pathInput = z.string().min(1).max(8192);
@@ -66,9 +65,9 @@ export function createProjectGoalService(deps: ProjectGoalDependencies) {
     const invalidateIdentityCatalog = () => {
         inFlightIdentityCatalog.clear();
     };
-    const notifyChanged = (change?: GoalProjectCanvasChangeNotice) => {
+    const notifyChanged = () => {
         invalidateIdentityCatalog();
-        return deps.changed(change);
+        return deps.changed();
     };
     const transfers = new Map<string, { scope: boolean; featureReadOnly: boolean; featurePath: string; taskId?: string; directory: string; root: string; path: string; revision: string; expiresAt: number }>();
     const identities = createTaskIdentityStore(deps.storageDirectory);
@@ -119,7 +118,6 @@ export function createProjectGoalService(deps: ProjectGoalDependencies) {
         if (!root) throw new Error('Scope root is unavailable');
         return { directory, root };
     };
-    const canvas = createProjectCanvasService(deps.storageDirectory, async projectPath => (await scopeFor(projectPath, true)).directory, notifyChanged);
     const overview = async (input: unknown) => {
         const { directory } = await scopeFor(z.object({ scopePath: pathInput }).parse(input).scopePath);
         const indexPath = join(directory, 'index.md');
@@ -895,7 +893,7 @@ export function createProjectGoalService(deps: ProjectGoalDependencies) {
         return resolved;
     };
     return {
-        canvas, associations, archiveManager,
+        associations, archiveManager,
         projects: async () => {
             const roots = await discoverRoots(deps.workingDirectory, deps.homeDirectory);
             await watchDirectories(roots);
@@ -995,7 +993,7 @@ export function createProjectGoalService(deps: ProjectGoalDependencies) {
             return result;
         },
         isDisposed: () => disposed,
-        dispose() { disposed = true; invalidateIdentityCatalog(); trashExpiry?.dispose(); associations.dispose(); canvas.dispose(); deps.disposeConversationCatalog?.(); for (const { watcher } of watchers.values()) watcher.close(); watchers.clear(); transfers.clear(); },
+        dispose() { disposed = true; invalidateIdentityCatalog(); trashExpiry?.dispose(); associations.dispose(); deps.disposeConversationCatalog?.(); for (const { watcher } of watchers.values()) watcher.close(); watchers.clear(); transfers.clear(); },
     };
 }
 
@@ -1031,17 +1029,6 @@ export function registerProjectGoalHandlers(manager: { registerHandler(method: s
     manager.registerHandler('goalScopeWriteFile', wrap(input => service.files(input, 'write', true)));
     manager.registerHandler('goalResolveWorkspace', wrap(service.resolveWorkspace));
     manager.registerHandler('goalProjects', wrap(service.projects));
-    manager.registerHandler('goalProjectCanvasGet', wrap(service.canvas.get));
-    manager.registerHandler('goalProjectCanvasImport', wrap(service.canvas.import));
-    manager.registerHandler('goalProjectCanvasAsset', wrap(service.canvas.asset));
-    manager.registerHandler('goalProjectCanvasPreview', wrap(service.canvas.preview));
-    manager.registerHandler('goalProjectCanvasPutPreview', wrap(service.canvas.putPreview));
-    manager.registerHandler('goalProjectCanvasPutPreviewReceipt', wrap(service.canvas.putPreviewReceipt));
-    manager.registerHandler('goalProjectCanvasLayout', wrap(service.canvas.layout));
-    manager.registerHandler('goalProjectCanvasMutate', wrap(service.canvas.mutate));
-    manager.registerHandler('goalProjectCanvasSaveScene', wrap(service.canvas.saveScene));
-    manager.registerHandler('goalProjectCanvasStageBundleAsset', wrap(service.canvas.stageBundleAsset));
-    manager.registerHandler('goalProjectCanvasCommitBundle', wrap(service.canvas.commitBundle));
     manager.registerHandler('goalProjectRead', wrap(input => service.board(input?.featurePath)));
     manager.registerHandler('goalTaskHistory', wrap(service.historyPage));
     manager.registerHandler('goalTaskLaunch', wrap(service.launch));

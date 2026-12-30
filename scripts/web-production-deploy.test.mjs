@@ -171,9 +171,6 @@ test('Web release impact gate runs after source guard and skips non-Web deployme
         switch: { outputs: {} },
         live_verify: { outcome: 'skipped' },
         mcp_rollout: { outputs: {} },
-        canvas_rollout: { outputs: {} },
-        secondary_caddy: { outputs: {}, outcome: 'skipped' },
-        secondary_verify: { outcome: 'skipped' },
     };
     assert.equal(enabled('Classify Web release impact', skippedState), true);
     for (const name of [
@@ -181,10 +178,8 @@ test('Web release impact gate runs after source guard and skips non-Web deployme
         'Install pnpm',
         'Setup Node',
         'Install dependencies',
-        'Resolve Project Canvas production rollout',
         'Install Aliyun CLI',
         'Configure verified SSH access',
-        'Retain deployment public key for authorized host provisioning',
         'Resolve MCP App sandbox rollout',
         'Configure MCP App sandbox route',
         'Verify MCP App sandbox endpoint',
@@ -198,61 +193,12 @@ test('Web release impact gate runs after source guard and skips non-Web deployme
         'Remove guarded legacy Web files',
         'Roll back failed Web activation',
         'Write deployment summary',
-        'Route the approved secondary canvas to shared OSS',
-        'Verify secondary OSS-backed release and canvas routes',
-        'Write secondary canvas deployment summary',
         'Write superseded deployment summary',
     ]) {
         assert.equal(enabled(name, skippedState), false, name);
     }
     assert.equal(enabled('Write skipped deployment summary (no Web impact)', skippedState), true);
     assert.equal(enabled('Write skipped deployment summary (no Web impact)', skippedState, false), false);
-});
-
-test('verifies the canvas license before writing externally and includes the renderer in the release build', async () => {
-    const { jobs: { deploy: { steps } } } = parse(await readFile(workflowUrl, 'utf8'));
-    const position = name => steps.findIndex(step => step.name === name);
-    const guard = position('Resolve Project Canvas production rollout');
-    const build = position('Build and stamp Web from this main revision');
-    const switchEntry = position('Atomically switch OSS Web entry');
-    const keyRef = '${{ secrets.PAWS_PROJECT_CANVAS_TLDRAW_LICENSE }}';
-    assert.ok(guard > position('Install dependencies'));
-    assert.ok(guard < position('Configure MCP App sandbox route'));
-    assert.ok(guard < position('Configure dedicated Bots HTTPS ingress'));
-    assert.ok(guard < build && build < switchEntry);
-    assert.equal(steps[guard].env.PAWS_PROJECT_CANVAS_TLDRAW_LICENSE, keyRef);
-    assert.equal(steps[build].env.PAWS_PROJECT_CANVAS_TLDRAW_LICENSE, keyRef);
-    assert.equal(steps[switchEntry].env.PAWS_PROJECT_CANVAS_TLDRAW_LICENSE, keyRef);
-    assert.match(steps[guard].run, /--print-evaluation-expiry/);
-    assert.match(steps[build].env.PAWS_PROJECT_CANVAS_BUILD_DISABLED, /canvas_rollout.outputs.enabled/);
-    assert.match(steps[build].run, /build:project-canvas[\s\S]*expo export[\s\S]*--project-canvas/);
-});
-
-test('missing or rejected canvas licenses leave an eligible Web deploy enabled', async () => {
-    const { jobs: { deploy: { steps } } } = parse(await readFile(workflowUrl, 'utf8'));
-    const rollout = steps.find(step => step.id === 'canvas_rollout');
-    const temporary = await mkdtemp(join(tmpdir(), 'paws-canvas-rollout-'));
-    try {
-        const scripts = join(temporary, 'packages/paws-dsh-canvas/scripts');
-        await mkdir(scripts, { recursive: true });
-        await writeFile(join(scripts, 'verify-production-license.mjs'), 'process.exit(1);');
-        for (const license of ['', 'expired-test-license']) {
-            const output = join(temporary, 'result');
-            await writeFile(output, '');
-            const result = spawnSync('bash', ['-c', rollout.run], { cwd: temporary, encoding: 'utf8', env: {
-                ...process.env,
-                PAWS_WEB_ORIGIN: 'https://47.115.228.20:8443',
-                PAWS_PROJECT_CANVAS_TLDRAW_LICENSE: license,
-                GITHUB_OUTPUT: output,
-            } });
-            assert.equal(result.status, 0, result.stderr);
-            assert.equal(await readFile(output, 'utf8'), 'enabled=false\n');
-            assert.match(result.stdout, /Project Canvas omitted/);
-            assert.doesNotMatch(result.stdout + result.stderr, /expired-test-license/);
-        }
-    } finally {
-        await rm(temporary, { recursive: true, force: true });
-    }
 });
 
 test('MCP App sandbox rollout is disabled by default and verified before Web export or activation', async () => {
@@ -309,9 +255,8 @@ test('production workflow injects browser-origin runtime configuration once befo
     const injector = 'node scripts/inject-web-runtime-server-config.mjs packages/happy-app/dist/index.html';
     const stamp = 'node scripts/stamp-web-release.mjs';
 
-    assert.equal(build.run.split(injector).length - 1, 2);
-    const conditional = build.run.slice(build.run.indexOf('if [ "$PAWS_PROJECT_CANVAS_BUILD_DISABLED"'), build.run.indexOf(stamp));
-    assert.match(conditional, /then[\s\S]*--project-canvas[\s\S]*else[\s\S]*inject-web-runtime-server-config\.mjs[\s\S]*fi/);
+    assert.equal(build.run.split(injector).length - 1, 1);
+    assert.ok(build.run.indexOf(injector) < build.run.indexOf(stamp));
     assert.match(build.run, /EXPO_PUBLIC_HAPPY_SERVER_URL="\$PAWS_WEB_ORIGIN"/);
     assert.equal(workflow.jobs.deploy.env.PAWS_WEB_ORIGIN, 'https://47.115.228.20:8443');
 });
@@ -495,56 +440,4 @@ smoke_tunnel_origin
 `], { encoding: 'utf8', env: { ...process.env, SMOKE_HEADERS: headers } });
         assert.equal(result.status === 0, success, `${JSON.stringify(headers)}: ${result.stderr}`);
     }
-});
-
-
-test('canvas rollout verifies both approved hosts and exposes only covered origins', async () => {
-    const { jobs: { deploy: { steps } } } = parse(await readFile(workflowUrl, 'utf8'));
-    const rollout = steps.find(step => step.id === 'canvas_rollout');
-    const temporary = await mkdtemp(join(tmpdir(), 'paws-canvas-origins-'));
-    try {
-        const scripts = join(temporary, 'packages/paws-dsh-canvas/scripts');
-        await mkdir(scripts, { recursive: true });
-        await writeFile(join(scripts, 'verify-production-license.mjs'), `
-            if (process.argv[2] === 'https://121.43.32.242:8443' && process.env.REJECT_SECONDARY === '1') process.exit(1);
-            console.log('1800057600000');
-        `);
-        for (const reject of ['0', '1']) {
-            const output = join(temporary, 'result');
-            await writeFile(output, '');
-            const result = spawnSync('bash', ['-c', rollout.run], { cwd: temporary, encoding: 'utf8', env: {
-                ...process.env, PAWS_WEB_ORIGIN: 'https://47.115.228.20:8443',
-                PAWS_SECONDARY_WEB_ORIGIN: 'https://121.43.32.242:8443',
-                PAWS_PROJECT_CANVAS_TLDRAW_LICENSE: 'test-secret-do-not-log', REJECT_SECONDARY: reject, GITHUB_OUTPUT: output,
-            } });
-            assert.equal(result.status, 0, result.stderr);
-            const values = Object.fromEntries((await readFile(output, 'utf8')).trim().split('\n').map(line => line.split('=')));
-            assert.equal(values.enabled, 'true');
-            assert.equal(values.origins, reject === '1' ? 'https://47.115.228.20:8443'
-                : 'https://47.115.228.20:8443,https://121.43.32.242:8443');
-            assert.doesNotMatch(result.stdout + result.stderr, /test-secret-do-not-log/);
-        }
-    } finally { await rm(temporary, { recursive: true, force: true }); }
-});
-
-test('secondary canvas activation uses the pinned existing SSH identity and preserves primary success on secondary failure', async () => {
-    const { jobs: { deploy: { steps, env } } } = parse(await readFile(workflowUrl, 'utf8'));
-    assert.equal(env.PAWS_SECONDARY_WEB_ORIGIN, 'https://121.43.32.242:8443');
-    const ssh = steps.find(step => step.name === 'Configure verified SSH access');
-    assert.match(ssh.run, /Host 47\.115\.228\.20 121\.43\.32\.242/);
-    assert.match(ssh.run, /121\.43\.32\.242 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIANTgpKlzMNcTgKZLtWubafpSwCB\/V5imUq0\+Zj2dbep/);
-    assert.match(ssh.run, /ssh-keygen -y -f .*id_paws_web_deploy.*>.*\.pub/);
-    const publicKey = steps.find(step => step.name === 'Retain deployment public key for authorized host provisioning');
-    assert.equal(publicKey?.uses, 'actions/upload-artifact@v4');
-    assert.equal(publicKey?.with?.path, '${{ runner.temp }}/paws-web-deploy-public-key/id_paws_web_deploy.pub');
-    const primary = steps.findIndex(step => step.id === 'live_verify');
-    const secondary = steps.findIndex(step => step.id === 'secondary_caddy');
-    const verify = steps.findIndex(step => step.id === 'secondary_verify');
-    assert.ok(secondary > primary);
-    assert.ok(verify > secondary);
-    assert.match(steps[secondary].if, /live_verify.outcome == 'success'/);
-    assert.match(steps[verify].run, /verify-web-release\.mjs.*PAWS_SECONDARY_WEB_ORIGIN.*--secondary-canvas/);
-    assert.match(steps.find(step => step.name === 'Roll back failed secondary canvas activation')?.run ?? '', /deploy-secondary-canvas-ingress\.sh --rollback/);
-    const primaryRollback = steps.find(step => step.name === 'Roll back failed Web activation');
-    assert.match(primaryRollback.if, /steps.live_verify.outcome != 'success'/);
 });

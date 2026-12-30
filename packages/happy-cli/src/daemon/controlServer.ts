@@ -25,7 +25,6 @@ import {
   type SessionTurnFailedNotification,
 } from '@slopus/happy-wire';
 import type { createMotionContextControlHandler, createMotionActivityControlHandler } from '@/modules/motionWorkbench/contextTools';
-import type { createProjectCanvasControlHandler } from './projectCanvasLocal';
 import type { createSessionMailboxControlHandler } from './sessionMailbox/auth';
 import type { createDelegationBatchControlHandler } from './delegation/batchAuth';
 import type { createScheduledTaskMcpControlHandler } from './scheduledTasks/mcpControlHandler';
@@ -41,7 +40,6 @@ export function startDaemonControlServer({
   delegation,
   delegationBatch,
   sessionMailbox,
-  projectCanvas,
   motionProjectContext,
   motionProjectActivity,
   scheduledTasksMcp,
@@ -58,7 +56,6 @@ export function startDaemonControlServer({
   delegation?: (request: DelegationRequest, context?: DelegationContext) => Promise<DelegationResponse>;
   delegationBatch?: ReturnType<typeof createDelegationBatchControlHandler>;
   sessionMailbox?: ReturnType<typeof createSessionMailboxControlHandler>;
-  projectCanvas?: ReturnType<typeof createProjectCanvasControlHandler>;
   motionProjectContext?: ReturnType<typeof createMotionContextControlHandler>;
   motionProjectActivity?: ReturnType<typeof createMotionActivityControlHandler>;
   scheduledTasksMcp?: ReturnType<typeof createScheduledTaskMcpControlHandler>;
@@ -91,11 +88,6 @@ export function startDaemonControlServer({
     app.setValidatorCompiler(validatorCompiler);
     app.setSerializerCompiler(serializerCompiler);
     const typed = app.withTypeProvider<ZodTypeProvider>();
-
-    if (projectCanvas) app.post('/project-canvas', { bodyLimit: 2 * 1024 * 1024 }, async (request, reply) => {
-      const { status, result } = await projectCanvas(request.headers.authorization, request.body);
-      return reply.code(status).send(result);
-    });
 
     if (motionProjectContext) app.post('/motion-project-context', { bodyLimit: 64 * 1024 }, async (request, reply) => {
       const { status, result } = await motionProjectContext(request.headers.authorization, request.body);

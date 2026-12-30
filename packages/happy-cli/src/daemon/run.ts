@@ -65,8 +65,6 @@ import { createMotionSessionResolver } from './motionSessionAuthority';
 import { projectConversationIndexScope } from './projectConversationIndex';
 import { startDaemonControlServer } from './controlServer';
 import { createMotionContextControlHandler, createMotionActivityControlHandler, type MotionProjectLocalRequest, type MotionProjectActivity } from '@/modules/motionWorkbench/contextTools';
-import { createProjectCanvasControlHandler } from './projectCanvasLocal';
-import type { ProjectCanvasLocalRequest } from '@/modules/goalBoard/projectCanvasTools';
 import { statSync } from 'fs';
 import { join } from 'path';
 import { projectPath } from '@/projectPath';
@@ -1820,7 +1818,6 @@ export async function startDaemon(): Promise<void> {
 
     // Start control server
     const { port: controlPort, stop: stopControlServer } = await startDaemonControlServer({
-      projectCanvas: createProjectCanvasControlHandler(credentials.token, request => forwardProjectCanvas(request)),
       motionProjectContext: createMotionContextControlHandler(credentials.token, request => forwardMotionProjectContext(request)),
       motionProjectActivity: createMotionActivityControlHandler(credentials.token, request => forwardMotionProjectActivity(request)),
       scheduledTasksMcp: async (authorization, body) => scheduledTasksMcpHandler
@@ -2036,10 +2033,6 @@ export async function startDaemon(): Promise<void> {
     });
     function forwardMotionProjectActivity(request: MotionProjectActivity) { return apiMachine.invokeMotionProjectActivity(request); }
     function forwardMotionProjectContext(request: MotionProjectLocalRequest) { return apiMachine.invokeMotionProjectContext(request); }
-    function forwardProjectCanvas(request: ProjectCanvasLocalRequest) {
-      const metadata = 'sessionId' in request ? findTrackedSessionById(request.sessionId)?.happySessionMetadataFromLocalWebhook : undefined;
-      return apiMachine.invokeProjectCanvas(request, metadata);
-    }
     const daemonAccountScope = artifactAccountScope(machine.encryptionKey, configuration.serverUrl, machineId);
     sessionMailboxRuntime = createDaemonSessionMailboxRuntime({
       directory: join(configuration.happyHomeDir, 'session-mailbox', daemonAccountScope),

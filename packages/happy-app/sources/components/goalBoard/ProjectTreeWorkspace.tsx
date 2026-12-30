@@ -38,8 +38,6 @@ export type ProjectTreeWorkspaceProps = {
     onRefreshCatalog?: () => Promise<void>;
     onBoardUpdated?: (featurePath: string, board: ProjectBoardData) => void;
     onOpenRetrospective?: () => void;
-    canvasAvailable?: boolean;
-    onOpenCanvas?: () => void;
     onEditDelivery: (featurePath: string, tasks: GoalTask[]) => void;
     onCreateNewProject: () => void;
     focusedRef?: React.RefObject<boolean>;
