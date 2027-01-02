@@ -39,7 +39,6 @@ const delegateArgs = { requestId: 'payload-request', intent: 'explicit', route: 
   title: 'Review', prompt: 'Review "quotes"\n第二行', context: 'Only this scope' };
 
 const roleUpdateArgs = { action: 'update', roleId: 'writer', patch: { model: null, effort: null } };
-const canvasChangeArgs = { revision: 3, changes: [{ type: 'delete-category', id: 'cat-1' }] };
 
 function catalog() {
   return { tools: [{ name: 'agent_roles', description: 'Verbose canonical roles description', inputSchema: { type: 'object', properties: {
@@ -107,7 +106,7 @@ describe('AGY MCP schema profile through the real SDK', () => {
       },
     });
 
-    for (const name of ['agent_roles', 'delegation_batch', 'project_canvas_change', 'schedule_task', 'report_bot_milestone', 'html_preview', 'html_render', 'watch_pr', 'workflow_run']) {
+    for (const name of ['agent_roles', 'delegation_batch', 'schedule_task', 'report_bot_milestone', 'html_preview', 'html_render', 'watch_pr', 'workflow_run']) {
       const orig = ordinaryTools.find(tool => tool.name === name)!;
       const comp = agyTools.find(tool => tool.name === name)!;
       expect(orig.inputSchema.properties).not.toHaveProperty('payload');
@@ -235,13 +234,11 @@ describe('AGY MCP schema profile through the real SDK', () => {
     expect(forwarded).toEqual([{ name: 'delegate_task', arguments: delegateArgs }]);
   });
 
-  it('unwraps agent_roles and project_canvas_change payload wrappers and still accepts canonical arguments', async () => {
+  it('unwraps agent_roles, schedule_task, and delegation_batch payload wrappers and still accepts canonical arguments', async () => {
     const { client, forwarded } = await connect('antigravity');
     expect(await client.callTool({ name: 'agent_roles', arguments: { payload: JSON.stringify({ action: 'list' }) } }))
       .toMatchObject({ content: [{ type: 'text', text: 'forwarded' }] });
     expect(await client.callTool({ name: 'agent_roles', arguments: { payload: JSON.stringify(roleUpdateArgs) } }))
-      .toMatchObject({ content: [{ type: 'text', text: 'forwarded' }] });
-    expect(await client.callTool({ name: 'project_canvas_change', arguments: { payload: JSON.stringify(canvasChangeArgs) } }))
       .toMatchObject({ content: [{ type: 'text', text: 'forwarded' }] });
     const scheduleTaskArgs = { title: 'Monitor', prompt: 'Check status', scheduleType: 'interval', intervalMinutes: 5 };
     expect(await client.callTool({ name: 'schedule_task', arguments: { payload: JSON.stringify(scheduleTaskArgs) } }))
@@ -256,7 +253,6 @@ describe('AGY MCP schema profile through the real SDK', () => {
     expect(forwarded).toEqual([
       { name: 'agent_roles', arguments: { action: 'list' } },
       { name: 'agent_roles', arguments: roleUpdateArgs },
-      { name: 'project_canvas_change', arguments: canvasChangeArgs },
       { name: 'schedule_task', arguments: scheduleTaskArgs },
       { name: 'delegation_batch', arguments: { ...batchArgs, mode: 'blind-review' } },
     ]);

@@ -31,7 +31,7 @@ Git diff 使用 `--no-renames` 同时检查删除和新增路径，防止把移�
 1. 读取公开 OSS 标记 `web/current/.paws-release-revision` 获取当前线上实际生效的 40 位 SHA（`<live_sha>`）。
 2. 在本地完整 Git 历史中校验 `<live_sha>` 是 `HEAD_SHA` 的祖先，并用 `git diff --name-only --no-renames -z <live_sha> <HEAD_SHA>` 取得全部增量变更路径。
 3. 采用 **fail-closed（保守放行）** 规则：仅当全部变更均命中已验证不影响 Web 构建/入口的非 Web 路径（如 `packages/happy-cli/**`、`packages/happy-server/**`、其他独立非 Web workspace 包、`docs/**`、`*.md`、测试/E2E、原生构建目录、非 Web workflow 及 OTA-only 脚本）时才跳过构建、上传与服务器切换，并输出 `Paws Web deployment skipped (no Web impact)` summary。
-4. 以下情况一律保守执行完整 Web 生产部署：`workflow_dispatch` 手动触发、线上 marker 不可达或格式非法、`<live_sha>` 等于 `HEAD_SHA`（重跑失败任务）、`<live_sha>` 非当前祖先、Git diff 失败，或变更包含任何未知路径、Web/Canvas/Bots/happy-wire 代码、`app.config.js` / `ota-runtime-config.js`、依赖锁文件或部署/Caddy 脚本。
+4. 以下情况一律保守执行完整 Web 生产部署：`workflow_dispatch` 手动触发、线上 marker 不可达或格式非法、`<live_sha>` 等于 `HEAD_SHA`（重跑失败任务）、`<live_sha>` 非当前祖先、Git diff 失败，或变更包含任何未知路径、Web/Bots/happy-wire 代码、`app.config.js` / `ota-runtime-config.js`、依赖锁文件或部署/Caddy 脚本。
 
 ## 完整 Web release 的复用
 
@@ -46,22 +46,3 @@ node --test scripts/classify-ota-impact.test.cjs scripts/classify-web-impact.tes
 ```
 
 这些测试使用本地 Git 仓库和 OSS CLI 替身，验证判定及对象校验/复制/失败边界。实际云端耗时改善必须在优化合并后的生产 workflow 中另行测量，不能把本地替身耗时当作上线收益。
-
-
-## 项目画布的两个已批准入口
-
-正式主入口保持 `https://47.115.228.20:8443`。用户于 2026-11-28 特别授权的既有
-次要入口 `https://121.43.32.242:8443` 使用同一份 `web/releases/<sha>/`，没有
-新增存储、付费服务或第二次 Web 构建。许可预检逐一检查真实 hostname，运行时只对已通过
-许可的精确 origin 注入画布配置，禁止把其他端口或相似主机名带入范围。
-
-两个 origin 的 `/dsh-image-canvas/<sha>/<allowlisted-file>` 均由 Caddy 同源代理到
-OSS，保留 iframe、图片 blob 与 CSP 的原有关系。JS/CSS 使用压缩，字体及其他静态文件
-沿用不可变缓存；跨 Web 提交的相同文件继续通过已有 OSS 内容校验与内部复制复用。
-不存在或不允许的画布路径返回 404，不回落到主 SPA HTML。
-
-同一 main workflow 先完成主入口部署与验收，再独立配置和验收次要画布代理。次要失败
-必须明确呈现为失败；次要代理有独立备份和回滚，不撤掉已验收的主入口。若现有 CI 公钥
-尚未安装到次要主机，从 `paws-web-deploy-public-key` artifact 取公钥经授权安装；不复制
-个人私钥、不关闭 SSH 主机校验，也不打印许可或私钥。浏览器核心操作仍须从用户当前设备
-实际验收，HTTP 字节校验不能替代这一步。

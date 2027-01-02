@@ -1,4 +1,4 @@
-import { ArtifactChangedSchema, ARTIFACT_PROTOCOL, BotMilestoneMetaSchema, GoalProjectCanvasChangeNoticeSchema, MotionMachineCapabilitySchema, MotionMachineSessionChangeSchema, MotionProjectLinkSchema, ConversationSubmissionStateSchema, PrWatchSnapshotSchema, SessionAutoResumeStatusSchema, SessionMailMetaSchema, StewardAutoAdvanceStatusSchema, TailscaleDirectDaemonSnapshotSchema } from '@slopus/happy-wire';
+import { ArtifactChangedSchema, ARTIFACT_PROTOCOL, BotMilestoneMetaSchema, MotionMachineCapabilitySchema, MotionMachineSessionChangeSchema, MotionProjectLinkSchema, ConversationSubmissionStateSchema, PrWatchSnapshotSchema, SessionAutoResumeStatusSchema, SessionMailMetaSchema, StewardAutoAdvanceStatusSchema, TailscaleDirectDaemonSnapshotSchema } from '@slopus/happy-wire';
 import type { DelegationGovernanceSnapshotV1, DelegationRole, DelegatedTaskSummary, DelegationSnapshotV2, DelegationBatchesSnapshotV1, WorkflowRunV1 } from '@slopus/happy-wire';
 import type { PortableContextDescriptor, PortableContextBoundary, PortableContextAttachmentsRetained, SessionHistoryDependencyEdge } from '@slopus/happy-wire';
 import { z } from 'zod'
@@ -156,7 +156,6 @@ export const MachineMetadataSchema = z.object({
   scheduledTasksGenericWebhook: z.literal(1).optional(),
   scheduledTasksAntigravity: z.literal(1).optional(),
   motionWorkbench: MotionMachineCapabilitySchema.optional(),
-  projectCanvas: z.object({ version: z.number().int().positive(), daemonStartedAt: z.number().int().positive(), previewReceipts: z.literal(true).optional() }).optional(),
   host: z.string(),
   platform: z.string(),
   happyCliVersion: z.string(),
@@ -266,7 +265,6 @@ export const DaemonStateSchema = z.object({
   motionWorkbenchChanges: z.array(MotionMachineSessionChangeSchema).max(32).optional(),
   conversationInputDispatches: z.array(ConversationSubmissionStateSchema).max(200).optional(),
   goalProjectRevision: z.string().optional(),
-  goalProjectCanvasChange: z.object({ token: z.string().min(1), change: GoalProjectCanvasChangeNoticeSchema }).strict().optional(),
   codexUsage: CodexUsageSnapshotSchema.optional(),
   codexAccountUsage: z.array(CodexAccountUsageSnapshotSchema).optional(),
   agentUsage: AgentUsageSnapshotSchema.optional(),

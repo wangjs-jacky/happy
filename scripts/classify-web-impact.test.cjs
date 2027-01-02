@@ -83,7 +83,6 @@ test('Web apps, shared workspace deps, build configs, deploy scripts, and unknow
     'packages/happy-app/scripts/ota-runtime-config.js',
     'packages/happy-app/ota-runtime-versions.json',
     'packages/happy-wire/src/protocol.ts',
-    'packages/paws-dsh-canvas/src/index.ts',
     'packages/paws-bots/apps/web/src/main.tsx',
     'packages/paws-bots/packages/ui-web/src/Button.tsx',
     'package.json',

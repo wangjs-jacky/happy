@@ -267,7 +267,6 @@ export const en: TranslationStructure = {
         allowDelegationHint: 'Let other Paws sessions invoke this Bot via delegate_task(botId) and receive its result.',
         allowDelegationClaudeHint: 'Claude bots support standalone hard isolation, but delegate_task(botId) currently supports Antigravity and Codex only.',
     },
-    projectCanvas: projectGoalsBase.projectCanvas,
     projectGoals: {
         ...projectGoalsBase.projectGoals,
         conversationCounts: "Activity covers loaded conversations; load more history to continue",

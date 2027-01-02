@@ -365,7 +365,6 @@ export function treeWorkspaceCopy() {
             switchMachine: '切换执行机',
             machineOfflineSuffix: '离线',
             retrospective: '复盘整理',
-            projectCanvas: '项目画布',
         };
     }
     return {
@@ -543,7 +542,6 @@ export function treeWorkspaceCopy() {
         switchMachine: 'Switch machine',
         machineOfflineSuffix: 'offline',
         retrospective: 'Retrospective',
-        projectCanvas: 'Canvas',
     };
 }
 

@@ -38,12 +38,6 @@ const COMPACT_PAYLOAD_TOOLS: Record<string, { description: string; payloadDescri
     payloadDescription:
       'JSON: {action:"list"|"create"|"update"|"save"|"delete", role?, roleId?, patch?}.',
   },
-  project_canvas_change: {
-    description:
-      'Apply one atomic batch of category or asset edits using the revision from project_canvas_list.',
-    payloadDescription:
-      'JSON: {revision, changes}.',
-  },
   schedule_task: {
     description:
       'Create, update, or pause a Paws scheduled or webhook task.',
@@ -73,12 +67,6 @@ const COMPACT_PAYLOAD_TOOLS: Record<string, { description: string; payloadDescri
       'Report one browser step frame to Skills progress timeline.',
     payloadDescription:
       'JSON: {path, label, runId, skillName:"ego-browser"|"ego-ops"}.',
-  },
-  project_canvas_save_scene: {
-    description:
-      'Save edited tldraw project scene with scene revision.',
-    payloadDescription:
-      'JSON: {revision, document, placements?:[{id,x,y}]}.',
   },
   send_image: {
     description:

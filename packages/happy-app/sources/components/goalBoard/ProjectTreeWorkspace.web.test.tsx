@@ -1356,7 +1356,7 @@ describe('ProjectTreeWorkspace (PC Web V2.1)', () => {
         expect(mock.stewardPanelUnmounts).toBe(0);
     });
 
-    it('omits top active-sessions section while preserving nested project child sessions, de-noised empty tasks, compact trash footer, and relocated settings/retrospective/canvas controls', async () => {
+    it('omits top active-sessions section while preserving nested project child sessions, de-noised empty tasks, compact trash footer, and relocated settings/retrospective controls', async () => {
         mock.projectSessionMatchesTask.mockImplementation((metadata: any, machineId: string, featurePath: string, taskId: string, directory: string) => {
             if (!metadata || metadata.machineId !== machineId) return false;
             if (metadata.goalBoard) return metadata.goalBoard.taskId === taskId && metadata.goalBoard.featurePath === featurePath;
@@ -1465,7 +1465,6 @@ describe('ProjectTreeWorkspace (PC Web V2.1)', () => {
         const onSelectMachine = vi.fn();
         const onSelectAgent = vi.fn();
         const onOpenRetrospective = vi.fn();
-        const onOpenCanvas = vi.fn();
 
         renderWorkspace({
             selectedTaskId: undefined,
@@ -1479,8 +1478,6 @@ describe('ProjectTreeWorkspace (PC Web V2.1)', () => {
             onSelectMachine,
             onSelectAgent,
             onOpenRetrospective,
-            canvasAvailable: true,
-            onOpenCanvas,
         });
         await act(async () => {});
 
@@ -1569,8 +1566,6 @@ describe('ProjectTreeWorkspace (PC Web V2.1)', () => {
             onSelectMachine,
             onSelectAgent,
             onOpenRetrospective,
-            canvasAvailable: true,
-            onOpenCanvas,
         });
         await act(async () => {});
         expect(findHostAll('tree-session-sess-1')).toHaveLength(1);
@@ -1619,11 +1614,9 @@ describe('ProjectTreeWorkspace (PC Web V2.1)', () => {
         act(() => findHost('tree-workspace-settings').props.onPress({}));
         expect(findHostAll('goal-tree-action-menu')).toHaveLength(0);
 
-        // 5) Relocated Retrospective (in right Overview) & Canvas (in center header) invoke callbacks cleanly.
+        // 5) Relocated Retrospective (in right Overview) invokes callback cleanly.
         act(() => findHost('overview-open-retrospective').props.onPress());
         expect(onOpenRetrospective).toHaveBeenCalledTimes(2);
-        act(() => findHost('tree-center-canvas').props.onPress());
-        expect(onOpenCanvas).toHaveBeenCalledTimes(1);
     });
 
     it('keeps workspace refresh enabled when canRetryMachine is true while offline, and accepts task conversation before board finishes loading', async () => {

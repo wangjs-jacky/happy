@@ -3059,8 +3059,6 @@ export function ProjectTreeWorkspace(props: ProjectTreeWorkspaceProps) {
                             }}
                             onEditDelivery={tasks => props.onEditDelivery(activeFeature.featurePath, tasks)}
                             onOpenRetrospective={props.onOpenRetrospective}
-                            canvasAvailable={props.canvasAvailable}
-                            onOpenCanvas={props.onOpenCanvas}
                             onClearConversation={() => navigateSafe({ conversation: undefined, author: undefined })}
                             stewardPanelDirtyRef={stewardPanelDirtyRef}
                             onTaskStatusSaved={(taskId, nextStatus) => {
@@ -3257,8 +3255,6 @@ type ActiveFeatureStageProps = {
     onExecuteTask: () => void;
     onEditDelivery: (tasks: GoalTask[]) => void;
     onOpenRetrospective?: () => void;
-    canvasAvailable?: boolean;
-    onOpenCanvas?: () => void;
     onClearConversation: () => void;
     stewardPanelDirtyRef: React.MutableRefObject<boolean>;
     onTaskStatusSaved?: (taskId: string, nextStatus?: GoalTask['status']) => void;
@@ -4063,17 +4059,6 @@ function ActiveFeatureStage(props: ActiveFeatureStageProps) {
                                     </Text>
                                 </Button>
                             </>
-                        )}
-                        {props.canvasAvailable && props.onOpenCanvas && (
-                            <Button
-                                variant="toolbar"
-                                label={copy.projectCanvas}
-                                onPress={props.onOpenCanvas}
-                                testID="tree-center-canvas"
-                            >
-                                <Ionicons name="grid-outline" size={15} color={theme.colors.textLink} />
-                                <Text style={styles.link}>{copy.projectCanvas}</Text>
-                            </Button>
                         )}
                         <Button
                             variant="toolbar"

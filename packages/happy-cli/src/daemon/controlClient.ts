@@ -49,10 +49,8 @@ import {
 } from '@slopus/happy-wire';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { motionContextControlProof, motionContextToolError, type MotionProjectLocalRequest, type MotionProjectActivity } from '@/modules/motionWorkbench/contextTools';
-import { projectCanvasControlProof } from './projectCanvasLocal';
 import { sessionMailControlProof } from './sessionMailbox/auth';
 import { sessionAutoResumeControlProof } from './sessionAutoResume';
-import { canvasToolError, type ProjectCanvasLocalRequest } from '@/modules/goalBoard/projectCanvasTools';
 import { scheduledTaskControlProof } from './scheduledTasks/mcpControlHandler';
 import { scheduledTaskToolError, type ScheduledTaskMcpLocalRequest } from './scheduledTasks/mcpTools';
 import { SCHEDULED_ATTESTATION_ENV } from './scheduledTasks/attestation';
@@ -121,14 +119,6 @@ async function daemonPost(path: string, body?: any, requestTimeout?: number, aut
       error: errorMessage
     }
   }
-}
-
-export async function callDaemonProjectCanvas(request: ProjectCanvasLocalRequest) {
-  const credentials = await readCredentials();
-  if (!credentials) return canvasToolError(new Error('Sign in to the local Paws account first'));
-  const result = await daemonPost('/project-canvas', request, 120_000, 'PawsCanvas ' + projectCanvasControlProof(credentials.token));
-  const parsed = CallToolResultSchema.safeParse(result);
-  return parsed.success ? parsed.data : canvasToolError(new Error(result?.error || 'Project canvas daemon is unavailable'));
 }
 
 export async function callDaemonMotionProjectContext(request: MotionProjectLocalRequest) {

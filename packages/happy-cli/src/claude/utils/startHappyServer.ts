@@ -43,7 +43,6 @@ import {
     callDaemonMotionProjectContext,
     callDaemonPrWatch,
     callDaemonWorkflow,
-    callDaemonProjectCanvas,
     callDaemonScheduledTasksMcp,
     callDelegationBatchDaemon,
     launchDelegationDaemonSession,
@@ -55,7 +54,6 @@ import {
 } from '@/daemon/controlClient';
 import { PR_WATCH_MCP_TOOL_NAMES, prWatchToolError, registerPrWatchMcpTools, type WatchPrMcpInput } from '@/daemon/prWatchMcpTools';
 import { WORKFLOW_MCP_TOOL_NAMES, registerWorkflowMcpTools, workflowToolError, type WorkflowRunMcpInput } from '@/daemon/workflow/workflowMcpTools';
-import { PROJECT_CANVAS_MCP_TOOLS, registerProjectCanvasTools, type ProjectCanvasLocalRequest } from '@/modules/goalBoard/projectCanvasTools';
 import { registerMotionProjectContextTool, motionContextToolError, type MotionProjectContextInput } from '@/modules/motionWorkbench/contextTools';
 import { SCHEDULED_TASK_MCP_TOOL_NAMES, registerScheduledTaskMcpTools, scheduledTaskToolError, type ScheduledTaskMcpToolName } from '@/daemon/scheduledTasks/mcpTools';
 import { SCHEDULED_PERMISSION_ENV } from '@/daemon/scheduledTasks/permissions';
@@ -105,7 +103,6 @@ type HappyMcpHandlers = {
     reportBotMilestone: (input: ReportBotMilestoneInput) => Promise<SessionMailSendResponse>;
     sendSessionMessage: (input: SendSessionMessageInput) => Promise<SessionMailSendResponse>;
     motionProjectContext?: (input: MotionProjectContextInput) => Promise<CallToolResult>;
-    projectCanvas: (command: ProjectCanvasLocalRequest['command']) => Promise<CallToolResult>;
     browserSessionId: string;
     changeTitle: (title: string) => Promise<{ success: boolean; error?: string }>;
     sendImage: (input: SendImageInput) => Promise<{ success: boolean; error?: string }>;
@@ -267,7 +264,6 @@ function createMcpServer(handlers: HappyMcpHandlers): McpServer {
         return sessionMailSendToolResponse(await handlers.sendSessionMessage(SendSessionMessageInputSchema.parse(args)));
     });
 
-    registerProjectCanvasTools(mcp, handlers.projectCanvas, true);
     registerMotionProjectContextTool(mcp, handlers.motionProjectContext ?? (async () => motionContextToolError(new Error('The film context service is unavailable'))));
     registerPortableContextTools(mcp, handlers.portableContext);
     registerScheduledTaskMcpTools(mcp, handlers.scheduledTasks);
@@ -709,7 +705,6 @@ export async function startHappyServer(
             };
         },
         motionProjectContext: input => callDaemonMotionProjectContext({ sessionId: client.sessionId, ...input }),
-        projectCanvas: command => callDaemonProjectCanvas({ sessionId: client.sessionId, command }),
         startSession: task => {
             // Prevent scheduled/webhook runs inside a bound session from spawning child sessions with the user's interactive permissionMode.
             if (isAutomatedScheduledTurn()) {
@@ -988,7 +983,6 @@ export async function startHappyServer(
             'start_session',
             ...DELEGATION_MCP_TOOL_NAMES,
             ...SESSION_MAIL_MCP_TOOL_NAMES,
-            ...PROJECT_CANVAS_MCP_TOOLS,
             'motion_project_context',
             ...PORTABLE_CONTEXT_TOOL_NAMES,
             ...SCHEDULED_TASK_MCP_TOOL_NAMES,

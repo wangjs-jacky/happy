@@ -14,7 +14,6 @@ import { INDEPENDENT_TASK_DESCRIPTION, independentTaskSchema } from '@/daemon/in
 import { BROWSER_STEP_TOOL_DESCRIPTION } from '@/browser/browserStepReportingPrompt';
 import { DELEGATION_MCP_TOOL_NAMES, DELEGATION_MCP_TIMEOUT_MS, registerDelegationMcpTools } from '@/delegation/mcpTools';
 import { SESSION_MAIL_MCP_TOOL_NAMES, registerSessionMailMcpTools } from '@/delegation/sessionMailMcpTools';
-import { PROJECT_CANVAS_MCP_TOOLS, projectCanvasMcpCall, registerProjectCanvasTools } from '@/modules/goalBoard/projectCanvasTools';
 import { registerMotionProjectContextTool } from '@/modules/motionWorkbench/contextTools';
 import { PORTABLE_CONTEXT_TOOL_NAMES, registerPortableContextTools } from '@/continuation/portableContextTools';
 import { SCHEDULED_TASK_MCP_TOOL_NAMES, registerScheduledTaskMcpTools } from '@/daemon/scheduledTasks/mcpTools';
@@ -31,7 +30,7 @@ import {
   HTML_RENDER_TOOL_NAME,
 } from '@slopus/happy-wire';
 
-export const HAPPY_MCP_BRIDGE_TOOL_NAMES = ['start_session', ...DELEGATION_MCP_TOOL_NAMES, ...SESSION_MAIL_MCP_TOOL_NAMES, ...PROJECT_CANVAS_MCP_TOOLS, 'motion_project_context', ...PORTABLE_CONTEXT_TOOL_NAMES, ...SCHEDULED_TASK_MCP_TOOL_NAMES, ...PR_WATCH_MCP_TOOL_NAMES, ...WORKFLOW_MCP_TOOL_NAMES, 'change_title', 'send_image', 'send_file', 'report_browser_step', 'archive_session', 'create_preview', 'publish_preview', 'list_previews', 'close_preview', HTML_PREVIEW_TOOL_NAME, HTML_RENDER_TOOL_NAME] as const;
+export const HAPPY_MCP_BRIDGE_TOOL_NAMES = ['start_session', ...DELEGATION_MCP_TOOL_NAMES, ...SESSION_MAIL_MCP_TOOL_NAMES, 'motion_project_context', ...PORTABLE_CONTEXT_TOOL_NAMES, ...SCHEDULED_TASK_MCP_TOOL_NAMES, ...PR_WATCH_MCP_TOOL_NAMES, ...WORKFLOW_MCP_TOOL_NAMES, 'change_title', 'send_image', 'send_file', 'report_browser_step', 'archive_session', 'create_preview', 'publish_preview', 'list_previews', 'close_preview', HTML_PREVIEW_TOOL_NAME, HTML_RENDER_TOOL_NAME] as const;
 
 type HappyMcpBridgeToolName = typeof HAPPY_MCP_BRIDGE_TOOL_NAMES[number];
 
@@ -45,7 +44,7 @@ async function forwardHappyToolCall(
     const client = await ensureHttpClient();
     return await (name === 'delegate_task'
       ? client.callTool({ name, arguments: args }, undefined, { timeout: DELEGATION_MCP_TIMEOUT_MS })
-      : PROJECT_CANVAS_MCP_TOOLS.some(tool => tool === name) || name === 'thread_attachment' || name === 'motion_project_context' || name === 'delegation_batch'
+      : name === 'thread_attachment' || name === 'motion_project_context' || name === 'delegation_batch'
         ? client.callTool({ name, arguments: args }, undefined, { timeout: 125_000 })
         : client.callTool({ name, arguments: args })) as CallToolResult;
   } catch (error) {
@@ -74,10 +73,6 @@ export function registerHappyBridgeTools(
   registerSessionMailMcpTools(server, (name, args) => forwardHappyToolCall(name, args, ensureHttpClient,
     'Session mail request failed; keep the same requestId to retry safely'));
 
-  registerProjectCanvasTools(server, input => {
-    const { name, args } = projectCanvasMcpCall(input);
-    return forwardHappyToolCall(name, args, ensureHttpClient, 'Project canvas request failed');
-  }, true);
   registerMotionProjectContextTool(server, input => forwardHappyToolCall('motion_project_context', input, ensureHttpClient, 'Film context request failed'));
   registerPortableContextTools(server, (name, args) => forwardHappyToolCall(name, args, ensureHttpClient, 'Portable history request failed'));
   registerScheduledTaskMcpTools(server, (name, args) => forwardHappyToolCall(name, args, ensureHttpClient, 'Scheduled task request failed'));
