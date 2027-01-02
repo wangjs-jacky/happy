@@ -1,0 +1,58 @@
+name: Type escape baseline check
+
+on:
+  pull_request:
+    paths:
+      - 'packages/happy-app/sources/**'
+      - 'packages/happy-cli/src/**'
+      - 'packages/happy-server/sources/**'
+      - 'scripts/check-type-escapes*'
+      - 'scripts/type-escapes-baseline.json'
+      - '.github/workflows/type-escapes-check.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'packages/happy-app/sources/**'
+      - 'packages/happy-cli/src/**'
+      - 'packages/happy-server/sources/**'
+      - 'scripts/check-type-escapes*'
+      - 'scripts/type-escapes-baseline.json'
+      - '.github/workflows/type-escapes-check.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: type-escapes-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  type-escapes:
+    name: Block new any and @ts-ignore above baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Install TypeScript compiler API
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: pnpm install --frozen-lockfile --ignore-scripts --filter @slopus/happy-wire
+
+      - name: Run type-escape checker unit tests
+        run: pnpm run test:type-escapes
+
+      - name: Check production code against type-escape baseline
+        run: pnpm run check:type-escapes
